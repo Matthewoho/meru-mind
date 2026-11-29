@@ -1,6 +1,7 @@
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatShellSafeArg,
   formatShellSafeObjectRef,
 } from "../engine/refs.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
@@ -275,8 +276,9 @@ export function formatLsMarkdown(res: LsResult): string {
       }
       if (res.omittedCount > 0 && res.nextCursor) {
         const pageSize = Math.max(1, res.items.length);
+        const safeLsTarget = formatShellSafeObjectRef(res.target, res.resolvedId);
         lines.push(
-          `... and ${res.omittedCount} more (next page: meru-mind ls ${res.target} --cursor ${res.nextCursor} --limit ${pageSize}; inspect: meru-mind show <ref>)`,
+          `... and ${res.omittedCount} more (next page: meru-mind ls ${safeLsTarget} --cursor ${res.nextCursor} --limit ${pageSize}; inspect: meru-mind show <ref>)`,
         );
       }
     }
@@ -921,7 +923,7 @@ export function formatWhoamiMarkdown(res: WhoamiResult): string {
 function formatShowWindowFooter(ref: string, w: ShowWindow): string | null {
   if (!w.truncated) return null;
   if (w.nextCursor !== null) {
-    return `--- chars ${w.start}–${w.end} of ${w.total} · next: meru-mind show ${ref} --cursor ${w.nextCursor} · all: --full (${w.total} chars)`;
+    return `--- chars ${w.start}–${w.end} of ${w.total} · next: meru-mind show ${formatShellSafeArg(ref)} --cursor ${w.nextCursor} · all: --full (${w.total} chars)`;
   }
   return `--- chars ${w.start}–${w.end} of ${w.total} · end of content · all: --full (${w.total} chars)`;
 }
@@ -1234,9 +1236,10 @@ export function formatShowMarkdown(res: ShowResult): string {
     metaParts.push(
       `Entries: total=${c.counts.total} (object=${c.counts.viaObject}, tag=${c.counts.viaTag}, thing=${c.counts.viaThing})`,
     );
+    const safeShellRef = formatShellSafeObjectRef(c.ref, c.object?.id);
     if (c.unfiledMentionsCount && c.unfiledMentionsCount > 0) {
       metaParts.push(
-        `未归位提及 ${c.unfiledMentionsCount}${c.unfiledMentionsApproximate ? "+" : ""} (ls ${c.ref} --mentions)`,
+        `未归位提及 ${c.unfiledMentionsCount}${c.unfiledMentionsApproximate ? "+" : ""} (ls ${safeShellRef} --mentions)`,
       );
     }
     metaParts.push(`seq=${c.latestSeq}`);
@@ -1244,7 +1247,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       "",
       "---",
       metaParts.join(" · "),
-      `Next: \`meru-mind changes --since ${c.latestSeq} --about ${c.ref}\` · \`${c.try}\``,
+      `Next: \`meru-mind changes --since ${c.latestSeq} --about ${safeShellRef}\` · \`${c.try}\``,
     );
     return lines.join("\n");
   }

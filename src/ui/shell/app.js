@@ -2022,12 +2022,14 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     state.unfiledLoadingMore = false;
     state.unfiledSelectedIds = new Set();
     state.unfiledItemStatus = new Map();
+    state.unfiledTargetObjectRef = "";
   }
   if (!opts.keepReader) {
     teardownStudioReader();
     state.openEntry = null;
     state.railCliCommand = null;
     if (!opts.keepObject && !isBg) {
+      state.selectObjectSeq += 1;
       state.focusedEntryId = null;
       state.focusedEntry = null;
       state.focusedObjectRef = null;
@@ -2385,6 +2387,7 @@ async function loadObjectMentions(objRef) {
 
 async function loadObjectEntries(objRef, reset = true, opts = {}) {
   const reqToken = ++state.objectEntriesReqSeq;
+  const startObjSeq = state.selectObjectSeq;
   const limit = opts.preserveLoadedCount
     ? Math.min(200, Math.max(25, state.objectEntries.length))
     : 25;
@@ -2397,7 +2400,7 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       history: state.objectShowHistory ? "true" : undefined,
     });
   } catch (err) {
-    if (reqToken !== state.objectEntriesReqSeq) {
+    if (reqToken !== state.objectEntriesReqSeq || state.selectObjectSeq !== startObjSeq) {
       return { ok: false, stale: true, error: err };
     }
     if (reset && opts.clearOnFailure) {
@@ -2408,7 +2411,7 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
     }
     return { ok: false, stale: false, error: err };
   }
-  if (reqToken !== state.objectEntriesReqSeq) {
+  if (reqToken !== state.objectEntriesReqSeq || state.selectObjectSeq !== startObjSeq) {
     return { ok: false, stale: true };
   }
   const batch = Array.isArray(res?.items) ? res.items : [];
@@ -5196,6 +5199,7 @@ function buildObjectPage() {
           if (state.objectMentionsItemStatus.get(item.id)?.status === "linking") return;
           const targetObjRef = card.ref;
           const originRealmPath = state.activeRealmPath;
+          const originObjSeq = state.selectObjectSeq;
           const lockedScroll = scroll.scrollTop;
           state.objectMentionsItemStatus.set(item.id, { status: "linking" });
           render();
@@ -5220,7 +5224,7 @@ function buildObjectPage() {
             const [freshCard, freshBrief] = await Promise.all([
               client.show(targetObjRef).catch(() => null),
               client.brief(originRealmPath).catch(() => null),
-              state.selectedObject?.ref === targetObjRef
+              state.selectObjectSeq === originObjSeq && state.selectedObject?.ref === targetObjRef
                 ? loadObjectEntries(targetObjRef, true, { preserveLoadedCount: true }).catch(() => null)
                 : Promise.resolve(null),
             ]);
@@ -5228,7 +5232,12 @@ function buildObjectPage() {
               state.brief = freshBrief.brief;
               cacheObjectScopesFromBriefAndRealm();
             }
-            if (freshCard?.refType === "object" && freshCard.card && state.selectedObject?.ref === targetObjRef) {
+            if (
+              freshCard?.refType === "object"
+              && freshCard.card
+              && state.selectObjectSeq === originObjSeq
+              && state.selectedObject?.ref === targetObjRef
+            ) {
               state.selectedObject = freshCard.card;
               if (!freshCard.card.unfiledMentionsCount) {
                 state.objectMentionsExpanded = false;

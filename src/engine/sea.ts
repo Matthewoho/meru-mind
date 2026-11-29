@@ -100,6 +100,7 @@ import {
   computeDuplicateObjectKeys,
   formatCanonicalFileRef,
   formatCanonicalObjectRef,
+  formatShellSafeArg,
   formatShellSafeObjectRef,
   formatStoredSourceRef,
   OPAQUE_FILE_NOT_FOUND,
@@ -5189,7 +5190,7 @@ export class SeaEngine {
         throw new MindError(
           "CONFLICT",
           `File changed since cursor was issued (cursor v${fileCursorVer}, current v${file.version})`,
-          { try: `meru-mind show ${resolvedFile.canonicalRef}` },
+          { try: `meru-mind show ${formatShellSafeArg(resolvedFile.canonicalRef)}` },
         );
       }
 

@@ -21,6 +21,7 @@ import {
   formatImportVerifyMarkdown,
   formatLsMarkdown,
   formatSearchMarkdown,
+  formatShellSafeArg,
   formatShowMarkdown,
   formatSurfaceErrorText,
   formatTreeMarkdown,
@@ -973,7 +974,7 @@ function resolveSingleObjectIdForManage(params: {
   });
   if (!resolved.object) {
     throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND, {
-      try: `meru-mind object create --kind ${resolved.objectKind} --name ${resolved.objectName}`,
+      try: `meru-mind object create --kind ${formatShellSafeArg(resolved.objectKind)} --name ${formatShellSafeArg(resolved.objectName)}`,
     });
   }
   return resolved.object.id;

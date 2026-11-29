@@ -10,6 +10,8 @@ import {
   createAuthToken,
   createMindEngine,
   discoverWorkspaceAboutMarker,
+  formatLsMarkdown,
+  formatShowMarkdown,
   LocalMindSurface,
   MindError,
   startMindServer,
@@ -1381,5 +1383,58 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     expect(tagQuoteWrite.createObjectHint).toBe(
       "meru-mind object create --kind service --name 'a'\\''b;id'",
     );
+
+    // 5. Audit R2 P1 structural invariant: Markdown output (`formatShowMarkdown` & `formatLsMarkdown`)
+    //    MUST NEVER interpolate shell metacharacters into ANY copyable CLI command hint!
+    //    Write a second finding on evilObj so `ls --limit 1` produces a pagination nextCursor (markdown.ts:279).
+    await surface.write({
+      in: "/ops",
+      title: "Second linked finding on crafted object",
+      body: "Ensures pagination nextCursor is emitted.",
+      about: [evilObj.id],
+      idempotencyKey: "p12-evil-second-entry",
+    });
+
+    const showEvilFresh = await engine.sea.show({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      ref: evilObj.id,
+    });
+    expect(showEvilFresh.refType).toBe("object");
+    const showEvilMd = formatShowMarkdown(showEvilFresh);
+    // Must contain unfiledMentions hint (markdown.ts:1239) and changes Next hint (markdown.ts:1247) using obj_... ID
+    expect(showEvilMd).toContain(`(ls ${evilObj.id} --mentions)`);
+    expect(showEvilMd).toContain(`--about ${evilObj.id}\``);
+    const showCmdSnippets = [
+      ...showEvilMd.matchAll(/meru-mind\s+[^\n`)]+/g),
+      ...showEvilMd.matchAll(/\(ls\s+[^)\n]+\)/g),
+    ].map((m) => m[0]);
+    expect(showCmdSnippets.length).toBeGreaterThanOrEqual(3);
+    for (const snippet of showCmdSnippets) {
+      expect(snippet, `unsafe CLI snippet in show Markdown: ${snippet}`).not.toMatch(
+        /[;|`$<>]/,
+      );
+      expect(snippet).not.toContain("evil;curl");
+    }
+
+    const lsEvilPaginated = await engine.sea.ls({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      ref: evilObj.id,
+      limit: 1,
+    });
+    expect(lsEvilPaginated.omittedCount).toBeGreaterThan(0);
+    expect(lsEvilPaginated.nextCursor).toBeTruthy();
+    const lsEvilMd = formatLsMarkdown(lsEvilPaginated);
+    expect(lsEvilMd).toContain(`next page: meru-mind ls ${evilObj.id} --cursor `);
+    const lsCmdSnippets = [...lsEvilMd.matchAll(/meru-mind\s+[^\n`;)]+/g)].map((m) => m[0]);
+    expect(lsCmdSnippets.length).toBeGreaterThanOrEqual(1);
+    for (const snippet of lsCmdSnippets) {
+      const normalized = snippet.replace(/<ref>/g, "PLACEHOLDER");
+      expect(normalized, `unsafe CLI snippet in ls Markdown: ${snippet}`).not.toMatch(
+        /[;|`$()<>]/,
+      );
+      expect(snippet).not.toContain("evil;curl");
+    }
   });
 });
