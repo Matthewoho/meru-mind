@@ -247,10 +247,15 @@ const VOCAB = {
     copyLoginCmd: "Copy login command",
 
     // Search Modal
-    searchModalPlaceholder: "Search visible realms... (Press Enter)",
+    searchModalPlaceholder: "Jump to objects, realms, or press Enter to search entries...",
     searchClose: "Close search",
-    searchHint: "Type keywords and press Enter to search across all visible realms.",
+    searchHint: "Type to filter objects & realms immediately, or press Enter to search all entries.",
     searchNoResults: (q) => 'No matching entries for "' + q + '".',
+    searchNoMatches: (q) => 'No matching objects, realms, or entries for "' + q + '".',
+    searchObjectsHeading: "Objects",
+    searchRealmsHeading: "Realms",
+    searchEntriesHeading: "Entries",
+    searchPathAliasTag: "Path alias",
     searchFailed: "Search failed",
 
     // Settings Modal
@@ -319,12 +324,47 @@ const VOCAB = {
     hardStaleLoading: "Loading historic text...",
     hardStaleUnavailable: "Historic text unavailable.",
     propParent: "Parent",
+    propScope: "Scope",
     propAliases: "Aliases",
     propState: "State",
     objStateActive: "Active",
     objStateInactive: "Inactive",
     objStateArchived: "Archived",
     objStateSuperseded: "Superseded",
+
+    // Slice 2 (v0.8.0): Object Forest, Unfiled Triage & Mentions
+    objectsForest: "Objects",
+    expandObjectKind: "Expand object group",
+    collapseObjectKind: "Collapse object group",
+    expandObjectChildren: "Expand child objects",
+    collapseObjectChildren: "Collapse child objects",
+    unfiledNav: "Unfiled",
+    unfiledTooltip: (realm, count) => "Unfiled records in " + realm + " (" + count + ")",
+    unfiledTitle: "Unfiled Records",
+    unfiledSubtitle: (realm) => "Records in " + realm + " not yet linked to any visible object.",
+    backToRealm: "Back",
+    selectAll: "Select all",
+    selectedCount: (n) => n + " selected",
+    chooseTargetObject: "Choose target object...",
+    filterTargetObjects: "Filter objects...",
+    noObjectsAvailable: "No visible objects available.",
+    linkToObject: "Link to object",
+    linkingObjects: "Linking...",
+    unfiledEmpty: "All visible records in this realm are linked to objects.",
+    unfiledLinkedToast: (n, ref) => "Linked " + n + " record" + (n === 1 ? "" : "s") + " to " + ref,
+    unfiledPartialToast: (ok, err) => ok + " linked, " + err + " failed",
+    unfiledItemOk: "Linked",
+    unfiledItemPending: "Linking...",
+    unfiledFailedHeading: "Items requiring attention",
+    linkFailed: "Failed to link record",
+    signalMentions: "Mentions",
+    mentionsLoading: "Scanning recent unfiled mentions...",
+    mentionsEmpty: "No unfiled mentions left for this object.",
+    mentionsSkippedNotice: (aliases) => "Skipped generic aliases (>200 hits): " + aliases,
+    mentionsApproxNotice: "Showing recent 90-day pool (capped at 5,000 unfiled candidates).",
+    fileToObject: "Link",
+    filingToObject: "Linking...",
+    mentionLinkedToast: (ref) => "Linked to " + ref,
 
     // Generic errors
     loadEntryFailed: "Failed to load entry",
@@ -551,10 +591,15 @@ const VOCAB = {
     copyLoginCmd: "复制登录命令",
 
     // Search Modal
-    searchModalPlaceholder: "搜索所有可见识界…（按 Enter）",
+    searchModalPlaceholder: "直达对象、识界，或按 Enter 搜索全部记录…",
     searchClose: "关闭搜索",
-    searchHint: "输入关键词后按 Enter，在当前可见识界中搜索。",
+    searchHint: "输入即筛可见对象与识界，按 Enter 搜索全部可见记录。",
     searchNoResults: (q) => "未找到与“" + q + "”相关的记录。",
+    searchNoMatches: (q) => "未找到与“" + q + "”相关的对象、识界或记录。",
+    searchObjectsHeading: "对象",
+    searchRealmsHeading: "识界",
+    searchEntriesHeading: "记录",
+    searchPathAliasTag: "路径别名",
     searchFailed: "搜索失败",
 
     // Settings Modal
@@ -623,12 +668,47 @@ const VOCAB = {
     hardStaleLoading: "正在加载历史文本…",
     hardStaleUnavailable: "暂无可查看的历史文本。",
     propParent: "上级对象",
+    propScope: "定位范围",
     propAliases: "别名",
     propState: "状态",
     objStateActive: "活跃",
     objStateInactive: "非活跃",
     objStateArchived: "已归档",
     objStateSuperseded: "已被取代",
+
+    // Slice 2 (v0.8.0): Object Forest, Unfiled Triage & Mentions
+    objectsForest: "对象",
+    expandObjectKind: "展开对象分组",
+    collapseObjectKind: "折叠对象分组",
+    expandObjectChildren: "展开下级对象",
+    collapseObjectChildren: "折叠下级对象",
+    unfiledNav: "未归位",
+    unfiledTooltip: (realm, count) => realm + " 中的未归位记录（" + count + "）",
+    unfiledTitle: "未归位记录",
+    unfiledSubtitle: (realm) => realm + " 中尚未关联到任何可见对象的记录，勾选后可归位。",
+    backToRealm: "返回",
+    selectAll: "全选",
+    selectedCount: (n) => "已选 " + n + " 条",
+    chooseTargetObject: "选择目标对象…",
+    filterTargetObjects: "筛选对象…",
+    noObjectsAvailable: "当前没有可用的可见对象。",
+    linkToObject: "归位到对象",
+    linkingObjects: "归位中…",
+    unfiledEmpty: "当前识界下的可见记录已全部归位。",
+    unfiledLinkedToast: (n, ref) => "已将 " + n + " 条记录归位到 " + ref,
+    unfiledPartialToast: (ok, err) => "成功归位 " + ok + " 条，失败 " + err + " 条",
+    unfiledItemOk: "已归位",
+    unfiledItemPending: "归位中…",
+    unfiledFailedHeading: "未完成归位的记录",
+    linkFailed: "归位失败",
+    signalMentions: "提及",
+    mentionsLoading: "正在扫描近 90 天未归位提及…",
+    mentionsEmpty: "当前没有未归位的提及记录。",
+    mentionsSkippedNotice: (aliases) => "已跳过高频泛词别名（>200 命中）：" + aliases,
+    mentionsApproxNotice: "仅扫描近 90 天最新 5,000 条未归位候选。",
+    fileToObject: "归位",
+    filingToObject: "归位中…",
+    mentionLinkedToast: (ref) => "已归位到 " + ref,
 
     // Generic errors
     loadEntryFailed: "加载记录失败",
@@ -749,6 +829,15 @@ const ICONS = {
     "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z",
     "M12 9v4",
     "M12 17h.01",
+  ], size),
+  mentions: (size = 14) => makeSvg([
+    { tag: "circle", attrs: { cx: 12, cy: 12, r: 4 } },
+    "M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94",
+  ], size),
+  unfiledTray: (size = 14) => makeSvg([
+    "M22 12h-6l-2 3h-4l-2-3H2",
+    "M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z",
+    "M12 7v4",
   ], size),
 };
 
@@ -1104,12 +1193,31 @@ const state = {
   whoami: null,
   realms: [],
   realmTree: [],
+  objectTree: [],
+  visibleObjects: [],
+  objectCanonicalRefById: new Map(),
+  objectScopeCache: new Map(),
+  objectAliasesCache: new Map(),
+  expandedObjectKinds: new Set(),
+  expandedObjectNodeIds: new Set(),
   collapsedRealmIds: new Set(),
   collapsedLoadedForOrgId: null,
   realmCounts: {},
   hasInboxRealm: false,
   activeRealmPath: "/",
-  activeTab: "entries", // entries | objects | rules | inbox
+  activeTab: "entries", // entries | objects | rules | inbox | unfiled
+  unfiledTriageOpen: false,
+  unfiledEntries: [],
+  unfiledTotal: 0,
+  unfiledHasMore: false,
+  unfiledCursor: null,
+  unfiledLoading: false,
+  unfiledLoadingMore: false,
+  unfiledReqSeq: 0,
+  unfiledSelectedIds: new Set(),
+  unfiledTargetObjectRef: "",
+  unfiledBatchLinking: false,
+  unfiledItemStatus: new Map(), // entryId -> { status: "pending" | "ok" | "error", statusCode?, message?, cliCommand?, title? }
   brief: null,
   realmEntries: [],
   realmEntriesTotal: null,
@@ -1162,6 +1270,14 @@ const state = {
   objectEntriesReqSeq: 0,
   selectObjectSeq: 0,
   objectShowHistory: false,
+  objectMentionsExpanded: false,
+  objectMentionsLoading: false,
+  objectMentionsItems: [],
+  objectMentionsTotal: 0,
+  objectMentionsSkippedAliases: [],
+  objectMentionsApproximate: false,
+  objectMentionsReqSeq: 0,
+  objectMentionsItemStatus: new Map(), // entryId -> { status: "linking" | "ok" | "error", message?, cliCommand? }
   railCliCommand: null,
   savedListScrollTop: 0,
   restoreListScrollPending: false,
@@ -1176,6 +1292,7 @@ const state = {
   settingsTab: "appearance",
   searchQuery: "",
   searchResults: null,
+  searchPathAliasMatch: null,
   writeKind: "finding",
   writeTitle: "",
   writeBody: "",
@@ -1511,8 +1628,188 @@ function flattenRealmTreeCounts(nodes, out = {}) {
 
 function normalizeTabParam(rawTab) {
   if (rawTab === "overview" || rawTab === "conclusions" || rawTab === "entries") return "entries";
-  if (rawTab === "objects" || rawTab === "rules" || rawTab === "inbox") return rawTab;
+  if (rawTab === "objects" || rawTab === "rules" || rawTab === "inbox" || rawTab === "unfiled") return rawTab;
   return null;
+}
+
+const OBJECT_KIND_ORDER = ["project", "service", "repo", "person", "env"];
+const SAFE_OBJ_KIND_RE = /^[a-z][a-z0-9_-]*$/;
+
+function flattenObjectTreeNodes(nodes, out = []) {
+  if (!Array.isArray(nodes)) return out;
+  for (const n of nodes) {
+    if (n && n.object) {
+      out.push(n.object);
+    }
+    if (Array.isArray(n?.children) && n.children.length > 0) {
+      flattenObjectTreeNodes(n.children, out);
+    }
+  }
+  return out;
+}
+
+function countObjectSubtree(node) {
+  if (!node || !node.object) return 0;
+  let total = 1;
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      total += countObjectSubtree(ch);
+    }
+  }
+  return total;
+}
+
+function isSimpleRoundTrippableObject(kind, name) {
+  const k = String(kind || "").toLowerCase();
+  const n = String(name || "");
+  if (!SAFE_OBJ_KIND_RE.test(k) || k === "file") return false;
+  if (!n || /\s/.test(n) || /[\x00-\x1f\x7f]/.test(n) || n.includes("//") || n.endsWith("/")) {
+    return false;
+  }
+  return true;
+}
+
+function rebuildVisibleObjectIndexes(objectTree, flatObjects) {
+  state.objectTree = Array.isArray(objectTree) ? objectTree : [];
+  const rawFlat = Array.isArray(flatObjects) && flatObjects.length > 0
+    ? flatObjects
+    : flattenObjectTreeNodes(state.objectTree);
+
+  const realmPathById = new Map();
+  for (const r of state.realms || []) {
+    if (r?.id && r?.path) realmPathById.set(r.id, r.path);
+  }
+
+  const keyRealms = new Map();
+  for (const obj of rawFlat) {
+    if (!obj || !obj.kind || !obj.name) continue;
+    const key = String(obj.kind).toLowerCase() + ":" + String(obj.name).toLowerCase();
+    let set = keyRealms.get(key);
+    if (!set) {
+      set = new Set();
+      keyRealms.set(key, set);
+    }
+    set.add(obj.realmId || "");
+  }
+  const dupKeys = new Set();
+  for (const [k, set] of keyRealms.entries()) {
+    if (set.size >= 2) dupKeys.add(k);
+  }
+
+  const refById = new Map();
+  const enriched = [];
+  for (const obj of rawFlat) {
+    if (!obj || !obj.id) continue;
+    const realmPath = realmPathById.get(obj.realmId) || obj.realmPath || "/";
+    const key = String(obj.kind || "").toLowerCase() + ":" + String(obj.name || "").toLowerCase();
+    let canonicalRef = obj.id;
+    if (isSimpleRoundTrippableObject(obj.kind, obj.name)) {
+      if (dupKeys.has(key)) {
+        const prefix = realmPath === "/" ? "" : realmPath;
+        canonicalRef = prefix + "/" + obj.kind + ":" + obj.name;
+      } else {
+        canonicalRef = obj.kind + ":" + obj.name;
+      }
+    }
+    refById.set(obj.id, canonicalRef);
+    if (obj.scope) state.objectScopeCache.set(obj.id, String(obj.scope));
+    if (Array.isArray(obj.aliases) && obj.aliases.length > 0) {
+      state.objectAliasesCache.set(obj.id, obj.aliases.map(String));
+    }
+    enriched.push({
+      ...obj,
+      realmPath,
+      canonicalRef,
+      scope: obj.scope || state.objectScopeCache.get(obj.id) || "",
+      aliases: Array.isArray(obj.aliases)
+        ? obj.aliases.map(String)
+        : (state.objectAliasesCache.get(obj.id) || []),
+    });
+  }
+  state.objectCanonicalRefById = refById;
+  state.visibleObjects = enriched;
+}
+
+function getCanonicalRefForObject(obj) {
+  if (!obj) return "";
+  if (obj.canonicalRef) return obj.canonicalRef;
+  if (obj.ref) return obj.ref;
+  if (obj.id && state.objectCanonicalRefById.has(obj.id)) {
+    return state.objectCanonicalRefById.get(obj.id);
+  }
+  if (obj.kind && obj.name) return String(obj.kind) + ":" + String(obj.name);
+  return String(obj.id || "");
+}
+
+function groupObjectForestByKind() {
+  const byKind = new Map();
+  for (const rootNode of state.objectTree || []) {
+    if (!rootNode || !rootNode.object) continue;
+    const kind = String(rootNode.object.kind || "object").toLowerCase();
+    let arr = byKind.get(kind);
+    if (!arr) {
+      arr = [];
+      byKind.set(kind, arr);
+    }
+    arr.push(rootNode);
+  }
+  const groups = [];
+  for (const [kind, roots] of byKind.entries()) {
+    const sortedRoots = roots.slice().sort((a, b) =>
+      String(a.object?.name || "").localeCompare(String(b.object?.name || ""), undefined, { sensitivity: "base" }),
+    );
+    let totalCount = 0;
+    for (const r of sortedRoots) totalCount += countObjectSubtree(r);
+    groups.push({ kind, roots: sortedRoots, totalCount });
+  }
+  groups.sort((a, b) => {
+    const ia = OBJECT_KIND_ORDER.indexOf(a.kind);
+    const ib = OBJECT_KIND_ORDER.indexOf(b.kind);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return a.kind.localeCompare(b.kind);
+  });
+  return groups;
+}
+
+function toggleObjectKindExpanded(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (state.expandedObjectKinds.has(k)) {
+    state.expandedObjectKinds.delete(k);
+  } else {
+    state.expandedObjectKinds.add(k);
+  }
+  replaceSidebarInPlace();
+}
+
+function toggleObjectNodeExpanded(objectId) {
+  if (!objectId) return;
+  if (state.expandedObjectNodeIds.has(objectId)) {
+    state.expandedObjectNodeIds.delete(objectId);
+  } else {
+    state.expandedObjectNodeIds.add(objectId);
+  }
+  replaceSidebarInPlace();
+}
+
+function cacheObjectScopesFromBriefAndRealm() {
+  for (const o of state.realmObjects || []) {
+    if (o?.id && o?.scope) state.objectScopeCache.set(o.id, String(o.scope));
+  }
+  for (const grp of state.brief?.objectIndex || []) {
+    for (const item of grp?.items || []) {
+      if (item?.id && item?.scope) state.objectScopeCache.set(item.id, String(item.scope));
+    }
+  }
+  if (state.visibleObjects.length > 0) {
+    for (const obj of state.visibleObjects) {
+      const cachedScope = state.objectScopeCache.get(obj.id);
+      if (cachedScope && !obj.scope) obj.scope = cachedScope;
+      const cachedAliases = state.objectAliasesCache.get(obj.id);
+      if (cachedAliases && cachedAliases.length > 0) obj.aliases = cachedAliases;
+    }
+  }
 }
 
 /* ==================== URL as Single Source of Truth ==================== */
@@ -1551,7 +1848,9 @@ function buildUrlFromState() {
   }
   const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
   const defaultTab = state.activeRealmPath === "/inbox" ? "inbox" : "entries";
-  if (!activeObjRef && state.activeTab && state.activeTab !== defaultTab) {
+  if (!activeObjRef && state.unfiledTriageOpen) {
+    sp.set("tab", "unfiled");
+  } else if (!activeObjRef && state.activeTab && state.activeTab !== defaultTab) {
     sp.set("tab", state.activeTab);
   }
   if (activeObjRef) {
@@ -1604,6 +1903,9 @@ function getFilteredRealmEntries() {
 function getVisibleListEntries() {
   if (state.selectedObject || state.previousObject) {
     return state.objectEntries || [];
+  }
+  if (state.unfiledTriageOpen) {
+    return state.unfiledEntries || [];
   }
   if (state.activeTab === "entries") {
     return getFilteredRealmEntries();
@@ -1744,11 +2046,19 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     }
   }
   const normalizedPreferred = preferredTab ? normalizeTabParam(preferredTab) : null;
-  if (normalizedPreferred) {
+  if (normalizedPreferred === "unfiled") {
+    state.unfiledTriageOpen = true;
+    state.activeTab = "entries";
+  } else if (normalizedPreferred) {
+    state.unfiledTriageOpen = false;
     state.activeTab = normalizedPreferred;
+  } else if (opts.keepUnfiled && state.unfiledTriageOpen && prevRealm === realmPath) {
+    // stay in unfiled triage on background refresh of same realm
   } else if (realmPath === "/inbox") {
+    state.unfiledTriageOpen = false;
     state.activeTab = "inbox";
   } else {
+    state.unfiledTriageOpen = false;
     state.activeTab = "entries";
   }
 
@@ -1773,7 +2083,12 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
 
   state.brief = showRes?.refType === "realm" ? showRes.brief : null;
   state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
+  cacheObjectScopesFromBriefAndRealm();
   if (inboxRes) state.inboxEntries = inboxRes.items || [];
+  if (state.unfiledTriageOpen) {
+    await loadUnfiledEntries(realmPath, true, { preserveStatus: isBg });
+    if (mySeq !== state.selectRealmSeq) return;
+  }
   state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
   const pulseRealm = getWritablePulseRealm(realmPath);
@@ -1815,6 +2130,198 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     }
   }
   render();
+}
+
+async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
+  const reqToken = ++state.unfiledReqSeq;
+  if (reset) {
+    state.unfiledLoading = true;
+    if (!opts.preserveStatus) {
+      state.unfiledSelectedIds = new Set();
+      state.unfiledItemStatus = new Map();
+    }
+  }
+  let res;
+  try {
+    res = await client.ls(realmPath, {
+      mode: "unfiled",
+      limit: 50,
+      cursor: reset ? undefined : (state.unfiledCursor || undefined),
+    });
+  } catch (err) {
+    if (reqToken !== state.unfiledReqSeq) {
+      return { ok: false, stale: true, error: err };
+    }
+    state.unfiledLoading = false;
+    if (reset) {
+      state.unfiledEntries = [];
+      state.unfiledTotal = 0;
+      state.unfiledCursor = null;
+      state.unfiledHasMore = false;
+    }
+    return { ok: false, stale: false, error: err };
+  }
+  if (reqToken !== state.unfiledReqSeq) {
+    return { ok: false, stale: true };
+  }
+  state.unfiledLoading = false;
+  const batch = Array.isArray(res?.items) ? res.items : [];
+  if (reset) {
+    state.unfiledEntries = batch;
+  } else {
+    const seen = new Set(state.unfiledEntries.map((x) => x.id));
+    for (const item of batch) {
+      if (!seen.has(item.id)) state.unfiledEntries.push(item);
+    }
+  }
+  state.unfiledTotal = typeof res?.totalMatched === "number" ? res.totalMatched : state.unfiledEntries.length;
+  state.unfiledCursor = res?.nextCursor || null;
+  state.unfiledHasMore = Boolean(state.unfiledCursor);
+  return { ok: true, stale: false };
+}
+
+async function openUnfiledTriageView(opts = {}) {
+  teardownStudioReader();
+  state.mobileNavOpen = false;
+  closePopover();
+  state.openEntry = null;
+  state.selectedObject = null;
+  state.selectedObjectActivePeers = [];
+  state.previousObject = null;
+  state.focusedEntryId = null;
+  state.focusedEntry = null;
+  state.focusedObjectRef = null;
+  state.selectedChain = null;
+  state.railCliCommand = null;
+  state.unfiledTriageOpen = true;
+  if (!state.inspectorPinned) {
+    state.inspectorOpen = false;
+  }
+  if (!opts.skipUrlSync) {
+    syncUrlFromState(Boolean(opts.replaceUrl));
+  }
+  render();
+  await loadUnfiledEntries(state.activeRealmPath, true);
+  render();
+}
+
+/**
+ * Single-item bounded-concurrency object linking (concurrency <= 4, zero bulk endpoint).
+ * Surfaces per-item results so Cookie 403 / permission failures on any single item never
+ * block valid items in the same batch.
+ */
+async function runBatchObjectLink(entryIds, targetObjectRef, onItemUpdate) {
+  const MAX_CONCURRENCY = 4;
+  const queue = Array.from(entryIds).filter(Boolean);
+  const results = [];
+  let idx = 0;
+  async function worker() {
+    while (idx < queue.length) {
+      const current = queue[idx++];
+      if (onItemUpdate) onItemUpdate(current, { status: "pending" });
+      try {
+        await client.objects.link(targetObjectRef, current);
+        const okRes = { entryId: current, ok: true };
+        results.push(okRes);
+        if (onItemUpdate) onItemUpdate(current, { status: "ok" });
+      } catch (err) {
+        const failRes = {
+          entryId: current,
+          ok: false,
+          statusCode: err?.status || 0,
+          message: err?.message || st("linkFailed"),
+          cliCommand: err?.cliCommand || null,
+        };
+        results.push(failRes);
+        if (onItemUpdate) {
+          onItemUpdate(current, {
+            status: "error",
+            statusCode: failRes.statusCode,
+            message: failRes.message,
+            cliCommand: failRes.cliCommand,
+          });
+        }
+      }
+    }
+  }
+  const workerCount = Math.min(MAX_CONCURRENCY, queue.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
+async function batchLinkSelectedUnfiled() {
+  if (state.unfiledBatchLinking) return;
+  const targetRef = String(state.unfiledTargetObjectRef || "").trim();
+  const ids = Array.from(state.unfiledSelectedIds);
+  if (!targetRef || ids.length === 0) return;
+
+  const titleById = new Map(state.unfiledEntries.map((x) => [x.id, x.title || x.id]));
+  state.unfiledBatchLinking = true;
+  render();
+
+  const results = await runBatchObjectLink(ids, targetRef, (entryId, patch) => {
+    state.unfiledItemStatus.set(entryId, {
+      ...patch,
+      title: titleById.get(entryId) || entryId,
+    });
+  });
+
+  state.unfiledBatchLinking = false;
+  const succeeded = results.filter((r) => r.ok);
+  const failed = results.filter((r) => !r.ok);
+
+  for (const ok of succeeded) {
+    state.unfiledSelectedIds.delete(ok.entryId);
+  }
+
+  // Keep per-item errors visible while refreshing brief count + unfiled entries
+  const retainedErrors = new Map();
+  for (const f of failed) {
+    retainedErrors.set(f.entryId, state.unfiledItemStatus.get(f.entryId));
+  }
+
+  const [briefRes] = await Promise.all([
+    client.brief(state.activeRealmPath).catch(() => null),
+    loadUnfiledEntries(state.activeRealmPath, true, { preserveStatus: true }),
+    loadRealmEntries(state.activeRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
+  ]);
+  if (briefRes?.refType === "realm") {
+    state.brief = briefRes.brief;
+    cacheObjectScopesFromBriefAndRealm();
+  }
+  state.unfiledItemStatus = retainedErrors;
+
+  if (failed.length === 0 && succeeded.length > 0) {
+    showToast(st("unfiledLinkedToast", succeeded.length, targetRef));
+  } else if (failed.length > 0) {
+    showToast(st("unfiledPartialToast", succeeded.length, failed.length));
+  }
+  render();
+}
+
+async function loadObjectMentions(objRef) {
+  const reqToken = ++state.objectMentionsReqSeq;
+  state.objectMentionsLoading = true;
+  render();
+  try {
+    const res = await client.ls(objRef, { mode: "mentions", limit: 50 });
+    if (reqToken !== state.objectMentionsReqSeq || state.selectedObject?.ref !== objRef) return;
+    state.objectMentionsLoading = false;
+    state.objectMentionsItems = Array.isArray(res?.items) ? res.items : [];
+    state.objectMentionsTotal = typeof res?.totalMatched === "number"
+      ? res.totalMatched
+      : state.objectMentionsItems.length;
+    state.objectMentionsSkippedAliases = Array.isArray(res?.skippedGenericAliases)
+      ? res.skippedGenericAliases
+      : (Array.isArray(state.selectedObject?.skippedGenericAliases) ? state.selectedObject.skippedGenericAliases : []);
+    state.objectMentionsApproximate = Boolean(res?.approximate || state.selectedObject?.unfiledMentionsApproximate);
+    render();
+  } catch (err) {
+    if (reqToken !== state.objectMentionsReqSeq) return;
+    state.objectMentionsLoading = false;
+    showToast(err?.message || st("loadEntryFailed"));
+    render();
+  }
 }
 
 async function loadObjectEntries(objRef, reset = true, opts = {}) {
@@ -1884,6 +2391,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.focusedEntry = null;
         state.selectedChain = null;
         state.previousObject = null;
+        state.unfiledTriageOpen = false;
       } else {
         teardownObjectNarrativeMarkdown();
       }
@@ -1891,6 +2399,15 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       state.selectedObjectActivePeers = Array.isArray(res.activePeers) ? res.activePeers : [];
       state.focusedObjectRef = res.card.ref || objRef;
       state.railCliCommand = null;
+      if (res.card.object?.id) {
+        if (res.card.object.scope) {
+          state.objectScopeCache.set(res.card.object.id, String(res.card.object.scope));
+        }
+        if (Array.isArray(res.card.aliases) && res.card.aliases.length > 0) {
+          state.objectAliasesCache.set(res.card.object.id, res.card.aliases.map(String));
+        }
+        cacheObjectScopesFromBriefAndRealm();
+      }
       if (canonicalChanged) {
         state.objectRulesExpanded = false;
         state.objectPeersExpanded = false;
@@ -1901,6 +2418,15 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.objectStaleCardHistoricCardId = null;
         state.objectEntriesLoadingMore = false;
         state.objectShowHistory = false;
+        state.objectMentionsExpanded = false;
+        state.objectMentionsLoading = false;
+        state.objectMentionsItems = [];
+        state.objectMentionsTotal = 0;
+        state.objectMentionsSkippedAliases = Array.isArray(res.card.skippedGenericAliases)
+          ? res.card.skippedGenericAliases
+          : [];
+        state.objectMentionsApproximate = Boolean(res.card.unfiledMentionsApproximate);
+        state.objectMentionsItemStatus = new Map();
       } else if (
         res.card.cardFreshness?.status !== "hard_stale" ||
         (res.card.narrativeCard?.id || null) !== state.objectStaleCardHistoricCardId
@@ -2063,13 +2589,14 @@ async function refreshAll(opts = {}) {
   const startSeq = state.selectRealmSeq;
   ensureCollapsedRealmsLoaded();
   const [treeRes, pulseRes] = await Promise.all([
-    client.tree({ ref: "/", depth: "all", objects: false }),
+    client.tree({ ref: "/", depth: "all", objects: true }),
     client.pulse.list().catch(() => ({ pulses: [] })),
   ]);
   if (opts.background && state.selectRealmSeq !== startSeq) return;
   state.realms = treeRes.realms || [];
   state.realmTree = Array.isArray(treeRes.realmTree) ? treeRes.realmTree : [];
   state.realmCounts = flattenRealmTreeCounts(state.realmTree);
+  rebuildVisibleObjectIndexes(treeRes.objectTree, treeRes.objects);
   applyPulsePayload(pulseRes, false);
   state.hasInboxRealm = state.realms.some((r) => r.path === "/inbox");
   if (state.hasInboxRealm) {
@@ -2087,9 +2614,10 @@ async function refreshAll(opts = {}) {
   const keepCount = Boolean(
     opts.preserveLoadedCount ?? (targetPath === state.activeRealmPath && state.realmEntries.length > 25),
   );
-  await selectRealm(targetPath, opts.tab || state.activeTab, {
+  await selectRealm(targetPath, opts.tab || (state.unfiledTriageOpen ? "unfiled" : state.activeTab), {
     keepReader: Boolean(opts.keepReader ?? state.openEntry),
     keepObject: Boolean(opts.keepObject ?? activeObjRef),
+    keepUnfiled: Boolean(state.unfiledTriageOpen),
     preserveLoadedCount: keepCount,
     skipUrlSync: Boolean(opts.skipUrlSync),
     replaceUrl: Boolean(opts.replaceUrl),
@@ -2865,7 +3393,8 @@ function buildSidebar() {
     const effectiveDepth = r.path === "/inbox" ? 0 : Math.min(depth, 5);
 
     const row = document.createElement("div");
-    row.className = "realm-row realm-depth-" + effectiveDepth + (r.path === state.activeRealmPath ? " active" : "");
+    const isRealmActive = r.path === state.activeRealmPath && !state.selectedObject && !state.unfiledTriageOpen;
+    row.className = "realm-row realm-depth-" + effectiveDepth + (isRealmActive ? " active" : "");
     row.dataset.realmPath = r.path;
     row.dataset.realmId = r.id;
 
@@ -2973,7 +3502,194 @@ function buildSidebar() {
     appendRealmTreeNode(rootNode, 0);
   }
 
+  // Collapsible Root-kind Object Forest (populated strictly from tree.objectTree; default collapsed, lazy-rendered)
+  const objectKindGroups = groupObjectForestByKind();
+  if (objectKindGroups.length > 0) {
+    const objLabel = document.createElement("div");
+    objLabel.className = "nav-group-label nav-group-label-objects";
+    objLabel.dataset.ui = "sidebar-object-forest-label";
+    objLabel.textContent = st("objectsForest");
+    scroll.appendChild(objLabel);
+
+    const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+
+    const appendObjectForestNode = (container, node, depth) => {
+      const obj = node?.object;
+      if (!obj) return;
+      const children = Array.isArray(node.children) ? node.children : [];
+      const hasChildren = children.length > 0;
+      const nodeExpanded = hasChildren && state.expandedObjectNodeIds.has(obj.id);
+      const canonicalRef = getCanonicalRefForObject(obj);
+      const effDepth = Math.min(depth, 4);
+
+      const row = document.createElement("div");
+      row.className = "obj-forest-row obj-depth-" + effDepth + (activeObjRef && activeObjRef === canonicalRef ? " active" : "");
+      row.dataset.ui = "sidebar-object-row";
+      row.dataset.objectId = obj.id;
+      row.dataset.objectRef = canonicalRef;
+
+      if (hasChildren) {
+        const chev = document.createElement("button");
+        chev.type = "button";
+        chev.className = "realm-chevron-btn";
+        chev.dataset.ui = "object-node-chevron";
+        chev.dataset.objectId = obj.id;
+        chev.setAttribute("aria-expanded", String(nodeExpanded));
+        const chevLbl = (nodeExpanded ? st("collapseObjectChildren") : st("expandObjectChildren")) + ": " + canonicalRef;
+        chev.title = chevLbl;
+        chev.setAttribute("aria-label", chevLbl);
+        chev.appendChild(nodeExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+        chev.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          toggleObjectNodeExpanded(obj.id);
+        });
+        row.appendChild(chev);
+      } else {
+        const spacer = document.createElement("span");
+        spacer.className = "realm-chevron-spacer";
+        spacer.setAttribute("aria-hidden", "true");
+        row.appendChild(spacer);
+      }
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "realm-select-btn obj-forest-select-btn";
+      btn.dataset.objectRef = canonicalRef;
+
+      const left = document.createElement("span");
+      left.className = "realm-row-left";
+      const nm = document.createElement("span");
+      nm.className = "realm-label";
+      nm.textContent = String(obj.name || canonicalRef);
+      nm.title = canonicalRef;
+      left.appendChild(nm);
+      btn.appendChild(left);
+
+      if (hasChildren && !nodeExpanded) {
+        const rightMeta = document.createElement("span");
+        rightMeta.className = "realm-row-right";
+        const cnt = document.createElement("span");
+        cnt.className = "realm-count-muted";
+        cnt.textContent = fmtNum(children.length);
+        rightMeta.appendChild(cnt);
+        btn.appendChild(rightMeta);
+      }
+
+      btn.addEventListener("click", () => {
+        state.mobileNavOpen = false;
+        state.unfiledTriageOpen = false;
+        void selectObjectByRef(canonicalRef, false);
+      });
+      row.appendChild(btn);
+      container.appendChild(row);
+
+      if (hasChildren && nodeExpanded) {
+        const sortedKids = children.slice().sort((a, b) =>
+          String(a.object?.name || "").localeCompare(String(b.object?.name || ""), undefined, { sensitivity: "base" }),
+        );
+        for (const ch of sortedKids) {
+          appendObjectForestNode(container, ch, effDepth + 1);
+        }
+      }
+    };
+
+    const forestWrap = document.createElement("div");
+    forestWrap.className = "sidebar-object-forest";
+    forestWrap.dataset.ui = "sidebar-object-forest";
+    scroll.appendChild(forestWrap);
+
+    for (const grp of objectKindGroups) {
+      const isExpanded = state.expandedObjectKinds.has(grp.kind);
+      const grpRow = document.createElement("button");
+      grpRow.type = "button";
+      grpRow.className = "obj-kind-group-btn" + (isExpanded ? " expanded" : "");
+      grpRow.dataset.ui = "sidebar-object-kind";
+      grpRow.dataset.objectKind = grp.kind;
+      grpRow.setAttribute("aria-expanded", String(isExpanded));
+      const grpTitle = (isExpanded ? st("collapseObjectKind") : st("expandObjectKind")) + ": " + objectKindLabel(grp.kind);
+      grpRow.title = grpTitle;
+
+      const chevSpan = document.createElement("span");
+      chevSpan.className = "obj-kind-chev";
+      chevSpan.appendChild(isExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+
+      const icoSpan = document.createElement("span");
+      icoSpan.className = "realm-icon";
+      icoSpan.appendChild(ICONS.objects());
+
+      const lblSpan = document.createElement("span");
+      lblSpan.className = "obj-kind-label";
+      lblSpan.textContent = objectKindLabel(grp.kind);
+
+      const cntSpan = document.createElement("span");
+      cntSpan.className = "realm-count-muted obj-kind-count";
+      cntSpan.textContent = fmtNum(grp.totalCount);
+
+      grpRow.appendChild(chevSpan);
+      grpRow.appendChild(icoSpan);
+      grpRow.appendChild(lblSpan);
+      grpRow.appendChild(cntSpan);
+      grpRow.addEventListener("click", () => {
+        toggleObjectKindExpanded(grp.kind);
+      });
+      forestWrap.appendChild(grpRow);
+
+      // Lazy render: child object rows are mounted ONLY when this root-kind group is expanded
+      if (isExpanded) {
+        const listWrap = document.createElement("div");
+        listWrap.className = "obj-kind-children";
+        listWrap.dataset.ui = "sidebar-object-kind-children";
+        listWrap.dataset.objectKind = grp.kind;
+        for (const rootObjNode of grp.roots) {
+          appendObjectForestNode(listWrap, rootObjNode, 0);
+        }
+        forestWrap.appendChild(listWrap);
+      }
+    }
+  }
+
   aside.appendChild(scroll);
+
+  // Sidebar Bottom Unfiled Triage Entry (strictly hidden when unfiledCount === 0 or unavailable)
+  const unfiledCount = typeof state.brief?.unfiledCount === "number" ? state.brief.unfiledCount : 0;
+  if (unfiledCount > 0) {
+    const countText = state.brief?.unfiledCountDisplay
+      ? String(state.brief.unfiledCountDisplay)
+      : String(unfiledCount);
+    const unfiledBar = document.createElement("div");
+    unfiledBar.className = "sidebar-unfiled-bar";
+
+    const unfiledBtn = document.createElement("button");
+    unfiledBtn.type = "button";
+    unfiledBtn.className = "sidebar-unfiled-btn" + (state.unfiledTriageOpen ? " active" : "");
+    unfiledBtn.dataset.ui = "sidebar-unfiled-entry";
+    unfiledBtn.title = st("unfiledTooltip", state.activeRealmPath, countText);
+
+    const uLeft = document.createElement("span");
+    uLeft.className = "realm-row-left";
+    const uIco = document.createElement("span");
+    uIco.className = "realm-icon";
+    uIco.appendChild(ICONS.unfiledTray(14));
+    const uLbl = document.createElement("span");
+    uLbl.className = "realm-label";
+    uLbl.textContent = st("unfiledNav");
+    uLeft.appendChild(uIco);
+    uLeft.appendChild(uLbl);
+
+    const uBadge = document.createElement("span");
+    uBadge.className = "queue-count";
+    uBadge.dataset.ui = "sidebar-unfiled-count";
+    uBadge.textContent = countText;
+
+    unfiledBtn.appendChild(uLeft);
+    unfiledBtn.appendChild(uBadge);
+    unfiledBtn.addEventListener("click", () => {
+      void openUnfiledTriageView();
+    });
+    unfiledBar.appendChild(unfiledBtn);
+    aside.appendChild(unfiledBar);
+  }
+
   aside.appendChild(buildPresencePane());
 
   const dock = document.createElement("div");
@@ -4074,6 +4790,15 @@ function buildObjectPage() {
     titleRow.appendChild(stBadge);
   }
   header.appendChild(titleRow);
+
+  const objScope = card.object?.scope ? String(card.object.scope).trim() : "";
+  if (objScope) {
+    const scopeP = document.createElement("p");
+    scopeP.className = "object-page-scope";
+    scopeP.dataset.ui = "object-page-scope";
+    scopeP.textContent = objScope;
+    header.appendChild(scopeP);
+  }
   canvas.appendChild(header);
 
   // 2. Single-Row Linear SVG Signal Bar (V5: zero count-0 items, V6: zero inventory numbers, V7: exact untruncated rules)
@@ -4087,8 +4812,9 @@ function buildObjectPage() {
     ? card.activeDecisions.totalCount
     : activeDecItems.length;
   const objectPeers = getObjectActivePeers(card);
+  const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
 
-  if (rules.length > 0 || pendingTotal > 0 || objectPeers.length > 0) {
+  if (rules.length > 0 || pendingTotal > 0 || objectPeers.length > 0 || mentionsCount > 0) {
     const signalBar = document.createElement("div");
     signalBar.className = "object-signal-bar";
     signalBar.dataset.ui = "object-signal-bar";
@@ -4164,6 +4890,37 @@ function buildObjectPage() {
         render();
       });
       signalBar.appendChild(peersBtn);
+    }
+
+    if (mentionsCount > 0) {
+      const mentionsBtn = document.createElement("button");
+      mentionsBtn.type = "button";
+      mentionsBtn.className = "signal-pill" + (state.objectMentionsExpanded ? " active" : "");
+      mentionsBtn.dataset.ui = "signal-mentions-btn";
+      mentionsBtn.setAttribute("aria-expanded", String(state.objectMentionsExpanded));
+      mentionsBtn.appendChild(ICONS.mentions(14));
+      const lbl = document.createElement("span");
+      lbl.className = "signal-pill-label";
+      lbl.textContent = st("signalMentions");
+      mentionsBtn.appendChild(lbl);
+      const cnt = document.createElement("span");
+      cnt.className = "signal-pill-count";
+      cnt.dataset.ui = "signal-mentions-count";
+      cnt.textContent = fmtNum(mentionsCount) + (card.unfiledMentionsApproximate ? "+" : "");
+      mentionsBtn.appendChild(cnt);
+      const chev = document.createElement("span");
+      chev.className = "signal-pill-chev";
+      chev.appendChild(state.objectMentionsExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+      mentionsBtn.appendChild(chev);
+      mentionsBtn.addEventListener("click", () => {
+        state.objectMentionsExpanded = !state.objectMentionsExpanded;
+        if (state.objectMentionsExpanded) {
+          void loadObjectMentions(card.ref);
+        } else {
+          render();
+        }
+      });
+      signalBar.appendChild(mentionsBtn);
     }
 
     canvas.appendChild(signalBar);
@@ -4276,6 +5033,183 @@ function buildObjectPage() {
       peersPanel.appendChild(chip);
     }
     canvas.appendChild(peersPanel);
+  }
+
+  // Expandable Unfiled Mentions Panel (GET /v1/ls?ref=<objectRef>&mode=mentions + 1-click link)
+  if (state.objectMentionsExpanded) {
+    const mentionsPanel = document.createElement("section");
+    mentionsPanel.className = "object-mentions-panel";
+    mentionsPanel.dataset.ui = "object-mentions-panel";
+
+    const skippedAliases = state.objectMentionsSkippedAliases.length > 0
+      ? state.objectMentionsSkippedAliases
+      : (Array.isArray(card.skippedGenericAliases) ? card.skippedGenericAliases : []);
+    if (skippedAliases.length > 0) {
+      const skipNotice = document.createElement("div");
+      skipNotice.className = "mentions-notice";
+      skipNotice.dataset.ui = "mentions-skipped-aliases";
+      skipNotice.textContent = st("mentionsSkippedNotice", skippedAliases.join(", "));
+      mentionsPanel.appendChild(skipNotice);
+    }
+    if (state.objectMentionsApproximate || card.unfiledMentionsApproximate) {
+      const approxNotice = document.createElement("div");
+      approxNotice.className = "mentions-notice";
+      approxNotice.dataset.ui = "mentions-approx-notice";
+      approxNotice.textContent = st("mentionsApproxNotice");
+      mentionsPanel.appendChild(approxNotice);
+    }
+
+    if (state.objectMentionsLoading) {
+      const loadingEl = document.createElement("div");
+      loadingEl.className = "mentions-empty";
+      loadingEl.textContent = st("mentionsLoading");
+      mentionsPanel.appendChild(loadingEl);
+    } else if (state.objectMentionsItems.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "mentions-empty";
+      emptyEl.textContent = st("mentionsEmpty");
+      mentionsPanel.appendChild(emptyEl);
+    } else {
+      const mList = document.createElement("div");
+      mList.className = "object-mentions-list";
+      for (const item of state.objectMentionsItems) {
+        const km = kindMeta(item.extKind || item.kind);
+        const itemSt = state.objectMentionsItemStatus.get(item.id) || null;
+
+        const row = document.createElement("div");
+        row.className = "object-mention-row";
+        row.dataset.ui = "object-mention-row";
+        row.dataset.entryId = item.id;
+
+        const top = document.createElement("div");
+        top.className = "object-mention-top";
+
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "object-mention-main";
+        const iconWrap = document.createElement("span");
+        iconWrap.className = "studio-entry-icon kind-" + km.key;
+        iconWrap.appendChild(km.icon(14));
+        mainBtn.appendChild(iconWrap);
+
+        const textWrap = document.createElement("div");
+        textWrap.className = "object-mention-text";
+        const tEl = document.createElement("div");
+        tEl.className = "object-mention-title";
+        tEl.textContent = String(item.title || item.id);
+        textWrap.appendChild(tEl);
+
+        const snip = String(item.snippet || "").replace(/\s+/g, " ").trim();
+        if (snip && snip !== String(item.title || "").trim()) {
+          const snEl = document.createElement("div");
+          snEl.className = "object-mention-snippet";
+          snEl.textContent = snip;
+          textWrap.appendChild(snEl);
+        }
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "object-mention-meta";
+        metaEl.textContent = [
+          km.label,
+          item.authorId ? ("@" + item.authorId) : "",
+          formatRelativeTime(item.occurredAt || item.createdAt),
+          item.realmPath || "",
+        ].filter(Boolean).join(" · ");
+        textWrap.appendChild(metaEl);
+
+        mainBtn.appendChild(textWrap);
+        mainBtn.addEventListener("click", () => {
+          void openEntryInCenter(item.id, { fromObject: true });
+        });
+        top.appendChild(mainBtn);
+
+        const linkBtn = document.createElement("button");
+        linkBtn.type = "button";
+        linkBtn.className = "small-btn mention-link-btn";
+        linkBtn.dataset.ui = "mention-link-btn";
+        linkBtn.dataset.entryId = item.id;
+        linkBtn.disabled = itemSt?.status === "linking";
+        linkBtn.appendChild(ICONS.link());
+        const lbl = document.createElement("span");
+        lbl.textContent = itemSt?.status === "linking" ? st("filingToObject") : st("fileToObject");
+        linkBtn.appendChild(lbl);
+        linkBtn.addEventListener("click", async () => {
+          if (state.objectMentionsItemStatus.get(item.id)?.status === "linking") return;
+          const targetObjRef = card.ref;
+          const lockedScroll = scroll.scrollTop;
+          state.objectMentionsItemStatus.set(item.id, { status: "linking" });
+          render();
+          try {
+            await client.objects.link(targetObjRef, item.id);
+            state.objectMentionsItemStatus.delete(item.id);
+            state.objectMentionsItems = state.objectMentionsItems.filter((x) => x.id !== item.id);
+            if (state.selectedObject && state.selectedObject.ref === targetObjRef) {
+              const curCnt = typeof state.selectedObject.unfiledMentionsCount === "number"
+                ? state.selectedObject.unfiledMentionsCount
+                : 0;
+              state.selectedObject.unfiledMentionsCount = Math.max(0, curCnt - 1);
+            }
+            showToast(st("mentionLinkedToast", targetObjRef));
+            render();
+            const wsAfter = document.querySelector(".workspace-scroll");
+            if (wsAfter) wsAfter.scrollTop = lockedScroll;
+
+            // Quietly reconcile object brief, record stream & sidebar unfiled count
+            const [freshCard, freshBrief] = await Promise.all([
+              client.show(targetObjRef).catch(() => null),
+              client.brief(state.activeRealmPath).catch(() => null),
+              loadObjectEntries(targetObjRef, true, { preserveLoadedCount: true }).catch(() => null),
+            ]);
+            if (freshBrief?.refType === "realm") {
+              state.brief = freshBrief.brief;
+            }
+            if (freshCard?.refType === "object" && freshCard.card && state.selectedObject?.ref === targetObjRef) {
+              state.selectedObject = freshCard.card;
+              if (!freshCard.card.unfiledMentionsCount) {
+                state.objectMentionsExpanded = false;
+              }
+            }
+            render();
+            const wsFinal = document.querySelector(".workspace-scroll");
+            if (wsFinal) wsFinal.scrollTop = lockedScroll;
+          } catch (err) {
+            state.objectMentionsItemStatus.set(item.id, {
+              status: "error",
+              message: err?.message || st("linkFailed"),
+              cliCommand: err?.cliCommand || null,
+            });
+            render();
+            const wsErr = document.querySelector(".workspace-scroll");
+            if (wsErr) wsErr.scrollTop = lockedScroll;
+          }
+        });
+        top.appendChild(linkBtn);
+        row.appendChild(top);
+
+        if (itemSt?.status === "error") {
+          const errRow = document.createElement("div");
+          errRow.className = "triage-item-error";
+          errRow.dataset.ui = "mention-link-error";
+          errRow.setAttribute("role", "alert");
+          const msgSpan = document.createElement("span");
+          msgSpan.textContent = itemSt.message || st("linkFailed");
+          errRow.appendChild(msgSpan);
+          if (itemSt.cliCommand) {
+            const cmdCode = document.createElement("code");
+            cmdCode.className = "triage-item-cli";
+            cmdCode.textContent = itemSt.cliCommand;
+            errRow.appendChild(cmdCode);
+            errRow.appendChild(makeIconBtn(ICONS.copy(), st("copyCmd"), () => copyText(itemSt.cliCommand)));
+          }
+          row.appendChild(errRow);
+        }
+
+        mList.appendChild(row);
+      }
+      mentionsPanel.appendChild(mList);
+    }
+
+    canvas.appendChild(mentionsPanel);
   }
 
   // 3. Pending Decisions (pinned; omitted if 0)
@@ -4683,6 +5617,351 @@ function buildObjectPage() {
   return main;
 }
 
+/* ==================== Unfiled Triage View (v0.8.0) ==================== */
+
+function buildUnfiledTriageView() {
+  const main = document.createElement("main");
+  main.className = "workspace-col unfiled-triage-col";
+  main.dataset.ui = "unfiled-triage-view";
+
+  const head = document.createElement("div");
+  head.className = "workspace-header unfiled-triage-header";
+
+  const topRow = document.createElement("div");
+  topRow.className = "unfiled-header-top";
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "reader-back-btn";
+  backBtn.dataset.ui = "unfiled-back-btn";
+  backBtn.appendChild(ICONS.arrowLeft());
+  const backLbl = document.createElement("span");
+  backLbl.textContent = st("backToRealm");
+  backBtn.appendChild(backLbl);
+  backBtn.addEventListener("click", () => {
+    state.unfiledTriageOpen = false;
+    syncUrlFromState(true);
+    render();
+  });
+  topRow.appendChild(backBtn);
+
+  const realmTag = document.createElement("span");
+  realmTag.className = "origin-tag";
+  realmTag.textContent = state.activeRealmPath;
+  topRow.appendChild(realmTag);
+  head.appendChild(topRow);
+
+  const titleRow = document.createElement("div");
+  titleRow.className = "title-row";
+  const h1 = document.createElement("h1");
+  h1.className = "page-title";
+  h1.textContent = st("unfiledTitle");
+  titleRow.appendChild(h1);
+  if (state.unfiledTotal > 0) {
+    const cnt = document.createElement("span");
+    cnt.className = "object-section-count";
+    cnt.dataset.ui = "unfiled-total-count";
+    cnt.textContent = state.brief?.unfiledCountDisplay || fmtNum(state.unfiledTotal);
+    titleRow.appendChild(cnt);
+  }
+  head.appendChild(titleRow);
+
+  const subP = document.createElement("p");
+  subP.className = "scope-line";
+  subP.textContent = st("unfiledSubtitle", state.activeRealmPath);
+  head.appendChild(subP);
+
+  // Batch Triage Action Bar (Select All + Custom Filterable Object Picker + Link Button)
+  const toolbar = document.createElement("div");
+  toolbar.className = "unfiled-toolbar";
+  toolbar.dataset.ui = "unfiled-toolbar";
+
+  const leftTools = document.createElement("div");
+  leftTools.className = "unfiled-toolbar-left";
+
+  const allChecked = state.unfiledEntries.length > 0 &&
+    state.unfiledEntries.every((item) => state.unfiledSelectedIds.has(item.id));
+  const selectAllWrap = document.createElement("label");
+  selectAllWrap.className = "unfiled-select-all";
+  const selectAllCb = document.createElement("input");
+  selectAllCb.type = "checkbox";
+  selectAllCb.dataset.ui = "unfiled-select-all";
+  selectAllCb.checked = allChecked;
+  selectAllCb.indeterminate = state.unfiledSelectedIds.size > 0 && !allChecked;
+  selectAllCb.disabled = state.unfiledEntries.length === 0 || state.unfiledBatchLinking;
+  selectAllCb.addEventListener("change", () => {
+    if (selectAllCb.checked) {
+      for (const item of state.unfiledEntries) state.unfiledSelectedIds.add(item.id);
+    } else {
+      state.unfiledSelectedIds.clear();
+    }
+    render();
+  });
+  const selectAllLbl = document.createElement("span");
+  selectAllLbl.textContent = state.unfiledSelectedIds.size > 0
+    ? st("selectedCount", state.unfiledSelectedIds.size)
+    : st("selectAll");
+  selectAllWrap.appendChild(selectAllCb);
+  selectAllWrap.appendChild(selectAllLbl);
+  leftTools.appendChild(selectAllWrap);
+  toolbar.appendChild(leftTools);
+
+  const rightTools = document.createElement("div");
+  rightTools.className = "unfiled-toolbar-right";
+
+  // Custom accessible filterable Object Picker (zero native OS <select>)
+  const pickerBtn = document.createElement("button");
+  pickerBtn.type = "button";
+  pickerBtn.className = "realm-picker-trigger unfiled-object-picker-trigger";
+  pickerBtn.dataset.ui = "unfiled-target-picker";
+  pickerBtn.setAttribute("aria-haspopup", "listbox");
+  pickerBtn.setAttribute("aria-label", st("chooseTargetObject"));
+  pickerBtn.disabled = state.unfiledBatchLinking;
+  pickerBtn.appendChild(ICONS.objects());
+  const pickerVal = document.createElement("span");
+  pickerVal.className = "realm-picker-value" + (state.unfiledTargetObjectRef ? "" : " is-placeholder");
+  pickerVal.dataset.ui = "unfiled-target-value";
+  pickerVal.textContent = state.unfiledTargetObjectRef || st("chooseTargetObject");
+  pickerBtn.appendChild(pickerVal);
+  pickerBtn.appendChild(ICONS.chevronDown());
+  pickerBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (state.popover && state.popover.kind === "unfiled-object-picker") {
+      closePopover();
+      return;
+    }
+    state.popover = {
+      kind: "unfiled-object-picker",
+      anchorRect: rectOf(pickerBtn),
+      placement: "below",
+      filterQuery: "",
+    };
+    renderPopoverLayer();
+    requestAnimationFrame(() => {
+      const inp = document.querySelector('[data-ui="unfiled-object-picker-filter"]');
+      if (inp && typeof inp.focus === "function") inp.focus();
+    });
+  });
+  rightTools.appendChild(pickerBtn);
+
+  const linkBtn = document.createElement("button");
+  linkBtn.type = "button";
+  linkBtn.className = "meru-btn primary";
+  linkBtn.dataset.ui = "unfiled-batch-link-btn";
+  linkBtn.disabled = state.unfiledBatchLinking || state.unfiledSelectedIds.size === 0 || !state.unfiledTargetObjectRef;
+  linkBtn.appendChild(ICONS.link());
+  const linkLbl = document.createElement("span");
+  linkLbl.textContent = state.unfiledBatchLinking ? st("linkingObjects") : st("linkToObject");
+  linkBtn.appendChild(linkLbl);
+  linkBtn.addEventListener("click", () => {
+    void batchLinkSelectedUnfiled();
+  });
+  rightTools.appendChild(linkBtn);
+
+  toolbar.appendChild(rightTools);
+  head.appendChild(toolbar);
+  main.appendChild(head);
+
+  const scroll = document.createElement("div");
+  scroll.className = "workspace-scroll";
+
+  // Surface any per-item errors whose entry IDs are not currently present in unfiledEntries
+  const listedIds = new Set(state.unfiledEntries.map((x) => x.id));
+  const orphanErrors = [];
+  for (const [entryId, info] of state.unfiledItemStatus.entries()) {
+    if (info && info.status === "error" && !listedIds.has(entryId)) {
+      orphanErrors.push({ entryId, ...info });
+    }
+  }
+  if (orphanErrors.length > 0) {
+    const errBox = document.createElement("div");
+    errBox.className = "unfiled-orphan-errors";
+    errBox.dataset.ui = "unfiled-orphan-errors";
+    const errHead = document.createElement("div");
+    errHead.className = "unfiled-orphan-errors-head";
+    errHead.textContent = st("unfiledFailedHeading");
+    errBox.appendChild(errHead);
+    for (const oe of orphanErrors) {
+      const row = document.createElement("div");
+      row.className = "triage-item-error";
+      row.dataset.ui = "unfiled-item-error";
+      row.dataset.entryId = oe.entryId;
+      const msg = document.createElement("span");
+      msg.textContent = (oe.title ? (oe.title + ": ") : (oe.entryId + ": ")) + (oe.message || st("linkFailed"));
+      row.appendChild(msg);
+      if (oe.cliCommand) {
+        const code = document.createElement("code");
+        code.className = "triage-item-cli";
+        code.textContent = oe.cliCommand;
+        row.appendChild(code);
+        row.appendChild(makeIconBtn(ICONS.copy(), st("copyCmd"), () => copyText(oe.cliCommand)));
+      }
+      errBox.appendChild(row);
+    }
+    scroll.appendChild(errBox);
+  }
+
+  if (state.unfiledLoading && state.unfiledEntries.length === 0) {
+    const loading = document.createElement("div");
+    loading.className = "empty-state";
+    loading.textContent = st("loadingMoreEntries");
+    scroll.appendChild(loading);
+  } else if (state.unfiledEntries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "teaching-empty";
+    empty.dataset.ui = "unfiled-empty";
+    const ico = document.createElement("div");
+    ico.className = "teaching-empty-icon";
+    ico.appendChild(ICONS.unfiledTray(18));
+    const desc = document.createElement("p");
+    desc.className = "teaching-empty-desc";
+    desc.textContent = st("unfiledEmpty");
+    empty.appendChild(ico);
+    empty.appendChild(desc);
+    scroll.appendChild(empty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "entry-list unfiled-entry-list";
+    list.dataset.ui = "unfiled-entry-list";
+
+    for (const item of state.unfiledEntries) {
+      const km = kindMeta(item.extKind || item.kind);
+      const itemSt = state.unfiledItemStatus.get(item.id) || null;
+      const checked = state.unfiledSelectedIds.has(item.id);
+
+      const row = document.createElement("div");
+      row.className = "unfiled-row" + (checked ? " selected" : "");
+      row.dataset.ui = "unfiled-row";
+      row.dataset.entryId = item.id;
+
+      const rowMain = document.createElement("div");
+      rowMain.className = "unfiled-row-main";
+
+      const cbWrap = document.createElement("label");
+      cbWrap.className = "unfiled-row-check";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.ui = "unfiled-row-checkbox";
+      cb.dataset.entryId = item.id;
+      cb.checked = checked;
+      cb.disabled = state.unfiledBatchLinking;
+      cb.setAttribute("aria-label", String(item.title || item.id));
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          state.unfiledSelectedIds.add(item.id);
+        } else {
+          state.unfiledSelectedIds.delete(item.id);
+        }
+        render();
+      });
+      cbWrap.appendChild(cb);
+      rowMain.appendChild(cbWrap);
+
+      const iconWrap = document.createElement("span");
+      iconWrap.className = "studio-entry-icon kind-" + km.key;
+      iconWrap.appendChild(km.icon(14));
+      rowMain.appendChild(iconWrap);
+
+      const bodyBtn = document.createElement("button");
+      bodyBtn.type = "button";
+      bodyBtn.className = "unfiled-row-body-btn";
+      const titleEl = document.createElement("div");
+      titleEl.className = "unfiled-row-title";
+      titleEl.textContent = String(item.title || item.id);
+      bodyBtn.appendChild(titleEl);
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "unfiled-row-meta";
+      const kindSpan = document.createElement("span");
+      kindSpan.textContent = km.label;
+      metaRow.appendChild(kindSpan);
+
+      const dateStr = formatRelativeTime(item.occurredAt || item.createdAt);
+      if (dateStr) {
+        const sep = document.createElement("span");
+        sep.textContent = "·";
+        metaRow.appendChild(sep);
+        const dtSpan = document.createElement("span");
+        dtSpan.textContent = dateStr;
+        metaRow.appendChild(dtSpan);
+      }
+      if (item.realmPath) {
+        const realmPill = document.createElement("span");
+        realmPill.className = "origin-tag";
+        realmPill.textContent = item.realmPath;
+        metaRow.appendChild(realmPill);
+      }
+      bodyBtn.appendChild(metaRow);
+      bodyBtn.addEventListener("click", () => {
+        void openEntryInCenter(item.id, { fromObject: false });
+      });
+      rowMain.appendChild(bodyBtn);
+
+      if (itemSt?.status === "pending" || itemSt?.status === "ok") {
+        const pill = document.createElement("span");
+        pill.className = "unfiled-status-pill is-" + itemSt.status;
+        pill.dataset.ui = "unfiled-item-status";
+        pill.textContent = itemSt.status === "ok" ? st("unfiledItemOk") : st("unfiledItemPending");
+        rowMain.appendChild(pill);
+      }
+
+      row.appendChild(rowMain);
+
+      if (itemSt?.status === "error") {
+        const errRow = document.createElement("div");
+        errRow.className = "triage-item-error";
+        errRow.dataset.ui = "unfiled-item-error";
+        errRow.dataset.entryId = item.id;
+        errRow.setAttribute("role", "alert");
+        const msgSpan = document.createElement("span");
+        msgSpan.textContent = itemSt.message || st("linkFailed");
+        errRow.appendChild(msgSpan);
+        if (itemSt.cliCommand) {
+          const code = document.createElement("code");
+          code.className = "triage-item-cli";
+          code.textContent = itemSt.cliCommand;
+          errRow.appendChild(code);
+          errRow.appendChild(makeIconBtn(ICONS.copy(), st("copyCmd"), () => copyText(itemSt.cliCommand)));
+        }
+        row.appendChild(errRow);
+      }
+
+      list.appendChild(row);
+    }
+    scroll.appendChild(list);
+
+    if (state.unfiledHasMore) {
+      const foot = document.createElement("div");
+      foot.className = "entries-pagination-footer";
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "load-more-pill";
+      moreBtn.dataset.ui = "unfiled-load-more";
+      moreBtn.disabled = state.unfiledLoadingMore;
+      moreBtn.textContent = state.unfiledLoadingMore
+        ? st("loadingMoreEntries")
+        : st("loadMoreWithTotal", fmtNum(state.unfiledEntries.length), fmtNum(state.unfiledTotal));
+      moreBtn.addEventListener("click", async () => {
+        if (state.unfiledLoadingMore) return;
+        const lockedTop = scroll.scrollTop;
+        state.unfiledLoadingMore = true;
+        moreBtn.disabled = true;
+        moreBtn.textContent = st("loadingMoreEntries");
+        await loadUnfiledEntries(state.activeRealmPath, false, { preserveStatus: true });
+        state.unfiledLoadingMore = false;
+        render();
+        const wsAfter = document.querySelector(".workspace-scroll");
+        if (wsAfter) wsAfter.scrollTop = lockedTop;
+      });
+      foot.appendChild(moreBtn);
+      scroll.appendChild(foot);
+    }
+  }
+
+  main.appendChild(scroll);
+  return main;
+}
+
 /* ==================== Main Workspace ==================== */
 
 function buildWorkspace() {
@@ -4691,6 +5970,9 @@ function buildWorkspace() {
   }
   if (state.selectedObject) {
     return buildObjectPage();
+  }
+  if (state.unfiledTriageOpen) {
+    return buildUnfiledTriageView();
   }
   const main = document.createElement("main");
   main.className = "workspace-col";
@@ -4990,6 +6272,7 @@ function buildInspector() {
         mono: true,
         onClick: () => { void selectObjectByRef(card.parentRef, false); },
       } : null,
+      objMeta?.scope ? { label: st("propScope"), value: objMeta.scope } : null,
       stateVal ? { label: st("propState"), value: stateVal } : null,
       objMeta?.stateSince ? { label: st("propRecorded"), value: formatStamp(objMeta.stateSince), mono: true } : null,
     ]));
@@ -5362,6 +6645,111 @@ function renderPopover() {
   pop.dataset.ui = "floating-popover";
   pop.dataset.popoverKind = state.popover.kind;
   pop.addEventListener("click", (ev) => ev.stopPropagation());
+
+  if (state.popover.kind === "unfiled-object-picker") {
+    pop.className += " unfiled-object-picker-menu";
+    pop.setAttribute("role", "dialog");
+
+    const filterWrap = document.createElement("div");
+    filterWrap.className = "picker-filter-wrap";
+    const filterInp = document.createElement("input");
+    filterInp.type = "search";
+    filterInp.className = "picker-filter-input";
+    filterInp.dataset.ui = "unfiled-object-picker-filter";
+    filterInp.placeholder = st("filterTargetObjects");
+    filterInp.value = state.popover.filterQuery || "";
+    filterWrap.appendChild(filterInp);
+    pop.appendChild(filterWrap);
+
+    const listEl = document.createElement("div");
+    listEl.className = "picker-option-list";
+    listEl.setAttribute("role", "listbox");
+    pop.appendChild(listEl);
+
+    const renderOptions = () => {
+      clearEl(listEl);
+      const q = String(state.popover?.filterQuery || "").trim().toLowerCase();
+      const allObjs = state.visibleObjects || [];
+      const matches = q
+        ? allObjs.filter((o) => {
+            const hay = [
+              o.canonicalRef,
+              o.name,
+              o.kind,
+              objectKindLabel(o.kind),
+              o.realmPath,
+              o.scope,
+              ...(o.aliases || []),
+            ].filter(Boolean).join(" ").toLowerCase();
+            return hay.includes(q);
+          })
+        : allObjs;
+
+      if (matches.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "picker-empty";
+        empty.textContent = allObjs.length === 0
+          ? st("noObjectsAvailable")
+          : st("emptyObjectsFiltered", state.popover?.filterQuery || "");
+        listEl.appendChild(empty);
+        return;
+      }
+
+      const shown = matches.slice(0, 80);
+      for (const obj of shown) {
+        const ref = obj.canonicalRef;
+        const isSelected = state.unfiledTargetObjectRef === ref;
+        const optBtn = document.createElement("button");
+        optBtn.type = "button";
+        optBtn.setAttribute("role", "option");
+        optBtn.setAttribute("aria-selected", String(isSelected));
+        optBtn.className = "menu-item realm-picker-option unfiled-object-option" + (isSelected ? " active" : "");
+        optBtn.dataset.ui = "unfiled-object-option";
+        optBtn.dataset.objectRef = ref;
+
+        const ico = document.createElement("span");
+        ico.className = "realm-picker-check";
+        if (isSelected) ico.appendChild(ICONS.check());
+
+        const textWrap = document.createElement("span");
+        textWrap.className = "picker-option-text";
+        const mainLbl = document.createElement("span");
+        mainLbl.className = "picker-option-ref";
+        mainLbl.textContent = ref;
+        textWrap.appendChild(mainLbl);
+        const subLbl = document.createElement("span");
+        subLbl.className = "picker-option-meta";
+        subLbl.textContent = objectKindLabel(obj.kind) + " · " + (obj.realmPath || "/");
+        textWrap.appendChild(subLbl);
+
+        optBtn.appendChild(ico);
+        optBtn.appendChild(textWrap);
+        optBtn.addEventListener("click", () => {
+          state.unfiledTargetObjectRef = ref;
+          closePopover();
+          render();
+        });
+        listEl.appendChild(optBtn);
+      }
+    };
+
+    filterInp.addEventListener("input", () => {
+      if (state.popover && state.popover.kind === "unfiled-object-picker") {
+        state.popover.filterQuery = filterInp.value;
+      }
+      renderOptions();
+    });
+    filterInp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closePopover();
+      }
+    });
+
+    renderOptions();
+    return pop;
+  }
 
   if (state.popover.kind === "triage-picker") {
     const pickerEntryId = state.popover.entryId;
@@ -5758,6 +7146,257 @@ function renderModal() {
     head.className = "search-header";
     head.appendChild(ICONS.search());
 
+    const body = document.createElement("div");
+    body.className = "modal-body";
+    body.dataset.ui = "search-modal-body";
+
+    const matchVisibleObjectsForPalette = (rawQuery) => {
+      const q = String(rawQuery || "").trim().toLowerCase();
+      if (!q) return [];
+      const scored = [];
+      for (const obj of state.visibleObjects || []) {
+        const ref = String(obj.canonicalRef || "");
+        const refLow = ref.toLowerCase();
+        const nameLow = String(obj.name || "").toLowerCase();
+        const kindLow = String(obj.kind || "").toLowerCase();
+        const kindLblLow = String(objectKindLabel(obj.kind) || "").toLowerCase();
+        const scopeText = String(obj.scope || state.objectScopeCache.get(obj.id) || "");
+        const scopeLow = scopeText.toLowerCase();
+        const aliases = Array.isArray(obj.aliases) && obj.aliases.length > 0
+          ? obj.aliases
+          : (state.objectAliasesCache.get(obj.id) || []);
+        const aliasMatch = aliases.find((a) => String(a || "").toLowerCase().includes(q)) || "";
+
+        let score = 0;
+        if (refLow === q || nameLow === q || aliases.some((a) => String(a || "").toLowerCase() === q)) {
+          score = 100;
+        } else if (refLow.startsWith(q) || nameLow.startsWith(q)) {
+          score = 80;
+        } else if (refLow.includes(q) || nameLow.includes(q)) {
+          score = 60;
+        } else if (aliasMatch) {
+          score = 55;
+        } else if (kindLow === q || kindLblLow === q) {
+          score = 45;
+        } else if (scopeLow && scopeLow.includes(q)) {
+          score = 35;
+        }
+        if (score > 0) {
+          scored.push({ obj, ref, scopeText, aliasMatch, score });
+        }
+      }
+      scored.sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref));
+      return scored.slice(0, 8);
+    };
+
+    const matchRealmsForPalette = (rawQuery) => {
+      const q = String(rawQuery || "").trim().toLowerCase();
+      if (!q) return [];
+      return (state.realms || [])
+        .filter((r) => {
+          const hay = [r.path, r.name, r.slug, r.scope].filter(Boolean).join(" ").toLowerCase();
+          return hay.includes(q);
+        })
+        .slice(0, 4);
+    };
+
+    const renderSearchModalBody = () => {
+      clearEl(body);
+      const q = String(state.searchQuery || "").trim();
+      const objMatches = matchVisibleObjectsForPalette(q);
+      const realmMatches = matchRealmsForPalette(q);
+      const pathAliasObj = state.searchPathAliasMatch && state.searchPathAliasMatch.query === q
+        ? state.searchPathAliasMatch.card
+        : null;
+      const items = state.searchResults?.items || [];
+
+      if (!q && !state.searchResults) {
+        const hint = document.createElement("div");
+        hint.className = "empty-state";
+        hint.textContent = st("searchHint");
+        body.appendChild(hint);
+        return;
+      }
+
+      let renderedAny = false;
+
+      // 1. Visible Objects (instant match over tree.objectTree + path alias fallback if resolved)
+      const combinedObjects = objMatches.slice();
+      if (pathAliasObj && !combinedObjects.some((m) => m.ref === pathAliasObj.ref)) {
+        combinedObjects.unshift({
+          obj: {
+            kind: pathAliasObj.kind,
+            name: pathAliasObj.name,
+            realmPath: pathAliasObj.realmPath || "/",
+          },
+          ref: pathAliasObj.ref,
+          scopeText: pathAliasObj.object?.scope || "",
+          aliasMatch: q,
+          isPathAlias: true,
+        });
+      }
+
+      if (combinedObjects.length > 0) {
+        renderedAny = true;
+        const grpHead = document.createElement("div");
+        grpHead.className = "search-group-heading";
+        grpHead.dataset.ui = "search-objects-heading";
+        grpHead.textContent = st("searchObjectsHeading");
+        body.appendChild(grpHead);
+
+        for (const m of combinedObjects) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "search-result-row search-object-row";
+          row.dataset.ui = "search-object-row";
+          row.dataset.objectRef = m.ref;
+
+          const top = document.createElement("div");
+          top.className = "search-result-top";
+          const leftTitle = document.createElement("span");
+          leftTitle.className = "search-result-title-wrap";
+          leftTitle.appendChild(ICONS.objects());
+          const tEl = document.createElement("span");
+          tEl.className = "search-result-title";
+          tEl.textContent = m.ref;
+          leftTitle.appendChild(tEl);
+
+          const tag = document.createElement("span");
+          tag.className = "origin-tag";
+          tag.textContent = m.isPathAlias
+            ? (st("searchPathAliasTag") + " · " + (m.obj.realmPath || "/"))
+            : (objectKindLabel(m.obj.kind) + " · " + (m.obj.realmPath || "/"));
+          top.appendChild(leftTitle);
+          top.appendChild(tag);
+          row.appendChild(top);
+
+          if (m.scopeText || m.aliasMatch) {
+            const sn = document.createElement("p");
+            sn.className = "search-result-snippet";
+            sn.textContent = m.scopeText || (st("propAliases") + ": " + m.aliasMatch);
+            row.appendChild(sn);
+          }
+
+          row.addEventListener("click", () => {
+            closeModal();
+            state.unfiledTriageOpen = false;
+            void selectObjectByRef(m.ref, false);
+          });
+          body.appendChild(row);
+        }
+      }
+
+      // 2. Visible Realms (instant jump)
+      if (realmMatches.length > 0) {
+        renderedAny = true;
+        const grpHead = document.createElement("div");
+        grpHead.className = "search-group-heading";
+        grpHead.textContent = st("searchRealmsHeading");
+        body.appendChild(grpHead);
+
+        for (const r of realmMatches) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "search-result-row search-realm-row";
+          row.dataset.ui = "search-realm-row";
+          row.dataset.realmPath = r.path;
+
+          const top = document.createElement("div");
+          top.className = "search-result-top";
+          const leftTitle = document.createElement("span");
+          leftTitle.className = "search-result-title-wrap";
+          leftTitle.appendChild(ICONS.realm());
+          const tEl = document.createElement("span");
+          tEl.className = "search-result-title";
+          tEl.textContent = r.path;
+          leftTitle.appendChild(tEl);
+          const tag = document.createElement("span");
+          tag.className = "origin-tag";
+          tag.textContent = realmDisplayName(r);
+          top.appendChild(leftTitle);
+          top.appendChild(tag);
+          row.appendChild(top);
+
+          if (r.scope) {
+            const sn = document.createElement("p");
+            sn.className = "search-result-snippet";
+            sn.textContent = r.scope;
+            row.appendChild(sn);
+          }
+
+          row.addEventListener("click", () => {
+            closeModal();
+            void selectRealm(r.path);
+          });
+          body.appendChild(row);
+        }
+      }
+
+      // 3. Full-text Record Search Results (populated on Enter)
+      if (items.length > 0) {
+        renderedAny = true;
+        const grpHead = document.createElement("div");
+        grpHead.className = "search-group-heading";
+        grpHead.textContent = st("searchEntriesHeading");
+        body.appendChild(grpHead);
+
+        for (const item of items) {
+          const hl = state.searchResults.highlights?.[item.id] || null;
+          const km = kindMeta(item.extKind || item.kind);
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "search-result-row";
+
+          const top = document.createElement("div");
+          top.className = "search-result-top";
+          const leftTitle = document.createElement("span");
+          leftTitle.className = "search-result-title-wrap";
+          leftTitle.appendChild(km.icon(13));
+          const tEl = document.createElement("span");
+          tEl.className = "search-result-title";
+          if (hl?.titleRanges?.length) {
+            tEl.appendChild(applyHighlightRanges(item.title || st("kindEntry"), hl.titleRanges));
+          } else {
+            tEl.textContent = String(item.title || st("kindEntry"));
+          }
+          leftTitle.appendChild(tEl);
+
+          const tag = document.createElement("span");
+          tag.className = "origin-tag";
+          tag.textContent = km.label + " · " + (item.realmPath || "/");
+          top.appendChild(leftTitle);
+          top.appendChild(tag);
+          row.appendChild(top);
+
+          if (item.snippet) {
+            const sn = document.createElement("p");
+            sn.className = "search-result-snippet";
+            if (hl?.snippetRanges?.length) {
+              sn.appendChild(applyHighlightRanges(item.snippet, hl.snippetRanges));
+            } else {
+              sn.textContent = item.snippet;
+            }
+            row.appendChild(sn);
+          }
+
+          row.addEventListener("click", () => {
+            closeModal();
+            void openEntryInCenter(item.id);
+          });
+          body.appendChild(row);
+        }
+      }
+
+      if (!renderedAny) {
+        const none = document.createElement("div");
+        none.className = "empty-state";
+        none.textContent = state.searchResults
+          ? st("searchNoMatches", q)
+          : st("searchHint");
+        body.appendChild(none);
+      }
+    };
+
     const inp = document.createElement("input");
     inp.id = "studio-search-input";
     inp.className = "search-input";
@@ -5766,6 +7405,9 @@ function renderModal() {
     inp.value = state.searchQuery;
     inp.addEventListener("input", () => {
       state.searchQuery = inp.value;
+      state.searchResults = null;
+      state.searchPathAliasMatch = null;
+      renderSearchModalBody();
     });
     inp.addEventListener("keydown", async (ev) => {
       if (ev.key === "Escape") {
@@ -5773,13 +7415,21 @@ function renderModal() {
         ev.stopPropagation();
         closeModal();
       } else if (ev.key === "Enter") {
-        state.searchQuery = inp.value.trim();
-        if (!state.searchQuery) return;
+        const q = inp.value.trim();
+        state.searchQuery = q;
+        if (!q) return;
         try {
-          state.searchResults = await client.search(state.searchQuery, { limit: 15 });
-          renderModalLayer(true);
-          const nextInp = document.getElementById("studio-search-input");
-          if (nextInp) nextInp.focus();
+          const shouldProbePathAlias = q.startsWith("/") && !state.realms.some((r) => r.path === q);
+          const [searchRes, pathRes] = await Promise.all([
+            client.search(q, { limit: 15 }),
+            shouldProbePathAlias ? client.show(q).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (state.searchQuery !== q) return;
+          state.searchResults = searchRes;
+          state.searchPathAliasMatch = pathRes?.refType === "object" && pathRes.card
+            ? { query: q, card: pathRes.card }
+            : null;
+          renderSearchModalBody();
         } catch (err) {
           showToast(err?.message || st("searchFailed"));
         }
@@ -5791,66 +7441,7 @@ function renderModal() {
     }));
     panel.appendChild(head);
 
-    const body = document.createElement("div");
-    body.className = "modal-body";
-    const items = state.searchResults?.items || [];
-    if (!state.searchResults) {
-      const hint = document.createElement("div");
-      hint.className = "empty-state";
-      hint.textContent = st("searchHint");
-      body.appendChild(hint);
-    } else if (items.length === 0) {
-      const none = document.createElement("div");
-      none.className = "empty-state";
-      none.textContent = st("searchNoResults", state.searchQuery);
-      body.appendChild(none);
-    } else {
-      for (const item of items) {
-        const hl = state.searchResults.highlights?.[item.id] || null;
-        const km = kindMeta(item.extKind || item.kind);
-        const row = document.createElement("button");
-        row.type = "button";
-        row.className = "search-result-row";
-
-        const top = document.createElement("div");
-        top.className = "search-result-top";
-        const leftTitle = document.createElement("span");
-        leftTitle.className = "search-result-title-wrap";
-        leftTitle.appendChild(km.icon(13));
-        const tEl = document.createElement("span");
-        tEl.className = "search-result-title";
-        if (hl?.titleRanges?.length) {
-          tEl.appendChild(applyHighlightRanges(item.title || st("kindEntry"), hl.titleRanges));
-        } else {
-          tEl.textContent = String(item.title || st("kindEntry"));
-        }
-        leftTitle.appendChild(tEl);
-
-        const tag = document.createElement("span");
-        tag.className = "origin-tag";
-        tag.textContent = km.label + " · " + (item.realmPath || "/");
-        top.appendChild(leftTitle);
-        top.appendChild(tag);
-        row.appendChild(top);
-
-        if (item.snippet) {
-          const sn = document.createElement("p");
-          sn.className = "search-result-snippet";
-          if (hl?.snippetRanges?.length) {
-            sn.appendChild(applyHighlightRanges(item.snippet, hl.snippetRanges));
-          } else {
-            sn.textContent = item.snippet;
-          }
-          row.appendChild(sn);
-        }
-
-        row.addEventListener("click", () => {
-          closeModal();
-          void openEntryInCenter(item.id);
-        });
-        body.appendChild(row);
-      }
-    }
+    renderSearchModalBody();
     panel.appendChild(body);
   } else if (state.modal === "write") {
     panel.dataset.ui = "composer-modal";
@@ -6144,7 +7735,13 @@ function render() {
   }
   const prevViewKey = state.lastWorkspaceViewKey;
   const nextViewKey =
-    (state.activeRealmPath || "/") + "|" + (state.activeTab || "entries") + "|" + (state.openEntry?.id || "") + "|" + (state.selectedObject?.ref || "");
+    (state.activeRealmPath || "/") +
+    "|" +
+    (state.unfiledTriageOpen ? "unfiled" : (state.activeTab || "entries")) +
+    "|" +
+    (state.openEntry?.id || "") +
+    "|" +
+    (state.selectedObject?.ref || "");
   const viewKeyChanged = prevViewKey !== nextViewKey;
   state.lastWorkspaceViewKey = nextViewKey;
 
@@ -6246,6 +7843,10 @@ window.addEventListener("keydown", (ev) => {
       closePopover();
     } else if (state.openEntry) {
       closeReaderToList();
+    } else if (state.unfiledTriageOpen) {
+      state.unfiledTriageOpen = false;
+      syncUrlFromState(true);
+      render();
     } else if (state.focusedEntryId || state.focusedObjectRef) {
       state.focusedEntryId = null;
       state.focusedEntry = null;
@@ -6310,7 +7911,12 @@ async function applyUrlStateFromLocation() {
   const targetRealm = state.realms.some((r) => r.path === parsed.realmPath)
     ? parsed.realmPath
     : (state.realms[0]?.path || "/");
-  if (targetRealm !== state.activeRealmPath || (!parsed.objectRef && parsed.tab && parsed.tab !== state.activeTab)) {
+  if (
+    targetRealm !== state.activeRealmPath ||
+    (!parsed.objectRef && parsed.tab === "unfiled" && !state.unfiledTriageOpen) ||
+    (!parsed.objectRef && parsed.tab !== "unfiled" && state.unfiledTriageOpen) ||
+    (!parsed.objectRef && parsed.tab && parsed.tab !== state.activeTab)
+  ) {
     await selectRealm(targetRealm, parsed.tab || undefined, {
       keepReader: Boolean(parsed.entryId),
       keepObject: Boolean(parsed.objectRef),

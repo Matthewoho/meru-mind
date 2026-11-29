@@ -208,8 +208,8 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
     };
-    expect(pkg.version).toBe("0.7.0");
-    expect(MERU_MIND_VERSION).toBe("0.7.0");
+    expect(pkg.version).toBe("0.8.0");
+    expect(MERU_MIND_VERSION).toBe("0.8.0");
     expect(pkg.devDependencies?.mermaid).toBe("11.17.2");
     expect(pkg.dependencies?.mermaid).toBeUndefined();
 
@@ -226,12 +226,12 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
     );
     expect(fs.existsSync(path.resolve("dist/vendor/mermaid.LICENSE"))).toBe(true);
 
-    // SKILL.md untouched at 23 lines
+    // SKILL.md pinned at exact 25 lines (v0.8.0 Slice 2)
     const skillLines = fs
       .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
       .trimEnd()
       .split("\n").length;
-    expect(skillLines).toBe(23);
+    expect(skillLines).toBe(25);
 
     // Generated shell in sync
     const { stdout } = await execFileAsync(process.execPath, [
@@ -298,9 +298,9 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
     expect(MERMAID_FRAME_JS_SOURCE).toContain("vbscript:");
     expect(MERMAID_FRAME_JS_SOURCE).toContain("data:text/html");
 
-    // Docs & Threat Model synced to v0.7.0
+    // Docs & Threat Model synced to v0.8.0
     expect(fs.readFileSync(path.resolve("docs/deployment-and-frontend.md"), "utf8")).toContain(
-      "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.7.0}",
+      "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.0}",
     );
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain(
       "Opaque-Origin Offline Mermaid Sandbox",

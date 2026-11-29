@@ -358,7 +358,12 @@ export function createMindClient(options = {}) {
     inbox,
     whoami: () => apiRequest("GET", "/v1/whoami"),
     tree: (params = {}) => apiRequest("GET", "/v1/tree", { query: params }),
-    ls: (params = {}) => apiRequest("GET", "/v1/ls", { query: params }),
+    ls: (refOrParams = {}, maybeOpts = undefined) => {
+      const query = typeof refOrParams === "string"
+        ? { ref: refOrParams, ...(maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {}) }
+        : (refOrParams && typeof refOrParams === "object" ? refOrParams : {});
+      return apiRequest("GET", "/v1/ls", { query });
+    },
     show: (ref, params = {}) => apiRequest("GET", "/v1/show", { query: { ref, ...params } }),
     brief: (realmPath = "/") => apiRequest("GET", "/v1/show", { query: { ref: realmPath } }),
     chain: (entryId) => apiRequest("GET", "/v1/entry/" + encodeURIComponent(entryId) + "/chain"),
@@ -375,6 +380,10 @@ export function createMindClient(options = {}) {
     },
     write: (input) => apiRequest("POST", "/v1/write", { body: input }),
     move: (input) => apiRequest("POST", "/v1/move", { body: input }),
+    objects: {
+      link: (objectRef, entryId) =>
+        apiRequest("POST", "/v1/objects/link", { body: { objectRef, entryId } }),
+    },
     pulse: {
       list: () => apiRequest("GET", "/v1/pulse"),
       setFocus: (focus, note = null, realmRef = undefined, clientHint = "browser") =>

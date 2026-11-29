@@ -85,7 +85,33 @@ Do not pre-create `/inbox` (Meru Mind creates it lazily only when needed). Execu
 
 ---
 
-## 5. Migration & Periodic Hygiene Workflow
+## 5. Walls Pass the Audience Test; Topics Belong to Objects
+
+Keep the realm tree shallow. **Realms are walls** — create a realm only when it passes the Brief Test plus a real audience, rule, visibility (`tree`), or lifecycle boundary. **Topics, services, repositories, and people belong to objects** (`project:*`, `service:*`, `repo:*`, `person:*`), structured via `within` hierarchy rather than proliferating one sub-realm per component.
+
+1. **Human-authored `objects.scope` (single-line positioning)**:
+   - Give every core object a crisp single-line `scope` (`<= 280` chars) so agents inspecting `show <realm>`, `ls --only objects`, or `show <kind>:<name>` immediately know what belongs on that object (human+admin only; omitted from `tree` to keep 500-object trees compact):
+     ```bash
+     meru-mind object set service:billing-api --scope "Owns Stripe webhooks, invoice ledger, and retry workers." --as-human
+     ```
+2. **Workspace default `--about` (`.meru-mind-about` & `MERU_MIND_DEFAULT_ABOUT`)**:
+   - Place a non-symlink `.meru-mind-about` file (`<= 512` bytes, 1–3 lines of `<kind>:<name>` or `/<realm>/<kind>:<name>`, no `obj_`) at a repository root alongside `.meru-mind-realm` so everyday writes attach to the right object automatically.
+   - Precedence is strictly **explicit `--about` > `MERU_MIND_DEFAULT_ABOUT` > `.meru-mind-about`** (fallback, never merged), with explicit opt-out via CLI `--about none` or MCP `about: []`.
+   - Default `about` is read only at CLI / stdio MCP process entry (never inside `meru-mind serve`) and applies strictly to daily `write` — it **never** flows into `rule add`, `settle`, `raw`, or `import` so wall rules cannot silently narrow into object rules.
+   - Daily non-secret writes that remain unfiled echo `unfiled: true` plus up to 3 `suggestedObjects` so agents or humans can link them right away.
+3. **Relative-visibility unfiled & mentions triage**:
+   - An active record is **unfiled** relative to the caller's visible scope when it cannot be reached from any visible object page (no visible object link, no tag matching a visible object `kind:name`, and no `thingId`). Links to hidden sibling-realm objects never remove a record from `--unfiled` (zero 1-bit existence oracle), and `rule`/`thing` records are excluded at the SQL layer so wall rules never enter triage.
+   - Audit unlinked entries per realm (`meru-mind ls <realm> --unfiled`) or scan 90-day `created_at` unfiled mentions per object (`meru-mind ls <kind>:<name> --mentions`, with an in-scope `> 200` generic-alias circuit breaker), and file confirmed everyday records via `meru-mind object link <entryId> <kind>:<name>` (or Studio's per-item triage view).
+4. **Migrating legacy topic realms via `/old-path` path aliases**:
+   - When collapsing an over-split topic realm (e.g. `/ops/billing-legacy`) into an object under its governance realm, register a `/old-path` alias on the object (human+admin only, stored in an isolated leading-`/` namespace so `/ops/ci-cd`, `/ops-ci/cd`, and `team:ops` never collide):
+     ```bash
+     meru-mind object alias service:billing-api --add /ops/billing-legacy --as-human
+     ```
+   - Read-only positional `show /ops/billing-legacy` and `ls /ops/billing-legacy` fall back cleanly to the visible object (only after `resolveVisibleRealm` returns opaque `NOT_FOUND`, preserving zero existence oracle for hidden realms), while every write verb (`write --in`, `rule add --in`, `entry move --to`, `import --in`, etc.) still requires an explicit real realm path.
+
+---
+
+## 6. Migration & Periodic Hygiene Workflow
 
 1. **Migrate cleanly (never dump a legacy vault blindly into `/`)**:
    - First distill **5–15 binding `rule`s and active `decision`s** for each core realm — that delivers 80% of Meru Mind's value immediately.
@@ -93,13 +119,14 @@ Do not pre-create `/inbox` (Meru Mind creates it lazily only when needed). Execu
      ```bash
      meru-mind import md ./vault/ops --in /ops --base-dir ./vault --dry-run
      ```
-2. **Weekly / Monthly Hygiene (`meru-mind admin doctor`)**:
+2. **Weekly / Monthly Hygiene (`meru-mind admin doctor` + unfiled triage)**:
    - Run `meru-mind admin doctor` (works both locally and remotely over HTTP; pure read-only check on your visible `tree`).
    - Clear `/inbox` or any bloated parent realm using deterministic batch moves (previewed and executed on the exact same ID list):
      ```bash
      meru-mind entry move --ids-file ./triage-ops.txt --from /inbox --to /ops --dry-run --as-human
      meru-mind entry move --ids-file ./triage-ops.txt --from /inbox --to /ops --as-human
      ```
+   - Sweep unfiled entries (`meru-mind ls <realm> --unfiled`) and object mentions (`meru-mind ls <kind>:<name> --mentions`), linking confirmed records via `meru-mind object link <entryId> <kind>:<name>`, and fill missing `objects.scope` lines (`meru-mind object set <kind>:<name> --scope "..." --as-human`).
    - Archive completed project realms (`meru-mind realm archive /projects/<done> --as-human`).
    - Promote recurring incident findings into binding `rule`s (`meru-mind rule add --in <realm> ... --as-human`).
 

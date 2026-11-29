@@ -9,7 +9,7 @@ Reference methodology: [`docs/REALM_METHOD.md`](../../docs/REALM_METHOD.md).
 
 ## Hard Governance Rule (Plan-Only for Agents)
 
-Creating realms, updating realm `scope`, adding `rule`s, moving entries (`entry move`), archiving realms, and redacting are **human-only** operations.
+Creating realms, updating realm `scope`, setting object `scope` (`object set --scope`), adding `/old-path` path aliases, adding `rule`s, moving entries (`entry move`), archiving realms, and redacting are **human-only** operations.
 - **NEVER** pass `--as-human` autonomously on behalf of a human.
 - **Always** produce a reviewable plan: exact commands, mapping files, and `--ids-file` ID lists for the human operator to inspect and run (or preview with `--dry-run` first).
 
@@ -51,7 +51,7 @@ Never dump an unsorted vault into `/` or rely on `/inbox` to absorb thousands of
 
 ---
 
-## Workflow 3: Periodic Hygiene Loop (Weekly / Monthly)
+## Workflow 3: Periodic Hygiene, Unfiled Triage & Path-Alias Migration (Weekly / Monthly)
 
 1. Run read-only diagnostics:
    ```bash
@@ -65,8 +65,28 @@ Never dump an unsorted vault into `/` or rely on `/inbox` to absorb thousands of
      meru-mind entry move --ids-file ./move-to-ops.txt --from /inbox --to /ops --dry-run --as-human
      meru-mind entry move --ids-file ./move-to-ops.txt --from /inbox --to /ops --as-human
      ```
-3. **Repair missing scopes**: For every `missing_scope` warning, draft exact `meru-mind realm set <realm> --scope "Include: ... Exclude: ..." --as-human` commands.
-4. **Fight truth rot**:
-   - Inspect active decisions in core realms (`show <realm>`); identify stale/contradictory entries that should be superseded (`write --supersedes <rec_id>`).
+3. **Triage unfiled records and object mentions (content-write level for everyday records)**:
+   - Inspect each active realm's unfiled queue (excludes `rule` and `thing` automatically; scoped strictly to visible objects) and check recent 90-day mentions for key objects:
+     ```bash
+     meru-mind ls /ops --unfiled
+     meru-mind ls service:billing-api --mentions
+     ```
+   - Link confirmed everyday records (`finding`, `decision`, `proposal`, `claim`, `verdict`) to their owning object with `object link` (agents with content write permission can link non-rule records; linking `rule` records stays human-only and CLI-only):
+     ```bash
+     meru-mind object link rec_01... service:billing-api
+     ```
+   - Add a 1–3 line `.meru-mind-about` marker file in each repository root (non-symlink, `<= 512` bytes, e.g. `service:billing-api`) so daily `write` calls attach `--about` automatically without needing manual triage later.
+4. **Set human-authored `objects.scope` and migrate over-split topic realms via `/old-path` aliases (human-only plan)**:
+   - Give every core object a crisp single-line `scope` (`<= 280` chars, single-line) so `show <realm>` and `show <object>` orient agents immediately:
+     ```bash
+     meru-mind object set service:billing-api --scope "Owns Stripe webhooks, invoice ledger, and retry workers." --as-human
+     ```
+   - When consolidating an over-split topic realm (e.g. `/ops/billing-legacy`) into an object under its parent governance realm, register a `/old-path` path alias (human+admin only, isolated from regular name aliases) so read-only `show /ops/billing-legacy` and `ls /ops/billing-legacy` still resolve seamlessly while writes require the real realm path:
+     ```bash
+     meru-mind object alias service:billing-api --add /ops/billing-legacy --as-human
+     ```
+5. **Repair missing realm scopes**: For every `missing_scope` warning, draft exact `meru-mind realm set <realm> --scope "Include: ... Exclude: ..." --as-human` commands.
+6. **Fight truth rot**:
+   - Inspect active decisions in core realms (`show <realm>`) and core objects (`show <kind>:<name>`); identify stale/contradictory entries that should be superseded (`write --supersedes <rec_id>`).
    - Identify finished `/projects/<slug>` realms for `meru-mind realm archive /projects/<slug> --as-human`.
    - Spot repeated incident findings and propose promoting them into durable `rule add` commands.
