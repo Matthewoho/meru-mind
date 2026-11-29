@@ -2,8 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveVisibleRealm } from "../engine/objects.js";
+import {
+  parseRefSyntax,
+  resolveFileRef,
+  type ParsedRef,
+} from "../engine/refs.js";
 import { detectPlaintextSecret } from "../engine/secret-guard.js";
 import { sanitizeRealmsForScope } from "../engine/visibility.js";
+import { normalizeAlias } from "../format/inactive-badges.js";
 import {
   effectiveWriteScope,
   resolveAccessScope,
@@ -12,7 +18,9 @@ import {
 import type { DbPort } from "../ports.js";
 import {
   MindError,
+  type AccessScope,
   type ActivePeerSummary,
+  type MindObject,
   type Principal,
   type PulseActionKind,
   type PulseEventKind,
@@ -449,6 +457,180 @@ function mergeDeterministicKeys(
     out.add(k);
   }
   return Array.from(out);
+}
+
+/**
+ * Server-side Cookie focus guard (v0.8.2 C5):
+ * For browser Cookie sessions (`authKind === "cookie"`), every `focus` item must provably
+ * resolve to an entity owned by `targetRealmId` (the pulse's writable landing realm).
+ * Items that resolve to another realm (e.g. a descendant realm `/personal` or descendant
+ * object/entry while landing on `/`) or cannot be verified as owned by `targetRealmId`
+ * are silently dropped — never 403 and never persisted/broadcast.
+ */
+function filterCookieFocusForRealm(params: {
+  db: DbPort;
+  orgId: string;
+  realms: Realm[];
+  scope: AccessScope;
+  targetRealmId: string;
+  focus: ReadonlyArray<string>;
+}): string[] {
+  const { db, orgId, realms, scope, targetRealmId, focus } = params;
+  if (focus.length === 0) return [];
+
+  let targetRealmObjects: MindObject[] | null = null;
+  let targetRealmAliases: Map<string, Set<string>> | null = null;
+  const loadTargetObjects = (): {
+    objects: MindObject[];
+    aliasesByObjectId: Map<string, Set<string>>;
+  } => {
+    if (targetRealmObjects === null) {
+      targetRealmObjects = db.listObjects({
+        orgId,
+        realmIds: [targetRealmId],
+      });
+      targetRealmAliases = new Map();
+      if (targetRealmObjects.length > 0) {
+        const aliases = db.listObjectAliases(
+          targetRealmObjects.map((o) => o.id),
+        );
+        for (const a of aliases) {
+          if (a.aliasNorm.startsWith("/")) continue;
+          let set = targetRealmAliases.get(a.objectId);
+          if (!set) {
+            set = new Set();
+            targetRealmAliases.set(a.objectId, set);
+          }
+          set.add(a.aliasNorm);
+        }
+      }
+    }
+    return {
+      objects: targetRealmObjects,
+      aliasesByObjectId: targetRealmAliases!,
+    };
+  };
+
+  const kept: string[] = [];
+  for (const rawItem of focus) {
+    let parsed: ParsedRef;
+    try {
+      parsed = parseRefSyntax(rawItem);
+    } catch {
+      continue;
+    }
+
+    if (parsed.kind === "realm") {
+      try {
+        const resolved = resolveVisibleRealm({
+          realms,
+          orgId,
+          ref: parsed.realmRef,
+          scope,
+        });
+        if (resolved.id === targetRealmId) {
+          kept.push(rawItem);
+        }
+      } catch {
+        // Unresolvable or invisible realm (including path aliases): drop silently
+      }
+      continue;
+    }
+
+    if (parsed.kind === "entry") {
+      const id = parsed.entryId;
+      if (id.startsWith("rec_")) {
+        const rec = db.getRecord(id);
+        if (
+          rec &&
+          rec.orgId === orgId &&
+          rec.realmId === targetRealmId &&
+          rec.sensitivity !== "secret" &&
+          rec.redactedAt === null
+        ) {
+          kept.push(rawItem);
+        }
+      } else if (id.startsWith("sea_")) {
+        const sea = db.getSeabedEntry(id);
+        if (
+          sea &&
+          sea.orgId === orgId &&
+          sea.realmId === targetRealmId &&
+          sea.sensitivity !== "secret" &&
+          sea.redactedAt === null
+        ) {
+          kept.push(rawItem);
+        }
+      } else if (id.startsWith("dist_")) {
+        const dist = db.getDistillation(id);
+        if (dist && dist.realmId === targetRealmId) {
+          kept.push(rawItem);
+        }
+      }
+      continue;
+    }
+
+    if (parsed.kind === "object") {
+      if (parsed.objectId) {
+        const obj = db.getObject(parsed.objectId);
+        if (obj && obj.orgId === orgId && obj.realmId === targetRealmId) {
+          kept.push(rawItem);
+        }
+        continue;
+      }
+      if (parsed.realmRef) {
+        try {
+          const objRealm = resolveVisibleRealm({
+            realms,
+            orgId,
+            ref: parsed.realmRef,
+            scope,
+          });
+          if (objRealm.id !== targetRealmId) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (!parsed.objectKind || !parsed.objectName) {
+        continue;
+      }
+      const kindLower = parsed.objectKind.toLowerCase();
+      const nameLower = parsed.objectName.toLowerCase();
+      const nameNorm = normalizeAlias(parsed.objectName);
+      const { objects, aliasesByObjectId } = loadTargetObjects();
+      const matchedInTarget = objects.some((o) => {
+        if (o.kind.toLowerCase() !== kindLower) return false;
+        if (o.name.toLowerCase() === nameLower) return true;
+        if (nameNorm && normalizeAlias(o.name) === nameNorm) return true;
+        const aliasSet = aliasesByObjectId.get(o.id);
+        return Boolean(nameNorm && aliasSet?.has(nameNorm));
+      });
+      if (matchedInTarget) {
+        kept.push(rawItem);
+      }
+      continue;
+    }
+
+    if (parsed.kind === "file") {
+      try {
+        const resolved = resolveFileRef({
+          realms,
+          orgId,
+          ref: rawItem,
+          scope,
+        });
+        if (resolved.realm.id === targetRealmId) {
+          kept.push(rawItem);
+        }
+      } catch {
+        // Drop unverified file focus
+      }
+    }
+  }
+
+  return kept;
 }
 
 /**
@@ -1048,17 +1230,33 @@ export class MindPulseStore {
     const existing = this.entries.get(compositeKey);
     const sameHomeRealm = existing?.homeRealmId === targetRealm.id;
 
+    // Server-side Cookie focus guard (v0.8.2 C5): silently drop cross-realm or
+    // unverified focus refs for Cookie sessions (never 403, never broadcast to wider scope)
+    const isCookie = params.principal.authKind === "cookie";
+    const safeFocus = isCookie
+      ? filterCookieFocusForRealm({
+          db: params.db,
+          orgId: org.id,
+          realms,
+          scope,
+          targetRealmId: targetRealm.id,
+          focus,
+        })
+      : focus;
+
     // Extract deterministic keys from explicit keys, focus, and note (e.g. `meru-mind@fix/eng-42`)
     const extractedFromNote = noteRaw ? extractDeterministicKeysFromText(noteRaw) : [];
     const candidateKeys = [
       ...keysRaw.map((k) => String(k ?? "")),
-      ...focus,
+      ...safeFocus,
       ...(noteRaw ? [noteRaw.split(" · ")[0] ?? ""] : []),
       ...extractedFromNote,
     ];
     const incomingKeys = normalizeTargetKeys(candidateKeys);
+    const replaceCookieFocusKeys =
+      isCookie && params.focus !== undefined && keysRaw.length === 0;
     const nextDeclaredKeys =
-      reqEvent === "turn_start"
+      reqEvent === "turn_start" || replaceCookieFocusKeys
         ? incomingKeys
         : sameHomeRealm && existing
           ? mergeDeterministicKeys(existing.declaredKeys, incomingKeys)
@@ -1112,12 +1310,21 @@ export class MindPulseStore {
         ? sanitizeClientHint(params.clientHint)
         : (existing?.clientHint ?? null);
 
+    const retainedExistingFocus =
+      sameHomeRealm && existing
+        ? isCookie
+          ? filterCookieFocusForRealm({
+              db: params.db,
+              orgId: org.id,
+              realms,
+              scope,
+              targetRealmId: targetRealm.id,
+              focus: existing.focus,
+            })
+          : [...existing.focus]
+        : [];
     const nextFocus =
-      params.focus !== undefined
-        ? focus
-        : sameHomeRealm && existing
-          ? [...existing.focus]
-          : [];
+      params.focus !== undefined ? safeFocus : retainedExistingFocus;
     const nextNote =
       params.note !== undefined
         ? noteRaw || null
