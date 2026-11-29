@@ -5,6 +5,7 @@ import {
   resolveAccessScope,
 } from "./policy.js";
 import type { MindEngine } from "./index.js";
+import type { DbPort } from "./ports.js";
 import {
   OPAQUE_ENTRY_NOT_FOUND,
   OPAQUE_OBJECT_NOT_FOUND,
@@ -124,6 +125,27 @@ export interface LocalMindSurfaceOptions {
   storeDescriptor?: { path: string; localOnly: boolean };
   /** Whether close() closes the underlying MindEngine (default: false when engine is shared by server) */
   ownsEngine?: boolean;
+}
+
+/**
+ * Single authoritative org-root human admin predicate (v0.8.2 C8).
+ * Reuses the exact security predicate of `assertOrgRootHuman`:
+ * - `principal.authKind !== "cookie"` (browser Cookie sessions are ALWAYS `false`)
+ * - `principal.actor.kind === "human"` (agents/systems are ALWAYS `false`)
+ * - `principal.boundRealmId === root.id` (`viewer.parentId === null`; fail-closed if root is missing)
+ * - Actor record exists in DB with `role === "admin"` and is not disabled
+ */
+export function isOrgRootHumanAdmin(
+  db: DbPort,
+  principal: Pick<Principal, "orgId" | "actor" | "boundRealmId" | "authKind">,
+): boolean {
+  if (principal.authKind === "cookie") return false;
+  if (principal.actor.kind !== "human") return false;
+  const root = db.getRealmByPath(principal.orgId, "/");
+  if (!root || principal.boundRealmId !== root.id) return false;
+  if (db.isActorDisabled(principal.orgId, principal.actor.id)) return false;
+  const actorRec = db.getActor(principal.orgId, principal.actor.id);
+  return Boolean(actorRec && actorRec.role === "admin");
 }
 
 /**
@@ -1219,6 +1241,10 @@ export class LocalMindSurface implements MindSurface {
     });
   }
 
+  private isOrgRootHumanAdmin(): boolean {
+    return isOrgRootHumanAdmin(this.engine.db, this.principal);
+  }
+
   async moveObject(params: SurfaceMoveObjectInput): Promise<MindObject> {
     this.assertNotWeakenedCookie(
       "object move",
@@ -1240,6 +1266,7 @@ export class LocalMindSurface implements MindSurface {
       parentObjectId: nextParentId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
     });
   }
 
@@ -1256,6 +1283,7 @@ export class LocalMindSurface implements MindSurface {
       objectId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
     });
   }
 
@@ -1325,6 +1353,7 @@ export class LocalMindSurface implements MindSurface {
       because: params.because,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
       onActiveRulesGuard: () => {
         this.assertNotWeakenedCookie("object set inactive (active rules)", cliCmd);
       },
@@ -1345,6 +1374,7 @@ export class LocalMindSurface implements MindSurface {
       scope: params.scope,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
     });
   }
 
@@ -1370,6 +1400,7 @@ export class LocalMindSurface implements MindSurface {
       remove: params.remove,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
     });
   }
 

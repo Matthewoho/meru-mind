@@ -28,6 +28,7 @@ import {
   formatTreeMarkdown,
   formatUpgradeMarkdown,
   formatWhoamiMarkdown,
+  isOrgRootHumanAdmin,
   isRealmEffectivelyArchived,
   LocalMindSurface,
   lookupSavedCredential,
@@ -2820,11 +2821,19 @@ async function main(): Promise<void> {
                 actor,
                 rawRef: parentRaw,
               });
+        const orgAdmin = isOrgRootHumanAdmin(engine.db, {
+          orgId: ctx.org.id,
+          actor,
+          boundRealmId: ctx.boundViewerRealmId,
+          authKind: "local",
+        });
         const moved = engine.objects.moveObject({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
           objectId,
           parentObjectId: nextParentId,
+          scopeCeiling: ctx.boundScope,
+          orgAdmin,
         });
         output(moved, formatGenericMarkdown("Object Moved", moved));
         return;
@@ -2845,10 +2854,18 @@ async function main(): Promise<void> {
           actor,
           rawRef: third,
         });
+        const orgAdmin = isOrgRootHumanAdmin(engine.db, {
+          orgId: ctx.org.id,
+          actor,
+          boundRealmId: ctx.boundViewerRealmId,
+          authKind: "local",
+        });
         const removed = engine.objects.deleteObject({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
           objectId,
+          scopeCeiling: ctx.boundScope,
+          orgAdmin,
         });
         output(
           { removed },
@@ -2961,6 +2978,12 @@ async function main(): Promise<void> {
           actor,
           rawRef: third,
         });
+        const orgAdmin = isOrgRootHumanAdmin(engine.db, {
+          orgId: ctx.org.id,
+          actor,
+          boundRealmId: ctx.boundViewerRealmId,
+          authKind: "local",
+        });
         if (hasScope) {
           const res = engine.objects.setObjectScope({
             actor,
@@ -2968,6 +2991,7 @@ async function main(): Promise<void> {
             objectId,
             scope: flagStr(flags, "scope")!,
             scopeCeiling: ctx.boundScope,
+            orgAdmin,
           });
           output(res, formatGenericMarkdown("Object Scope Updated", res));
           return;
@@ -2982,6 +3006,7 @@ async function main(): Promise<void> {
           since: flagStr(flags, "since"),
           because: flagStr(flags, "because"),
           scopeCeiling: ctx.boundScope,
+          orgAdmin,
         });
         output(res, formatGenericMarkdown("Object State Updated", res));
         return;
@@ -3002,6 +3027,12 @@ async function main(): Promise<void> {
           actor,
           rawRef: third,
         });
+        const orgAdmin = isOrgRootHumanAdmin(engine.db, {
+          orgId: ctx.org.id,
+          actor,
+          boundRealmId: ctx.boundViewerRealmId,
+          authKind: "local",
+        });
         const res = engine.objects.updateObjectAliases({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
@@ -3009,6 +3040,7 @@ async function main(): Promise<void> {
           add: multiFlags["add"] ?? [],
           remove: multiFlags["remove"] ?? [],
           scopeCeiling: ctx.boundScope,
+          orgAdmin,
         });
         output(res, formatGenericMarkdown("Object Aliases Updated", res));
         return;

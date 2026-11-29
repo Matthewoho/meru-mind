@@ -546,8 +546,10 @@ export function getWritableRealmIds(params: {
  * - `orgPolicy === "tree"`:
  *     - Self: rules require human actor; all other asset kinds -> "write".
  *     - Strict descendant (verified via `getAncestorIds`, NEVER string prefix, NEVER `@mount`):
- *       ONLY when `category === "content"` AND `writeScope === "subtree"` AND `assetKind !== "rule"`
- *       AND `viewer.parentId !== null` (root `/` is never granted subtree write in tree mode).
+ *       1. `category === "content"` AND `writeScope === "subtree"` AND `assetKind !== "rule"`
+ *          AND `viewer.parentId !== null` (root `/` is never granted subtree content write in tree mode).
+ *       2. `category === "admin"` AND `assetKind !== "rule"` AND `actor.kind === "human"`
+ *          AND `viewer.parentId === null` AND `orgAdmin === true` (default `false`; Cookie always `false`).
  *     - Ancestors, siblings, `@mount`, unrelated -> always "none".
  */
 export function resolveWriteAccess(params: {
@@ -560,6 +562,8 @@ export function resolveWriteAccess(params: {
   orgPolicy?: OrgPolicy;
   writeScope?: TokenWriteScope;
   category: WriteCategory;
+  /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
+  orgAdmin?: boolean;
 }): "none" | "write" {
   const {
     realms,
@@ -570,6 +574,7 @@ export function resolveWriteAccess(params: {
     orgPolicy = "tree",
     writeScope = "self",
     category,
+    orgAdmin = false,
   } = params;
 
   const realmsById = new Map(realms.map((r) => [r.id, r]));
@@ -611,6 +616,15 @@ export function resolveWriteAccess(params: {
     ) {
       return "write";
     }
+    if (
+      category === "admin" &&
+      assetKind !== "rule" &&
+      actor.kind === "human" &&
+      viewer.parentId === null &&
+      orgAdmin === true
+    ) {
+      return "write";
+    }
     return "none";
   }
 
@@ -632,6 +646,8 @@ export function assertWriteAccess(params: {
   orgPolicy?: OrgPolicy;
   writeScope?: TokenWriteScope;
   category: WriteCategory;
+  /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
+  orgAdmin?: boolean;
 }): void {
   const actual = resolveWriteAccess(params);
   if (actual !== "write") {

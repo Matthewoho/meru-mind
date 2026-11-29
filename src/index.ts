@@ -85,6 +85,7 @@ export type {
   SurfaceUpdateObjectAliasesInput,
 } from "./surface.js";
 export {
+  isOrgRootHumanAdmin,
   LocalMindSurface,
   type LocalMindSurfaceOptions,
 } from "./surface-local.js";

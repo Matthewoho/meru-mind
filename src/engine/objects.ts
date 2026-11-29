@@ -20,6 +20,7 @@ import {
   normalizeWriteScope,
   resolveAccess,
   resolveAccessScope,
+  resolveWriteAccess,
 } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
@@ -472,6 +473,7 @@ export class ObjectEngine {
     parentObjectId: string | null;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
+    orgAdmin?: boolean;
   }): MindObject {
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
@@ -511,6 +513,7 @@ export class ObjectEngine {
         orgPolicy,
         writeScope: params.writeScope ?? "self",
         category: "admin",
+        orgAdmin: params.orgAdmin,
       });
 
       const nextParentId = params.parentObjectId?.trim() || null;
@@ -561,6 +564,7 @@ export class ObjectEngine {
     scope: string | null;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
+    orgAdmin?: boolean;
   }): ObjectScopeSetResult {
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
@@ -609,6 +613,7 @@ export class ObjectEngine {
         orgPolicy,
         writeScope: params.writeScope ?? "self",
         category: "admin",
+        orgAdmin: params.orgAdmin,
       });
 
       const previousScope = obj.scope ?? null;
@@ -650,6 +655,7 @@ export class ObjectEngine {
     because?: string;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
+    orgAdmin?: boolean;
     /** Optional surface-level guard invoked strictly AFTER content write access passes and active rules are detected (e.g. Cookie session rejection without leaking rule existence to non-writers). */
     onActiveRulesGuard?: () => void;
   }): ObjectStateSetResult {
@@ -722,7 +728,9 @@ export class ObjectEngine {
 
       // Enforce basic write permission BEFORE rule inspection so non-writers (e.g. read-only mounts)
       // cannot probe whether active rules exist on objects they are not allowed to mutate.
-      assertWriteAccess({
+      // Human actors whose `content` write is denied fall back to `admin` (enabling verified root
+      // human org-admins while keeping agents strictly on `content` and preserving archive freeze).
+      const contentAccess = resolveWriteAccess({
         realms,
         mounts,
         actor: params.actor,
@@ -733,6 +741,32 @@ export class ObjectEngine {
         writeScope: params.writeScope ?? "self",
         category: "content",
       });
+      if (contentAccess === "write" || params.actor.kind !== "human") {
+        assertWriteAccess({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: obj.realmId,
+          assetKind: "ledger",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "content",
+        });
+      } else {
+        assertWriteAccess({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: obj.realmId,
+          assetKind: "ledger",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "admin",
+          orgAdmin: params.orgAdmin,
+        });
+      }
 
       const requiresAdminForActiveRules =
         params.state !== "active" &&
@@ -767,6 +801,7 @@ export class ObjectEngine {
           orgPolicy,
           writeScope: params.writeScope ?? "self",
           category: "admin",
+          orgAdmin: params.orgAdmin,
         });
       }
 
@@ -946,6 +981,7 @@ export class ObjectEngine {
     remove?: string[];
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
+    orgAdmin?: boolean;
   }): ObjectAliasUpdateResult {
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
@@ -1015,17 +1051,61 @@ export class ObjectEngine {
       }
 
       const requiresAdmin = hasAliasRemoval || hasPathAliasAdd;
-      assertWriteAccess({
-        realms,
-        mounts,
-        actor: params.actor,
-        viewerRealmId: viewerRealm.id,
-        targetRealmId: obj.realmId,
-        assetKind: "ledger",
-        orgPolicy,
-        writeScope: params.writeScope ?? "self",
-        category: requiresAdmin ? "admin" : "content",
-      });
+      if (requiresAdmin) {
+        assertWriteAccess({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: obj.realmId,
+          assetKind: "ledger",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "admin",
+          orgAdmin: params.orgAdmin,
+        });
+      } else {
+        // Normal alias add: agents strictly require `content` write; human actors fall back to
+        // `admin` when `content` is denied (preventing an inverted cliff for verified root admins
+        // while keeping archive freeze enforced).
+        const contentAccess = resolveWriteAccess({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: obj.realmId,
+          assetKind: "ledger",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "content",
+        });
+        if (contentAccess === "write" || params.actor.kind !== "human") {
+          assertWriteAccess({
+            realms,
+            mounts,
+            actor: params.actor,
+            viewerRealmId: viewerRealm.id,
+            targetRealmId: obj.realmId,
+            assetKind: "ledger",
+            orgPolicy,
+            writeScope: params.writeScope ?? "self",
+            category: "content",
+          });
+        } else {
+          assertWriteAccess({
+            realms,
+            mounts,
+            actor: params.actor,
+            viewerRealmId: viewerRealm.id,
+            targetRealmId: obj.realmId,
+            assetKind: "ledger",
+            orgPolicy,
+            writeScope: params.writeScope ?? "self",
+            category: "admin",
+            orgAdmin: params.orgAdmin,
+          });
+        }
+      }
 
       // V8 anti-squatting: reject path alias ONLY when it collides with an existing VISIBLE realm path
       // (strictly over sanitized visible realms — NEVER inspects hidden realms or hidden ancestors!).
@@ -1226,6 +1306,7 @@ export class ObjectEngine {
     objectId: string;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
+    orgAdmin?: boolean;
   }): boolean {
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
@@ -1265,6 +1346,7 @@ export class ObjectEngine {
         orgPolicy,
         writeScope: params.writeScope ?? "self",
         category: "admin",
+        orgAdmin: params.orgAdmin,
       });
 
       if (this.db.countChildObjects(obj.id) > 0) {
