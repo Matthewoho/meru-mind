@@ -11,6 +11,7 @@ import {
   resolveVisibleRealm,
 } from "./engine/objects.js";
 import {
+  formatShellSafeArg,
   parseRefSyntax,
   resolveAboutRefsForWrite,
   resolveUnifiedObjectRead,
@@ -285,7 +286,7 @@ export class LocalMindSurface implements MindSurface {
     });
     if (!resolved.object) {
       throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND, {
-        try: `meru-mind object create --kind ${resolved.objectKind} --name ${resolved.objectName}`,
+        try: `meru-mind object create --kind ${formatShellSafeArg(resolved.objectKind)} --name ${formatShellSafeArg(resolved.objectName)}`,
       });
     }
     return resolved.object.id;
@@ -1200,7 +1201,7 @@ export class LocalMindSurface implements MindSurface {
   async moveObject(params: SurfaceMoveObjectInput): Promise<MindObject> {
     this.assertNotWeakenedCookie(
       "object move",
-      `meru-mind object move ${params.ref} --parent ${params.parentRef ?? "none"}`,
+      `meru-mind object move ${formatShellSafeArg(params.ref)} --parent ${formatShellSafeArg(params.parentRef ?? "none")}`,
     );
     const ctx = this.resolveScopeContext(false);
     const objectId = this.resolveObjectIdForSurface(params.ref, ctx);
@@ -1224,7 +1225,7 @@ export class LocalMindSurface implements MindSurface {
   async deleteObject(params: SurfaceDeleteObjectInput): Promise<boolean> {
     this.assertNotWeakenedCookie(
       "object delete",
-      `meru-mind object delete ${params.ref}`,
+      `meru-mind object delete ${formatShellSafeArg(params.ref)}`,
     );
     const ctx = this.resolveScopeContext(false);
     const objectId = this.resolveObjectIdForSurface(params.ref, ctx);
@@ -1247,7 +1248,7 @@ export class LocalMindSurface implements MindSurface {
       ctx.scope.readableLedgerIds.includes(rec.realmId) &&
       rec.kind === "rule"
     ) {
-      const cliCmd = `meru-mind object link ${entryId} --to ${params.objectRef} --as-human`;
+      const cliCmd = `meru-mind object link ${formatShellSafeArg(entryId)} --to ${formatShellSafeArg(params.objectRef)} --as-human`;
       this.assertNotWeakenedCookie("object link on rule", cliCmd);
       this.assertHuman("link rules to objects", cliCmd);
     }
@@ -1272,7 +1273,7 @@ export class LocalMindSurface implements MindSurface {
       ctx.scope.readableLedgerIds.includes(rec.realmId) &&
       rec.kind === "rule"
     ) {
-      const cliCmd = `meru-mind object unlink ${entryId} --from ${params.objectRef} --as-human`;
+      const cliCmd = `meru-mind object unlink ${formatShellSafeArg(entryId)} --from ${formatShellSafeArg(params.objectRef)} --as-human`;
       this.assertNotWeakenedCookie("object unlink on rule", cliCmd);
       this.assertHuman("unlink rules from objects", cliCmd);
     }
@@ -1292,7 +1293,7 @@ export class LocalMindSurface implements MindSurface {
   ): Promise<ObjectStateSetResult> {
     const ctx = this.resolveScopeContext(false);
     const objectId = this.resolveObjectIdForSurface(params.ref, ctx);
-    const cliCmd = `meru-mind object set ${params.ref} --state ${params.state}${params.label ? ` --label ${params.label}` : ""} --as-human`;
+    const cliCmd = `meru-mind object set ${formatShellSafeArg(params.ref)} --state ${formatShellSafeArg(params.state)}${params.label ? ` --label ${formatShellSafeArg(params.label)}` : ""} --as-human`;
     return this.engine.objects.setObjectState({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
@@ -1312,7 +1313,7 @@ export class LocalMindSurface implements MindSurface {
   async setObjectScope(
     params: SurfaceSetObjectScopeInput,
   ): Promise<ObjectScopeSetResult> {
-    const cliCmd = `meru-mind object set ${params.ref} --scope ${JSON.stringify(params.scope ?? "")} --as-human`;
+    const cliCmd = `meru-mind object set ${formatShellSafeArg(params.ref)} --scope ${formatShellSafeArg(params.scope ?? "")} --as-human`;
     this.assertNotWeakenedCookie("object set scope", cliCmd);
     const ctx = this.resolveScopeContext(false);
     const objectId = this.resolveObjectIdForSurface(params.ref, ctx);
@@ -1330,12 +1331,12 @@ export class LocalMindSurface implements MindSurface {
     params: SurfaceUpdateObjectAliasesInput,
   ): Promise<ObjectAliasUpdateResult> {
     if (params.remove && params.remove.length > 0) {
-      const cliCmd = `meru-mind object alias ${params.ref} ${params.remove.map((r) => `--remove ${JSON.stringify(r)}`).join(" ")} --as-human`;
+      const cliCmd = `meru-mind object alias ${formatShellSafeArg(params.ref)} ${params.remove.map((r) => `--remove ${formatShellSafeArg(r)}`).join(" ")} --as-human`;
       this.assertNotWeakenedCookie("object alias remove", cliCmd);
     }
     const pathAdds = (params.add ?? []).filter((a) => a.trim().startsWith("/"));
     if (pathAdds.length > 0) {
-      const cliCmd = `meru-mind object alias ${params.ref} ${pathAdds.map((a) => `--add ${JSON.stringify(a)}`).join(" ")} --as-human`;
+      const cliCmd = `meru-mind object alias ${formatShellSafeArg(params.ref)} ${pathAdds.map((a) => `--add ${formatShellSafeArg(a)}`).join(" ")} --as-human`;
       this.assertNotWeakenedCookie("object alias add path", cliCmd);
     }
     const ctx = this.resolveScopeContext(false);

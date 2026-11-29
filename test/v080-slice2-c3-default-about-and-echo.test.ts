@@ -9,7 +9,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   createAuthToken,
   createMindEngine,
+  discoverWorkspaceAboutMarker,
   LocalMindSurface,
+  MindError,
   startMindServer,
   type Actor,
   type MindEngine,
@@ -427,26 +429,64 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     expect(checkEng.db.listObjectIdsForEntry(String(w2.id), org.id)).toEqual([]);
   });
 
-  it("T1 #14: Symlink or >512 byte .meru-mind-about is quietly ignored with zero canary content leakage across local & remote CLI", async () => {
+  it("T1 #14: Symlink or >512 byte .meru-mind-about is quietly ignored even when pointing to a REAL existing object, with zero canary leakage across local & remote CLI", async () => {
     const homeDir = makeTempDir("meru-v080-c3-t14-home-");
-    const wsSymlink = makeTempDir("meru-v080-c3-t14-sym-");
-    const wsOversize = makeTempDir("meru-v080-c3-t14-big-");
-    const secretTargetFile = path.join(makeTempDir("meru-v080-c3-t14-tgt-"), "secret.txt");
+    const wsSymlinkReal = makeTempDir("meru-v080-c3-t14-sym-real-");
+    const wsOversizeReal = makeTempDir("meru-v080-c3-t14-big-real-");
+    const wsValidReal = makeTempDir("meru-v080-c3-t14-valid-real-");
+    const wsSymlinkCanary = makeTempDir("meru-v080-c3-t14-sym-canary-");
+    const wsOversizeCanary = makeTempDir("meru-v080-c3-t14-big-canary-");
+    const targetDir = makeTempDir("meru-v080-c3-t14-tgt-");
+
+    const realTargetFile = path.join(targetDir, "real-about.txt");
+    const secretTargetFile = path.join(targetDir, "secret.txt");
 
     const SYMLINK_CANARY = "CANARY_SYMLINK_PAYLOAD_999111";
     const OVERSIZE_CANARY = "CANARY_OVERSIZE_PAYLOAD_888222";
-    fs.writeFileSync(secretTargetFile, `service:${SYMLINK_CANARY}\n`, "utf8");
-    fs.symlinkSync(secretTargetFile, path.join(wsSymlink, ".meru-mind-about"));
+    fs.writeFileSync(realTargetFile, "service:symlink-real-obj\n", "utf8");
+    fs.symlinkSync(realTargetFile, path.join(wsSymlinkReal, ".meru-mind-about"));
     fs.writeFileSync(
-      path.join(wsOversize, ".meru-mind-about"),
+      path.join(wsOversizeReal, ".meru-mind-about"),
+      `service:symlink-real-obj\n${"#".repeat(600)}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(wsValidReal, ".meru-mind-about"),
+      "service:symlink-real-obj\n",
+      "utf8",
+    );
+
+    fs.writeFileSync(secretTargetFile, `service:${SYMLINK_CANARY}\n`, "utf8");
+    fs.symlinkSync(
+      secretTargetFile,
+      path.join(wsSymlinkCanary, ".meru-mind-about"),
+    );
+    fs.writeFileSync(
+      path.join(wsOversizeCanary, ".meru-mind-about"),
       `service:${OVERSIZE_CANARY}\n${"#".repeat(600)}\n`,
       "utf8",
     );
+
+    // Direct discovery assertions: symlink & >512B markers pointing to a REAL valid ref return null!
+    expect(discoverWorkspaceAboutMarker(wsSymlinkReal)).toBeNull();
+    expect(discoverWorkspaceAboutMarker(wsOversizeReal)).toBeNull();
+    expect(discoverWorkspaceAboutMarker(wsSymlinkCanary)).toBeNull();
+    expect(discoverWorkspaceAboutMarker(wsOversizeCanary)).toBeNull();
+    expect(discoverWorkspaceAboutMarker(wsValidReal)?.refs).toEqual([
+      "service:symlink-real-obj",
+    ]);
 
     const engine = await createMindEngine({ homeDir, enableVector: false });
     const { org, rootRealm } = engine.ledger.createOrg({
       name: "HardenedMarkerOrg",
       policy: "open",
+    });
+    const realObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      targetRealmRef: "/",
+      kind: "service",
+      name: "symlink-real-obj",
     });
     const tok = createAuthToken({
       db: engine.db,
@@ -459,24 +499,48 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     });
     await engine.close();
 
-    // Local CLI ignores both cleanly without echoing canary
-    const localSym = runCliJson(
+    // Positive control: normal <=512B regular file DOES link service:symlink-real-obj
+    const localValid = runCliJson(
       homeDir,
-      ["write", "--in", "/", "--title", "Sym local", "--body", "Body"],
-      { cwd: wsSymlink },
+      ["write", "--in", "/", "--title", "Valid local", "--body", "Body"],
+      { cwd: wsValidReal },
     );
-    expect(localSym.aboutSource).toBe("none");
-    expect(JSON.stringify(localSym)).not.toContain(SYMLINK_CANARY);
+    expect(localValid.aboutSource).toBe("workspace_marker");
 
-    const localBig = runCliJson(
+    // Local CLI ignores symlink & >512B even when target contains the REAL existing object ref!
+    const localSymReal = runCliJson(
       homeDir,
-      ["write", "--in", "/", "--title", "Big local", "--body", "Body"],
-      { cwd: wsOversize },
+      ["write", "--in", "/", "--title", "Sym real local", "--body", "Body"],
+      { cwd: wsSymlinkReal },
     );
-    expect(localBig.aboutSource).toBe("none");
-    expect(JSON.stringify(localBig)).not.toContain(OVERSIZE_CANARY);
+    expect(localSymReal.aboutSource).toBe("none");
+    expect(localSymReal.ignoredDefaultAbout).toBeUndefined();
 
-    // Remote CLI also never sends canary over HTTP
+    const localBigReal = runCliJson(
+      homeDir,
+      ["write", "--in", "/", "--title", "Big real local", "--body", "Body"],
+      { cwd: wsOversizeReal },
+    );
+    expect(localBigReal.aboutSource).toBe("none");
+    expect(localBigReal.ignoredDefaultAbout).toBeUndefined();
+
+    const localSymCanary = runCliJson(
+      homeDir,
+      ["write", "--in", "/", "--title", "Sym canary local", "--body", "Body"],
+      { cwd: wsSymlinkCanary },
+    );
+    expect(localSymCanary.aboutSource).toBe("none");
+    expect(JSON.stringify(localSymCanary)).not.toContain(SYMLINK_CANARY);
+
+    const localBigCanary = runCliJson(
+      homeDir,
+      ["write", "--in", "/", "--title", "Big canary local", "--body", "Body"],
+      { cwd: wsOversizeCanary },
+    );
+    expect(localBigCanary.aboutSource).toBe("none");
+    expect(JSON.stringify(localBigCanary)).not.toContain(OVERSIZE_CANARY);
+
+    // Remote CLI also ignores symlink/oversize pointing to real object & never leaks canary over HTTP
     const srv = await startMindServer({
       homeDir,
       host: "127.0.0.1",
@@ -485,23 +549,55 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     });
     openServers.push(srv);
 
-    const remoteSym = await runRemoteCliJson(
+    const remoteSymReal = await runRemoteCliJson(
       srv.url,
       tok.token,
-      ["write", "--in", "/", "--title", "Sym remote", "--body", "Body"],
-      { cwd: wsSymlink },
+      ["write", "--in", "/", "--title", "Sym real remote", "--body", "Body"],
+      { cwd: wsSymlinkReal },
     );
-    expect(remoteSym.aboutSource).toBe("none");
-    expect(JSON.stringify(remoteSym)).not.toContain(SYMLINK_CANARY);
+    expect(remoteSymReal.aboutSource).toBe("none");
+    expect(remoteSymReal.ignoredDefaultAbout).toBeUndefined();
 
-    const remoteBig = await runRemoteCliJson(
+    const remoteBigReal = await runRemoteCliJson(
       srv.url,
       tok.token,
-      ["write", "--in", "/", "--title", "Big remote", "--body", "Body"],
-      { cwd: wsOversize },
+      ["write", "--in", "/", "--title", "Big real remote", "--body", "Body"],
+      { cwd: wsOversizeReal },
     );
-    expect(remoteBig.aboutSource).toBe("none");
-    expect(JSON.stringify(remoteBig)).not.toContain(OVERSIZE_CANARY);
+    expect(remoteBigReal.aboutSource).toBe("none");
+    expect(remoteBigReal.ignoredDefaultAbout).toBeUndefined();
+
+    const remoteSymCanary = await runRemoteCliJson(
+      srv.url,
+      tok.token,
+      ["write", "--in", "/", "--title", "Sym canary remote", "--body", "Body"],
+      { cwd: wsSymlinkCanary },
+    );
+    expect(remoteSymCanary.aboutSource).toBe("none");
+    expect(JSON.stringify(remoteSymCanary)).not.toContain(SYMLINK_CANARY);
+
+    const remoteBigCanary = await runRemoteCliJson(
+      srv.url,
+      tok.token,
+      ["write", "--in", "/", "--title", "Big canary remote", "--body", "Body"],
+      { cwd: wsOversizeCanary },
+    );
+    expect(remoteBigCanary.aboutSource).toBe("none");
+    expect(JSON.stringify(remoteBigCanary)).not.toContain(OVERSIZE_CANARY);
+
+    // DB readback: positive control linked realObj.id, while ALL symlink/oversize writes have ZERO object links!
+    expect(
+      srv.engine.db.listObjectIdsForEntry(String(localValid.id), org.id),
+    ).toEqual([realObj.id]);
+    for (const recId of [
+      String(localSymReal.id),
+      String(localBigReal.id),
+      String(remoteSymReal.id),
+      String(remoteBigReal.id),
+    ]) {
+      expect(srv.engine.db.listObjectIdsForEntry(recId, org.id)).toEqual([]);
+      expect(srv.engine.db.listResourceTagsForEntry(recId, org.id)).toEqual([]);
+    }
   });
 
   it("T1 #15: With .meru-mind-about and MERU_MIND_DEFAULT_ABOUT active, rule add & raw add NEVER inherit default about (wall rule remains wall rule)", async () => {
@@ -933,5 +1029,357 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     ]);
     expect("unfiled" in secretCli).toBe(false);
     expect("suggestedObjects" in secretCli).toBe(false);
+  });
+
+  it("Audit R1 P0-1: Qualified defaultAbout on drive-only mounted realm leaks zero existence and writes zero resource tags across workspace_marker, HTTP defaultAboutHint, and env", async () => {
+    const homeDir = makeTempDir("meru-v080-c3-p01-home-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "DriveMountDefaultAboutOrg",
+      policy: "tree",
+    });
+    const driveOnlyRealm = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "drive-only",
+      name: "Drive Only Realm",
+      scope: "Drive mounted realm with hidden ledger objects",
+    });
+    const viewerRealm = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "viewer",
+      name: "Viewer Realm",
+      scope: "Viewer with drive-only mount to /drive-only",
+    });
+
+    // Mount /drive-only into /viewer with scope: "drive" (drive-readable, NOT ledger-readable!)
+    engine.ledger.mountRealm({
+      actor: humanAlice,
+      viewerRealmId: viewerRealm.id,
+      targetRealmId: driveOnlyRealm.id,
+      scope: "drive",
+    });
+
+    // Create a REAL hidden ledger object inside /drive-only
+    engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: driveOnlyRealm.id,
+      targetRealmRef: "/drive-only",
+      kind: "service",
+      name: "drive-only-secret",
+    });
+
+    const viewerTok = createAuthToken({
+      db: engine.db,
+      orgId: org.id,
+      actorId: "viewer-agent",
+      actorKind: "agent",
+      boundRealmId: viewerRealm.id,
+      writeScope: "self",
+      createdBy: "alice",
+    });
+    await engine.close();
+
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const existingRef = "/drive-only/service:drive-only-secret";
+    const missingRef = "/drive-only/service:drive-only-missing";
+
+    // 1. HTTP POST /v1/write with workspace_marker defaultAboutHint: existing vs missing MUST be byte-identical!
+    const postWrite = async (
+      ref: string,
+      source: "workspace_marker" | "env",
+      idempotencyKey: string,
+    ) => {
+      const resp = await fetch(`${srv.url}/v1/write`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${viewerTok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          in: "/viewer",
+          title: `Probe ${idempotencyKey}`,
+          body: "Checking drive-only mount defaultAbout isolation.",
+          idempotencyKey,
+          defaultAboutHint: { source, refs: [ref] },
+        }),
+      });
+      return {
+        status: resp.status,
+        body: (await resp.json()) as Record<string, unknown>,
+      };
+    };
+
+    const httpMarkerExist = await postWrite(
+      existingRef,
+      "workspace_marker",
+      "p01-http-marker-exist",
+    );
+    const httpMarkerMiss = await postWrite(
+      missingRef,
+      "workspace_marker",
+      "p01-http-marker-miss",
+    );
+    expect(httpMarkerExist.status).toBe(200);
+    expect(httpMarkerMiss.status).toBe(200);
+
+    const normalizeWriteEcho = (b: Record<string, unknown>) => ({
+      aboutSource: b.aboutSource,
+      ignoredDefaultAbout: b.ignoredDefaultAbout,
+      unfiled: b.unfiled,
+      routedBy: b.routedBy,
+      createObjectHint: b.createObjectHint,
+    });
+    expect(JSON.stringify(normalizeWriteEcho(httpMarkerExist.body))).toBe(
+      JSON.stringify(normalizeWriteEcho(httpMarkerMiss.body)),
+    );
+    expect(httpMarkerExist.body.aboutSource).toBe("none");
+    expect(httpMarkerExist.body.ignoredDefaultAbout).toEqual([
+      { source: "workspace_marker", reason: "unresolved" },
+    ]);
+
+    const recExistId = (httpMarkerExist.body.record as { id: string }).id;
+    const recMissId = (httpMarkerMiss.body.record as { id: string }).id;
+    expect(srv.engine.db.listObjectIdsForEntry(recExistId, org.id)).toEqual([]);
+    expect(srv.engine.db.listResourceTagsForEntry(recExistId, org.id)).toEqual([]);
+    expect(srv.engine.db.listObjectIdsForEntry(recMissId, org.id)).toEqual([]);
+    expect(srv.engine.db.listResourceTagsForEntry(recMissId, org.id)).toEqual([]);
+
+    // 2. HTTP POST /v1/write with env defaultAboutHint: existing vs missing throw byte-identical 404 NOT_FOUND naming MERU_MIND_DEFAULT_ABOUT!
+    const httpEnvExist = await postWrite(existingRef, "env", "p01-http-env-exist");
+    const httpEnvMiss = await postWrite(missingRef, "env", "p01-http-env-miss");
+    expect(httpEnvExist.status).toBe(404);
+    expect(httpEnvMiss.status).toBe(404);
+    expect(JSON.stringify(httpEnvExist.body)).toBe(JSON.stringify(httpEnvMiss.body));
+    expect(String(httpEnvExist.body.message)).toContain("MERU_MIND_DEFAULT_ABOUT");
+
+    // 3. Direct LocalMindSurface (workspace_marker & env): byte-identical behavior too
+    const viewerSurface = new LocalMindSurface({
+      engine: srv.engine,
+      principal: {
+        tokenId: viewerTok.id,
+        orgId: org.id,
+        actor: { id: "viewer-agent", kind: "agent" },
+        boundRealmId: viewerRealm.id,
+        boundSource: "test",
+        authKind: "local",
+      },
+      ownsEngine: false,
+    });
+
+    const surfMarkerExist = await viewerSurface.write({
+      in: "/viewer",
+      title: "Surf marker exist",
+      body: "Body",
+      idempotencyKey: "p01-surf-marker-exist",
+      defaultAboutHint: { source: "workspace_marker", refs: [existingRef] },
+    });
+    const surfMarkerMiss = await viewerSurface.write({
+      in: "/viewer",
+      title: "Surf marker miss",
+      body: "Body",
+      idempotencyKey: "p01-surf-marker-miss",
+      defaultAboutHint: { source: "workspace_marker", refs: [missingRef] },
+    });
+    expect(surfMarkerExist.aboutSource).toBe("none");
+    expect(surfMarkerExist.ignoredDefaultAbout).toEqual([
+      { source: "workspace_marker", reason: "unresolved" },
+    ]);
+    expect(surfMarkerMiss.aboutSource).toBe("none");
+    expect(surfMarkerMiss.ignoredDefaultAbout).toEqual(
+      surfMarkerExist.ignoredDefaultAbout,
+    );
+    expect(
+      srv.engine.db.listResourceTagsForEntry(surfMarkerExist.record.id, org.id),
+    ).toEqual([]);
+    expect(
+      srv.engine.db.listObjectIdsForEntry(surfMarkerExist.record.id, org.id),
+    ).toEqual([]);
+
+    const captureErr = async (ref: string) => {
+      try {
+        await viewerSurface.write({
+          in: "/viewer",
+          title: "Surf env probe",
+          body: "Body",
+          defaultAboutHint: { source: "env", refs: [ref] },
+        });
+        throw new Error("Expected NOT_FOUND");
+      } catch (err) {
+        expect(err).toBeInstanceOf(MindError);
+        const me = err as MindError;
+        return { code: me.code, message: me.message, details: me.details };
+      }
+    };
+    const surfEnvExistErr = await captureErr(existingRef);
+    const surfEnvMissErr = await captureErr(missingRef);
+    expect(surfEnvExistErr).toEqual(surfEnvMissErr);
+    expect(surfEnvExistErr.code).toBe("NOT_FOUND");
+    expect(surfEnvExistErr.message).toContain("MERU_MIND_DEFAULT_ABOUT");
+  });
+
+  it("Audit R1 P1-2: Shell-safe CLI hints replace metacharacter refs with obj_... in linkCommand/tryCommand/try and POSIX single-quote unsafe createObjectHint args while keeping safe refs clean", async () => {
+    const homeDir = makeTempDir("meru-v080-c3-p12-home-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    openEngines.push(engine);
+
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "ShellSafeHintOrg",
+      policy: "open",
+    });
+    const ops = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Operations",
+      scope: "Ops",
+    });
+
+    const evilObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      targetRealmRef: "/ops",
+      kind: "service",
+      name: "evil;curl$(id)|sh",
+    });
+    engine.objects.updateObjectAliases({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      objectId: evilObj.id,
+      add: ["payments-gateway"],
+    });
+
+    const safeObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      targetRealmRef: "/ops",
+      kind: "service",
+      name: "billing-api",
+    });
+    engine.objects.updateObjectAliases({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      objectId: safeObj.id,
+      add: ["billing-core"],
+    });
+
+    // Co-link evilObj and safeObj on one record so show card has coOccurring[].tryCommand
+    await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Shared dependency note",
+      payload: { body: "Linked to both objects." },
+      objectIds: [evilObj.id, safeObj.id],
+    });
+
+    const surface = new LocalMindSurface({
+      engine,
+      principal: {
+        tokenId: null,
+        orgId: org.id,
+        actor: humanAlice,
+        boundRealmId: ops.id,
+        boundSource: "test",
+        authKind: "local",
+      },
+      ownsEngine: false,
+    });
+
+    // 1. Unfiled write mentioning crafted object's alias -> linkCommand MUST use obj_... with ZERO shell metacharacters!
+    const evilMentionWrite = await surface.write({
+      in: "/ops",
+      title: "Incident in payments-gateway",
+      body: "Observed latency spike on payments-gateway.",
+      idempotencyKey: "p12-evil-mention",
+    });
+    expect(evilMentionWrite.unfiled).toBe(true);
+    expect(evilMentionWrite.suggestedObjects).toHaveLength(1);
+    const evilSuggestion = evilMentionWrite.suggestedObjects![0]!;
+    expect(evilSuggestion.id).toBe(evilObj.id);
+    expect(evilSuggestion.linkCommand).toBe(
+      `meru-mind object link ${evilMentionWrite.record.id} ${evilObj.id}`,
+    );
+    expect(evilSuggestion.linkCommand).not.toMatch(/[;|`$()]/);
+
+    // 2. Unfiled write mentioning safe object -> linkCommand stays clean unquoted `service:billing-api`!
+    const safeMentionWrite = await surface.write({
+      in: "/ops",
+      title: "Incident in billing-core",
+      body: "Observed spike on billing-core.",
+      idempotencyKey: "p12-safe-mention",
+    });
+    expect(safeMentionWrite.suggestedObjects?.[0]?.linkCommand).toBe(
+      `meru-mind object link ${safeMentionWrite.record.id} service:billing-api`,
+    );
+
+    // 3. Object card `try` and `coOccurring[].tryCommand` MUST also use obj_... for crafted names & clean ref for safe names!
+    const showEvil = await engine.sea.show({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      ref: evilObj.id,
+    });
+    expect(showEvil.refType).toBe("object");
+    if (showEvil.refType === "object") {
+      expect(showEvil.card.try).toBe(`meru-mind ls ${evilObj.id}`);
+      expect(showEvil.card.try).not.toMatch(/[;|`$()]/);
+      expect(showEvil.card.coOccurring[0]?.tryCommand).toBe(
+        `meru-mind show ${evilObj.id} --with service:billing-api`,
+      );
+    }
+
+    const showSafe = await engine.sea.show({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      ref: safeObj.id,
+    });
+    expect(showSafe.refType).toBe("object");
+    if (showSafe.refType === "object") {
+      expect(showSafe.card.try).toBe("meru-mind ls service:billing-api");
+      expect(showSafe.card.coOccurring[0]?.tryCommand).toBe(
+        `meru-mind show service:billing-api --with ${evilObj.id}`,
+      );
+      expect(showSafe.card.coOccurring[0]?.tryCommand).not.toMatch(/[;|`$()]/);
+    }
+
+    // 4. Tag-only `--about` with shell metacharacters -> createObjectHint POSIX single-quotes unsafe args, never bare!
+    const tagInjectWrite = await surface.write({
+      in: "/ops",
+      title: "Tag injection check",
+      body: "Testing createObjectHint quoting.",
+      about: ["service:x;whoami$(id)"],
+      idempotencyKey: "p12-tag-inject",
+    });
+    expect(tagInjectWrite.createObjectHint).toBe(
+      "meru-mind object create --kind service --name 'x;whoami$(id)'",
+    );
+
+    // Tag with single quote inside -> properly escaped as '\''
+    const tagQuoteWrite = await surface.write({
+      in: "/ops",
+      title: "Tag single-quote check",
+      body: "Testing single-quote escaping.",
+      about: ["service:a'b;id"],
+      idempotencyKey: "p12-tag-quote",
+    });
+    expect(tagQuoteWrite.createObjectHint).toBe(
+      "meru-mind object create --kind service --name 'a'\\''b;id'",
+    );
   });
 });

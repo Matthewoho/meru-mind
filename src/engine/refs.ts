@@ -29,6 +29,50 @@ const OBJECT_KIND_RE = /^[a-z][a-z0-9_-]*$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 /**
+ * Strict allowlist for bare object references embedded in copy-and-run CLI hints.
+ * Preserves legitimate round-trippable refs (`service:api`, `/ops/service:api`,
+ * `@mounted/alias/service:api`, `repo:org/name`, `host:redis:6379`, `person:a@b.com`, CJK)
+ * while rejecting whitespace, quotes, backticks, `$`, `;`, `|`, `&`, `<`, `>`, `(`, `)`,
+ * `*`, `?`, `[`, `]`, `{`, `}`, `~`, `!`, `#`, `=`, `%`, `^`, `\`, and control chars.
+ */
+export const SAFE_SHELL_OBJECT_REF_RE =
+  /^((?:@mounted\/[a-zA-Z0-9._-]+|\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)\/|\/)?[a-z][a-z0-9_-]*:[\p{L}\p{N}._:/@-]+$/u;
+
+const SAFE_SHELL_ARG_RE = /^[\p{L}\p{N}._:/@-]+$/u;
+
+/**
+ * Formats an object reference for copy-and-run CLI command hints.
+ * Clean safe refs stay readable (`service:billing-api`, `/ops/service:billing-api`);
+ * any ref containing shell metacharacters falls back to the opaque `obj_...` ID
+ * (or POSIX single-quoting when no `objectId` exists).
+ */
+export function formatShellSafeObjectRef(
+  canonicalRef: string,
+  objectId?: string | null,
+): string {
+  if (SAFE_SHELL_OBJECT_REF_RE.test(canonicalRef)) {
+    return canonicalRef;
+  }
+  if (objectId && OBJECT_ID_RE.test(objectId)) {
+    return objectId;
+  }
+  return formatShellSafeArg(canonicalRef);
+}
+
+/**
+ * Formats a CLI argument for copy-and-run shell hints.
+ * Safe bare tokens stay clean and unquoted; any shell metacharacter, whitespace,
+ * or empty value is POSIX single-quoted with control newlines flattened.
+ */
+export function formatShellSafeArg(value: string): string {
+  if (SAFE_SHELL_ARG_RE.test(value)) {
+    return value;
+  }
+  const singleLine = value.replace(/[\r\n\0]+/g, " ");
+  return `'${singleLine.replace(/'/g, "'\\''")}'`;
+}
+
+/**
  * Returns true iff `<kind>:<name>` (and `/<realm>/<kind>:<name>`) cleanly round-trips
  * through `parseRefSyntax` without whitespace, control characters, slash collapsing,
  * or reserved prefix collision (`file:`, `drive://`).
@@ -652,20 +696,25 @@ export function resolveUnifiedObjectRead(params: {
   if (!scopedRealm && matchingObjects.length >= 2) {
     const distinctRealmIds = new Set(matchingObjects.map((o) => o.realmId));
     if (distinctRealmIds.size >= 2) {
-      const candidates = matchingObjects
-        .map((o) =>
-          formatRealmQualifiedObjectRef(
+      const candidatePairs = matchingObjects
+        .map((o) => ({
+          ref: formatRealmQualifiedObjectRef(
             vis.getSanitizedRealmPath(o.realmId),
             o.kind,
             o.name,
           ),
-        )
-        .sort();
-      const firstCand = candidates[0]!;
+          id: o.id,
+        }))
+        .sort((a, b) => a.ref.localeCompare(b.ref));
+      const candidates = candidatePairs.map((c) => c.ref);
+      const firstCandSafe = formatShellSafeObjectRef(
+        candidatePairs[0]!.ref,
+        candidatePairs[0]!.id,
+      );
       const tryCmd =
         verb === "search"
-          ? `meru-mind search "<query>" --about ${firstCand}`
-          : `meru-mind ${verb} ${firstCand}`;
+          ? `meru-mind search "<query>" --about ${firstCandSafe}`
+          : `meru-mind ${verb} ${firstCandSafe}`;
       throw new MindError(
         "AMBIGUOUS_REF",
         `Object "${objectKind}:${objectName}" exists in ${candidates.length} visible realms`,
@@ -911,21 +960,27 @@ export function resolveAboutRefsForWrite(params: {
     if (!scopedRealm && matches.length >= 2) {
       const distinctRealms = new Set(matches.map((m) => m.realmId));
       if (distinctRealms.size >= 2) {
-        const candidates = matches
-          .map((m) =>
-            formatRealmQualifiedObjectRef(
+        const candidatePairs = matches
+          .map((m) => ({
+            ref: formatRealmQualifiedObjectRef(
               vis.getSanitizedRealmPath(m.realmId),
               m.kind,
               m.name,
             ),
-          )
-          .sort();
+            id: m.id,
+          }))
+          .sort((a, b) => a.ref.localeCompare(b.ref));
+        const candidates = candidatePairs.map((c) => c.ref);
+        const firstSafe = formatShellSafeObjectRef(
+          candidatePairs[0]!.ref,
+          candidatePairs[0]!.id,
+        );
         throw new MindError(
           "AMBIGUOUS_REF",
           `Object "${objectKind}:${objectName}" exists in ${candidates.length} visible realms`,
           {
             candidates,
-            try: `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${candidates[0]}`,
+            try: `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${firstSafe}`,
           },
         );
       }
@@ -936,21 +991,38 @@ export function resolveAboutRefsForWrite(params: {
       continue;
     }
 
-    // Check matching visible active thing record
-    const thingRealms = scopedRealm ? [scopedRealm.id] : scope.readableLedgerIds;
-    const thingMatches = [
-      ...db.findRecordsByExternalRef(orgId, normalizedTag, thingRealms, ["secret"]),
-      ...(objectKind === "thing"
-        ? db.findRecordsByExternalRef(orgId, objectName, thingRealms, ["secret"])
-        : []),
-    ].filter(
-      (r) =>
-        r.kind === "thing" &&
-        r.status === "active" &&
-        r.redactedAt === null &&
-        r.sensitivity !== "secret" &&
-        vis.canSeeRecord(r),
-    );
+    // Check matching visible active thing record (strictly within readableLedgerIds)
+    const thingRealms = scopedRealm
+      ? scope.readableLedgerIds.includes(scopedRealm.id)
+        ? [scopedRealm.id]
+        : []
+      : scope.readableLedgerIds;
+    const thingMatches =
+      thingRealms.length === 0
+        ? []
+        : [
+            ...db.findRecordsByExternalRef(
+              orgId,
+              normalizedTag,
+              thingRealms,
+              ["secret"],
+            ),
+            ...(objectKind === "thing"
+              ? db.findRecordsByExternalRef(
+                  orgId,
+                  objectName,
+                  thingRealms,
+                  ["secret"],
+                )
+              : []),
+          ].filter(
+            (r) =>
+              r.kind === "thing" &&
+              r.status === "active" &&
+              r.redactedAt === null &&
+              r.sensitivity !== "secret" &&
+              vis.canSeeRecord(r),
+          );
 
     if (thingMatches.length > 0) {
       if (!thingId) {
@@ -1094,21 +1166,27 @@ export function resolveReadOnlyPathAliasFallback(params: {
   }
 
   if (visibleMatches.length >= 2) {
-    const candidates = visibleMatches
-      .map((o) =>
-        formatCanonicalObjectRef(
+    const candidatePairs = visibleMatches
+      .map((o) => ({
+        ref: formatCanonicalObjectRef(
           o,
           vis.getSanitizedRealmPath(o.realmId),
           dupKeys,
         ),
-      )
-      .sort();
+        id: o.id,
+      }))
+      .sort((a, b) => a.ref.localeCompare(b.ref));
+    const candidates = candidatePairs.map((c) => c.ref);
+    const firstSafe = formatShellSafeObjectRef(
+      candidatePairs[0]!.ref,
+      candidatePairs[0]!.id,
+    );
     throw new MindError(
       "AMBIGUOUS_REF",
       `Path alias "${trimmed}" matched ${candidates.length} visible objects`,
       {
         candidates,
-        try: `meru-mind ${verb} ${candidates[0]!}`,
+        try: `meru-mind ${verb} ${firstSafe}`,
       },
     );
   }

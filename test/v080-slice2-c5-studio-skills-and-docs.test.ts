@@ -543,4 +543,32 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.0`**：");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.8.0`)");
   });
+
+  it("Audit R1 P1-1: Studio async brief/unfiled/mentions state is strictly keyed by activeRealmPath with realm-switch reset and visible-ID selection pruning", () => {
+    // 1. unfiledEntriesRealmPath tracked in state and enforced on render & selection
+    expect(DEFAULT_SHELL_JS).toContain("unfiledEntriesRealmPath: null");
+    expect(DEFAULT_SHELL_JS).toContain(
+      "state.unfiledEntriesRealmPath === state.activeRealmPath",
+    );
+    expect(DEFAULT_SHELL_JS).toContain(
+      "reqToken !== state.unfiledReqSeq || reqRealmPath !== state.activeRealmPath",
+    );
+
+    // 2. selectRealm clears unfiled state & bumps reqSeqs immediately on realm switch
+    expect(DEFAULT_SHELL_JS).toContain("state.unfiledReqSeq += 1;");
+    expect(DEFAULT_SHELL_JS).toContain("state.unfiledEntries = [];");
+    expect(DEFAULT_SHELL_JS).toContain("state.unfiledEntriesRealmPath = null;");
+
+    // 3. loadUnfiledEntries prunes stale invisible IDs from unfiledSelectedIds
+    expect(DEFAULT_SHELL_JS).toContain(
+      "const visibleIds = new Set(state.unfiledEntries.map((x) => x.id));",
+    );
+
+    // 4. Both mentions 1-click link AND batch link guard state.brief write-back with originRealmPath
+    expect(DEFAULT_SHELL_JS).toContain("const originRealmPath = state.activeRealmPath;");
+    expect(DEFAULT_SHELL_JS).toContain(
+      'if (freshBrief?.refType === "realm" && state.activeRealmPath === originRealmPath)',
+    );
+    expect(DEFAULT_SHELL_JS).toContain("if (state.activeRealmPath === originRealmPath) {");
+  });
 });

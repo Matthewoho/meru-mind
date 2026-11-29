@@ -45,6 +45,8 @@ import {
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatShellSafeArg,
+  formatShellSafeObjectRef,
   parseRefSyntax,
   resolveAboutRefsForWrite,
 } from "./refs.js";
@@ -839,7 +841,11 @@ function resolveSingleExistingVisibleObjectForDefaultAbout(params: {
         ref: parsed.realmRef,
         scope,
       });
-      targetRealmIds = [realm.id];
+      // Strictly intersect with ledger-readable realms (drive-only / seabed-only mounts
+      // MUST NOT leak existence of hidden objects in non-ledger-readable realms).
+      targetRealmIds = scope.readableLedgerIds.includes(realm.id)
+        ? [realm.id]
+        : [];
     } catch {
       return { status: "unresolved" };
     }
@@ -962,7 +968,9 @@ export function resolveEffectiveWriteAbout(params: {
       }
       if (!seenObjIds.has(res.object.id)) {
         seenObjIds.add(res.object.id);
-        accepted.push(ref);
+        // Single-pass resolution: forward the resolved obj_... ID directly so downstream
+        // resolveAboutRefsForWrite never re-parses the raw ref or falls through to resource tags.
+        accepted.push(res.object.id);
       }
     }
     return {
@@ -993,7 +1001,8 @@ export function resolveEffectiveWriteAbout(params: {
     }
     if (!seenObjIds.has(res.object.id)) {
       seenObjIds.add(res.object.id);
-      accepted.push(ref);
+      // Single-pass resolution: forward the resolved obj_... ID directly (zero resource tag fallthrough).
+      accepted.push(res.object.id);
     }
   }
   return {
@@ -1127,7 +1136,7 @@ export async function buildWriteEcho(params: {
         if (colonIdx > 0 && colonIdx < firstTag.length - 1) {
           const tagKind = firstTag.slice(0, colonIdx);
           const tagName = firstTag.slice(colonIdx + 1);
-          createObjectHint = `meru-mind object create --kind ${tagKind} --name ${tagName}`;
+          createObjectHint = `meru-mind object create --kind ${formatShellSafeArg(tagKind)} --name ${formatShellSafeArg(tagName)}`;
         }
       }
 
@@ -1184,6 +1193,7 @@ export async function buildWriteEcho(params: {
               vis.getSanitizedRealmPath(obj.realmId),
               dupKeys,
             );
+            const safeLinkTarget = formatShellSafeObjectRef(canonicalRef, obj.id);
             const inTargetOrAncestor = targetAndAncestors.has(obj.realmId);
 
             let best: CandidateSuggestionRank | null = null;
@@ -1205,7 +1215,7 @@ export async function buildWriteEcho(params: {
                   kind: obj.kind,
                   name: obj.name,
                   matchedBy: "literal",
-                  linkCommand: `meru-mind object link ${newRecord.id} ${canonicalRef}`,
+                  linkCommand: `meru-mind object link ${newRecord.id} ${safeLinkTarget}`,
                 },
                 isLiteral: true,
                 inTitle: literalTitleHit,
@@ -1237,7 +1247,7 @@ export async function buildWriteEcho(params: {
                     kind: obj.kind,
                     name: obj.name,
                     matchedBy: aliasTitleHit ? "title" : "alias",
-                    linkCommand: `meru-mind object link ${newRecord.id} ${canonicalRef}`,
+                    linkCommand: `meru-mind object link ${newRecord.id} ${safeLinkTarget}`,
                   },
                   isLiteral: false,
                   inTitle: aliasTitleHit,

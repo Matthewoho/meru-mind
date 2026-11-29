@@ -1208,6 +1208,7 @@ const state = {
   activeTab: "entries", // entries | objects | rules | inbox | unfiled
   unfiledTriageOpen: false,
   unfiledEntries: [],
+  unfiledEntriesRealmPath: null,
   unfiledTotal: 0,
   unfiledHasMore: false,
   unfiledCursor: null,
@@ -1905,7 +1906,9 @@ function getVisibleListEntries() {
     return state.objectEntries || [];
   }
   if (state.unfiledTriageOpen) {
-    return state.unfiledEntries || [];
+    return state.unfiledEntriesRealmPath === state.activeRealmPath
+      ? (state.unfiledEntries || [])
+      : [];
   }
   if (state.activeTab === "entries") {
     return getFilteredRealmEntries();
@@ -2007,6 +2010,18 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     state.rulesBannerExpanded = false;
     state.realmEntriesTotal = null;
     state.realmEntriesLoadingMore = false;
+    state.unfiledReqSeq += 1;
+    state.objectEntriesReqSeq += 1;
+    state.objectMentionsReqSeq += 1;
+    state.unfiledEntries = [];
+    state.unfiledEntriesRealmPath = null;
+    state.unfiledTotal = 0;
+    state.unfiledHasMore = false;
+    state.unfiledCursor = null;
+    state.unfiledLoading = false;
+    state.unfiledLoadingMore = false;
+    state.unfiledSelectedIds = new Set();
+    state.unfiledItemStatus = new Map();
   }
   if (!opts.keepReader) {
     teardownStudioReader();
@@ -2133,45 +2148,64 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
 }
 
 async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
+  const reqRealmPath = realmPath;
   const reqToken = ++state.unfiledReqSeq;
   if (reset) {
     state.unfiledLoading = true;
-    if (!opts.preserveStatus) {
+    if (state.unfiledEntriesRealmPath !== reqRealmPath) {
+      state.unfiledEntries = [];
+      state.unfiledEntriesRealmPath = null;
+      state.unfiledTotal = 0;
+      state.unfiledCursor = null;
+      state.unfiledHasMore = false;
+      state.unfiledSelectedIds = new Set();
+      state.unfiledItemStatus = new Map();
+    } else if (!opts.preserveStatus) {
       state.unfiledSelectedIds = new Set();
       state.unfiledItemStatus = new Map();
     }
   }
   let res;
   try {
-    res = await client.ls(realmPath, {
+    res = await client.ls(reqRealmPath, {
       mode: "unfiled",
       limit: 50,
       cursor: reset ? undefined : (state.unfiledCursor || undefined),
     });
   } catch (err) {
-    if (reqToken !== state.unfiledReqSeq) {
+    if (reqToken !== state.unfiledReqSeq || reqRealmPath !== state.activeRealmPath) {
       return { ok: false, stale: true, error: err };
     }
     state.unfiledLoading = false;
     if (reset) {
       state.unfiledEntries = [];
+      state.unfiledEntriesRealmPath = reqRealmPath;
       state.unfiledTotal = 0;
       state.unfiledCursor = null;
       state.unfiledHasMore = false;
+      state.unfiledSelectedIds = new Set();
     }
     return { ok: false, stale: false, error: err };
   }
-  if (reqToken !== state.unfiledReqSeq) {
+  if (reqToken !== state.unfiledReqSeq || reqRealmPath !== state.activeRealmPath) {
     return { ok: false, stale: true };
   }
   state.unfiledLoading = false;
   const batch = Array.isArray(res?.items) ? res.items : [];
-  if (reset) {
+  if (reset || state.unfiledEntriesRealmPath !== reqRealmPath) {
     state.unfiledEntries = batch;
   } else {
     const seen = new Set(state.unfiledEntries.map((x) => x.id));
     for (const item of batch) {
       if (!seen.has(item.id)) state.unfiledEntries.push(item);
+    }
+  }
+  state.unfiledEntriesRealmPath = reqRealmPath;
+  // Strictly intersect selected IDs with currently loaded visible entries for this realm
+  const visibleIds = new Set(state.unfiledEntries.map((x) => x.id));
+  for (const sid of Array.from(state.unfiledSelectedIds)) {
+    if (!visibleIds.has(sid)) {
+      state.unfiledSelectedIds.delete(sid);
     }
   }
   state.unfiledTotal = typeof res?.totalMatched === "number" ? res.totalMatched : state.unfiledEntries.length;
@@ -2194,6 +2228,16 @@ async function openUnfiledTriageView(opts = {}) {
   state.selectedChain = null;
   state.railCliCommand = null;
   state.unfiledTriageOpen = true;
+  if (state.unfiledEntriesRealmPath !== state.activeRealmPath) {
+    state.unfiledEntries = [];
+    state.unfiledEntriesRealmPath = null;
+    state.unfiledTotal = 0;
+    state.unfiledHasMore = false;
+    state.unfiledCursor = null;
+    state.unfiledSelectedIds = new Set();
+    state.unfiledItemStatus = new Map();
+    state.unfiledLoading = true;
+  }
   if (!state.inspectorPinned) {
     state.inspectorOpen = false;
   }
@@ -2251,45 +2295,60 @@ async function runBatchObjectLink(entryIds, targetObjectRef, onItemUpdate) {
 
 async function batchLinkSelectedUnfiled() {
   if (state.unfiledBatchLinking) return;
+  const originRealmPath = state.activeRealmPath;
   const targetRef = String(state.unfiledTargetObjectRef || "").trim();
-  const ids = Array.from(state.unfiledSelectedIds);
+  const visibleEntries =
+    state.unfiledEntriesRealmPath === originRealmPath ? state.unfiledEntries : [];
+  const visibleIdSet = new Set(visibleEntries.map((x) => x.id));
+  const ids = Array.from(state.unfiledSelectedIds).filter((id) => visibleIdSet.has(id));
   if (!targetRef || ids.length === 0) return;
 
-  const titleById = new Map(state.unfiledEntries.map((x) => [x.id, x.title || x.id]));
+  const titleById = new Map(visibleEntries.map((x) => [x.id, x.title || x.id]));
+  const localItemStatus = new Map();
   state.unfiledBatchLinking = true;
   render();
 
   const results = await runBatchObjectLink(ids, targetRef, (entryId, patch) => {
-    state.unfiledItemStatus.set(entryId, {
+    const info = {
       ...patch,
       title: titleById.get(entryId) || entryId,
-    });
+    };
+    localItemStatus.set(entryId, info);
+    if (state.activeRealmPath === originRealmPath) {
+      state.unfiledItemStatus.set(entryId, info);
+    }
   });
 
   state.unfiledBatchLinking = false;
   const succeeded = results.filter((r) => r.ok);
   const failed = results.filter((r) => !r.ok);
 
-  for (const ok of succeeded) {
-    state.unfiledSelectedIds.delete(ok.entryId);
+  if (state.activeRealmPath === originRealmPath) {
+    for (const ok of succeeded) {
+      state.unfiledSelectedIds.delete(ok.entryId);
+    }
   }
 
   // Keep per-item errors visible while refreshing brief count + unfiled entries
   const retainedErrors = new Map();
   for (const f of failed) {
-    retainedErrors.set(f.entryId, state.unfiledItemStatus.get(f.entryId));
+    retainedErrors.set(f.entryId, localItemStatus.get(f.entryId));
   }
 
-  const [briefRes] = await Promise.all([
-    client.brief(state.activeRealmPath).catch(() => null),
-    loadUnfiledEntries(state.activeRealmPath, true, { preserveStatus: true }),
-    loadRealmEntries(state.activeRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
-  ]);
-  if (briefRes?.refType === "realm") {
-    state.brief = briefRes.brief;
-    cacheObjectScopesFromBriefAndRealm();
+  if (state.activeRealmPath === originRealmPath) {
+    const [briefRes] = await Promise.all([
+      client.brief(originRealmPath).catch(() => null),
+      loadUnfiledEntries(originRealmPath, true, { preserveStatus: true }),
+      loadRealmEntries(originRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
+    ]);
+    if (state.activeRealmPath === originRealmPath) {
+      if (briefRes?.refType === "realm") {
+        state.brief = briefRes.brief;
+        cacheObjectScopesFromBriefAndRealm();
+      }
+      state.unfiledItemStatus = retainedErrors;
+    }
   }
-  state.unfiledItemStatus = retainedErrors;
 
   if (failed.length === 0 && succeeded.length > 0) {
     showToast(st("unfiledLinkedToast", succeeded.length, targetRef));
@@ -5136,14 +5195,15 @@ function buildObjectPage() {
         linkBtn.addEventListener("click", async () => {
           if (state.objectMentionsItemStatus.get(item.id)?.status === "linking") return;
           const targetObjRef = card.ref;
+          const originRealmPath = state.activeRealmPath;
           const lockedScroll = scroll.scrollTop;
           state.objectMentionsItemStatus.set(item.id, { status: "linking" });
           render();
           try {
             await client.objects.link(targetObjRef, item.id);
             state.objectMentionsItemStatus.delete(item.id);
-            state.objectMentionsItems = state.objectMentionsItems.filter((x) => x.id !== item.id);
             if (state.selectedObject && state.selectedObject.ref === targetObjRef) {
+              state.objectMentionsItems = state.objectMentionsItems.filter((x) => x.id !== item.id);
               const curCnt = typeof state.selectedObject.unfiledMentionsCount === "number"
                 ? state.selectedObject.unfiledMentionsCount
                 : 0;
@@ -5151,17 +5211,22 @@ function buildObjectPage() {
             }
             showToast(st("mentionLinkedToast", targetObjRef));
             render();
-            const wsAfter = document.querySelector(".workspace-scroll");
-            if (wsAfter) wsAfter.scrollTop = lockedScroll;
+            if (state.selectedObject?.ref === targetObjRef) {
+              const wsAfter = document.querySelector(".workspace-scroll");
+              if (wsAfter) wsAfter.scrollTop = lockedScroll;
+            }
 
             // Quietly reconcile object brief, record stream & sidebar unfiled count
             const [freshCard, freshBrief] = await Promise.all([
               client.show(targetObjRef).catch(() => null),
-              client.brief(state.activeRealmPath).catch(() => null),
-              loadObjectEntries(targetObjRef, true, { preserveLoadedCount: true }).catch(() => null),
+              client.brief(originRealmPath).catch(() => null),
+              state.selectedObject?.ref === targetObjRef
+                ? loadObjectEntries(targetObjRef, true, { preserveLoadedCount: true }).catch(() => null)
+                : Promise.resolve(null),
             ]);
-            if (freshBrief?.refType === "realm") {
+            if (freshBrief?.refType === "realm" && state.activeRealmPath === originRealmPath) {
               state.brief = freshBrief.brief;
+              cacheObjectScopesFromBriefAndRealm();
             }
             if (freshCard?.refType === "object" && freshCard.card && state.selectedObject?.ref === targetObjRef) {
               state.selectedObject = freshCard.card;
@@ -5170,17 +5235,23 @@ function buildObjectPage() {
               }
             }
             render();
-            const wsFinal = document.querySelector(".workspace-scroll");
-            if (wsFinal) wsFinal.scrollTop = lockedScroll;
+            if (state.selectedObject?.ref === targetObjRef) {
+              const wsFinal = document.querySelector(".workspace-scroll");
+              if (wsFinal) wsFinal.scrollTop = lockedScroll;
+            }
           } catch (err) {
-            state.objectMentionsItemStatus.set(item.id, {
-              status: "error",
-              message: err?.message || st("linkFailed"),
-              cliCommand: err?.cliCommand || null,
-            });
-            render();
-            const wsErr = document.querySelector(".workspace-scroll");
-            if (wsErr) wsErr.scrollTop = lockedScroll;
+            if (state.selectedObject?.ref === targetObjRef) {
+              state.objectMentionsItemStatus.set(item.id, {
+                status: "error",
+                message: err?.message || st("linkFailed"),
+                cliCommand: err?.cliCommand || null,
+              });
+              render();
+              const wsErr = document.querySelector(".workspace-scroll");
+              if (wsErr) wsErr.scrollTop = lockedScroll;
+            } else {
+              state.objectMentionsItemStatus.delete(item.id);
+            }
           }
         });
         top.appendChild(linkBtn);
@@ -5651,13 +5722,18 @@ function buildUnfiledTriageView() {
   topRow.appendChild(realmTag);
   head.appendChild(topRow);
 
+  const hasActiveRealmEntries = state.unfiledEntriesRealmPath === state.activeRealmPath;
+  const entriesForActiveRealm = hasActiveRealmEntries ? state.unfiledEntries : [];
+  const listedIds = new Set(entriesForActiveRealm.map((x) => x.id));
+  const selectedVisibleCount = Array.from(state.unfiledSelectedIds).filter((id) => listedIds.has(id)).length;
+
   const titleRow = document.createElement("div");
   titleRow.className = "title-row";
   const h1 = document.createElement("h1");
   h1.className = "page-title";
   h1.textContent = st("unfiledTitle");
   titleRow.appendChild(h1);
-  if (state.unfiledTotal > 0) {
+  if (hasActiveRealmEntries && state.unfiledTotal > 0) {
     const cnt = document.createElement("span");
     cnt.className = "object-section-count";
     cnt.dataset.ui = "unfiled-total-count";
@@ -5679,27 +5755,27 @@ function buildUnfiledTriageView() {
   const leftTools = document.createElement("div");
   leftTools.className = "unfiled-toolbar-left";
 
-  const allChecked = state.unfiledEntries.length > 0 &&
-    state.unfiledEntries.every((item) => state.unfiledSelectedIds.has(item.id));
+  const allChecked = entriesForActiveRealm.length > 0 &&
+    entriesForActiveRealm.every((item) => state.unfiledSelectedIds.has(item.id));
   const selectAllWrap = document.createElement("label");
   selectAllWrap.className = "unfiled-select-all";
   const selectAllCb = document.createElement("input");
   selectAllCb.type = "checkbox";
   selectAllCb.dataset.ui = "unfiled-select-all";
   selectAllCb.checked = allChecked;
-  selectAllCb.indeterminate = state.unfiledSelectedIds.size > 0 && !allChecked;
-  selectAllCb.disabled = state.unfiledEntries.length === 0 || state.unfiledBatchLinking;
+  selectAllCb.indeterminate = selectedVisibleCount > 0 && !allChecked;
+  selectAllCb.disabled = entriesForActiveRealm.length === 0 || state.unfiledBatchLinking;
   selectAllCb.addEventListener("change", () => {
     if (selectAllCb.checked) {
-      for (const item of state.unfiledEntries) state.unfiledSelectedIds.add(item.id);
+      for (const item of entriesForActiveRealm) state.unfiledSelectedIds.add(item.id);
     } else {
       state.unfiledSelectedIds.clear();
     }
     render();
   });
   const selectAllLbl = document.createElement("span");
-  selectAllLbl.textContent = state.unfiledSelectedIds.size > 0
-    ? st("selectedCount", state.unfiledSelectedIds.size)
+  selectAllLbl.textContent = selectedVisibleCount > 0
+    ? st("selectedCount", selectedVisibleCount)
     : st("selectAll");
   selectAllWrap.appendChild(selectAllCb);
   selectAllWrap.appendChild(selectAllLbl);
@@ -5748,7 +5824,7 @@ function buildUnfiledTriageView() {
   linkBtn.type = "button";
   linkBtn.className = "meru-btn primary";
   linkBtn.dataset.ui = "unfiled-batch-link-btn";
-  linkBtn.disabled = state.unfiledBatchLinking || state.unfiledSelectedIds.size === 0 || !state.unfiledTargetObjectRef;
+  linkBtn.disabled = state.unfiledBatchLinking || selectedVisibleCount === 0 || !state.unfiledTargetObjectRef;
   linkBtn.appendChild(ICONS.link());
   const linkLbl = document.createElement("span");
   linkLbl.textContent = state.unfiledBatchLinking ? st("linkingObjects") : st("linkToObject");
@@ -5766,11 +5842,12 @@ function buildUnfiledTriageView() {
   scroll.className = "workspace-scroll";
 
   // Surface any per-item errors whose entry IDs are not currently present in unfiledEntries
-  const listedIds = new Set(state.unfiledEntries.map((x) => x.id));
   const orphanErrors = [];
-  for (const [entryId, info] of state.unfiledItemStatus.entries()) {
-    if (info && info.status === "error" && !listedIds.has(entryId)) {
-      orphanErrors.push({ entryId, ...info });
+  if (hasActiveRealmEntries) {
+    for (const [entryId, info] of state.unfiledItemStatus.entries()) {
+      if (info && info.status === "error" && !listedIds.has(entryId)) {
+        orphanErrors.push({ entryId, ...info });
+      }
     }
   }
   if (orphanErrors.length > 0) {
@@ -5801,12 +5878,12 @@ function buildUnfiledTriageView() {
     scroll.appendChild(errBox);
   }
 
-  if (state.unfiledLoading && state.unfiledEntries.length === 0) {
+  if ((state.unfiledLoading || !hasActiveRealmEntries) && entriesForActiveRealm.length === 0) {
     const loading = document.createElement("div");
     loading.className = "empty-state";
     loading.textContent = st("loadingMoreEntries");
     scroll.appendChild(loading);
-  } else if (state.unfiledEntries.length === 0) {
+  } else if (entriesForActiveRealm.length === 0) {
     const empty = document.createElement("div");
     empty.className = "teaching-empty";
     empty.dataset.ui = "unfiled-empty";
@@ -5824,7 +5901,7 @@ function buildUnfiledTriageView() {
     list.className = "entry-list unfiled-entry-list";
     list.dataset.ui = "unfiled-entry-list";
 
-    for (const item of state.unfiledEntries) {
+    for (const item of entriesForActiveRealm) {
       const km = kindMeta(item.extKind || item.kind);
       const itemSt = state.unfiledItemStatus.get(item.id) || null;
       const checked = state.unfiledSelectedIds.has(item.id);
@@ -5943,15 +6020,18 @@ function buildUnfiledTriageView() {
         : st("loadMoreWithTotal", fmtNum(state.unfiledEntries.length), fmtNum(state.unfiledTotal));
       moreBtn.addEventListener("click", async () => {
         if (state.unfiledLoadingMore) return;
+        const originRealmPath = state.activeRealmPath;
         const lockedTop = scroll.scrollTop;
         state.unfiledLoadingMore = true;
         moreBtn.disabled = true;
         moreBtn.textContent = st("loadingMoreEntries");
-        await loadUnfiledEntries(state.activeRealmPath, false, { preserveStatus: true });
-        state.unfiledLoadingMore = false;
-        render();
-        const wsAfter = document.querySelector(".workspace-scroll");
-        if (wsAfter) wsAfter.scrollTop = lockedTop;
+        await loadUnfiledEntries(originRealmPath, false, { preserveStatus: true });
+        if (state.activeRealmPath === originRealmPath) {
+          state.unfiledLoadingMore = false;
+          render();
+          const wsAfter = document.querySelector(".workspace-scroll");
+          if (wsAfter) wsAfter.scrollTop = lockedTop;
+        }
       });
       foot.appendChild(moreBtn);
       scroll.appendChild(foot);

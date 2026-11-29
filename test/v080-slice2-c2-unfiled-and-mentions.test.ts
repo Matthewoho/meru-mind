@@ -12,6 +12,7 @@ import {
   formatBriefMarkdown,
   formatLsMarkdown,
   formatShowMarkdown,
+  isRecordUnfiledRelativeToVisibleObjects,
   LocalMindSurface,
   startMindServer,
   type Actor,
@@ -857,5 +858,135 @@ describe("v0.8.0 Slice 2 C2: relative-visibility unfiled predicate, ls --unfiled
     });
     expect(mentionsLarge.items.map((i) => i.id)).toEqual([headHitRec.id]);
     expect(mentionsLarge.items.map((i) => i.id)).not.toContain(tailOnlyRec.id);
+  });
+
+  it("Audit R1 M5a/M6a: Direct unit tests for exported isRecordUnfiledRelativeToVisibleObjects()", () => {
+    const baseRecord = {
+      status: "active" as const,
+      redactedAt: null as string | null,
+      sensitivity: "internal" as const,
+      kind: "finding" as const,
+      thingId: null as string | null,
+    };
+    const visibleObjectIdSet = new Set(["obj_visible"]);
+    const visibleObjectKeySet = new Set(["service:visible-api"]);
+
+    // Baseline active everyday finding with no visible links/tags -> unfiled (true)
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: baseRecord,
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(true);
+
+    // kind: "rule" and kind: "thing" -> strictly false
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, kind: "rule" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, kind: "thing" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, thingId: "rec_thing_1" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+
+    // sensitivity: "secret", status: "superseded", status: "retracted", redactedAt != null -> strictly false
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, sensitivity: "secret" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, status: "superseded" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, status: "retracted" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: { ...baseRecord, redactedAt: "2026-11-29T00:00:00Z" },
+        linkedObjectIds: [],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+
+    // Relative-to-visibility object link: hidden object -> STILL unfiled (true); visible object -> filed (false)
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: baseRecord,
+        linkedObjectIds: ["obj_hidden"],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(true);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: baseRecord,
+        linkedObjectIds: ["obj_visible"],
+        resourceTags: [],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
+
+    // Relative-to-visibility resource tags: unknown/hidden tag -> true; matching visible object key -> false
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: baseRecord,
+        linkedObjectIds: [],
+        resourceTags: ["service:hidden-api"],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(true);
+    expect(
+      isRecordUnfiledRelativeToVisibleObjects({
+        record: baseRecord,
+        linkedObjectIds: [],
+        resourceTags: ["Service:Visible-API"],
+        visibleObjectIdSet,
+        visibleObjectKeySet,
+      }),
+    ).toBe(false);
   });
 });

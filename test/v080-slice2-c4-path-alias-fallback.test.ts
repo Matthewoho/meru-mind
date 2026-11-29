@@ -13,6 +13,7 @@ import {
   createMindEngine,
   formatLsMarkdown,
   formatShowMarkdown,
+  isAliasRowMentionEligible,
   LocalMindSurface,
   MindError,
   OPAQUE_REALM_NOT_FOUND,
@@ -825,5 +826,157 @@ describe("v0.8.0 Slice 2 C4: V8 isolated path-alias namespace and read-only show
       expect(showBackfilled.card.object?.id).toBe(ciObj.id);
       expect(showBackfilled.resolvedFrom).toBe("/old/v14-path");
     }
+  });
+
+  it("Audit R1 P2 (path-alias isolation): /-prefixed path alias NEVER leaks into isAliasRowMentionEligible, ls --mentions, write suggestedObjects, or inactive badges", async () => {
+    const homeDir = makeTempDir("meru-v080-c4-p2-isolation-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    openEngines.push(engine);
+
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "PathAliasMentionIsolationOrg",
+      policy: "open",
+    });
+    const ops = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Operations",
+      scope: "Ops",
+    });
+    const billingObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      targetRealmRef: "/ops",
+      kind: "service",
+      name: "billing-api",
+    });
+    engine.objects.updateObjectAliases({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      objectId: billingObj.id,
+      add: ["/ops/legacy-billing"],
+    });
+
+    // Direct predicate check
+    const aliasRows = engine.db.listObjectAliases([billingObj.id]);
+    const pathRow = aliasRows.find((a) => a.aliasNorm === "/ops/legacy-billing")!;
+    expect(pathRow).toBeDefined();
+    expect(isAliasRowMentionEligible(pathRow)).toBe(false);
+
+    // Write an unfiled finding mentioning ONLY `/ops/legacy-billing` (not `billing-api`)
+    const surface = new LocalMindSurface({
+      engine,
+      principal: {
+        tokenId: null,
+        orgId: org.id,
+        actor: humanAlice,
+        boundRealmId: ops.id,
+        boundSource: "test",
+        authKind: "local",
+      },
+      ownsEngine: false,
+    });
+    const writeRes = await surface.write({
+      in: "/ops",
+      title: "Migration note for /ops/legacy-billing",
+      body: "Old route /ops/legacy-billing was retired last quarter.",
+      idempotencyKey: "path-alias-no-mention",
+    });
+
+    // Write echo MUST NOT suggest service:billing-api via its /-prefixed path alias!
+    expect(writeRes.unfiled).toBe(true);
+    expect(writeRes.suggestedObjects ?? []).toEqual([]);
+
+    // ls service:billing-api --mentions MUST NOT match via `/ops/legacy-billing`!
+    const mentions = await engine.sea.ls({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      ref: "service:billing-api",
+      mode: "mentions",
+    });
+    expect(mentions.items).toEqual([]);
+
+    // show /ops/legacy-billing STILL resolves read-only fallback cleanly!
+    const showViaPath = await engine.sea.show({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      ref: "/ops/legacy-billing",
+    });
+    expect(showViaPath.refType).toBe("object");
+    if (showViaPath.refType === "object") {
+      expect(showViaPath.card.object?.id).toBe(billingObj.id);
+      expect(showViaPath.card.unfiledMentionsCount).toBeUndefined();
+    }
+  });
+
+  it("Audit R1 M12b: Under policy='tree', human bound to /ops with writeScope='subtree' can add normal alias in /ops/sub but /-prefixed path alias fails with ACCESS_DENIED (category: 'admin')", async () => {
+    const homeDir = makeTempDir("meru-v080-c4-m12b-subtree-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    openEngines.push(engine);
+
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "SubtreePathAliasAdminOrg",
+      policy: "tree",
+    });
+    const ops = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Operations",
+      scope: "Ops parent",
+    });
+    const sub = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: ops.id,
+      slug: "sub",
+      name: "Ops Sub",
+      scope: "Ops child",
+    });
+
+    const subObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: sub.id,
+      targetRealmRef: "/ops/sub",
+      kind: "service",
+      name: "sub-payments",
+    });
+
+    // Positive control: normal content alias add from /ops with writeScope='subtree' succeeds
+    const contentAdd = engine.objects.updateObjectAliases({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      objectId: subObj.id,
+      add: ["Sub Payments"],
+      writeScope: "subtree",
+    });
+    expect(contentAdd.added).toEqual(["Sub Payments"]);
+
+    // Admin write: adding `/sub/legacy` path alias across subtree boundary MUST fail with ACCESS_DENIED!
+    let caught: unknown;
+    try {
+      engine.objects.updateObjectAliases({
+        actor: humanAlice,
+        viewerRealmId: ops.id,
+        objectId: subObj.id,
+        add: ["/sub/legacy"],
+        writeScope: "subtree",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(MindError);
+    expect((caught as MindError).code).toBe("ACCESS_DENIED");
+    expect(
+      engine.db
+        .listObjectAliases([subObj.id])
+        .some((a) => a.aliasNorm === "/sub/legacy"),
+    ).toBe(false);
   });
 });

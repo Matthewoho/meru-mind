@@ -246,6 +246,11 @@ export function matchesAliasForm(text: string, aliasNorm: string): boolean {
  * Single-token object names do NOT participate unless explicitly added as an alias.
  */
 export function isAliasRowMentionEligible(row: ObjectAlias): boolean {
+  // V8 isolated path-alias namespace: `/`-prefixed path aliases belong strictly to
+  // read-only `show`/`ls` fallback and NEVER participate in mentions, badges, or write echo.
+  if (row.aliasNorm.startsWith("/") || row.alias.trim().startsWith("/")) {
+    return false;
+  }
   if (!isEligibleAliasForm(row.aliasNorm)) return false;
   if (!row.isName || row.isExplicit) return true;
   return row.aliasNorm.includes(" ");

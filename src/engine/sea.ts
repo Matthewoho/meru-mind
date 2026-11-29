@@ -100,6 +100,7 @@ import {
   computeDuplicateObjectKeys,
   formatCanonicalFileRef,
   formatCanonicalObjectRef,
+  formatShellSafeObjectRef,
   formatStoredSourceRef,
   OPAQUE_FILE_NOT_FOUND,
   parseRefSyntax,
@@ -4952,6 +4953,10 @@ export class SeaEngine {
         )
         .slice(0, 10);
 
+      const safeSelfRef = formatShellSafeObjectRef(
+        resolved.canonicalRef,
+        resolved.object?.id,
+      );
       const coOccurring: ObjectCard["coOccurring"] = topCoEntries.map(
         ({ obj, rPath, coRef, sharedCount }) => {
           const coRules = collectObjectScopedRules({
@@ -4975,7 +4980,7 @@ export class SeaEngine {
             realmPath: rPath,
             sharedCount,
             ruleCount: coRules.length,
-            tryCommand: `meru-mind show ${resolved.canonicalRef} --with ${coRef}`,
+            tryCommand: `meru-mind show ${safeSelfRef} --with ${formatShellSafeObjectRef(coRef, obj.id)}`,
           };
         },
       );
@@ -5132,7 +5137,7 @@ export class SeaEngine {
           : {}),
         latestSeq,
         recentEntries,
-        try: `meru-mind ls ${resolved.canonicalRef}`,
+        try: `meru-mind ls ${safeSelfRef}`,
       };
       return {
         refType: "object",

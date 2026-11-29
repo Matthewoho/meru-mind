@@ -329,12 +329,15 @@ export {
 } from "./engine/content-hash.js";
 export {
   OPAQUE_FILE_NOT_FOUND,
+  SAFE_SHELL_OBJECT_REF_RE,
   parseRefSyntax,
   formatCanonicalFileRef,
   formatStoredSourceRef,
   formatRealmQualifiedObjectRef,
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatShellSafeObjectRef,
+  formatShellSafeArg,
   resolveFileRef,
   resolveChangeAboutFilter,
   resolveReadOnlyPathAliasFallback,

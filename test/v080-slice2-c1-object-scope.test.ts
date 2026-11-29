@@ -774,4 +774,61 @@ describe("v0.8.0 Slice 2 C1: Migration v15 objects.scope, setObjectScope & objec
       ),
     ).toBe(true);
   });
+
+  it("Audit R1 M2: Under policy='tree', human bound to /ops with writeScope='subtree' can write content in /ops/sub but setObjectScope on /ops/sub fails with ACCESS_DENIED (category: 'admin')", async () => {
+    const homeDir = makeTempDir("meru-v080-c1-m2-subtree-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    openEngines.push(engine);
+
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "SubtreeAdminScopeOrg",
+      policy: "tree",
+    });
+    const ops = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Operations",
+      scope: "Ops parent",
+    });
+    const sub = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: ops.id,
+      slug: "sub",
+      name: "Ops Sub",
+      scope: "Ops child",
+    });
+
+    // Positive control: human bound to /ops with writeScope='subtree' CAN do a content write in /ops/sub
+    const subObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      targetRealmRef: "/ops/sub",
+      kind: "service",
+      name: "sub-worker",
+      writeScope: "subtree",
+    });
+    expect(subObj.realmId).toBe(sub.id);
+
+    // Admin write: setObjectScope on /ops/sub from viewer /ops (even with writeScope='subtree') MUST fail with ACCESS_DENIED!
+    let caught: unknown;
+    try {
+      engine.objects.setObjectScope({
+        actor: humanAlice,
+        viewerRealmId: ops.id,
+        objectId: subObj.id,
+        scope: "Should be denied across subtree boundary",
+        writeScope: "subtree",
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(MindError);
+    expect((caught as MindError).code).toBe("ACCESS_DENIED");
+    expect(engine.db.getObject(subObj.id)?.scope ?? null).toBeNull();
+  });
 });

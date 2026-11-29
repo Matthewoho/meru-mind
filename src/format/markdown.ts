@@ -1,6 +1,7 @@
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatShellSafeObjectRef,
 } from "../engine/refs.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
@@ -1162,7 +1163,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       if (c.activeDecisions.totalCount > c.activeDecisions.items.length) {
         const extra = c.activeDecisions.totalCount - c.activeDecisions.items.length;
         lines.push(
-          `... (+${extra} more; inspect: \`meru-mind ls ${c.ref} --kind decision\`)`,
+          `... (+${extra} more; inspect: \`meru-mind ls ${formatShellSafeObjectRef(c.ref, c.object?.id)} --kind decision\`)`,
         );
       }
     }
