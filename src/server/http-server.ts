@@ -29,6 +29,7 @@ import type {
   SurfaceMoveObjectInput,
   SurfaceRawAddInput,
   SurfaceRedactInput,
+  SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
   SurfaceSettleInput,
   SurfaceUnlinkObjectInput,
@@ -1224,6 +1225,31 @@ export async function startMindServer(
                 because: optBodyStr(raw, "because"),
               };
               const out = await surface.setObjectState(validated);
+              sendJson(res, 200, out);
+              return;
+            }
+
+            if (method === "POST" && pathname === "/v1/objects/scope") {
+              const raw = await readJsonBody(req);
+              const ref = reqBodyStr(raw, "ref");
+              if (!("scope" in raw)) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "scope" is required (string or null)',
+                );
+              }
+              const scopeRaw = raw.scope;
+              if (scopeRaw !== null && typeof scopeRaw !== "string") {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "scope" must be a string or null',
+                );
+              }
+              const validated: SurfaceSetObjectScopeInput = {
+                ref,
+                scope: scopeRaw,
+              };
+              const out = await surface.setObjectScope(validated);
               sendJson(res, 200, out);
               return;
             }

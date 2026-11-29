@@ -19,6 +19,7 @@ import type {
   SurfaceRawAddInput,
   SurfaceRedactInput,
   SurfaceSearchParams,
+  SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
   SurfaceSettleInput,
   SurfaceShowParams,
@@ -43,6 +44,7 @@ import {
   type MindObject,
   type MoveEntriesResult,
   type ObjectAliasUpdateResult,
+  type ObjectScopeSetResult,
   type ObjectStateSetResult,
   type Organization,
   type Principal,
@@ -519,6 +521,14 @@ export class RemoteMindSurface implements MindSurface {
     params: SurfaceSetObjectStateInput,
   ): Promise<ObjectStateSetResult> {
     return this.request<ObjectStateSetResult>("POST", "/v1/objects/state", {
+      body: params,
+    });
+  }
+
+  async setObjectScope(
+    params: SurfaceSetObjectScopeInput,
+  ): Promise<ObjectScopeSetResult> {
+    return this.request<ObjectScopeSetResult>("POST", "/v1/objects/scope", {
       body: params,
     });
   }

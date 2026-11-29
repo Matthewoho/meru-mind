@@ -61,6 +61,7 @@ import type {
   SurfaceRawAddInput,
   SurfaceRedactInput,
   SurfaceSearchParams,
+  SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
   SurfaceSettleInput,
   SurfaceShowParams,
@@ -86,6 +87,7 @@ import {
   type MindObject,
   type MoveEntriesResult,
   type ObjectAliasUpdateResult,
+  type ObjectScopeSetResult,
   type ObjectStateSetResult,
   type Organization,
   type Principal,
@@ -1284,6 +1286,23 @@ export class LocalMindSurface implements MindSurface {
       onActiveRulesGuard: () => {
         this.assertNotWeakenedCookie("object set inactive (active rules)", cliCmd);
       },
+    });
+  }
+
+  async setObjectScope(
+    params: SurfaceSetObjectScopeInput,
+  ): Promise<ObjectScopeSetResult> {
+    const cliCmd = `meru-mind object set ${params.ref} --scope ${JSON.stringify(params.scope ?? "")} --as-human`;
+    this.assertNotWeakenedCookie("object set scope", cliCmd);
+    const ctx = this.resolveScopeContext(false);
+    const objectId = this.resolveObjectIdForSurface(params.ref, ctx);
+    return this.engine.objects.setObjectScope({
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      objectId,
+      scope: params.scope,
+      writeScope: this.effectiveWriteScope(),
+      scopeCeiling: ctx.scope,
     });
   }
 

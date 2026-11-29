@@ -595,6 +595,44 @@ export async function runRemoteCliCommand(
             try: "meru-mind object set service:api --state inactive --label deprecated --because rec_...",
           });
         }
+        const hasState = str(flags, "state") !== undefined;
+        const hasScope = str(flags, "scope") !== undefined;
+        if (hasState && hasScope) {
+          throw new MindError(
+            "INVALID_INPUT",
+            'Cannot combine --state and --scope in a single "object set" call',
+            {
+              try: 'Run separate commands: meru-mind object set <ref> --scope "..."',
+            },
+          );
+        }
+        if (!hasState && !hasScope) {
+          throw new MindError(
+            "INVALID_INPUT",
+            'object set requires either --state <active|inactive> or --scope "<text>"',
+            { try: "meru-mind object --help" },
+          );
+        }
+        if (
+          hasScope &&
+          (str(flags, "label") !== undefined ||
+            str(flags, "since") !== undefined ||
+            str(flags, "because") !== undefined)
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "--scope cannot be combined with --label, --since, or --because",
+            { try: 'meru-mind object set <ref> --scope "<text>"' },
+          );
+        }
+        if (hasScope) {
+          const res = await surface.setObjectScope({
+            ref: third.trim(),
+            scope: str(flags, "scope")!,
+          });
+          output(res, formatGenericMarkdown("Object Scope Updated", res));
+          return;
+        }
         const res = await surface.setObjectState({
           ref: third.trim(),
           state: reqStr(flags, "state", "object set") as ObjectState,

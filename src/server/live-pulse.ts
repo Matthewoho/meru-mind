@@ -233,6 +233,7 @@ export function withLivePulse(
     linkObject: (params) => inner.linkObject(params),
     unlinkObject: (params) => inner.unlinkObject(params),
     setObjectState: (params) => inner.setObjectState(params),
+    setObjectScope: (params) => inner.setObjectScope(params),
     updateObjectAliases: (params) => inner.updateObjectAliases(params),
     importBatch: (params) => inner.importBatch(params),
     verifyImport: (params) => inner.verifyImport(params),

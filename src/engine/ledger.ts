@@ -40,6 +40,7 @@ import {
   type SupersedeChainResult,
   type TokenWriteScope,
 } from "../types.js";
+import { normalizeScopeText } from "./scope-text.js";
 import {
   createVisibilityHelpers,
   parseDriveSourceRef,
@@ -142,26 +143,13 @@ function normalizeSlug(raw: string): string {
   return slug;
 }
 
-const MAX_REALM_SCOPE_CHARS = 280;
-
 function normalizeRealmScope(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new MindError("INVALID_INPUT", "Realm scope cannot be empty");
-  }
-  if (/[\r\n]/.test(trimmed)) {
-    throw new MindError(
-      "INVALID_INPUT",
-      "Realm scope must be a single line (newlines are not allowed)",
-    );
-  }
-  if (trimmed.length > MAX_REALM_SCOPE_CHARS) {
-    throw new MindError(
-      "INVALID_INPUT",
-      `Realm scope must be <= ${MAX_REALM_SCOPE_CHARS} characters (got ${trimmed.length})`,
-    );
-  }
-  return trimmed;
+  const normalized = normalizeScopeText(raw, {
+    label: "Realm scope",
+    allowEmpty: false,
+    surfaceHint: "Remove any plaintext credential from --scope",
+  });
+  return normalized!;
 }
 
 function stripIdFromHardFacts(value: unknown, entryId: string): unknown {

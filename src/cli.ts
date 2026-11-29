@@ -556,8 +556,8 @@ Examples:
   meru-mind entry move rec_0123456789abcdef --to /ops --as-human
   meru-mind entry move --ids-file ids.txt --from / --to /ops --dry-run --as-human
 `,
-  object: `Risk: write (object delete is human-only)
-When to use: Create, reparent, delete, link, unlink, set lifecycle state, or manage aliases on structured objects (kind "file" is reserved).
+  object: `Risk: write (object delete & object set --scope are human-only)
+When to use: Create, reparent, delete, link, unlink, set lifecycle state or scope, or manage aliases on structured objects (kind "file" is reserved).
 Usage:
   meru-mind object create [--in <realm>] --kind <kind> --name <name> [--parent <objRef>] [--if-not-exists]
   meru-mind object move <objRef> --parent <parentObjRef|none>
@@ -566,9 +566,11 @@ Usage:
   meru-mind object unlink <entryId> <objRef>
   meru-mind object set <objRef> --state inactive --label <slug> [--since YYYY-MM-DD] [--because <rec_id>]
   meru-mind object set <objRef> --state active
+  meru-mind object set <objRef> --scope "<single-line scope, or empty string to clear>" --as-human
   meru-mind object alias <objRef> [--add <text>]... [--remove <text>]...
 Examples:
   meru-mind object create --in /ops --kind service --name payment-api --if-not-exists
+  meru-mind object set service:payment-api --scope "Billing & payment webhook gateway" --as-human
   meru-mind object set service:payment-api --state inactive --label deprecated --since 2026-10-26 --because rec_0123456789abcdef
   meru-mind object alias service:payment-api --add "Payment API"
 `,
@@ -2799,7 +2801,7 @@ async function main(): Promise<void> {
       if (sub === "set") {
         assertAllowedFlags(
           flags,
-          ["state", "label", "since", "because"],
+          ["state", "label", "since", "because", "scope"],
           "object set",
         );
         const ctx = resolveSessionContext({ engine, flags });
@@ -2812,12 +2814,53 @@ async function main(): Promise<void> {
             },
           );
         }
+        const hasState = flagStr(flags, "state") !== undefined;
+        const hasScope = flagStr(flags, "scope") !== undefined;
+        if (hasState && hasScope) {
+          throw new MindError(
+            "INVALID_INPUT",
+            'Cannot combine --state and --scope in a single "object set" call',
+            {
+              try: 'Run separate commands: meru-mind object set <ref> --scope "..." --as-human',
+            },
+          );
+        }
+        if (!hasState && !hasScope) {
+          throw new MindError(
+            "INVALID_INPUT",
+            'object set requires either --state <active|inactive> or --scope "<text>"',
+            { try: "meru-mind object --help" },
+          );
+        }
+        if (
+          hasScope &&
+          (flagStr(flags, "label") !== undefined ||
+            flagStr(flags, "since") !== undefined ||
+            flagStr(flags, "because") !== undefined)
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "--scope cannot be combined with --label, --since, or --because",
+            { try: 'meru-mind object set <ref> --scope "<text>" --as-human' },
+          );
+        }
         const objectId = resolveSingleObjectIdForManage({
           engine,
           ctx,
           actor,
           rawRef: third,
         });
+        if (hasScope) {
+          const res = engine.objects.setObjectScope({
+            actor,
+            viewerRealmId: ctx.boundViewerRealmId,
+            objectId,
+            scope: flagStr(flags, "scope")!,
+            scopeCeiling: ctx.boundScope,
+          });
+          output(res, formatGenericMarkdown("Object Scope Updated", res));
+          return;
+        }
         const state = requireFlag(flags, "state", "object set") as ObjectState;
         const res = engine.objects.setObjectState({
           actor,

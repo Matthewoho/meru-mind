@@ -40,6 +40,8 @@ import {
   type Actor,
   type BehaviorClass,
   type BriefBudget,
+  type BriefObjectIndexGroup,
+  type BriefObjectIndexItem,
   type BriefOutput,
   type CatResult,
   type ChangeLogEntry,
@@ -638,6 +640,56 @@ export class SeaEngine {
       targetRealm.id,
     );
 
+    // Root-kind-grouped object index for objects owned directly by targetRealm (omitted when 0)
+    let objectIndex: BriefObjectIndexGroup[] | undefined;
+    if (canSeeSelfLedger) {
+      const allVisObjs = vis.sanitizeObjects(
+        this.db.listObjects({
+          orgId: targetRealm.orgId,
+          realmIds: scope.readableLedgerIds,
+        }),
+      );
+      const realmObjs = allVisObjs.filter((o) => o.realmId === targetRealm.id);
+      if (realmObjs.length > 0) {
+        const dupKeys = computeDuplicateObjectKeys(allVisObjs);
+        const visObjById = new Map(allVisObjs.map((o) => [o.id, o]));
+        const groupsMap = new Map<string, BriefObjectIndexItem[]>();
+        for (const o of realmObjs) {
+          let cur = o;
+          const seen = new Set<string>([cur.id]);
+          while (cur.parentObjectId && !seen.has(cur.parentObjectId)) {
+            const parent = visObjById.get(cur.parentObjectId);
+            if (!parent) break;
+            seen.add(parent.id);
+            cur = parent;
+          }
+          const rootKind = cur.kind;
+          const item: BriefObjectIndexItem = {
+            id: o.id,
+            ref: formatCanonicalObjectRef(o, sanitizedCenterRealm.path, dupKeys),
+            kind: o.kind,
+            name: o.name,
+            ...(o.scope ? { scope: o.scope } : {}),
+            ...(o.state && o.state !== "active"
+              ? { state: o.state, stateLabel: o.stateLabel ?? null }
+              : {}),
+          };
+          const bucket = groupsMap.get(rootKind);
+          if (bucket) {
+            bucket.push(item);
+          } else {
+            groupsMap.set(rootKind, [item]);
+          }
+        }
+        objectIndex = Array.from(groupsMap.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([rootKind, items]) => ({
+            rootKind,
+            items: items.sort((a, b) => a.ref.localeCompare(b.ref)),
+          }));
+      }
+    }
+
     return {
       realm: sanitizedCenterRealm,
       ...(targetRealmArchived ? { realmArchived: true } : {}),
@@ -648,6 +700,7 @@ export class SeaEngine {
         conclusions: conclusionsCount,
         raw: rawTotal,
       },
+      ...(objectIndex && objectIndex.length > 0 ? { objectIndex } : {}),
       recentConclusions: {
         items: recentConclusionsRes.items.map(vis.sanitizeRecord),
         totalCount: recentConclusionsRes.total,
@@ -2791,7 +2844,12 @@ export class SeaEngine {
       orgId: org.id,
       realmIds: scope.readableLedgerIds,
     });
-    const visibleObjects = vis.sanitizeObjects(rawObjects);
+    // Omit `objects.scope` from `tree` output so 500-object trees stay compact (scope surfaces in `show <object>`, `ls --only objects`, and `show /realm` objectIndex).
+    const visibleObjects = vis.sanitizeObjects(rawObjects).map((o) => {
+      if (o.scope === undefined) return o;
+      const { scope: _omitScope, ...rest } = o;
+      return rest;
+    });
 
     // Batch GROUP BY aggregate queries (3-4 SQL queries TOTAL regardless of DB size!)
     const readableLedgerSet = new Set(scope.readableLedgerIds);
@@ -3225,6 +3283,7 @@ export class SeaEngine {
             realmId: o.realmId,
             realmPath: targetRealm.path,
             parentObjectId: o.parentObjectId,
+            ...(o.scope ? { scope: o.scope } : {}),
             ...(o.state && o.state !== "active"
               ? {
                   state: o.state,

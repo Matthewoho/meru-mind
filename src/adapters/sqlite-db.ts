@@ -357,7 +357,7 @@ export class SqliteDb implements DbPort {
 
   private initSchema(): void {
     this.assertMinSqliteVersion(3, 43);
-    this.maybeBackupBeforeMigration(14);
+    this.maybeBackupBeforeMigration(15);
     let reclaimedVecPendingText = false;
     this.transaction(() => {
       const now = new Date().toISOString();
@@ -1611,6 +1611,62 @@ export class SqliteDb implements DbPort {
             `INSERT INTO schema_migrations (version, name, applied_at) VALUES (14, 'v14_v065_token_write_scope_and_object_unique', ?)`,
           )
           .run(nowV14);
+      }
+
+      // Migration v15: v0.8.0 objects.scope TEXT column & isolated /-prefixed path alias namespace backfill
+      if (!applied.has(15)) {
+        const nowV15 = new Date().toISOString();
+        this.ensureColumn("objects", "scope", "TEXT");
+
+        const PATH_ALIAS_MIG_RE = /^\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/i;
+        const pathAliasRows = this.db
+          .prepare(
+            `SELECT oa.org_id, oa.object_id, oa.alias, oa.alias_norm, oa.is_name, o.name AS object_name
+             FROM object_aliases oa
+             JOIN objects o ON o.id = oa.object_id
+             WHERE oa.is_name IN (0, 2) AND oa.alias LIKE '/%'`,
+          )
+          .all() as Array<{
+          org_id: string;
+          object_id: string;
+          alias: string;
+          alias_norm: string;
+          is_name: number;
+          object_name: string;
+        }>;
+        const insertPathAlias = this.db.prepare(
+          `INSERT OR IGNORE INTO object_aliases (org_id, object_id, alias, alias_norm, is_name)
+           VALUES (?, ?, ?, ?, 0)`,
+        );
+        const deleteOldExplicitAlias = this.db.prepare(
+          `DELETE FROM object_aliases WHERE object_id = ? AND alias_norm = ? AND is_name = 0`,
+        );
+        const restorePrimaryNameAlias = this.db.prepare(
+          `UPDATE object_aliases SET alias = ?, is_name = 1 WHERE object_id = ? AND alias_norm = ? AND is_name = 2`,
+        );
+        for (const row of pathAliasRows) {
+          const trimmed = String(row.alias).trim();
+          if (!PATH_ALIAS_MIG_RE.test(trimmed)) continue;
+          const nextNorm = trimmed.toLowerCase();
+          if (nextNorm !== row.alias_norm) {
+            insertPathAlias.run(row.org_id, row.object_id, trimmed, nextNorm);
+            if (row.is_name === 0) {
+              deleteOldExplicitAlias.run(row.object_id, row.alias_norm);
+            } else if (row.is_name === 2) {
+              restorePrimaryNameAlias.run(
+                row.object_name,
+                row.object_id,
+                row.alias_norm,
+              );
+            }
+          }
+        }
+
+        this.db
+          .prepare(
+            `INSERT INTO schema_migrations (version, name, applied_at) VALUES (15, 'v15_v080_object_scope_and_path_aliases', ?)`,
+          )
+          .run(nowV15);
       }
 
       if (this.vecEnabled && !this.tableExists("vec_items")) {
@@ -3585,8 +3641,8 @@ export class SqliteDb implements DbPort {
       const state = obj.state ?? "active";
       this.db
         .prepare(
-          `INSERT INTO objects (id, org_id, parent_object_id, realm_id, kind, name, created_at, state, state_label, state_since, state_evidence_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO objects (id, org_id, parent_object_id, realm_id, kind, name, scope, created_at, state, state_label, state_since, state_evidence_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           obj.id,
@@ -3595,6 +3651,7 @@ export class SqliteDb implements DbPort {
           obj.realmId,
           obj.kind,
           obj.name,
+          obj.scope ?? null,
           obj.createdAt,
           state,
           state !== "active" ? (obj.stateLabel ?? null) : null,
@@ -3702,6 +3759,13 @@ export class SqliteDb implements DbPort {
     const res = this.db
       .prepare(`UPDATE objects SET parent_object_id = ? WHERE id = ?`)
       .run(parentObjectId, id);
+    return Number(res.changes) > 0;
+  }
+
+  updateObjectScope(id: string, scope: string | null): boolean {
+    const res = this.db
+      .prepare(`UPDATE objects SET scope = ? WHERE id = ?`)
+      .run(scope, id);
     return Number(res.changes) > 0;
   }
 
@@ -3959,6 +4023,9 @@ export class SqliteDb implements DbPort {
       name: String(row.name),
       createdAt: String(row.created_at),
     };
+    if (typeof row.scope === "string" && row.scope.length > 0) {
+      obj.scope = row.scope;
+    }
     if (state !== "active") {
       obj.state = state as ObjectState;
       obj.stateLabel = row.state_label == null ? null : String(row.state_label);

@@ -32,6 +32,7 @@ import {
   type ObjectAlias,
   type ObjectAliasUpdateResult,
   type ObjectCreateDrift,
+  type ObjectScopeSetResult,
   type ObjectState,
   type ObjectStateSetResult,
   type OrgPolicy,
@@ -40,6 +41,7 @@ import {
   type ResourceTagSummary,
   type TokenWriteScope,
 } from "../types.js";
+import { normalizeScopeText } from "./scope-text.js";
 import { createVisibilityHelpers, sanitizeRealmsForScope } from "./visibility.js";
 import { hasActiveRulesOnObjectHierarchy } from "./object-rules.js";
 
@@ -548,6 +550,92 @@ export class ObjectEngine {
         ...obj,
         parentObjectId: nextParentId,
       });
+    });
+  }
+
+  setObjectScope(params: {
+    actor: Actor;
+    viewerRealmId: string;
+    objectId: string;
+    scope: string | null;
+    writeScope?: TokenWriteScope;
+    scopeCeiling?: AccessScope;
+  }): ObjectScopeSetResult {
+    if (!params.actor?.id?.trim()) {
+      throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
+    }
+    if (params.actor.kind !== "human") {
+      throw new MindError(
+        "ACCESS_DENIED",
+        `Only human actors can set object scope (actor "${params.actor.id}" is "${params.actor.kind}").`,
+        {
+          try: 'meru-mind object set <objRef> --scope "<scope>" --as-human',
+        },
+      );
+    }
+    const nextScope =
+      params.scope === null
+        ? null
+        : normalizeScopeText(params.scope, {
+            label: "Object scope",
+            allowEmpty: true,
+            surfaceHint: "Remove any plaintext credential from --scope",
+          });
+
+    return this.db.transaction(() => {
+      const { viewerRealm, orgPolicy, realms, scope } = this.resolveScope({
+        viewerRealmId: params.viewerRealmId,
+        scopeCeiling: params.scopeCeiling,
+      });
+      const mounts = this.db.listMounts();
+
+      const obj = this.db.getObject(params.objectId);
+      if (
+        !obj ||
+        obj.orgId !== viewerRealm.orgId ||
+        !scope.readableLedgerIds.includes(obj.realmId)
+      ) {
+        throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+      }
+
+      assertWriteAccess({
+        realms,
+        mounts,
+        actor: params.actor,
+        viewerRealmId: viewerRealm.id,
+        targetRealmId: obj.realmId,
+        assetKind: "ledger",
+        orgPolicy,
+        writeScope: params.writeScope ?? "self",
+        category: "admin",
+      });
+
+      const previousScope = obj.scope ?? null;
+      this.db.updateObjectScope(obj.id, nextScope);
+      const now = new Date().toISOString();
+      this.db.appendChangeLog({
+        orgId: obj.orgId,
+        realmId: obj.realmId,
+        entityType: "object",
+        entityId: obj.id,
+        op: "scope",
+        actorId: params.actor.id,
+        createdAt: now,
+      });
+
+      const vis = createVisibilityHelpers({
+        db: this.db,
+        realms,
+        mounts,
+        actor: params.actor,
+        viewerRealmId: viewerRealm.id,
+        scope,
+      });
+      const updated = this.db.getObject(obj.id)!;
+      return {
+        object: vis.sanitizeObject(updated),
+        previousScope,
+      };
     });
   }
 

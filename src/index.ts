@@ -34,6 +34,11 @@ export {
   assertNoAccidentalSecret,
   type SecretPatternMatch,
 } from "./engine/secret-guard.js";
+export {
+  MAX_SCOPE_CHARS,
+  normalizeScopeText,
+  type NormalizeScopeTextOptions,
+} from "./engine/scope-text.js";
 export type {
   MindSurface,
   SurfaceTreeParams,
@@ -58,6 +63,7 @@ export type {
   SurfaceDeleteObjectInput,
   SurfaceLinkObjectInput,
   SurfaceUnlinkObjectInput,
+  SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
   SurfaceUpdateObjectAliasesInput,
 } from "./surface.js";

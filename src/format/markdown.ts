@@ -239,11 +239,14 @@ export function formatLsMarkdown(res: LsResult): string {
   if (res.objects && res.objects.length > 0) {
     lines.push(
       `Objects (${res.objects.length}): ${res.objects
-        .map((o) =>
-          o.state && o.state !== "active"
-            ? `\`${o.ref}\` [${o.stateLabel || "inactive"}]`
-            : `\`${o.ref}\``,
-        )
+        .map((o) => {
+          const statePart =
+            o.state && o.state !== "active"
+              ? ` [${o.stateLabel || "inactive"}]`
+              : "";
+          const scopePart = o.scope ? ` — ${o.scope}` : "";
+          return `\`${o.ref}\`${statePart}${scopePart}`;
+        })
         .join(", ")}`,
     );
   }
@@ -529,6 +532,25 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
       `## Narrative Card${seqSuffix}`,
       brief.middleMind.realmCard.narrativeMd,
     );
+  }
+
+  if (brief.objectIndex && brief.objectIndex.length > 0) {
+    const totalObjs = brief.objectIndex.reduce(
+      (acc, g) => acc + g.items.length,
+      0,
+    );
+    lines.push("", `## Objects (${totalObjs})`);
+    for (const group of brief.objectIndex) {
+      lines.push(`### ${group.rootKind}`);
+      for (const item of group.items) {
+        const stateTag =
+          item.state && item.state !== "active"
+            ? ` [${item.stateLabel || item.state}]`
+            : "";
+        const scopeSuffix = item.scope ? ` — ${item.scope}` : "";
+        lines.push(`- \`${item.ref}\`${stateTag}${scopeSuffix}`);
+      }
+    }
   }
 
   if (brief.middleMind.childSummaries.totalCount > 0) {
@@ -1068,6 +1090,7 @@ export function formatShowMarkdown(res: ShowResult): string {
         : "";
     const lines: string[] = [
       `# ${c.kind}:${c.name}   ${breadcrumb}${stateBadge}${withBadge}`,
+      ...(c.object?.scope ? [`Scope: ${c.object.scope}`] : []),
     ];
 
     // Section 2: Rules (untruncated, grouped: 墙 / 本对象及上级 / --with; omit if 0 — V5)

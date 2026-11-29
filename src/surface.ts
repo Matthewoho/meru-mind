@@ -22,6 +22,7 @@ import type {
   MountScope,
   MoveEntriesResult,
   ObjectAliasUpdateResult,
+  ObjectScopeSetResult,
   ObjectState,
   ObjectStateSetResult,
   OrgPolicy,
@@ -248,6 +249,11 @@ export interface SurfaceSetObjectStateInput {
   because?: string;
 }
 
+export interface SurfaceSetObjectScopeInput {
+  ref: string;
+  scope: string | null;
+}
+
 export interface SurfaceUpdateObjectAliasesInput {
   ref: string;
   add?: string[];
@@ -298,6 +304,7 @@ export interface MindSurface {
   linkObject(params: SurfaceLinkObjectInput): Promise<EntryObjectLink>;
   unlinkObject(params: SurfaceUnlinkObjectInput): Promise<boolean>;
   setObjectState(params: SurfaceSetObjectStateInput): Promise<ObjectStateSetResult>;
+  setObjectScope(params: SurfaceSetObjectScopeInput): Promise<ObjectScopeSetResult>;
   updateObjectAliases(
     params: SurfaceUpdateObjectAliasesInput,
   ): Promise<ObjectAliasUpdateResult>;

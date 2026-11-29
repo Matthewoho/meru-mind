@@ -394,6 +394,7 @@ export interface DbPort {
     kind?: string;
   }): MindObject[];
   updateObjectParent(id: string, parentObjectId: string | null): boolean;
+  updateObjectScope(id: string, scope: string | null): boolean;
   updateObjectState(params: {
     id: string;
     state: ObjectState;

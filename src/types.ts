@@ -218,12 +218,19 @@ export interface MindObject {
   realmId: string;
   kind: string;
   name: string;
+  /** Optional single-line human-authored scope (<= 280 chars). Omitted when null for v0.7.0 JSON parity. */
+  scope?: string;
   createdAt: string;
   /** Omitted when active (byte-identical JSON when 0 inactive objects exist) */
   state?: ObjectState;
   stateLabel?: string | null;
   stateSince?: string | null;
   stateEvidenceId?: string | null;
+}
+
+export interface ObjectScopeSetResult {
+  object: MindObject;
+  previousScope: string | null;
 }
 
 export interface ObjectAlias {
@@ -418,6 +425,21 @@ export interface ChildRealmSummary {
   latestCardSummary: string | null;
 }
 
+export interface BriefObjectIndexItem {
+  id: string;
+  ref: string;
+  kind: string;
+  name: string;
+  scope?: string;
+  state?: ObjectState;
+  stateLabel?: string | null;
+}
+
+export interface BriefObjectIndexGroup {
+  rootKind: string;
+  items: BriefObjectIndexItem[];
+}
+
 export interface BriefOutput {
   realm: Realm;
   realmArchived?: boolean;
@@ -428,6 +450,8 @@ export interface BriefOutput {
     conclusions: number;
     raw: number;
   };
+  /** Objects owned by this realm grouped by root kind (omitted when 0 objects). */
+  objectIndex?: BriefObjectIndexGroup[];
   recentConclusions: BriefSection<LedgerRecord>;
   omittedChildRealmsCount: number;
   surface: {
@@ -905,6 +929,7 @@ export interface LsObjectSummary {
   realmId: string;
   realmPath: string;
   parentObjectId: string | null;
+  scope?: string;
   state?: ObjectState;
   stateLabel?: string | null;
   stateSince?: string | null;
