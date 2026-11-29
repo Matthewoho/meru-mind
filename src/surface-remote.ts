@@ -78,6 +78,27 @@ const WIRE_TO_ENGINE_CODE: Record<string, MindErrorCode> = {
   not_bound: "NOT_BOUND",
 };
 
+function encodePulseNoteHeader(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let bounded = trimmed;
+  if (bounded.length > 1024) {
+    bounded = bounded.slice(0, 1024);
+    const lastCode = bounded.charCodeAt(bounded.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      bounded = bounded.slice(0, -1);
+    }
+  }
+  try {
+    return encodeURIComponent(bounded);
+  } catch {
+    // Strip unpaired UTF-16 surrogates and retry once
+    const safe = bounded.replace(/[\ud800-\udfff]/g, "");
+    return safe ? encodeURIComponent(safe) : null;
+  }
+}
+
 export interface RemoteMindSurfaceOptions {
   baseUrl: string;
   token: string;
@@ -89,6 +110,8 @@ export interface RemoteMindSurfaceOptions {
   parentSessionId?: string | null;
   /** Optional self-reported client hint for MindPulse (`X-Meru-Client`); defaults to `MERU_MIND_CLIENT` env */
   clientHint?: string | null;
+  /** Optional session intent note for MindPulse (`X-Meru-Pulse-Note`, percent-encoded UTF-8); defaults to `MERU_MIND_PULSE_NOTE` env */
+  pulseNote?: string | null;
   fetchImpl?: typeof fetch;
 }
 
@@ -105,6 +128,7 @@ export class RemoteMindSurface implements MindSurface {
   private readonly sessionId: string | null;
   private readonly parentSessionId: string | null;
   private readonly clientHint: string | null;
+  private readonly encodedPulseNote: string | null;
   private readonly fetchImpl: typeof fetch;
   private lastReadSeq = 0;
 
@@ -132,6 +156,11 @@ export class RemoteMindSurface implements MindSurface {
       options.clientHint !== undefined
         ? options.clientHint
         : harnessCtx.clientHint;
+    const rawPulseNote =
+      options.pulseNote !== undefined
+        ? options.pulseNote
+        : (process.env.MERU_MIND_PULSE_NOTE ?? null);
+    this.encodedPulseNote = encodePulseNoteHeader(rawPulseNote);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this._principal = initialPrincipal;
   }
@@ -213,6 +242,9 @@ export class RemoteMindSurface implements MindSurface {
         : {}),
       ...(this.clientHint
         ? { "X-Meru-Client": this.clientHint }
+        : {}),
+      ...(this.encodedPulseNote
+        ? { "X-Meru-Pulse-Note": this.encodedPulseNote }
         : {}),
       ...(this.lastReadSeq > 0
         ? { "X-Meru-Last-Read-Seq": String(this.lastReadSeq) }

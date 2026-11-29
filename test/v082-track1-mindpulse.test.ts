@@ -5,10 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   effectiveWriteScope,
+  MAX_NOTE_CHARS,
   MAX_TRAIL_ITEMS,
   MindPulseStore,
   PULSE_SNAPSHOT_VERSION,
   RemoteMindSurface,
+  sanitizePulseHeaderNote,
   startMindServer,
   type MindServerHandle,
   type Principal,
@@ -1284,5 +1286,241 @@ describe("v0.8.2 Track 1 C3 — Passive Observation Coverage & Human/Root Search
     await settleBot.close();
     await opsHuman.close();
     await admin.close();
+  });
+});
+
+describe("v0.8.2 Track 1 C4 — MERU_MIND_PULSE_NOTE Env Var & X-Meru-Pulse-Note Header", () => {
+  it("C4.1 Chinese UTF-8 MERU_MIND_PULSE_NOTE is percent-encoded via RemoteMindSurface, decoded on server, extracts SLA-62 into inFlight on first call, and obeys tree-mode privacy", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v082-c4-note-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const adminTok = srv.createToken({ actorId: "admin", actorKind: "human" });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "acme",
+      name: "Acme",
+      scope: "Include: acme.",
+    });
+    await admin.createRealm({
+      parentRef: "/acme",
+      slug: "sla",
+      name: "SLA",
+      scope: "Include: sla.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "meru",
+      name: "Meru",
+      scope: "Include: meru.",
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    const acmeTok = await admin.createToken({
+      actorId: "dispatcher-acme",
+      actorKind: "agent",
+      boundRealmRef: "/acme",
+      writeScope: "subtree",
+    });
+    const meruTok = await admin.createToken({
+      actorId: "meru-worker",
+      actorKind: "agent",
+      boundRealmRef: "/meru",
+      writeScope: "subtree",
+    });
+
+    // 1. Set process.env.MERU_MIND_PULSE_NOTE with Chinese UTF-8 + linear key + literal '%'
+    const prevEnv = process.env.MERU_MIND_PULSE_NOTE;
+    process.env.MERU_MIND_PULSE_NOTE = "排查 SLA-62 线上告警 (100% 复现)";
+    let acmeSurf: RemoteMindSurface | null = null;
+    try {
+      // RemoteMindSurface.connect() calls /v1/whoami -> intent & SLA-62 key immediately appear!
+      acmeSurf = await RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: acmeTok.token,
+        sessionId: "dispatcher-sla62",
+        clientHint: "codex",
+      });
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.MERU_MIND_PULSE_NOTE;
+      } else {
+        process.env.MERU_MIND_PULSE_NOTE = prevEnv;
+      }
+    }
+
+    const pulseAfterConnect = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${acmeTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const slaRow = pulseAfterConnect.pulses.find(
+      (p) => p.sessionTag === "dispatcher-sla62",
+    );
+    expect(slaRow).toBeDefined();
+    expect(slaRow!.note).toBe("排查 SLA-62 线上告警 (100% 复现)");
+    expect(slaRow!.realmPath).toBe("/acme");
+    expect(slaRow!.keys).toContain("work:linear:SLA-62");
+    expect(
+      pulseAfterConnect.inFlight.some((g) => g.key === "work:linear:SLA-62"),
+    ).toBe(true);
+
+    // 2. Privacy check: /meru agent sets MERU_MIND_PULSE_NOTE -> /acme viewer MUST NOT see note or MER-123 in inFlight!
+    const meruSurf = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: meruTok.token,
+      sessionId: "meru-intent-sess",
+      clientHint: "claude-code",
+      pulseNote: "修复 MER-123 记忆检索延迟",
+    });
+    await meruSurf.tree();
+
+    const meruOwnPulse = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${meruTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    expect(
+      meruOwnPulse.pulses.some(
+        (p) =>
+          p.sessionTag === "meru-intent-sess" &&
+          p.note === "修复 MER-123 记忆检索延迟",
+      ),
+    ).toBe(true);
+    expect(
+      meruOwnPulse.inFlight.some((g) => g.key === "work:linear:MER-123"),
+    ).toBe(true);
+
+    const acmeView = (await (
+      await fetch(`${srv.url}/v1/pulse?match=MER-123`, {
+        headers: { Authorization: `Bearer ${acmeTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const acmeRaw = JSON.stringify(acmeView);
+    expect(acmeRaw).not.toContain("修复 MER-123");
+    expect(acmeRaw).not.toContain("MER-123");
+    expect(acmeRaw).not.toContain("meru-worker");
+
+    await acmeSurf.close();
+    await meruSurf.close();
+    await admin.close();
+  });
+
+  it("C4.2 Credential-like notes are silently dropped, overlong/control/bidi notes are sanitized & truncated, malformed percent-encoding never crashes, and Cookie ignores X-Meru-Pulse-Note", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v082-c4-hardening-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const adminTok = srv.createToken({ actorId: "admin", actorKind: "human" });
+    const botTok = srv.createToken({ actorId: "sec-bot", actorKind: "agent" });
+
+    // 1. Credential-like notes MUST be dropped silently while request still returns 200
+    // (Construct synthetic credential strings dynamically so static OSS secret scanners stay green.)
+    const fakeGh = ["ghp", "1234567890abcdef1234567890abcd"].join("_");
+    const fakeSk = ["sk", "proj", "abcdefghijklmnopqrstuvwxyz123456"].join("-");
+    const fakeJwt = ["Bearer ", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", ".abc.def"].join("");
+    const fakeMeruEnv = ["MERU_MIND_TOKEN", "secret_value_123456"].join("=");
+    const fakeAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const secretNotes = [
+      `Fixing ${fakeGh} leak`,
+      `Using ${fakeSk}`,
+      `Header ${fakeJwt}`,
+      `Export ${fakeMeruEnv}`,
+      `AWS key ${fakeAws} rotated`,
+    ];
+    for (let i = 0; i < secretNotes.length; i += 1) {
+      const r = await fetch(`${srv.url}/v1/tree`, {
+        headers: {
+          Authorization: `Bearer ${botTok.token}`,
+          "X-Meru-Session-Id": `cred-sess-${i}`,
+          "X-Meru-Pulse-Note": encodeURIComponent(secretNotes[i]!),
+        },
+      });
+      expect(r.status).toBe(200);
+    }
+
+    // 2. Malformed percent-encoding MUST NOT crash request (returns 200, ignored)
+    for (const [idx, badHeader] of ["%E0%A4%A", "%ZZ", "bad%2"].entries()) {
+      const r = await fetch(`${srv.url}/v1/tree`, {
+        headers: {
+          Authorization: `Bearer ${botTok.token}`,
+          "X-Meru-Session-Id": `malformed-${idx}`,
+          "X-Meru-Pulse-Note": badHeader,
+        },
+      });
+      expect(r.status).toBe(200);
+    }
+
+    // 3. Overlong note + control chars (\r\n\u0000\u202e) safely sanitized and truncated to <= MAX_NOTE_CHARS
+    const noisyOverlong = `排查\r\n\t\u0000\u202eMER-999   ${"很长的任务说明".repeat(40)}`;
+    const rOver = await fetch(`${srv.url}/v1/tree`, {
+      headers: {
+        Authorization: `Bearer ${botTok.token}`,
+        "X-Meru-Session-Id": "overlong-sess",
+        "X-Meru-Pulse-Note": encodeURIComponent(noisyOverlong),
+      },
+    });
+    expect(rOver.status).toBe(200);
+
+    // 4. Cookie session sending X-Meru-Pulse-Note is ignored safely
+    const cookiePair = await mintCookiePair(srv.url, adminTok.token);
+    const rCookie = await fetch(`${srv.url}/v1/tree`, {
+      headers: {
+        Cookie: cookiePair,
+        "X-Meru-Session-Id": "cookie-hdr-sess",
+        "X-Meru-Pulse-Note": encodeURIComponent("COOKIE_INJECTED_NOTE_SHOULD_DROP"),
+      },
+    });
+    expect(rCookie.status).toBe(200);
+
+    const pulseRes = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const rawJson = JSON.stringify(pulseRes);
+
+    // Zero credential values leaked anywhere
+    expect(rawJson).not.toContain(fakeGh.slice(0, 14));
+    expect(rawJson).not.toContain(fakeSk.slice(0, 14));
+    expect(rawJson).not.toContain("eyJhbGciOiJIUzI1NiIs");
+    expect(rawJson).not.toContain(fakeMeruEnv);
+    expect(rawJson).not.toContain(fakeAws);
+    expect(rawJson).not.toContain("COOKIE_INJECTED_NOTE_SHOULD_DROP");
+
+    for (let i = 0; i < secretNotes.length; i += 1) {
+      const row = pulseRes.pulses.find((p) => p.sessionTag === `cred-sess-${i}`);
+      expect(row?.note ?? null).toBeNull();
+    }
+    for (let idx = 0; idx < 3; idx += 1) {
+      const row = pulseRes.pulses.find((p) => p.sessionTag === `malformed-${idx}`);
+      expect(row?.note ?? null).toBeNull();
+    }
+
+    const overRow = pulseRes.pulses.find((p) => p.sessionTag === "overlong-sess");
+    expect(overRow).toBeDefined();
+    expect(overRow!.note).toBeTruthy();
+    expect(overRow!.note!.length).toBeLessThanOrEqual(MAX_NOTE_CHARS);
+    expect(overRow!.note!).toMatch(/…$/);
+    expect(overRow!.note!).not.toMatch(/[\r\n\t\x00-\x1f\u202e]/);
+    expect(overRow!.keys).toContain("work:linear:MER-999");
+
+    // Unit check: credential at the tail of an overlong string is STILL dropped before truncation
+    const tailSecret = `${"a".repeat(200)} ${fakeGh}`;
+    expect(sanitizePulseHeaderNote(encodeURIComponent(tailSecret))).toBeNull();
   });
 });

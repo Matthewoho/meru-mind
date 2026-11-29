@@ -194,6 +194,8 @@ export {
   MindPulseStore,
   sanitizeClientHint,
   sanitizeObservedActivity,
+  sanitizePulseNoteText,
+  sanitizePulseHeaderNote,
   MAX_FOCUS_REFS,
   MAX_FOCUS_ITEM_CHARS,
   MAX_NOTE_CHARS,

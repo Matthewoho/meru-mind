@@ -60,7 +60,11 @@ import {
   OidcManager,
   toPublicInvite,
 } from "./oidc.js";
-import { MindPulseStore, sanitizeClientHint } from "./pulse.js";
+import {
+  MindPulseStore,
+  sanitizeClientHint,
+  sanitizePulseHeaderNote,
+} from "./pulse.js";
 import { ChangeWakeBus } from "./pump.js";
 import {
   createAuthToken,
@@ -471,12 +475,14 @@ export async function startMindServer(
 
     const extractPulseMeta = (
       req: IncomingMessage,
+      principal: Principal,
       workspaceHint: string | null,
       fallbackSessionId?: string | null,
     ): {
       sessionTag: string;
       parentSessionTag: string | null;
       clientHint: string | null;
+      pulseNote: string | null;
     } => {
       const rawClient = req.headers["x-meru-client"];
       const clientHint = sanitizeClientHint(
@@ -487,6 +493,11 @@ export async function startMindServer(
         typeof rawParent === "string" && rawParent.trim()
           ? rawParent.trim()
           : null;
+      const rawPulseNote = req.headers["x-meru-pulse-note"];
+      const pulseNote =
+        principal.authKind !== "cookie" && typeof rawPulseNote === "string"
+          ? sanitizePulseHeaderNote(rawPulseNote)
+          : null;
       const rawSession =
         req.headers["x-meru-session-id"] ??
         req.headers["mcp-session-id"] ??
@@ -496,7 +507,12 @@ export async function startMindServer(
           ? rawSession.trim()
           : null;
       if (headerSession) {
-        return { sessionTag: headerSession, parentSessionTag, clientHint };
+        return {
+          sessionTag: headerSession,
+          parentSessionTag,
+          clientHint,
+          pulseNote,
+        };
       }
       if (clientHint || workspaceHint) {
         const fallback = [clientHint ?? "client", workspaceHint ?? ""]
@@ -506,9 +522,15 @@ export async function startMindServer(
           sessionTag: fallback.slice(0, 64),
           parentSessionTag,
           clientHint,
+          pulseNote,
         };
       }
-      return { sessionTag: "default", parentSessionTag, clientHint };
+      return {
+        sessionTag: "default",
+        parentSessionTag,
+        clientHint,
+        pulseNote,
+      };
     };
 
     const createSurface = (
@@ -531,11 +553,13 @@ export async function startMindServer(
         },
         ownsEngine: false,
       });
-      const { sessionTag, parentSessionTag, clientHint } = extractPulseMeta(
-        req,
-        workspaceHint,
-        surfaceOpts?.fallbackSessionId,
-      );
+      const { sessionTag, parentSessionTag, clientHint, pulseNote } =
+        extractPulseMeta(
+          req,
+          principal,
+          workspaceHint,
+          surfaceOpts?.fallbackSessionId,
+        );
       return withLivePulse(localSurface, {
         db: engine!.db,
         pulseStore,
@@ -543,6 +567,7 @@ export async function startMindServer(
         sessionTag,
         parentSessionTag,
         clientHint,
+        pulseNote,
       });
     };
 
@@ -1825,6 +1850,11 @@ export async function startMindServer(
                 typeof req.headers["x-meru-client"] === "string"
                   ? req.headers["x-meru-client"]
                   : undefined;
+              const headerPulseNote =
+                principal.authKind !== "cookie" &&
+                typeof req.headers["x-meru-pulse-note"] === "string"
+                  ? sanitizePulseHeaderNote(req.headers["x-meru-pulse-note"])
+                  : null;
 
               if (body.event === "session_end") {
                 const out = pulseStore.removeForPrincipal({
@@ -1846,7 +1876,10 @@ export async function startMindServer(
                 realmRef: body.realmRef,
                 focus: body.focus,
                 keys: body.keys,
-                note: body.note,
+                note:
+                  body.note !== undefined
+                    ? body.note
+                    : (headerPulseNote ?? undefined),
                 clientHint:
                   body.clientHint !== undefined ? body.clientHint : headerClient,
                 mode: body.mode,

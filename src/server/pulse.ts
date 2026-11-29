@@ -146,11 +146,14 @@ export const STALE_EVICT_MS = 45 * 60_000;
 export const TURN_ENDED_EVICT_MS = 24 * 60 * 60_000;
 
 const MAX_TARGET_REF_CHARS = 120;
+const MAX_ENCODED_PULSE_NOTE_HEADER_CHARS = 8_192;
 const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const UNICODE_CTRL_AND_BIDI_RE =
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 const CREDENTIAL_LIKE_RE =
-  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|MERU_MIND_TOKEN\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
+  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
 const VALID_ACTION_KINDS = new Set<PulseActionKind>([
   "read",
@@ -245,6 +248,52 @@ export function sanitizeObservedActivity(raw?: string | null): string | null {
   if (isCredentialLikeText(cleaned)) return null;
   if (cleaned.length <= MAX_ACTIVITY_CHARS) return cleaned;
   return `${cleaned.slice(0, MAX_ACTIVITY_CHARS - 1).trimEnd()}…`;
+}
+
+/**
+ * Sanitizes decoded pulse note text (from `X-Meru-Pulse-Note` or direct calls):
+ * - Converts `\r`, `\n`, `\t` to spaces, strips C0/C1/Bidi controls, collapses whitespace
+ * - Drops credential/secret-looking notes silently (checked BEFORE truncation)
+ * - Truncates safely to `MAX_NOTE_CHARS` without splitting UTF-16 surrogate pairs
+ */
+export function sanitizePulseNoteText(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  if (isCredentialLikeText(cleaned)) return null;
+  if (cleaned.length <= MAX_NOTE_CHARS) return cleaned;
+  let cut = cleaned.slice(0, MAX_NOTE_CHARS - 1);
+  if (cut.length > 0) {
+    const lastCode = cut.charCodeAt(cut.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut = cut.slice(0, -1);
+    }
+  }
+  return `${cut.trimEnd()}…`;
+}
+
+/**
+ * Decodes and sanitizes an incoming `X-Meru-Pulse-Note` percent-encoded UTF-8 HTTP header.
+ * Never throws: malformed percent-encoding, oversized headers, control-only strings,
+ * and credential-like notes are all silently dropped (`null`).
+ */
+export function sanitizePulseHeaderNote(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_ENCODED_PULSE_NOTE_HEADER_CHARS) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    return null;
+  }
+  return sanitizePulseNoteText(decoded);
 }
 
 function sanitizeTargetRef(raw?: string | null): string | undefined {
@@ -1179,6 +1228,8 @@ export class MindPulseStore {
     keys?: string[];
     targetRef?: string | null;
     mode?: PulseMode;
+    /** Optional decoded intent note from `X-Meru-Pulse-Note` (anchored strictly to Home Realm) */
+    pulseNote?: string | null;
     nowMs?: number;
   }): void {
     const nowMs = params.nowMs ?? Date.now();
@@ -1240,11 +1291,16 @@ export class MindPulseStore {
     const writableTargetRealmId = isWritable(resolvedTargetRealmId)
       ? resolvedTargetRealmId
       : null;
+    const safeHeaderNote = sanitizePulseNoteText(params.pulseNote);
 
-    // Home realm is anchored: never move an existing session's homeRealmId on passive observation
+    // Home realm is anchored: never move an existing session's homeRealmId on passive observation.
+    // When a brand-new session carries X-Meru-Pulse-Note, anchor homeRealmId to the principal's
+    // bound realm so dispatcher-injected task intent consistently lives at the principal's home.
     let homeRealmId: string | null = null;
     if (existing && realmById.has(existing.homeRealmId)) {
       homeRealmId = existing.homeRealmId;
+    } else if (safeHeaderNote && isWritable(params.principal.boundRealmId)) {
+      homeRealmId = params.principal.boundRealmId;
     } else if (writableTargetRealmId) {
       homeRealmId = writableTargetRealmId;
     } else if (isWritable(params.principal.boundRealmId)) {
@@ -1290,6 +1346,24 @@ export class MindPulseStore {
       }
     }
 
+    let nextNote = existing ? existing.note : null;
+    let nextDeclaredKeys = existing ? [...existing.declaredKeys] : [];
+    let nextDeclaredMs = existing ? existing.declaredMs : null;
+
+    if (safeHeaderNote && isWritable(homeRealmId)) {
+      const extracted = extractDeterministicKeysFromText(safeHeaderNote);
+      const headerKeys = normalizeTargetKeys([
+        safeHeaderNote.split(" · ")[0] ?? "",
+        ...extracted,
+      ]);
+      const noteChanged = existing?.note !== safeHeaderNote;
+      nextNote = safeHeaderNote;
+      nextDeclaredKeys = mergeDeterministicKeys(nextDeclaredKeys, headerKeys);
+      if (noteChanged || nextDeclaredMs === null) {
+        nextDeclaredMs = nowMs;
+      }
+    }
+
     const nextParentTag =
       params.parentSessionTag?.trim()
         ? normalizeSessionTagSafe(params.parentSessionTag)
@@ -1311,9 +1385,9 @@ export class MindPulseStore {
       actorKind: params.principal.actor.kind,
       clientHint: sanitizedHint ?? existing?.clientHint ?? null,
       focus: existing ? [...existing.focus] : [],
-      declaredKeys: existing ? [...existing.declaredKeys] : [],
-      note: existing ? existing.note : null,
-      declaredMs: existing ? existing.declaredMs : null,
+      declaredKeys: nextDeclaredKeys,
+      note: nextNote,
+      declaredMs: nextDeclaredMs,
       declaredMode: existing ? existing.declaredMode : "observing",
       trail: nextTrail,
       lastWrite: nextLastWrite,

@@ -16,6 +16,8 @@ export interface LivePulseSessionContext {
   sessionTag: string;
   parentSessionTag?: string | null;
   clientHint: string | null;
+  /** Optional sanitized Home Realm intent note decoded from `X-Meru-Pulse-Note` */
+  pulseNote?: string | null;
 }
 
 /**
@@ -56,6 +58,7 @@ export function withLivePulse(
         keys: opts?.keys,
         targetRef: opts?.targetRef ?? null,
         mode: opts?.mode,
+        pulseNote: ctx.pulseNote ?? null,
       });
     } catch {
       // Never allow ephemeral telemetry failures to disrupt committed reads/writes
@@ -164,8 +167,15 @@ export function withLivePulse(
     },
 
     // `whoami` is a lightweight connection/identity probe (called by RemoteMindSurface.connect);
-    // do not register passive domain presence on identity probes alone.
-    whoami: () => inner.whoami(),
+    // do not register passive domain presence on identity probes alone UNLESS the caller
+    // explicitly declared session intent via `X-Meru-Pulse-Note` (`MERU_MIND_PULSE_NOTE`).
+    async whoami() {
+      const out = await inner.whoami();
+      if (ctx.pulseNote) {
+        safeObserve();
+      }
+      return out;
+    },
 
     async tree(params) {
       const out = await inner.tree(params);
