@@ -963,6 +963,9 @@ export interface LsResult {
   driveFiles?: LsDriveFileItem[];
   skippedGenericAliases?: string[];
   approximate?: boolean;
+  /** Set when positional `/path` ref fell back to a visible object path alias (V8). */
+  resolvedFrom?: string;
+  resolvedAs?: string;
 }
 
 export type WriteRouteSource =
@@ -1201,6 +1204,9 @@ export type ShowResult =
       ref: string;
       card: ObjectCard;
       activePeers?: ActivePeerSummary[];
+      /** Set when positional `/path` ref fell back to a visible object path alias (V8). */
+      resolvedFrom?: string;
+      resolvedAs?: string;
     }
   | {
       refType: "entry";

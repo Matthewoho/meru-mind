@@ -1333,6 +1333,11 @@ export class LocalMindSurface implements MindSurface {
       const cliCmd = `meru-mind object alias ${params.ref} ${params.remove.map((r) => `--remove ${JSON.stringify(r)}`).join(" ")} --as-human`;
       this.assertNotWeakenedCookie("object alias remove", cliCmd);
     }
+    const pathAdds = (params.add ?? []).filter((a) => a.trim().startsWith("/"));
+    if (pathAdds.length > 0) {
+      const cliCmd = `meru-mind object alias ${params.ref} ${pathAdds.map((a) => `--add ${JSON.stringify(a)}`).join(" ")} --as-human`;
+      this.assertNotWeakenedCookie("object alias add path", cliCmd);
+    }
     const ctx = this.resolveScopeContext(false);
     const objectId = this.resolveObjectIdForSurface(params.ref, ctx);
     return this.engine.objects.updateObjectAliases({

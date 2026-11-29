@@ -436,6 +436,11 @@ export interface DbPort {
     realmIds: string[];
     aliasNorms: string[];
   }): Map<string, number>;
+  findObjectsByExactPathAlias(params: {
+    orgId: string;
+    pathAliasNorm: string;
+    visibleRealmIds: string[];
+  }): MindObject[];
   clearObjectStateEvidenceByEntry(
     entryId: string,
   ): Array<{ id: string; orgId: string; realmId: string }>;

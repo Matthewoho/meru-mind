@@ -105,6 +105,7 @@ import {
   parseRefSyntax,
   resolveChangeAboutFilter,
   resolveFileRef,
+  resolveReadOnlyPathAliasFallback,
   resolveUnifiedObjectRead,
 } from "./refs.js";
 import {
@@ -3295,6 +3296,8 @@ export class SeaEngine {
     let objectsList: LsObjectSummary[] | undefined;
     let skippedGenericAliases: string[] | undefined;
     let mentionsApproximate = false;
+    let resolvedFrom: string | undefined;
+    let resolvedAs: string | undefined;
     let unifiedRes: { rows: UnifiedEntryRef[]; total: number } = {
       rows: [],
       total: 0,
@@ -3407,89 +3410,147 @@ export class SeaEngine {
         });
       }
     } else if (targetType === "realm") {
-      const targetRealm = resolveVisibleRealm({
-        realms,
-        orgId: viewerRealm.orgId,
-        ref: normalizedRef,
-        scope,
-      });
-      resolvedId = targetRealm.id;
-      displayTarget = targetRealm.path;
-      targetRealmArchived = isRealmEffectivelyArchived(realms, targetRealm.id);
-
-      const wantEntries = !onlyFilter || onlyFilter === "entries";
-      const wantRealms = !onlyFilter || onlyFilter === "realms";
-      const wantObjects = !onlyFilter || onlyFilter === "objects";
-      const wantFiles = !onlyFilter || onlyFilter === "files";
-
-      if (wantEntries) {
-        unifiedRes = this.db.lsRealmEntriesUnified({
+      let targetRealm: Realm | null = null;
+      try {
+        targetRealm = resolveVisibleRealm({
+          realms,
           orgId: viewerRealm.orgId,
-          targetRealmId: targetRealm.id,
-          includePhysicalLedger: readableLedgerSet.has(targetRealm.id),
-          includePhysicalSeabed: readableSeabedSet.has(targetRealm.id),
-          includeObjectLinkedOpenMode: scope.policy === "open",
-          includeSuperseded,
-          kinds: kindList.length > 0 ? kindList : undefined,
-          tag: tagFilter,
-          since: params.since,
-          until: params.until,
-          entryIdsFilter: aboutEntryIdsFilter,
-          excludeSensitivities: ["secret"],
-          limit,
-          offset,
+          ref: normalizedRef,
+          scope,
         });
-      }
-
-      if (wantRealms) {
-        const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
-        const visibleSanitizedRealms = vis.sanitizeRealms(orgRealms);
-        subRealms = visibleSanitizedRealms
-          .filter((r) => r.parentId === targetRealm.id)
-          .map((r) => ({
-            id: r.id,
-            path: r.path,
-            name: r.name,
-            slug: r.slug,
-          }));
-      }
-
-      if (wantObjects && readableLedgerSet.has(targetRealm.id)) {
-        const allVisObjs = vis.sanitizeObjects(
-          this.db.listObjects({
+      } catch (err) {
+        const rawPositional = (params.ref ?? params.target)?.trim() ?? "";
+        if (!params.targetType && rawPositional.startsWith("/")) {
+          const fallback = resolveReadOnlyPathAliasFallback({
+            db: this.db,
             orgId: viewerRealm.orgId,
-            realmIds: scope.readableLedgerIds,
-          }),
-        );
-        const dupKeys = computeDuplicateObjectKeys(allVisObjs);
-        objectsList = allVisObjs
-          .filter((o) => o.realmId === targetRealm.id)
-          .map((o) => ({
-            id: o.id,
-            ref: formatCanonicalObjectRef(o, targetRealm.path, dupKeys),
-            kind: o.kind,
-            name: o.name,
-            realmId: o.realmId,
-            realmPath: targetRealm.path,
-            parentObjectId: o.parentObjectId,
-            ...(o.scope ? { scope: o.scope } : {}),
-            ...(o.state && o.state !== "active"
-              ? {
-                  state: o.state,
-                  stateLabel: o.stateLabel ?? null,
-                  stateSince: o.stateSince ?? null,
-                }
-              : {}),
-          }));
+            rawRef: rawPositional,
+            scope,
+            vis,
+            verb: "ls",
+            originalError: err,
+          });
+          const nextParsed = parseRefSyntax(fallback.canonicalRef);
+          if (nextParsed.kind !== "object") {
+            throw err;
+          }
+          resolvedFrom = fallback.resolvedFrom;
+          resolvedAs = fallback.canonicalRef;
+          targetType = "unified_object";
+          const resolved = resolveUnifiedObjectRead({
+            db: this.db,
+            realms,
+            orgId: viewerRealm.orgId,
+            parsed: nextParsed,
+            scope,
+            vis,
+            verb: "ls",
+          });
+          resolvedId = resolved.object?.id ?? resolved.canonicalRef;
+          displayTarget = resolved.canonicalRef;
+          let candidateIds = resolved.entryIds;
+          if (aboutEntryIdsFilter !== undefined) {
+            const allowSet = new Set(aboutEntryIdsFilter);
+            candidateIds = candidateIds.filter((id) => allowSet.has(id));
+          }
+          unifiedRes = this.db.lsEntriesByIdsUnified({
+            orgId: viewerRealm.orgId,
+            entryIds: candidateIds,
+            ledgerRealmIds: resolved.ledgerRealmIds,
+            seabedRealmIds: resolved.seabedRealmIds,
+            includeSuperseded,
+            kinds: kindList.length > 0 ? kindList : undefined,
+            tag: tagFilter,
+            since: params.since,
+            until: params.until,
+            excludeSensitivities: ["secret"],
+            limit,
+            offset,
+          });
+        } else {
+          throw err;
+        }
       }
 
-      if (wantFiles && vis.canSeeDriveRealm(targetRealm.id)) {
-        const rawFiles = await this.drive.listFiles(targetRealm.id);
-        driveFiles = rawFiles.map((f) => ({
-          ...f,
-          ref: formatCanonicalFileRef(targetRealm.path, f.relPath),
-          realmPath: targetRealm.path,
-        }));
+      if (targetRealm) {
+        resolvedId = targetRealm.id;
+        displayTarget = targetRealm.path;
+        targetRealmArchived = isRealmEffectivelyArchived(realms, targetRealm.id);
+
+        const wantEntries = !onlyFilter || onlyFilter === "entries";
+        const wantRealms = !onlyFilter || onlyFilter === "realms";
+        const wantObjects = !onlyFilter || onlyFilter === "objects";
+        const wantFiles = !onlyFilter || onlyFilter === "files";
+
+        if (wantEntries) {
+          unifiedRes = this.db.lsRealmEntriesUnified({
+            orgId: viewerRealm.orgId,
+            targetRealmId: targetRealm.id,
+            includePhysicalLedger: readableLedgerSet.has(targetRealm.id),
+            includePhysicalSeabed: readableSeabedSet.has(targetRealm.id),
+            includeObjectLinkedOpenMode: scope.policy === "open",
+            includeSuperseded,
+            kinds: kindList.length > 0 ? kindList : undefined,
+            tag: tagFilter,
+            since: params.since,
+            until: params.until,
+            entryIdsFilter: aboutEntryIdsFilter,
+            excludeSensitivities: ["secret"],
+            limit,
+            offset,
+          });
+        }
+
+        if (wantRealms) {
+          const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
+          const visibleSanitizedRealms = vis.sanitizeRealms(orgRealms);
+          subRealms = visibleSanitizedRealms
+            .filter((r) => r.parentId === targetRealm!.id)
+            .map((r) => ({
+              id: r.id,
+              path: r.path,
+              name: r.name,
+              slug: r.slug,
+            }));
+        }
+
+        if (wantObjects && readableLedgerSet.has(targetRealm.id)) {
+          const allVisObjs = vis.sanitizeObjects(
+            this.db.listObjects({
+              orgId: viewerRealm.orgId,
+              realmIds: scope.readableLedgerIds,
+            }),
+          );
+          const dupKeys = computeDuplicateObjectKeys(allVisObjs);
+          objectsList = allVisObjs
+            .filter((o) => o.realmId === targetRealm!.id)
+            .map((o) => ({
+              id: o.id,
+              ref: formatCanonicalObjectRef(o, targetRealm!.path, dupKeys),
+              kind: o.kind,
+              name: o.name,
+              realmId: o.realmId,
+              realmPath: targetRealm!.path,
+              parentObjectId: o.parentObjectId,
+              ...(o.scope ? { scope: o.scope } : {}),
+              ...(o.state && o.state !== "active"
+                ? {
+                    state: o.state,
+                    stateLabel: o.stateLabel ?? null,
+                    stateSince: o.stateSince ?? null,
+                  }
+                : {}),
+            }));
+        }
+
+        if (wantFiles && vis.canSeeDriveRealm(targetRealm.id)) {
+          const rawFiles = await this.drive.listFiles(targetRealm.id);
+          driveFiles = rawFiles.map((f) => ({
+            ...f,
+            ref: formatCanonicalFileRef(targetRealm!.path, f.relPath),
+            realmPath: targetRealm!.path,
+          }));
+        }
       }
     } else if (targetType === "unified_object" && parsedUnifiedObj) {
       const resolved = resolveUnifiedObjectRead({
@@ -3658,6 +3719,7 @@ export class SeaEngine {
         ? { skippedGenericAliases }
         : {}),
       ...(mentionsApproximate ? { approximate: true } : {}),
+      ...(resolvedFrom ? { resolvedFrom, resolvedAs } : {}),
     };
   }
 
@@ -4538,7 +4600,7 @@ export class SeaEngine {
         params.full === true,
     );
 
-    const parsed = parseRefSyntax(params.ref);
+    let parsed = parseRefSyntax(params.ref);
     if ((parsed.kind === "realm" || parsed.kind === "object") && hasWindowFlags) {
       throw new MindError(
         "INVALID_INPUT",
@@ -4606,19 +4668,41 @@ export class SeaEngine {
       includeDescendantSeabed,
     });
 
-    // 1. Realm -> brief
+    let resolvedFrom: string | undefined;
+    let resolvedAs: string | undefined;
+
+    // 1. Realm -> brief (with V8 read-only path-alias fallback strictly on NOT_FOUND for positional `/path`)
     if (parsed.kind === "realm") {
-      const brief = this.brief({
-        actor: params.actor,
-        viewerRealmId: viewerRealm.id,
-        target: parsed.realmRef,
-        scopeCeiling: scope,
-      });
-      return {
-        refType: "realm",
-        ref: brief.realm.path,
-        brief,
-      };
+      try {
+        const brief = this.brief({
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          target: parsed.realmRef,
+          scopeCeiling: scope,
+        });
+        return {
+          refType: "realm",
+          ref: brief.realm.path,
+          brief,
+        };
+      } catch (err) {
+        const fallback = resolveReadOnlyPathAliasFallback({
+          db: this.db,
+          orgId: viewerRealm.orgId,
+          rawRef: params.ref,
+          scope,
+          vis,
+          verb: "show",
+          originalError: err,
+        });
+        const nextParsed = parseRefSyntax(fallback.canonicalRef);
+        if (nextParsed.kind !== "object") {
+          throw err;
+        }
+        parsed = nextParsed;
+        resolvedFrom = fallback.resolvedFrom;
+        resolvedAs = fallback.canonicalRef;
+      }
     }
 
     // 2. Unified Object -> full on-the-fly Object Brief (Spec 3.3, V1/V2/V4/V5/V6/V7)
@@ -5054,6 +5138,7 @@ export class SeaEngine {
         refType: "object",
         ref: resolved.canonicalRef,
         card,
+        ...(resolvedFrom ? { resolvedFrom, resolvedAs } : {}),
       };
     }
 

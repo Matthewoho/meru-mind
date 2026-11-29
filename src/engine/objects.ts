@@ -4,6 +4,7 @@ import { assertValidObjectRefParts } from "./refs.js";
 import {
   compileAliasMatcher,
   isAliasRowMentionEligible,
+  isPathAliasInput,
   MAX_EXPLICIT_ALIASES_PER_OBJECT,
   matchesCompiledAlias,
   normalizeAlias,
@@ -967,7 +968,9 @@ export class ObjectEngine {
         );
       }
       const trimmed = r.trim();
-      const norm = normalizeAlias(trimmed);
+      const norm = isPathAliasInput(trimmed)
+        ? trimmed.toLowerCase()
+        : normalizeAlias(trimmed);
       if (!trimmed || !norm) {
         throw new MindError("INVALID_INPUT", "Alias to remove cannot be empty");
       }
@@ -991,6 +994,7 @@ export class ObjectEngine {
       }
 
       const hasAliasRemoval = validatedRemoves.length > 0;
+      const hasPathAliasAdd = validatedAdds.some((a) => a.isPathAlias);
       if (hasAliasRemoval && params.actor.kind !== "human") {
         throw new MindError(
           "ACCESS_DENIED",
@@ -1000,7 +1004,17 @@ export class ObjectEngine {
           },
         );
       }
+      if (hasPathAliasAdd && params.actor.kind !== "human") {
+        throw new MindError(
+          "ACCESS_DENIED",
+          `Only human actors can add /-prefixed path aliases (actor "${params.actor.id}" is "${params.actor.kind}").`,
+          {
+            try: 'meru-mind object alias <objRef> --add "/legacy/path" --as-human',
+          },
+        );
+      }
 
+      const requiresAdmin = hasAliasRemoval || hasPathAliasAdd;
       assertWriteAccess({
         realms,
         mounts,
@@ -1010,8 +1024,30 @@ export class ObjectEngine {
         assetKind: "ledger",
         orgPolicy,
         writeScope: params.writeScope ?? "self",
-        category: hasAliasRemoval ? "admin" : "content",
+        category: requiresAdmin ? "admin" : "content",
       });
+
+      // V8 anti-squatting: reject path alias ONLY when it collides with an existing VISIBLE realm path
+      // (strictly over sanitized visible realms — NEVER inspects hidden realms or hidden ancestors!).
+      if (hasPathAliasAdd) {
+        const sanitizedVisibleRealms = sanitizeRealmsForScope(realms, scope);
+        const visiblePathMap = new Map<string, string>();
+        for (const r of sanitizedVisibleRealms.values()) {
+          if (r.path.startsWith("/")) {
+            visiblePathMap.set(r.path.toLowerCase(), r.path);
+          }
+        }
+        for (const addItem of validatedAdds) {
+          if (!addItem.isPathAlias) continue;
+          const conflictPath = visiblePathMap.get(addItem.aliasNorm);
+          if (conflictPath) {
+            throw new MindError(
+              "CONFLICT",
+              `Path alias "${addItem.alias}" conflicts with existing visible realm "${conflictPath}"`,
+            );
+          }
+        }
+      }
 
       const existingMap = new Map<string, ObjectAlias>(
         this.db

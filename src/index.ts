@@ -337,9 +337,11 @@ export {
   formatCanonicalObjectRef,
   resolveFileRef,
   resolveChangeAboutFilter,
+  resolveReadOnlyPathAliasFallback,
   resolveUnifiedObjectRead,
   resolveAboutRefsForWrite,
   type ParsedRef,
+  type ReadOnlyPathAliasFallbackResult,
   type UnifiedObjectResolution,
 } from "./engine/refs.js";
 export {
@@ -396,7 +398,9 @@ export {
   MAX_ALIAS_LENGTH,
   MAX_EXPLICIT_ALIASES_PER_OBJECT,
   normalizeAlias,
+  isPathAliasInput,
   OBJECT_STATE_LABEL_RE,
+  PATH_ALIAS_RE,
   validateExplicitAliasInput,
   validateStrictIsoDate,
   type CompiledAliasMatcher,

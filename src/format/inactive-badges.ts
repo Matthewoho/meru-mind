@@ -9,8 +9,13 @@ const ASCII_ALNUM_RE = /[A-Za-z0-9]/;
 const LATIN_CONNECTOR_RE = /[._:/-]/;
 export const OBJECT_STATE_LABEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+export const PATH_ALIAS_RE = /^\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/i;
 export const MAX_EXPLICIT_ALIASES_PER_OBJECT = 32;
 export const MAX_ALIAS_LENGTH = 80;
+
+export function isPathAliasInput(raw: string): boolean {
+  return raw.trim().startsWith("/");
+}
 
 /**
  * Normalizes an object name or alias for case-insensitive matching and ambiguity checks.
@@ -86,6 +91,7 @@ export function isEligibleAliasForm(aliasNorm: string): boolean {
 export function validateExplicitAliasInput(raw: string): {
   alias: string;
   aliasNorm: string;
+  isPathAlias: boolean;
 } {
   if (/[\r\n]/.test(raw)) {
     throw new MindError(
@@ -103,6 +109,22 @@ export function validateExplicitAliasInput(raw: string): {
       `Alias exceeds maximum length of ${MAX_ALIAS_LENGTH} characters`,
     );
   }
+  // V8 isolated path-alias namespace: `/`-prefixed aliases MUST match strict realm path syntax
+  // and store `aliasNorm = alias.toLowerCase()` WITH the leading `/`, completely disjoint from
+  // lossy `normalizeAlias()` (which strips `/`, preventing `/ops/ci-cd` vs `/ops-ci/cd` & `/ops` vs `team:ops` collisions).
+  if (alias.startsWith("/")) {
+    if (!PATH_ALIAS_RE.test(alias)) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid path alias "${alias}": must match strict realm-path syntax /^\\/[a-z0-9_-]+(\\/[a-z0-9_-]+)*$/i`,
+      );
+    }
+    return {
+      alias,
+      aliasNorm: alias.toLowerCase(),
+      isPathAlias: true,
+    };
+  }
   const aliasNorm = normalizeAlias(alias);
   if (!isEligibleAliasForm(aliasNorm)) {
     throw new MindError(
@@ -110,7 +132,7 @@ export function validateExplicitAliasInput(raw: string): {
       `Alias "${alias}" is too short (Latin aliases require >= 3 chars; CJK aliases require >= 2 CJK chars)`,
     );
   }
-  return { alias, aliasNorm };
+  return { alias, aliasNorm, isPathAlias: false };
 }
 
 function escapeRegex(s: string): string {

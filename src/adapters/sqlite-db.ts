@@ -4117,6 +4117,39 @@ export class SqliteDb implements DbPort {
     return out;
   }
 
+  findObjectsByExactPathAlias(params: {
+    orgId: string;
+    pathAliasNorm: string;
+    visibleRealmIds: string[];
+  }): MindObject[] {
+    if (
+      params.visibleRealmIds.length === 0 ||
+      !params.pathAliasNorm.startsWith("/")
+    ) {
+      return [];
+    }
+    const visJson = JSON.stringify(params.visibleRealmIds);
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT o.*
+         FROM object_aliases oa
+         JOIN objects o ON o.id = oa.object_id
+         WHERE oa.org_id = ?
+           AND oa.alias_norm = ?
+           AND oa.is_name = 0
+           AND o.org_id = ?
+           AND o.realm_id IN (SELECT value FROM json_each(?))
+         ORDER BY o.created_at ASC, o.id ASC`,
+      )
+      .all(
+        params.orgId,
+        params.pathAliasNorm,
+        params.orgId,
+        visJson,
+      ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapObject(r));
+  }
+
   clearObjectStateEvidenceByEntry(
     entryId: string,
   ): Array<{ id: string; orgId: string; realmId: string }> {

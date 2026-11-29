@@ -225,6 +225,11 @@ export function formatLsMarkdown(res: LsResult): string {
   const archivedTag = res.realmArchived ? " [archived]" : "";
   const modeTag = res.mode ? ` [${res.mode}]` : "";
   const lines: string[] = [
+    ...(res.resolvedFrom
+      ? [
+          `解析为 ${res.resolvedAs ?? res.target}（来自 ${res.resolvedFrom}）`,
+        ]
+      : []),
     `# ls ${res.targetType}${modeTag}: \`${res.target}\`${archivedTag} (resolved: \`${res.resolvedId}\`)`,
   ];
   if (!res.only || res.only === "entries") {
@@ -1103,6 +1108,9 @@ export function formatShowMarkdown(res: ShowResult): string {
         ? ` (+with: ${c.withRefs.join(", ")})`
         : "";
     const lines: string[] = [
+      ...(res.resolvedFrom
+        ? [`解析为 ${res.resolvedAs ?? c.ref}（来自 ${res.resolvedFrom}）`]
+        : []),
       `# ${c.kind}:${c.name}   ${breadcrumb}${stateBadge}${withBadge}`,
       ...(c.object?.scope ? [`Scope: ${c.object.scope}`] : []),
     ];

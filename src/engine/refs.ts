@@ -1,4 +1,5 @@
 import { normalizeSafeRelPath } from "../adapters/local-drive.js";
+import { PATH_ALIAS_RE } from "../format/inactive-badges.js";
 import type { ChangeLogAboutFilter, DbPort } from "../ports.js";
 import {
   MindError,
@@ -1031,5 +1032,96 @@ export function resolveChangeAboutFilter(params: {
     resourceTag,
     scopedRealmId: resolved.scopedRealmId,
     thingEntryIds: resolved.thingEntryIds ?? [],
+  };
+}
+
+export interface ReadOnlyPathAliasFallbackResult {
+  object: MindObject;
+  canonicalRef: string;
+  resolvedFrom: string;
+}
+
+/**
+ * V8 read-only path-alias fallback (S7, S8, S9, T1 #18-#21).
+ *
+ * MUST ONLY be called from `SeaEngine.show` and `SeaEngine.ls` for positional `/path` refs
+ * AFTER `resolveVisibleRealm` throws its opaque `NOT_FOUND` error. NEVER call from
+ * `resolveVisibleRealm` or any write path, `--in`, `@mounted/`, `file:`, or `realm_...`.
+ *
+ * - 0 visible matches: rethrows the EXACT `originalError` untouched (byte-identical to v0.7.0).
+ * - >= 2 visible matches: throws `AMBIGUOUS_REF` listing strictly visible canonical candidates.
+ * - 1 unique visible match: returns `{ object, canonicalRef, resolvedFrom }`.
+ */
+export function resolveReadOnlyPathAliasFallback(params: {
+  db: DbPort;
+  orgId: string;
+  rawRef: string;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+  verb: "show" | "ls";
+  originalError: unknown;
+}): ReadOnlyPathAliasFallbackResult {
+  const { db, orgId, rawRef, scope, vis, verb, originalError } = params;
+  if (!(originalError instanceof MindError) || originalError.code !== "NOT_FOUND") {
+    throw originalError;
+  }
+  const trimmed = rawRef.trim();
+  // Strictly `/<segment>(/<segment>)*` (excludes `/`, `@mounted/...`, `file:...`, `realm_...`, and `:`)
+  if (!trimmed.startsWith("/") || !PATH_ALIAS_RE.test(trimmed)) {
+    throw originalError;
+  }
+
+  const rawMatches = db.findObjectsByExactPathAlias({
+    orgId,
+    pathAliasNorm: trimmed.toLowerCase(),
+    visibleRealmIds: scope.readableLedgerIds,
+  });
+  if (rawMatches.length === 0) {
+    throw originalError;
+  }
+
+  const allVisibleObjects = vis.sanitizeObjects(
+    db.listObjects({
+      orgId,
+      realmIds: scope.readableLedgerIds,
+    }),
+  );
+  const dupKeys = computeDuplicateObjectKeys(allVisibleObjects);
+  const visibleMatches = vis.sanitizeObjects(rawMatches);
+
+  if (visibleMatches.length === 0) {
+    throw originalError;
+  }
+
+  if (visibleMatches.length >= 2) {
+    const candidates = visibleMatches
+      .map((o) =>
+        formatCanonicalObjectRef(
+          o,
+          vis.getSanitizedRealmPath(o.realmId),
+          dupKeys,
+        ),
+      )
+      .sort();
+    throw new MindError(
+      "AMBIGUOUS_REF",
+      `Path alias "${trimmed}" matched ${candidates.length} visible objects`,
+      {
+        candidates,
+        try: `meru-mind ${verb} ${candidates[0]!}`,
+      },
+    );
+  }
+
+  const obj = visibleMatches[0]!;
+  const canonicalRef = formatCanonicalObjectRef(
+    obj,
+    vis.getSanitizedRealmPath(obj.realmId),
+    dupKeys,
+  );
+  return {
+    object: obj,
+    canonicalRef,
+    resolvedFrom: trimmed,
   };
 }
