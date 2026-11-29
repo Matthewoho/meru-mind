@@ -1,3 +1,4 @@
+import type { AboutAliasResolutionItem } from "./engine/refs.js";
 import type {
   BoundRuleEcho,
   IgnoredDefaultAboutEntry,
@@ -139,6 +140,7 @@ export interface SurfaceWriteResult {
   ignoredDefaultAbout?: IgnoredDefaultAboutEntry[];
   relatedActive?: RelatedActiveEcho[];
   boundRules?: BoundRuleEcho[];
+  resolvedViaAlias?: AboutAliasResolutionItem[];
   /** Recent same-realm changes by other actors since the session's lastReadSeq (advisory, never blocks writes) */
   collisionHints?: ChangeLogEntry[];
   unfiled?: boolean;

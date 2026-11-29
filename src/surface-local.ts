@@ -482,6 +482,7 @@ export class LocalMindSurface implements MindSurface {
       defaultAboutHint: validatedDefaultAboutHint,
     });
 
+    const allowAliasResolution = aboutRes.aboutSource === "explicit";
     const routed = resolveWriteTargetRealm({
       db: this.engine.db,
       ledger: this.engine.ledger,
@@ -496,6 +497,7 @@ export class LocalMindSurface implements MindSurface {
       explicitIn: params.in,
       workspaceMarkerRef: validatedHint,
       about: aboutRes.effectiveAbout,
+      allowAliasResolution,
     });
 
     const refreshedScope =
@@ -585,6 +587,7 @@ export class LocalMindSurface implements MindSurface {
       kind: params.kind,
       extKind: params.extKind,
       about: aboutRes.effectiveAbout,
+      allowAliasResolution,
       supersedes: params.supersedes,
       because: params.because,
       occurredAt: params.occurredAt,
@@ -602,6 +605,7 @@ export class LocalMindSurface implements MindSurface {
       scope: refreshedScope,
       newRecord: record,
       about: aboutRes.effectiveAbout,
+      allowAliasResolution,
     });
 
     const seqAfter = this.engine.db.getLatestVisibleChangeLogSeq({
@@ -623,6 +627,9 @@ export class LocalMindSurface implements MindSurface {
         : {}),
       ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
       ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+      ...(echo.resolvedViaAlias
+        ? { resolvedViaAlias: echo.resolvedViaAlias }
+        : {}),
       ...(collisionHints.length > 0 ? { collisionHints } : {}),
       ...(echo.unfiled ? { unfiled: true } : {}),
       ...(echo.suggestedObjects

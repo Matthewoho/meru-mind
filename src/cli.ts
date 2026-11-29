@@ -1724,6 +1724,7 @@ async function main(): Promise<void> {
         defaultAboutHint: defaultAboutDiscovered.hint,
         defaultAboutEnvError: defaultAboutDiscovered.envError,
       });
+      const allowAliasResolution = aboutRes.aboutSource === "explicit";
       const routed = resolveWriteTargetRealm({
         db: engine.db,
         ledger: engine.ledger,
@@ -1738,6 +1739,7 @@ async function main(): Promise<void> {
         explicitIn,
         workspaceMarkerRef,
         about: aboutRes.effectiveAbout,
+        allowAliasResolution,
       });
       const effectiveScope =
         routed.routedBy === "inbox"
@@ -1762,6 +1764,7 @@ async function main(): Promise<void> {
         body: requireFlag(flags, "body", "write"),
         kind: flagStr(flags, "kind"),
         about: aboutRes.effectiveAbout,
+        allowAliasResolution,
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
         occurredAt: parseOccurredAtFlag(flags),
@@ -1779,6 +1782,7 @@ async function main(): Promise<void> {
         scope: effectiveScope,
         newRecord: rec,
         about: aboutRes.effectiveAbout,
+        allowAliasResolution,
       });
       const relatedActive = echo.relatedActive ?? [];
       const boundRules = echo.boundRules ?? [];
@@ -1792,6 +1796,9 @@ async function main(): Promise<void> {
           : {}),
         ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
         ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+        ...(echo.resolvedViaAlias
+          ? { resolvedViaAlias: echo.resolvedViaAlias }
+          : {}),
         ...(echo.unfiled ? { unfiled: true } : {}),
         ...(echo.suggestedObjects
           ? { suggestedObjects: echo.suggestedObjects }
@@ -1805,6 +1812,22 @@ async function main(): Promise<void> {
         `Written [${rec.kind}] -> \`${routed.realm.path}\` (routed: ${routed.routedBy})`,
         payloadOut,
       );
+      const aliasFooter =
+        echo.resolvedViaAlias && echo.resolvedViaAlias.length > 0
+          ? "\n\nResolved --about aliases:\n" +
+            echo.resolvedViaAlias
+              .map((a) => {
+                const via =
+                  a.matchedBy === "alias" && a.matchedAlias
+                    ? `alias "${a.matchedAlias}"`
+                    : "normalized name";
+                const warn = a.inactive
+                  ? ` ⚠ INACTIVE (${a.inactiveBadge ?? "inactive"})`
+                  : "";
+                return `- \`${a.input}\` -> \`${a.canonicalRef}\` (via ${via})${warn}`;
+              })
+              .join("\n")
+          : "";
       const ruleFooter =
         boundRules.length > 0
           ? "\n\nBound rules in scope:\n" +
@@ -1840,7 +1863,7 @@ async function main(): Promise<void> {
           : "";
       output(
         payloadOut,
-        `${baseMd}${ruleFooter}${suggestFooter}${createHintFooter}${echoFooter}`,
+        `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${echoFooter}`,
       );
       return;
     }

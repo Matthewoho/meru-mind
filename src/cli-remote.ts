@@ -272,6 +272,22 @@ export async function runRemoteCliCommand(
         idempotencyKey: str(flags, "idempotency-key"),
         workspaceHint,
       });
+      const aliasFooter =
+        res.resolvedViaAlias && res.resolvedViaAlias.length > 0
+          ? "\n\nResolved --about aliases:\n" +
+            res.resolvedViaAlias
+              .map((a) => {
+                const via =
+                  a.matchedBy === "alias" && a.matchedAlias
+                    ? `alias "${a.matchedAlias}"`
+                    : "normalized name";
+                const warn = a.inactive
+                  ? ` ⚠ INACTIVE (${a.inactiveBadge ?? "inactive"})`
+                  : "";
+                return `- \`${a.input}\` -> \`${a.canonicalRef}\` (via ${via})${warn}`;
+              })
+              .join("\n")
+          : "";
       output(
         {
           ...res.record,
@@ -282,6 +298,9 @@ export async function runRemoteCliCommand(
             : {}),
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
+          ...(res.resolvedViaAlias
+            ? { resolvedViaAlias: res.resolvedViaAlias }
+            : {}),
           ...(res.collisionHints ? { collisionHints: res.collisionHints } : {}),
           ...(res.unfiled ? { unfiled: true } : {}),
           ...(res.suggestedObjects
@@ -292,10 +311,10 @@ export async function runRemoteCliCommand(
             ? { createObjectHint: res.createObjectHint }
             : {}),
         },
-        formatGenericMarkdown(
+        `${formatGenericMarkdown(
           `Written [${res.record.kind}] (routed: ${res.routedBy})`,
           res,
-        ),
+        )}${aliasFooter}`,
       );
       return;
     }

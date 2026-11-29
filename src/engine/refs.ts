@@ -1,10 +1,15 @@
 import { normalizeSafeRelPath } from "../adapters/local-drive.js";
-import { PATH_ALIAS_RE } from "../format/inactive-badges.js";
+import {
+  formatInactiveBadge,
+  normalizeAlias,
+  PATH_ALIAS_RE,
+} from "../format/inactive-badges.js";
 import type { ChangeLogAboutFilter, DbPort } from "../ports.js";
 import {
   MindError,
   type AccessScope,
   type MindObject,
+  type ObjectAlias,
   type Realm,
 } from "../types.js";
 import {
@@ -870,13 +875,66 @@ export function resolveUnifiedObjectRead(params: {
   };
 }
 
+export interface AboutAliasResolutionItem {
+  /** Original --about input supplied by the caller */
+  input: string;
+  /** Canonical visible object reference bound */
+  canonicalRef: string;
+  /** Bound visible object ID */
+  objectId: string;
+  /** Whether matched via an explicit non-path alias or normalized own object name */
+  matchedBy: "alias" | "normalized_name";
+  /** Explicit alias text matched (present when matchedBy === "alias") */
+  matchedAlias?: string;
+  /** Present and true when the bound canonical object is inactive */
+  inactive?: boolean;
+  /** Human-readable inactive warning notice when inactive === true */
+  inactiveBadge?: string;
+}
+
+export interface AboutAmbiguousAliasCandidate {
+  id: string;
+  ref: string;
+  kind: string;
+  name: string;
+}
+
+export interface AboutAmbiguousAliasItem {
+  input: string;
+  objectKind: string;
+  objectName: string;
+  candidates: AboutAmbiguousAliasCandidate[];
+}
+
+export interface AboutUnresolvedRefItem {
+  input: string;
+  objectKind: string;
+  objectName: string;
+  normalizedTag: string;
+  scopedRealmId: string | null;
+}
+
+export interface ResolveAboutRefsForWriteResult {
+  objectIds: string[];
+  resourceTags: string[];
+  thingId?: string;
+  resolvedViaAlias: AboutAliasResolutionItem[];
+  ambiguousAliases: AboutAmbiguousAliasItem[];
+  unresolvedRefs: AboutUnresolvedRefItem[];
+}
+
 /**
  * Resolves repeatable `--about <objRef>` / `about[]` arguments on write paths:
- * 1. Unique visible `object` -> `objectIds`
- * 2. Ambiguous across >= 2 visible objects -> `AMBIGUOUS_REF` with visible `candidates` + `try`
+ * 1. Unique visible `object` (exact kind+name) -> `objectIds`
+ * 2. Ambiguous exact kind+name across >= 2 visible realms -> `AMBIGUOUS_REF` with visible `candidates` + `try`
  * 3. Matching visible active `thing` -> `thingId` + `<kind>:<name>` resource tag
- * 4. Valid `<type>:<name>` with no object row -> `resourceTags`
- * 5. `file:` prefix -> `INVALID_INPUT`; invalid format -> `INVALID_REF`
+ * 4. Same-kind unique visible explicit non-path alias OR normalized object name (when `allowAliasResolution !== false`):
+ *    - Strictly counts visible objects ONLY (including `inactive`; hidden objects NEVER enter or cause ambiguity)
+ *    - V8 `/`-prefixed path aliases NEVER match `--about`
+ *    - Exactly 1 match -> binds `objectIds` (0 `resource_tag` written) and records `resolvedViaAlias` (with `inactive` warning if inactive)
+ *    - >= 2 visible matches -> records `ambiguousAliases` and falls back to `resourceTags` (backward-compatible in non-strict mode)
+ * 5. Valid `<type>:<name>` with no object row -> `resourceTags` + `unresolvedRefs`
+ * 6. `file:` prefix -> `INVALID_INPUT`; invalid format -> `INVALID_REF`
  */
 export function resolveAboutRefsForWrite(params: {
   db: DbPort;
@@ -885,18 +943,27 @@ export function resolveAboutRefsForWrite(params: {
   about: string[];
   scope: AccessScope;
   vis: VisibilityHelpers;
-}): {
-  objectIds: string[];
-  resourceTags: string[];
-  thingId?: string;
-} {
+  /** Default true. Must be false for long-lived default-about configs (.meru-mind-about / MERU_MIND_DEFAULT_ABOUT). */
+  allowAliasResolution?: boolean;
+}): ResolveAboutRefsForWriteResult {
   const { db, realms, orgId, about, scope, vis } = params;
+  const allowAliasResolution = params.allowAliasResolution !== false;
   const objectIds: string[] = [];
   const resourceTags: string[] = [];
+  const resolvedViaAlias: AboutAliasResolutionItem[] = [];
+  const seenAliasEcho = new Set<string>();
+  const ambiguousAliases: AboutAmbiguousAliasItem[] = [];
+  const unresolvedRefs: AboutUnresolvedRefItem[] = [];
   let thingId: string | undefined;
 
   if (about.length === 0) {
-    return { objectIds, resourceTags };
+    return {
+      objectIds,
+      resourceTags,
+      resolvedViaAlias,
+      ambiguousAliases,
+      unresolvedRefs,
+    };
   }
 
   const allVisibleObjects = vis.sanitizeObjects(
@@ -905,6 +972,30 @@ export function resolveAboutRefsForWrite(params: {
       realmIds: scope.readableLedgerIds,
     }),
   );
+
+  let cachedDupKeys: Set<string> | null = null;
+  const getDupKeys = (): Set<string> => {
+    if (!cachedDupKeys) {
+      cachedDupKeys = computeDuplicateObjectKeys(allVisibleObjects);
+    }
+    return cachedDupKeys;
+  };
+
+  let cachedAliasesByObject: Map<string, ObjectAlias[]> | null = null;
+  const getAliasesByObject = (): Map<string, ObjectAlias[]> => {
+    if (!cachedAliasesByObject) {
+      cachedAliasesByObject = new Map<string, ObjectAlias[]>();
+      if (allVisibleObjects.length > 0) {
+        const rows = db.listObjectAliases(allVisibleObjects.map((o) => o.id));
+        for (const row of rows) {
+          const list = cachedAliasesByObject.get(row.objectId);
+          if (list) list.push(row);
+          else cachedAliasesByObject.set(row.objectId, [row]);
+        }
+      }
+    }
+    return cachedAliasesByObject;
+  };
 
   for (const raw of about) {
     const trimmed = raw.trim();
@@ -1032,7 +1123,119 @@ export function resolveAboutRefsForWrite(params: {
       continue;
     }
 
-    // Otherwise attach valid <type>:<name> resource tag
+    // Same-kind unique visible explicit non-path alias OR normalized own object name resolution
+    // Strictly skips `/`-prefixed inputs and `/`-prefixed V8 path aliases, and NEVER inspects hidden objects.
+    if (allowAliasResolution && !objectName.startsWith("/")) {
+      const normTarget = normalizeAlias(objectName);
+      if (normTarget.length > 0) {
+        const sameKindObjects = allVisibleObjects.filter((o) => {
+          if (scopedRealm && o.realmId !== scopedRealm.id) return false;
+          return o.kind.toLowerCase() === objectKind;
+        });
+
+        if (sameKindObjects.length > 0) {
+          const aliasesByObj = getAliasesByObject();
+          const aliasMatches: Array<{
+            obj: MindObject;
+            matchedBy: "alias" | "normalized_name";
+            matchedAlias?: string;
+          }> = [];
+
+          for (const obj of sameKindObjects) {
+            const ownNameNorm = normalizeAlias(obj.name);
+            const normalizedNameHit =
+              !obj.name.startsWith("/") && ownNameNorm === normTarget;
+
+            const explicitAliasRow = (aliasesByObj.get(obj.id) ?? []).find(
+              (a) =>
+                a.isExplicit &&
+                !a.alias.trim().startsWith("/") &&
+                !a.aliasNorm.startsWith("/") &&
+                a.aliasNorm === normTarget,
+            );
+
+            if (normalizedNameHit) {
+              aliasMatches.push({
+                obj,
+                matchedBy: "normalized_name",
+              });
+            } else if (explicitAliasRow) {
+              aliasMatches.push({
+                obj,
+                matchedBy: "alias",
+                matchedAlias: explicitAliasRow.alias,
+              });
+            }
+          }
+
+          if (aliasMatches.length === 1) {
+            const hit = aliasMatches[0]!;
+            const canonicalRef = formatCanonicalObjectRef(
+              hit.obj,
+              vis.getSanitizedRealmPath(hit.obj.realmId),
+              getDupKeys(),
+            );
+            objectIds.push(hit.obj.id);
+            const echoKey = `${trimmed}\0${hit.obj.id}`;
+            if (!seenAliasEcho.has(echoKey)) {
+              seenAliasEcho.add(echoKey);
+              const isInactive = hit.obj.state === "inactive";
+              resolvedViaAlias.push({
+                input: trimmed,
+                canonicalRef,
+                objectId: hit.obj.id,
+                matchedBy: hit.matchedBy,
+                ...(hit.matchedBy === "alias" && hit.matchedAlias
+                  ? { matchedAlias: hit.matchedAlias }
+                  : {}),
+                ...(isInactive
+                  ? {
+                      inactive: true,
+                      inactiveBadge: formatInactiveBadge(hit.obj),
+                    }
+                  : {}),
+              });
+            }
+            continue;
+          }
+
+          if (aliasMatches.length >= 2) {
+            const dupKeys = getDupKeys();
+            const candidates = aliasMatches
+              .map((m) => ({
+                id: m.obj.id,
+                ref: formatCanonicalObjectRef(
+                  m.obj,
+                  vis.getSanitizedRealmPath(m.obj.realmId),
+                  dupKeys,
+                ),
+                kind: m.obj.kind,
+                name: m.obj.name,
+              }))
+              .sort(
+                (a, b) => a.ref.localeCompare(b.ref) || a.id.localeCompare(b.id),
+              );
+            ambiguousAliases.push({
+              input: trimmed,
+              objectKind,
+              objectName,
+              candidates,
+            });
+            resourceTags.push(normalizedTag);
+            continue;
+          }
+        }
+      }
+    }
+
+    // Otherwise attach valid <type>:<name> resource tag and record unresolved ref for suggestions / strict mode
+    unresolvedRefs.push({
+      input: trimmed,
+      objectKind,
+      objectName,
+      normalizedTag,
+      scopedRealmId: scopedRealm?.id ?? null,
+    });
     resourceTags.push(normalizedTag);
   }
 
@@ -1040,6 +1243,9 @@ export function resolveAboutRefsForWrite(params: {
     objectIds: Array.from(new Set(objectIds)).sort(),
     resourceTags: Array.from(new Set(resourceTags)).sort(),
     ...(thingId ? { thingId } : {}),
+    resolvedViaAlias,
+    ambiguousAliases,
+    unresolvedRefs,
   };
 }
 
