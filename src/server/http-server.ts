@@ -816,7 +816,18 @@ export async function startMindServer(
             }
 
             if (method === "POST" && pathname === "/v1/write") {
-              const body = (await readJsonBody(req)) as unknown as SurfaceWriteInput;
+              const raw = await readJsonBody(req);
+              if (
+                raw.about !== undefined &&
+                (!Array.isArray(raw.about) ||
+                  !raw.about.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "about" must be an array of strings',
+                );
+              }
+              const body = raw as unknown as SurfaceWriteInput;
               const lastSeqHeader = req.headers["x-meru-last-read-seq"];
               const parsedHeaderSeq =
                 typeof lastSeqHeader === "string"

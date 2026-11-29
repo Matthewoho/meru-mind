@@ -1,7 +1,11 @@
 import type {
   BoundRuleEcho,
+  IgnoredDefaultAboutEntry,
   RelatedActiveEcho,
+  SuggestedObjectEcho,
+  WriteAboutSource,
 } from "./engine/surface-write.js";
+import type { DefaultAboutHint } from "./engine/workspace-marker.js";
 import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
@@ -122,6 +126,8 @@ export interface SurfaceWriteInput {
   idempotencyKey?: string;
   /** Untrusted workspace hint (.meru-mind-realm); intersected with principal scope */
   workspaceHint?: string | null;
+  /** Optional process-entrypoint default about hint (MERU_MIND_DEFAULT_ABOUT or .meru-mind-about); validated strictly */
+  defaultAboutHint?: DefaultAboutHint | null;
   /** Optional last sequence observed by this session for write-time collision hints */
   lastReadSeq?: number;
 }
@@ -129,10 +135,16 @@ export interface SurfaceWriteInput {
 export interface SurfaceWriteResult {
   record: LedgerRecord;
   routedBy: WriteRouteSource;
+  aboutSource: WriteAboutSource;
+  ignoredDefaultAbout?: IgnoredDefaultAboutEntry[];
   relatedActive?: RelatedActiveEcho[];
   boundRules?: BoundRuleEcho[];
   /** Recent same-realm changes by other actors since the session's lastReadSeq (advisory, never blocks writes) */
   collisionHints?: ChangeLogEntry[];
+  unfiled?: boolean;
+  suggestedObjects?: SuggestedObjectEcho[];
+  suggestionsSkipped?: boolean;
+  createObjectHint?: string;
 }
 
 export interface SurfaceRawAddInput {

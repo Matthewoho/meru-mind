@@ -241,9 +241,21 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
         return okResult({
           ...res.record,
           routedBy: res.routedBy,
+          aboutSource: res.aboutSource,
+          ...(res.ignoredDefaultAbout
+            ? { ignoredDefaultAbout: res.ignoredDefaultAbout }
+            : {}),
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
           ...(res.collisionHints ? { collisionHints: res.collisionHints } : {}),
+          ...(res.unfiled ? { unfiled: true } : {}),
+          ...(res.suggestedObjects
+            ? { suggestedObjects: res.suggestedObjects }
+            : {}),
+          ...(res.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+          ...(res.createObjectHint
+            ? { createObjectHint: res.createObjectHint }
+            : {}),
         });
       } catch (err) {
         return errResult(err);

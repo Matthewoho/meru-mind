@@ -20,6 +20,7 @@ import {
   RemoteMindSurface,
   runRealmDoctor,
   type ActorRole,
+  type DefaultAboutHint,
   type DistillationLayer,
   type ImportBatchItemResult,
   type ImportBatchRealmProjection,
@@ -44,6 +45,8 @@ export interface RemoteCliDispatchParams {
   flags: Record<string, string | boolean>;
   multiFlags: Record<string, string[]>;
   workspaceHint: string | null;
+  defaultAboutHint?: DefaultAboutHint | null;
+  defaultAboutEnvError?: unknown;
   output: (data: unknown, markdown?: string) => void;
 }
 
@@ -237,12 +240,31 @@ export async function runRemoteCliCommand(
           : rawOcc === "none" || rawOcc === "null"
             ? null
             : rawOcc;
+      const hasExplicitAboutFlag = "about" in flags;
+      let explicitAbout: string[] | undefined;
+      if (hasExplicitAboutFlag) {
+        const rawAbout = multi(multiFlags, "about");
+        const hasNone = rawAbout.some((s) => s.toLowerCase() === "none");
+        if (hasNone && rawAbout.length > 1) {
+          throw new MindError(
+            "INVALID_INPUT",
+            'Cannot combine "--about none" with other --about references',
+          );
+        }
+        explicitAbout = hasNone ? [] : rawAbout;
+      } else if (params.defaultAboutEnvError) {
+        throw params.defaultAboutEnvError;
+      }
       const res = await surface.write({
         in: str(flags, "in"),
         title: reqStr(flags, "title", "write"),
         body: reqStr(flags, "body", "write"),
         kind: str(flags, "kind"),
-        about: multi(multiFlags, "about"),
+        about: explicitAbout,
+        defaultAboutHint:
+          explicitAbout === undefined
+            ? (params.defaultAboutHint ?? undefined)
+            : undefined,
         supersedes: multi(multiFlags, "supersedes"),
         because: multi(multiFlags, "because"),
         occurredAt,
@@ -254,9 +276,21 @@ export async function runRemoteCliCommand(
         {
           ...res.record,
           routedBy: res.routedBy,
+          aboutSource: res.aboutSource,
+          ...(res.ignoredDefaultAbout
+            ? { ignoredDefaultAbout: res.ignoredDefaultAbout }
+            : {}),
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
           ...(res.collisionHints ? { collisionHints: res.collisionHints } : {}),
+          ...(res.unfiled ? { unfiled: true } : {}),
+          ...(res.suggestedObjects
+            ? { suggestedObjects: res.suggestedObjects }
+            : {}),
+          ...(res.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+          ...(res.createObjectHint
+            ? { createObjectHint: res.createObjectHint }
+            : {}),
         },
         formatGenericMarkdown(
           `Written [${res.record.kind}] (routed: ${res.routedBy})`,

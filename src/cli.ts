@@ -2,15 +2,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import {
+  buildWriteEcho,
   buildWriteRecordPayload,
   createAuthToken,
   createInvite,
   createMindEngine,
+  discoverProcessDefaultAbout,
   discoverWorkspaceRealmMarker,
   ejectDefaultUiShell,
   exportRecordsAsMarkdown,
-  findBoundRulesForEcho,
-  findRelatedActiveForEcho,
   formatChangesMarkdown,
   formatDoctorMarkdown,
   formatExportMdMarkdown,
@@ -36,6 +36,7 @@ import {
   parseRefSyntax,
   resolveAboutRefsForWrite,
   resolveAccessScope,
+  resolveEffectiveWriteAbout,
   resolveFileRef,
   resolveRealmByPath,
   resolveUnifiedObjectRead,
@@ -527,7 +528,7 @@ Flags:
   --title <text>         Short conclusion title [required]
   --body <text>          Conclusion details [required]
   --kind <kind>          decision|finding|claim|proposal|verdict (default: finding; rule forbidden)
-  --about <objRef>       Repeatable unified object ref (<kind>:<name>, /<realm>/<k>:<n>, obj_...)
+  --about <objRef|none>  Repeatable unified object ref (<kind>:<name>, /<realm>/<k>:<n>, obj_...); 'none' opts out of MERU_MIND_DEFAULT_ABOUT / .meru-mind-about
   --supersedes <entryId> Repeatable active record ID(s) to supersede atomically
   --because <ref>        Repeatable evidence/entry reference IDs
   --occurred-at <iso|none> Declared ISO timestamp or 'none' for undated (default: now)
@@ -1059,8 +1060,8 @@ async function main(): Promise<void> {
     }
   };
 
-  // Discover hardened `.meru-mind-realm` marker strictly at CLI process entrypoint.
-  // Invalid markers fail only on routed writes (never breaking read commands).
+  // Discover hardened `.meru-mind-realm` and default-about (`MERU_MIND_DEFAULT_ABOUT` > `.meru-mind-about`)
+  // strictly at CLI process entrypoint. Never read inside `LocalMindSurface` or `meru-mind serve` (S6).
   let workspaceMarkerRef: string | null = null;
   let workspaceMarkerError: unknown = null;
   try {
@@ -1069,6 +1070,7 @@ async function main(): Promise<void> {
   } catch (err) {
     workspaceMarkerError = err;
   }
+  const defaultAboutDiscovered = discoverProcessDefaultAbout(process.cwd());
 
   // `meru-mind login` runs the self-issued OIDC device-code flow (SSH/headless safe) and saves 0600 credentials.
   if (cmd === "login") {
@@ -1425,6 +1427,8 @@ async function main(): Promise<void> {
       flags,
       multiFlags,
       workspaceHint: workspaceMarkerRef,
+      defaultAboutHint: defaultAboutDiscovered.hint,
+      defaultAboutEnvError: defaultAboutDiscovered.envError,
       output,
     });
     return;
@@ -1706,7 +1710,19 @@ async function main(): Promise<void> {
       ) {
         throw workspaceMarkerError;
       }
-      const aboutRefs = flagMulti(multiFlags, "about");
+      const hasExplicitAboutFlag = "about" in flags;
+      const explicitAbout = hasExplicitAboutFlag
+        ? flagMulti(multiFlags, "about")
+        : undefined;
+      const aboutRes = resolveEffectiveWriteAbout({
+        db: engine.db,
+        realms: ctx.realms,
+        orgId: ctx.org.id,
+        scope: ctx.boundScope,
+        explicitAbout,
+        defaultAboutHint: defaultAboutDiscovered.hint,
+        defaultAboutEnvError: defaultAboutDiscovered.envError,
+      });
       const routed = resolveWriteTargetRealm({
         db: engine.db,
         ledger: engine.ledger,
@@ -1720,7 +1736,7 @@ async function main(): Promise<void> {
         isExplicitlyBound,
         explicitIn,
         workspaceMarkerRef,
-        about: aboutRefs,
+        about: aboutRes.effectiveAbout,
       });
       const effectiveScope =
         routed.routedBy === "inbox"
@@ -1744,7 +1760,7 @@ async function main(): Promise<void> {
         title: requireFlag(flags, "title", "write"),
         body: requireFlag(flags, "body", "write"),
         kind: flagStr(flags, "kind"),
-        about: aboutRefs,
+        about: aboutRes.effectiveAbout,
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
         occurredAt: parseOccurredAtFlag(flags),
@@ -1752,29 +1768,37 @@ async function main(): Promise<void> {
         explicitIdempotencyKey: flagStr(flags, "idempotency-key"),
         allowRedactedReingest: flagBool(flags, "as-human"),
       });
-      const relatedActive = await findRelatedActiveForEcho({
-        sea: engine.sea,
-        actor,
-        viewerRealmId: ctx.boundViewerRealmId,
-        newRecord: rec,
-        scopeCeiling: effectiveScope,
-      });
-      const boundRules = findBoundRulesForEcho({
+      const echo = await buildWriteEcho({
         db: engine.db,
+        sea: engine.sea,
         realms: routed.realms,
         mounts,
         actor,
         viewerRealmId: ctx.boundViewerRealmId,
         scope: effectiveScope,
         newRecord: rec,
-        about: aboutRefs,
+        about: aboutRes.effectiveAbout,
       });
+      const relatedActive = echo.relatedActive ?? [];
+      const boundRules = echo.boundRules ?? [];
       const payloadOut = {
         ...rec,
         realmPath: routed.realm.path,
         routedBy: routed.routedBy,
-        ...(relatedActive.length > 0 ? { relatedActive } : {}),
-        ...(boundRules.length > 0 ? { boundRules } : {}),
+        aboutSource: aboutRes.aboutSource,
+        ...(aboutRes.ignoredDefaultAbout.length > 0
+          ? { ignoredDefaultAbout: aboutRes.ignoredDefaultAbout }
+          : {}),
+        ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
+        ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+        ...(echo.unfiled ? { unfiled: true } : {}),
+        ...(echo.suggestedObjects
+          ? { suggestedObjects: echo.suggestedObjects }
+          : {}),
+        ...(echo.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+        ...(echo.createObjectHint
+          ? { createObjectHint: echo.createObjectHint }
+          : {}),
       };
       const baseMd = formatGenericMarkdown(
         `Written [${rec.kind}] -> \`${routed.realm.path}\` (routed: ${routed.routedBy})`,
@@ -1790,6 +1814,19 @@ async function main(): Promise<void> {
               )
               .join("\n")
           : "";
+      const suggestFooter =
+        echo.suggestedObjects && echo.suggestedObjects.length > 0
+          ? "\n\nUnfiled entry — suggested objects to link:\n" +
+            echo.suggestedObjects
+              .map(
+                (s) =>
+                  `- \`${s.ref}\` (${s.matchedBy}) · \`${s.linkCommand}\``,
+              )
+              .join("\n")
+          : "";
+      const createHintFooter = echo.createObjectHint
+        ? `\n\nTip: no visible object matched that tag; create one with \`${echo.createObjectHint}\``
+        : "";
       const echoFooter =
         relatedActive.length > 0
           ? "\n\nRelated active entries (context only; if this supersedes one, re-run with `--supersedes <id>`):\n" +
@@ -1800,7 +1837,10 @@ async function main(): Promise<void> {
               )
               .join("\n")
           : "";
-      output(payloadOut, `${baseMd}${ruleFooter}${echoFooter}`);
+      output(
+        payloadOut,
+        `${baseMd}${ruleFooter}${suggestFooter}${createHintFooter}${echoFooter}`,
+      );
       return;
     }
 

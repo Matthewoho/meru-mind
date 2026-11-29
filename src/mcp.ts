@@ -6,12 +6,13 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   assertAccess,
+  buildWriteEcho,
   createMindEngine,
+  discoverProcessDefaultAbout,
   discoverWorkspaceRealmMarker,
-  findBoundRulesForEcho,
-  findRelatedActiveForEcho,
   MindError,
   resolveAccessScope,
+  resolveEffectiveWriteAbout,
   resolveRealmByPath,
   resolveVisibleRealm,
   resolveWriteTargetRealm,
@@ -21,6 +22,7 @@ import {
   type AccessScope,
   type Actor,
   type AssetKind,
+  type DefaultAboutHint,
   type Organization,
   type Realm,
   type RealmMount,
@@ -58,6 +60,10 @@ export interface MindMcpServerOptions {
   workspaceMarkerRef?: string | null;
   /** Optional marker discovery error deferred to routed writes (reads unaffected) */
   workspaceMarkerError?: unknown;
+  /** Optional default about hint discovered strictly at stdio process entry (MERU_MIND_DEFAULT_ABOUT > .meru-mind-about) */
+  defaultAboutHint?: DefaultAboutHint | null;
+  /** Optional env syntax error deferred to writes without explicit `about` */
+  defaultAboutEnvError?: unknown;
 }
 
 export async function createMindMcpServer(options?: MindMcpServerOptions) {
@@ -517,6 +523,15 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
         const isExplicitlyBound =
           boundSource === "MERU_MIND_VIEWER_REALM_ID" ||
           boundSource === "options.viewerRealmId";
+        const aboutRes = resolveEffectiveWriteAbout({
+          db: engine.db,
+          realms: ctx.realms,
+          orgId: boundOrgId,
+          scope: ctx.boundScope,
+          explicitAbout: args.about,
+          defaultAboutHint: options?.defaultAboutHint ?? null,
+          defaultAboutEnvError: options?.defaultAboutEnvError,
+        });
         let targetRealmId: string;
         let targetRealmPath: string;
         let routedBy: "explicit" | "bound" | "workspace_marker" | "about" | "inbox";
@@ -550,7 +565,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             isExplicitlyBound,
             explicitIn: undefined,
             workspaceMarkerRef: options?.workspaceMarkerRef ?? null,
-            about: args.about,
+            about: aboutRes.effectiveAbout,
           });
           targetRealmId = routed.realm.id;
           targetRealmPath = routed.realm.path;
@@ -584,36 +599,42 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           title: args.title,
           body: args.body,
           kind: args.kind,
-          about: args.about,
+          about: aboutRes.effectiveAbout,
           supersedes: args.supersedes,
           because: args.because,
           occurredAt: args.occurred_at,
           sensitivity: args.sensitivity,
           allowRedactedReingest: false,
         });
-        const relatedActive = await findRelatedActiveForEcho({
-          sea: engine.sea,
-          actor: boundActor,
-          viewerRealmId: boundViewerRealmId,
-          newRecord: rec,
-          scopeCeiling: writeScope,
-        });
-        const boundRules = findBoundRulesForEcho({
+        const echo = await buildWriteEcho({
           db: engine.db,
+          sea: engine.sea,
           realms: writeRealms,
           mounts: ctx.mounts,
           actor: boundActor,
           viewerRealmId: boundViewerRealmId,
           scope: writeScope,
           newRecord: rec,
-          about: args.about,
+          about: aboutRes.effectiveAbout,
         });
         return okResult({
           ...rec,
           realmPath: targetRealmPath,
           routedBy,
-          ...(relatedActive.length > 0 ? { relatedActive } : {}),
-          ...(boundRules.length > 0 ? { boundRules } : {}),
+          aboutSource: aboutRes.aboutSource,
+          ...(aboutRes.ignoredDefaultAbout.length > 0
+            ? { ignoredDefaultAbout: aboutRes.ignoredDefaultAbout }
+            : {}),
+          ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
+          ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+          ...(echo.unfiled ? { unfiled: true } : {}),
+          ...(echo.suggestedObjects
+            ? { suggestedObjects: echo.suggestedObjects }
+            : {}),
+          ...(echo.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+          ...(echo.createObjectHint
+            ? { createObjectHint: echo.createObjectHint }
+            : {}),
         });
       } catch (err) {
         return errResult(err, cachedErrorCtx);
@@ -633,9 +654,12 @@ async function runStdio(): Promise<void> {
   } catch (err) {
     workspaceMarkerError = err;
   }
+  const defaultAboutDiscovered = discoverProcessDefaultAbout(process.cwd());
   const { server, engine } = await createMindMcpServer({
     workspaceMarkerRef,
     workspaceMarkerError,
+    defaultAboutHint: defaultAboutDiscovered.hint,
+    defaultAboutEnvError: defaultAboutDiscovered.envError,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

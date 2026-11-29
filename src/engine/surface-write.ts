@@ -1,13 +1,22 @@
 import {
   findEffectiveArchivedRealm,
+  getAncestorIds,
   isRealmEffectivelyArchived,
 } from "../policy.js";
+import {
+  compileAliasMatcher,
+  isAliasRowMentionEligible,
+  matchesCompiledAlias,
+} from "../format/inactive-badges.js";
+import { extractReadableText } from "../format/snippet.js";
 import type { DbPort } from "../ports.js";
 import {
   MindError,
   type AccessScope,
   type Actor,
   type LedgerRecord,
+  type MindObject,
+  type ObjectAlias,
   type OrgPolicy,
   type Realm,
   type RealmMount,
@@ -33,10 +42,27 @@ import {
   computeGoverningRealmIds,
   tryNormalizeResourceTag,
 } from "./object-rules.js";
-import { parseRefSyntax, resolveAboutRefsForWrite } from "./refs.js";
+import {
+  computeDuplicateObjectKeys,
+  formatCanonicalObjectRef,
+  parseRefSyntax,
+  resolveAboutRefsForWrite,
+} from "./refs.js";
 import type { SeaEngine } from "./sea.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
+import {
+  buildLiteralKindNameRegex,
+  buildVisibleObjectLookup,
+  isRecordUnfiledRelativeToVisibleObjects,
+  MENTIONS_BODY_SCAN_MAX_CHARS,
+} from "./unfiled.js";
 import { createVisibilityHelpers } from "./visibility.js";
+import {
+  isValidDefaultAboutRef,
+  MAX_DEFAULT_ABOUT_REFS,
+  type DefaultAboutHint,
+  type DefaultAboutSource,
+} from "./workspace-marker.js";
 
 export interface RelatedActiveEcho {
   id: string;
@@ -53,6 +79,34 @@ export interface BoundRuleEcho {
   scopeSource: "realm" | "object";
   sourceRef: string;
 }
+
+export type WriteAboutSource = "explicit" | "env" | "workspace_marker" | "none";
+
+export interface IgnoredDefaultAboutEntry {
+  source: DefaultAboutSource;
+  reason: "unresolved" | "ambiguous";
+}
+
+export interface SuggestedObjectEcho {
+  ref: string;
+  id: string;
+  kind: string;
+  name: string;
+  matchedBy: "literal" | "title" | "alias";
+  linkCommand: string;
+}
+
+export interface WriteEchoResult {
+  relatedActive?: RelatedActiveEcho[];
+  boundRules?: BoundRuleEcho[];
+  unfiled?: boolean;
+  suggestedObjects?: SuggestedObjectEcho[];
+  suggestionsSkipped?: boolean;
+  createObjectHint?: string;
+}
+
+export const MAX_WRITE_ECHO_VISIBLE_ALIASES = 5000;
+export const MAX_WRITE_ECHO_SUGGESTIONS = 3;
 
 export interface ResolveWriteTargetParams {
   db: DbPort;
@@ -707,4 +761,519 @@ export function findBoundRulesForEcho(params: {
   } catch {
     return [];
   }
+}
+
+/**
+ * Validates the shape of `defaultAboutHint` received over HTTP `/v1/write` or `SurfaceWriteInput` (`S18`).
+ */
+export function validateDefaultAboutHint(
+  raw: unknown,
+): DefaultAboutHint | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Field "defaultAboutHint" must be an object with { source, refs }',
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const source = obj.source;
+  if (source !== "env" && source !== "workspace_marker") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Field "defaultAboutHint.source" must be "env" or "workspace_marker"',
+    );
+  }
+  const refs = obj.refs;
+  if (
+    !Array.isArray(refs) ||
+    refs.length === 0 ||
+    refs.length > MAX_DEFAULT_ABOUT_REFS ||
+    !refs.every((r) => typeof r === "string" && isValidDefaultAboutRef(r))
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Field "defaultAboutHint.refs" must be 1..${MAX_DEFAULT_ABOUT_REFS} valid <kind>:<name> or /<realm>/<kind>:<name> strings (obj_ IDs are not allowed)`,
+    );
+  }
+  return {
+    source,
+    refs: Array.from(new Set(refs)),
+  };
+}
+
+/**
+ * Resolves a single default-about ref strictly against EXISTING visible `MindObject` rows
+ * in `scope.readableLedgerIds`. Never creates tags; hidden and nonexistent objects both
+ * yield `"unresolved"` (zero hidden-object oracle, T1 #13).
+ */
+function resolveSingleExistingVisibleObjectForDefaultAbout(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  ref: string;
+  scope: AccessScope;
+}):
+  | { status: "ok"; object: MindObject }
+  | { status: "unresolved" }
+  | { status: "ambiguous" } {
+  const { db, realms, orgId, ref, scope } = params;
+  if (!isValidDefaultAboutRef(ref)) {
+    return { status: "unresolved" };
+  }
+  const parsed = parseRefSyntax(ref);
+  if (
+    parsed.kind !== "object" ||
+    parsed.objectId ||
+    !parsed.objectKind ||
+    !parsed.objectName
+  ) {
+    return { status: "unresolved" };
+  }
+  let targetRealmIds = scope.readableLedgerIds;
+  if (parsed.realmRef) {
+    try {
+      const realm = resolveVisibleRealm({
+        realms,
+        orgId,
+        ref: parsed.realmRef,
+        scope,
+      });
+      targetRealmIds = [realm.id];
+    } catch {
+      return { status: "unresolved" };
+    }
+  }
+  if (targetRealmIds.length === 0) {
+    return { status: "unresolved" };
+  }
+  const matches = db.findObjectsByKindName(
+    orgId,
+    parsed.objectKind,
+    parsed.objectName,
+    targetRealmIds,
+  );
+  if (matches.length === 0) {
+    return { status: "unresolved" };
+  }
+  if (matches.length >= 2) {
+    return { status: "ambiguous" };
+  }
+  return { status: "ok", object: matches[0]! };
+}
+
+export interface EffectiveWriteAboutResolution {
+  effectiveAbout: string[];
+  aboutSource: WriteAboutSource;
+  ignoredDefaultAbout: IgnoredDefaultAboutEntry[];
+}
+
+/**
+ * Applies strict precedence for everyday `write` ONLY (`S3`, `S4`, `T1 #12-#16`):
+ * 1. Explicit `about: []` or `--about none` -> `aboutSource: "none"`, ignore defaults.
+ * 2. Non-empty explicit `about` -> `aboutSource: "explicit"`, NEVER merge defaults.
+ * 3. `MERU_MIND_DEFAULT_ABOUT` (`source: "env"`) -> every ref must resolve to 1 existing visible
+ *    object row; failure throws naming `MERU_MIND_DEFAULT_ABOUT`.
+ * 4. `.meru-mind-about` (`source: "workspace_marker"`) -> each ref must resolve to 1 existing
+ *    visible object row; unresolved/ambiguous refs are ignored (zero tags!) and recorded in
+ *    `ignoredDefaultAbout` with identical `"unresolved"` for hidden and nonexistent objects.
+ */
+export function resolveEffectiveWriteAbout(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  scope: AccessScope;
+  explicitAbout?: string[];
+  defaultAboutHint?: DefaultAboutHint | null;
+  defaultAboutEnvError?: unknown;
+}): EffectiveWriteAboutResolution {
+  if (params.explicitAbout !== undefined) {
+    const cleaned = params.explicitAbout.map((s) => s.trim()).filter(Boolean);
+    const hasNone = cleaned.some((s) => s.toLowerCase() === "none");
+    if (hasNone) {
+      if (cleaned.length > 1) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Cannot combine "--about none" with other --about references',
+          { try: 'Use either "--about none" or "--about <kind>:<name>"' },
+        );
+      }
+      return {
+        effectiveAbout: [],
+        aboutSource: "none",
+        ignoredDefaultAbout: [],
+      };
+    }
+    if (cleaned.length === 0) {
+      return {
+        effectiveAbout: [],
+        aboutSource: "none",
+        ignoredDefaultAbout: [],
+      };
+    }
+    return {
+      effectiveAbout: cleaned,
+      aboutSource: "explicit",
+      ignoredDefaultAbout: [],
+    };
+  }
+
+  if (params.defaultAboutEnvError) {
+    throw params.defaultAboutEnvError;
+  }
+
+  const hint = params.defaultAboutHint;
+  if (!hint || hint.refs.length === 0) {
+    return {
+      effectiveAbout: [],
+      aboutSource: "none",
+      ignoredDefaultAbout: [],
+    };
+  }
+
+  if (hint.source === "env") {
+    const accepted: string[] = [];
+    const seenObjIds = new Set<string>();
+    for (const ref of hint.refs) {
+      const res = resolveSingleExistingVisibleObjectForDefaultAbout({
+        db: params.db,
+        realms: params.realms,
+        orgId: params.orgId,
+        ref,
+        scope: params.scope,
+      });
+      if (res.status === "unresolved") {
+        throw new MindError(
+          "NOT_FOUND",
+          "Object reference in MERU_MIND_DEFAULT_ABOUT was not found in visible scope",
+          {
+            try: "Update or unset MERU_MIND_DEFAULT_ABOUT, or pass --about <kind>:<name> / --about none",
+          },
+        );
+      }
+      if (res.status === "ambiguous") {
+        throw new MindError(
+          "AMBIGUOUS_REF",
+          "Object reference in MERU_MIND_DEFAULT_ABOUT matched multiple visible objects; qualify with /<realm>/<kind>:<name>",
+          {
+            try: "Qualify the reference in MERU_MIND_DEFAULT_ABOUT as /<realm>/<kind>:<name>",
+          },
+        );
+      }
+      if (!seenObjIds.has(res.object.id)) {
+        seenObjIds.add(res.object.id);
+        accepted.push(ref);
+      }
+    }
+    return {
+      effectiveAbout: accepted,
+      aboutSource: "env",
+      ignoredDefaultAbout: [],
+    };
+  }
+
+  // source === "workspace_marker": best-effort against existing visible objects ONLY (zero tags!)
+  const accepted: string[] = [];
+  const seenObjIds = new Set<string>();
+  const ignoredDefaultAbout: IgnoredDefaultAboutEntry[] = [];
+  for (const ref of hint.refs) {
+    const res = resolveSingleExistingVisibleObjectForDefaultAbout({
+      db: params.db,
+      realms: params.realms,
+      orgId: params.orgId,
+      ref,
+      scope: params.scope,
+    });
+    if (res.status !== "ok") {
+      ignoredDefaultAbout.push({
+        source: "workspace_marker",
+        reason: res.status,
+      });
+      continue;
+    }
+    if (!seenObjIds.has(res.object.id)) {
+      seenObjIds.add(res.object.id);
+      accepted.push(ref);
+    }
+  }
+  return {
+    effectiveAbout: accepted,
+    aboutSource: accepted.length > 0 ? "workspace_marker" : "none",
+    ignoredDefaultAbout,
+  };
+}
+
+interface CandidateSuggestionRank {
+  suggestion: SuggestedObjectEcho;
+  isLiteral: boolean;
+  inTitle: boolean;
+  isExplicitAlias: boolean;
+  aliasLen: number;
+  inTargetOrAncestor: boolean;
+}
+
+function compareSuggestionRanks(
+  a: CandidateSuggestionRank,
+  b: CandidateSuggestionRank,
+): number {
+  if (a.isLiteral !== b.isLiteral) return a.isLiteral ? -1 : 1;
+  if (a.inTitle !== b.inTitle) return a.inTitle ? -1 : 1;
+  if (a.isExplicitAlias !== b.isExplicitAlias) {
+    return a.isExplicitAlias ? -1 : 1;
+  }
+  if (a.aliasLen !== b.aliasLen) return b.aliasLen - a.aliasLen;
+  if (a.inTargetOrAncestor !== b.inTargetOrAncestor) {
+    return a.inTargetOrAncestor ? -1 : 1;
+  }
+  return a.suggestion.ref.localeCompare(b.suggestion.ref);
+}
+
+/**
+ * Unified post-write echo shared identically by ALL 3 write surfaces (`cli.ts`, `mcp.ts`,
+ * `surface-local.ts` — R2 / T1 #17):
+ * - `relatedActive` (neutral lexical recall when no `--supersedes`)
+ * - `boundRules` (I3 governing wall & object-scoped rules)
+ * - `unfiled` + `suggestedObjects` (top 3 active visible objects ranked deterministically)
+ *   + `createObjectHint` (when tag-only `--about` had no visible object row)
+ *   + `suggestionsSkipped` (when visible alias rows > 5,000)
+ * - Strictly omits `unfiled`, `suggestedObjects`, `suggestionsSkipped`, `createObjectHint`
+ *   on `sensitivity === "secret"` writes!
+ * - Strictly non-blocking: suggestion failures never fail a committed write.
+ */
+export async function buildWriteEcho(params: {
+  db: DbPort;
+  sea: SeaEngine;
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  scope: AccessScope;
+  newRecord: LedgerRecord;
+  about?: string[];
+}): Promise<WriteEchoResult> {
+  const { db, sea, realms, mounts, actor, viewerRealmId, scope, newRecord } =
+    params;
+
+  const relatedActive = await findRelatedActiveForEcho({
+    sea,
+    actor,
+    viewerRealmId,
+    newRecord,
+    scopeCeiling: scope,
+  });
+
+  const boundRules = findBoundRulesForEcho({
+    db,
+    realms,
+    mounts,
+    actor,
+    viewerRealmId,
+    scope,
+    newRecord,
+    about: params.about,
+  });
+
+  if (newRecord.sensitivity === "secret") {
+    return {
+      ...(relatedActive.length > 0 ? { relatedActive } : {}),
+      ...(boundRules.length > 0 ? { boundRules } : {}),
+    };
+  }
+
+  let unfiled = false;
+  let suggestedObjects: SuggestedObjectEcho[] | undefined;
+  let suggestionsSkipped = false;
+  let createObjectHint: string | undefined;
+
+  try {
+    const vis = createVisibilityHelpers({
+      db,
+      realms,
+      mounts,
+      actor,
+      viewerRealmId,
+      scope,
+    });
+    const allVisibleObjects = vis.sanitizeObjects(
+      db.listObjects({
+        orgId: newRecord.orgId,
+        realmIds: scope.readableLedgerIds,
+      }),
+    );
+    const { visibleObjectIdSet, visibleObjectKeySet } =
+      buildVisibleObjectLookup(allVisibleObjects);
+    const linkedObjectIds = db.listObjectIdsForEntry(
+      newRecord.id,
+      newRecord.orgId,
+    );
+    const resourceTags = db.listResourceTagsForEntry(
+      newRecord.id,
+      newRecord.orgId,
+    );
+
+    unfiled = isRecordUnfiledRelativeToVisibleObjects({
+      record: newRecord,
+      linkedObjectIds,
+      resourceTags,
+      visibleObjectIdSet,
+      visibleObjectKeySet,
+    });
+
+    if (unfiled) {
+      // Tag-only `--about` that matched no visible object -> suggest creating the object
+      if (resourceTags.length > 0) {
+        const firstTag = resourceTags[0]!;
+        const colonIdx = firstTag.indexOf(":");
+        if (colonIdx > 0 && colonIdx < firstTag.length - 1) {
+          const tagKind = firstTag.slice(0, colonIdx);
+          const tagName = firstTag.slice(colonIdx + 1);
+          createObjectHint = `meru-mind object create --kind ${tagKind} --name ${tagName}`;
+        }
+      }
+
+      if (allVisibleObjects.length > 0) {
+        const allAliases = db.listObjectAliases(
+          allVisibleObjects.map((o) => o.id),
+        );
+        if (allAliases.length > MAX_WRITE_ECHO_VISIBLE_ALIASES) {
+          suggestionsSkipped = true;
+        } else {
+          // Multi-owner alias check strictly across visible objects (including inactive)
+          const ownerIdsByNorm = new Map<string, Set<string>>();
+          const aliasesByObject = new Map<string, ObjectAlias[]>();
+          for (const a of allAliases) {
+            let owners = ownerIdsByNorm.get(a.aliasNorm);
+            if (!owners) {
+              owners = new Set<string>();
+              ownerIdsByNorm.set(a.aliasNorm, owners);
+            }
+            owners.add(a.objectId);
+            const list = aliasesByObject.get(a.objectId);
+            if (list) list.push(a);
+            else aliasesByObject.set(a.objectId, [a]);
+          }
+
+          const titleNfkc = newRecord.title.normalize("NFKC");
+          const titleLower = titleNfkc.toLowerCase();
+          const rawBody = extractReadableText(newRecord.payload);
+          const boundedBody =
+            rawBody.length > MENTIONS_BODY_SCAN_MAX_CHARS
+              ? rawBody.slice(0, MENTIONS_BODY_SCAN_MAX_CHARS)
+              : rawBody;
+          const fullNfkc = `${newRecord.title}\n${boundedBody}`.normalize("NFKC");
+          const fullLower = fullNfkc.toLowerCase();
+
+          const orgRealmsById = new Map(
+            realms
+              .filter((r) => r.orgId === newRecord.orgId)
+              .map((r) => [r.id, r]),
+          );
+          const targetAndAncestors = new Set<string>([
+            newRecord.realmId,
+            ...getAncestorIds(orgRealmsById, newRecord.realmId),
+          ]);
+          const dupKeys = computeDuplicateObjectKeys(allVisibleObjects);
+
+          const ranked: CandidateSuggestionRank[] = [];
+          for (const obj of allVisibleObjects) {
+            // Skip inactive objects
+            if (obj.state && obj.state !== "active") continue;
+
+            const canonicalRef = formatCanonicalObjectRef(
+              obj,
+              vis.getSanitizedRealmPath(obj.realmId),
+              dupKeys,
+            );
+            const inTargetOrAncestor = targetAndAncestors.has(obj.realmId);
+
+            let best: CandidateSuggestionRank | null = null;
+            const consider = (cand: CandidateSuggestionRank) => {
+              if (!best || compareSuggestionRanks(cand, best) < 0) {
+                best = cand;
+              }
+            };
+
+            // Signal 1: literal `kind:name`
+            const literalRe = buildLiteralKindNameRegex(obj.kind, obj.name);
+            const literalTitleHit = literalRe.test(titleNfkc);
+            const literalFullHit = literalTitleHit || literalRe.test(fullNfkc);
+            if (literalFullHit) {
+              consider({
+                suggestion: {
+                  ref: canonicalRef,
+                  id: obj.id,
+                  kind: obj.kind,
+                  name: obj.name,
+                  matchedBy: "literal",
+                  linkCommand: `meru-mind object link ${newRecord.id} ${canonicalRef}`,
+                },
+                isLiteral: true,
+                inTitle: literalTitleHit,
+                isExplicitAlias: false,
+                aliasLen: `${obj.kind}:${obj.name}`.length,
+                inTargetOrAncestor,
+              });
+            }
+
+            // Signal 2: eligible unique aliases
+            const objAliases = aliasesByObject.get(obj.id) ?? [];
+            for (const a of objAliases) {
+              if (!isAliasRowMentionEligible(a)) continue;
+              if ((ownerIdsByNorm.get(a.aliasNorm)?.size ?? 0) >= 2) continue;
+              const matcher = compileAliasMatcher(a.aliasNorm);
+              const aliasTitleHit = matchesCompiledAlias(
+                titleNfkc,
+                titleLower,
+                matcher,
+              );
+              const aliasFullHit =
+                aliasTitleHit ||
+                matchesCompiledAlias(fullNfkc, fullLower, matcher);
+              if (aliasFullHit) {
+                consider({
+                  suggestion: {
+                    ref: canonicalRef,
+                    id: obj.id,
+                    kind: obj.kind,
+                    name: obj.name,
+                    matchedBy: aliasTitleHit ? "title" : "alias",
+                    linkCommand: `meru-mind object link ${newRecord.id} ${canonicalRef}`,
+                  },
+                  isLiteral: false,
+                  inTitle: aliasTitleHit,
+                  isExplicitAlias: a.isExplicit || !a.isName,
+                  aliasLen: a.aliasNorm.length,
+                  inTargetOrAncestor,
+                });
+              }
+            }
+
+            if (best) {
+              ranked.push(best);
+            }
+          }
+
+          if (ranked.length > 0) {
+            ranked.sort(compareSuggestionRanks);
+            suggestedObjects = ranked
+              .slice(0, MAX_WRITE_ECHO_SUGGESTIONS)
+              .map((r) => r.suggestion);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-blocking best-effort echo: never fail a committed write
+  }
+
+  return {
+    ...(relatedActive.length > 0 ? { relatedActive } : {}),
+    ...(boundRules.length > 0 ? { boundRules } : {}),
+    ...(unfiled ? { unfiled: true } : {}),
+    ...(suggestedObjects && suggestedObjects.length > 0
+      ? { suggestedObjects }
+      : {}),
+    ...(suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+    ...(createObjectHint ? { createObjectHint } : {}),
+  };
 }

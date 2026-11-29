@@ -21,9 +21,10 @@ import {
 } from "./engine/visibility.js";
 import { assertNoAccidentalSecret } from "./engine/secret-guard.js";
 import {
-  findBoundRulesForEcho,
-  findRelatedActiveForEcho,
+  buildWriteEcho,
+  resolveEffectiveWriteAbout,
   resolveWriteTargetRealm,
+  validateDefaultAboutHint,
   writeEverydayConclusion,
 } from "./engine/surface-write.js";
 import { buildWriteRecordPayload } from "./engine/content-hash.js";
@@ -470,6 +471,19 @@ export class LocalMindSurface implements MindSurface {
       }
     }
 
+    // Strictly validate untrusted defaultAboutHint shape (S18); NEVER read process env/cwd here (S6).
+    const validatedDefaultAboutHint = validateDefaultAboutHint(
+      params.defaultAboutHint,
+    );
+    const aboutRes = resolveEffectiveWriteAbout({
+      db: this.engine.db,
+      realms: ctx.realms,
+      orgId: ctx.org.id,
+      scope: ctx.scope,
+      explicitAbout: params.about,
+      defaultAboutHint: validatedDefaultAboutHint,
+    });
+
     const routed = resolveWriteTargetRealm({
       db: this.engine.db,
       ledger: this.engine.ledger,
@@ -483,7 +497,7 @@ export class LocalMindSurface implements MindSurface {
       isExplicitlyBound,
       explicitIn: params.in,
       workspaceMarkerRef: validatedHint,
-      about: params.about,
+      about: aboutRes.effectiveAbout,
     });
 
     const refreshedScope =
@@ -572,7 +586,7 @@ export class LocalMindSurface implements MindSurface {
       body: params.body,
       kind: params.kind,
       extKind: params.extKind,
-      about: params.about,
+      about: aboutRes.effectiveAbout,
       supersedes: params.supersedes,
       because: params.because,
       occurredAt: params.occurredAt,
@@ -580,23 +594,16 @@ export class LocalMindSurface implements MindSurface {
       explicitIdempotencyKey: params.idempotencyKey,
     });
 
-    const relatedActive = await findRelatedActiveForEcho({
-      sea: this.engine.sea,
-      actor: this.principal.actor,
-      viewerRealmId: this.principal.boundRealmId,
-      newRecord: record,
-      scopeCeiling: refreshedScope,
-    });
-
-    const boundRules = findBoundRulesForEcho({
+    const echo = await buildWriteEcho({
       db: this.engine.db,
+      sea: this.engine.sea,
       realms: routed.realms,
       mounts: ctx.mounts,
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       scope: refreshedScope,
       newRecord: record,
-      about: params.about,
+      about: aboutRes.effectiveAbout,
     });
 
     const seqAfter = this.engine.db.getLatestVisibleChangeLogSeq({
@@ -612,9 +619,21 @@ export class LocalMindSurface implements MindSurface {
     return {
       record,
       routedBy: routed.routedBy,
-      ...(relatedActive.length > 0 ? { relatedActive } : {}),
-      ...(boundRules.length > 0 ? { boundRules } : {}),
+      aboutSource: aboutRes.aboutSource,
+      ...(aboutRes.ignoredDefaultAbout.length > 0
+        ? { ignoredDefaultAbout: aboutRes.ignoredDefaultAbout }
+        : {}),
+      ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
+      ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
       ...(collisionHints.length > 0 ? { collisionHints } : {}),
+      ...(echo.unfiled ? { unfiled: true } : {}),
+      ...(echo.suggestedObjects
+        ? { suggestedObjects: echo.suggestedObjects }
+        : {}),
+      ...(echo.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+      ...(echo.createObjectHint
+        ? { createObjectHint: echo.createObjectHint }
+        : {}),
     };
   }
 
