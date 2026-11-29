@@ -5,6 +5,7 @@ import {
   type Actor,
   type AssetKind,
   type OrgPolicy,
+  type Principal,
   type Realm,
   type RealmMount,
   type TokenWriteScope,
@@ -476,6 +477,20 @@ export function normalizeWriteScope(
   raw?: TokenWriteScope | string | null,
 ): TokenWriteScope {
   return raw === "subtree" ? "subtree" : "self";
+}
+
+/**
+ * Single authoritative write-scope resolver for any authenticated principal.
+ * Browser Cookie sessions are ALWAYS downgraded to "self" (fail-closed),
+ * even if the underlying token carried `writeScope: "subtree"`.
+ */
+export function effectiveWriteScope(
+  principal: Pick<Principal, "authKind" | "writeScope">,
+): TokenWriteScope {
+  if (principal.authKind === "cookie") {
+    return "self";
+  }
+  return normalizeWriteScope(principal.writeScope);
 }
 
 /**

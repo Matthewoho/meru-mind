@@ -1,7 +1,7 @@
 import {
   assertWriteAccess,
+  effectiveWriteScope as resolveEffectiveWriteScope,
   getDescendantIds,
-  normalizeWriteScope,
   resolveAccessScope,
 } from "./policy.js";
 import type { MindEngine } from "./index.js";
@@ -239,10 +239,7 @@ export class LocalMindSurface implements MindSurface {
   }
 
   private effectiveWriteScope(): TokenWriteScope {
-    if (this.principal.authKind === "cookie") {
-      return "self";
-    }
-    return normalizeWriteScope(this.principal.writeScope);
+    return resolveEffectiveWriteScope(this.principal);
   }
 
   private isOrgRootPrincipal(realms: Realm[]): boolean {

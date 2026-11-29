@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveVisibleRealm } from "../engine/objects.js";
 import { sanitizeRealmsForScope } from "../engine/visibility.js";
-import { resolveAccess, resolveAccessScope } from "../policy.js";
+import {
+  effectiveWriteScope,
+  resolveAccessScope,
+  resolveWriteAccess,
+} from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
   MindError,
@@ -722,7 +726,7 @@ export class MindPulseStore {
     }
 
     // Hard security invariant: Presence follows WRITE permission (prevents tree-mode cross-branch covert channel)
-    const access = resolveAccess({
+    const access = resolveWriteAccess({
       realms,
       mounts,
       actor: params.principal.actor,
@@ -730,6 +734,8 @@ export class MindPulseStore {
       targetRealmId: targetRealm.id,
       assetKind: "ledger",
       orgPolicy: org.policy,
+      writeScope: effectiveWriteScope(params.principal),
+      category: "content",
     });
     if (access !== "write") {
       throw new MindError(
@@ -914,9 +920,10 @@ export class MindPulseStore {
       }
     }
 
+    const writeScope = effectiveWriteScope(params.principal);
     const isWritable = (candidateId: string | null | undefined): candidateId is string => {
       if (!candidateId || !realmById.has(candidateId)) return false;
-      const access = resolveAccess({
+      const access = resolveWriteAccess({
         realms,
         mounts,
         actor: params.principal.actor,
@@ -924,6 +931,8 @@ export class MindPulseStore {
         targetRealmId: candidateId,
         assetKind: "ledger",
         orgPolicy: org.policy,
+        writeScope,
+        category: "content",
       });
       return access === "write";
     };
