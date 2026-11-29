@@ -223,12 +223,21 @@ function formatLsEntryLine(item: LsEntry): string {
 
 export function formatLsMarkdown(res: LsResult): string {
   const archivedTag = res.realmArchived ? " [archived]" : "";
+  const modeTag = res.mode ? ` [${res.mode}]` : "";
   const lines: string[] = [
-    `# ls ${res.targetType}: \`${res.target}\`${archivedTag} (resolved: \`${res.resolvedId}\`)`,
+    `# ls ${res.targetType}${modeTag}: \`${res.target}\`${archivedTag} (resolved: \`${res.resolvedId}\`)`,
   ];
   if (!res.only || res.only === "entries") {
+    const approxNote = res.approximate
+      ? " (approximate; >5000 recent unfiled records)"
+      : "";
     lines.push(
-      `Showing ${res.items.length} of ${res.totalMatched} (omitted: ${res.omittedCount})`,
+      `Showing ${res.items.length} of ${res.totalMatched} (omitted: ${res.omittedCount})${approxNote}`,
+    );
+  }
+  if (res.skippedGenericAliases && res.skippedGenericAliases.length > 0) {
+    lines.push(
+      `Skipped generic aliases (>200 hits): ${res.skippedGenericAliases.map((a) => `\`${a}\``).join(", ")}`,
     );
   }
   if (res.subRealms && res.subRealms.length > 0) {
@@ -585,6 +594,11 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
   if (histEntries.length > 0) {
     footerMeta.push(
       `Kinds: ${histEntries.map(([k, c]) => `${k}=${c}`).join(", ")}`,
+    );
+  }
+  if (brief.unfiledCount && brief.unfiledCount > 0) {
+    footerMeta.push(
+      `Unfiled: ${brief.unfiledCountDisplay ?? String(brief.unfiledCount)} (\`meru-mind ls ${brief.realm.path} --unfiled\`)`,
     );
   }
   lines.push("", "---", ...footerMeta);
@@ -1211,6 +1225,11 @@ export function formatShowMarkdown(res: ShowResult): string {
     metaParts.push(
       `Entries: total=${c.counts.total} (object=${c.counts.viaObject}, tag=${c.counts.viaTag}, thing=${c.counts.viaThing})`,
     );
+    if (c.unfiledMentionsCount && c.unfiledMentionsCount > 0) {
+      metaParts.push(
+        `未归位提及 ${c.unfiledMentionsCount}${c.unfiledMentionsApproximate ? "+" : ""} (ls ${c.ref} --mentions)`,
+      );
+    }
     metaParts.push(`seq=${c.latestSeq}`);
     lines.push(
       "",

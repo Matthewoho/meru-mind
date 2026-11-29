@@ -71,10 +71,11 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
 
   server.tool(
     "mind_ls",
-    "[read] List visible contents of a realm (/path, @mounted/<alias>) or entries about an object (kind:name, /realm/kind:name).",
+    "[read] List visible contents of a realm (/path, @mounted/<alias>) or entries about an object (kind:name, /realm/kind:name). Optional mode: unfiled|mentions.",
     {
       ref: z.string().optional(),
       only: z.enum(["realms", "objects", "entries", "files"]).optional(),
+      mode: z.enum(["unfiled", "mentions"]).optional(),
       kind: z.string().optional(),
       about: z.string().optional(),
       since: z.string().optional(),
@@ -90,6 +91,7 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
           await surface.ls({
             ref: args.ref,
             only: args.only,
+            mode: args.mode,
             kind: args.kind,
             about: args.about,
             since: args.since,

@@ -39,6 +39,23 @@ export {
   normalizeScopeText,
   type NormalizeScopeTextOptions,
 } from "./engine/scope-text.js";
+export {
+  BRIEF_UNFILED_COUNT_CAP,
+  MENTIONS_BODY_SCAN_MAX_CHARS,
+  MENTIONS_CANDIDATE_CAP,
+  MENTIONS_GENERIC_ALIAS_BREAKER,
+  MENTIONS_IN_MEMORY_SCAN_THRESHOLD,
+  MENTIONS_WINDOW_DAYS,
+  UNFILED_RECORD_KINDS,
+  UNFILED_RECORD_KINDS_SET,
+  buildAliasFtsExpr,
+  buildBoundedScanText,
+  buildLiteralKindNameRegex,
+  buildVisibleObjectLookup,
+  findUnfiledMentionsForObject,
+  isRecordUnfiledRelativeToVisibleObjects,
+  type UnfiledMentionsResult,
+} from "./engine/unfiled.js";
 export type {
   MindSurface,
   SurfaceTreeParams,

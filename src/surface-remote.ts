@@ -301,6 +301,7 @@ export class RemoteMindSurface implements MindSurface {
       query: {
         ref: params?.ref,
         only: params?.only,
+        mode: params?.mode,
         kind: params?.kind,
         about: params?.about,
         since: params?.since,

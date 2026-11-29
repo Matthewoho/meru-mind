@@ -161,6 +161,7 @@ export class SqliteDb implements DbPort {
   readonly vectorDimensions: number;
   private inTransaction = false;
   private queryCount = 0;
+  private ftsQueryCount = 0;
   private pendingCommitEvents: ChangeCommittedEvent[] = [];
   private readonly changeCommittedListeners = new Set<
     (events: ChangeCommittedEvent[]) => void
@@ -195,12 +196,15 @@ export class SqliteDb implements DbPort {
         const origGet = stmt.get.bind(stmt);
         const origAll = stmt.all.bind(stmt);
         const origRun = stmt.run.bind(stmt);
+        const isFts = sql.includes("fts_index");
         stmt.get = ((...args: SQLInputValue[]) => {
           self.queryCount += 1;
+          if (isFts) self.ftsQueryCount += 1;
           return origGet(...args);
         }) as typeof stmt.get;
         stmt.all = ((...args: SQLInputValue[]) => {
           self.queryCount += 1;
+          if (isFts) self.ftsQueryCount += 1;
           return origAll(...args);
         }) as typeof stmt.all;
         stmt.run = ((...args: SQLInputValue[]) => {
@@ -241,6 +245,14 @@ export class SqliteDb implements DbPort {
 
   resetQueryCount(): void {
     this.queryCount = 0;
+  }
+
+  getFtsQueryCount(): number {
+    return this.ftsQueryCount;
+  }
+
+  resetFtsQueryCount(): void {
+    this.ftsQueryCount = 0;
   }
 
   private execPragmaWithBusyRetry(sql: string, maxAttempts = 25): void {
@@ -3387,6 +3399,216 @@ export class SqliteDb implements DbPort {
         createdAt: String(r.created_at),
       })),
     };
+  }
+
+  lsUnfiledRecords(params: {
+    orgId: string;
+    targetRealmId: string;
+    visibleRealmIds: string[];
+    kinds?: RecordKind[];
+    since?: string;
+    until?: string;
+    limit: number;
+    offset: number;
+  }): { rows: UnifiedEntryRef[]; total: number } {
+    if (params.visibleRealmIds.length === 0) {
+      return { rows: [], total: 0 };
+    }
+    const visJson = JSON.stringify(params.visibleRealmIds);
+    const where: string[] = [
+      `r.org_id = ?`,
+      `r.realm_id = ?`,
+      `r.status = 'active'`,
+      `r.redacted_at IS NULL`,
+      `r.sensitivity != 'secret'`,
+      `r.kind NOT IN ('rule', 'thing')`,
+      `r.thing_id IS NULL`,
+      `NOT EXISTS (
+        SELECT 1
+        FROM entry_objects eo
+        JOIN objects o ON o.id = eo.object_id
+        WHERE eo.org_id = r.org_id
+          AND eo.entry_id = r.id
+          AND o.org_id = r.org_id
+          AND o.realm_id IN (SELECT value FROM json_each(?))
+      )`,
+      `NOT EXISTS (
+        SELECT 1
+        FROM resource_tags rt
+        JOIN objects o ON o.org_id = rt.org_id
+          AND LOWER(o.kind || ':' || o.name) = LOWER(rt.tag)
+        WHERE rt.org_id = r.org_id
+          AND rt.entry_id = r.id
+          AND o.realm_id IN (SELECT value FROM json_each(?))
+      )`,
+    ];
+    const sqlParams: SQLInputValue[] = [
+      params.orgId,
+      params.targetRealmId,
+      visJson,
+      visJson,
+    ];
+
+    if (params.kinds && params.kinds.length > 0) {
+      where.push(`r.kind IN (${placeholders(params.kinds.length)})`);
+      sqlParams.push(...params.kinds);
+    }
+    if (params.since) {
+      where.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
+      sqlParams.push(params.since);
+    }
+    if (params.until) {
+      where.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
+      sqlParams.push(params.until);
+    }
+
+    const whereClause = where.join(" AND ");
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM records r WHERE ${whereClause}`)
+      .get(...sqlParams) as { c: number };
+    const total = Number(totalRow.c);
+    if (total === 0) {
+      return { rows: [], total: 0 };
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT r.id, r.occurred_at, r.created_at
+         FROM records r
+         WHERE ${whereClause}
+         ORDER BY (r.occurred_at IS NULL) ASC, r.occurred_at DESC, r.created_at DESC, r.id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...sqlParams, params.limit, params.offset) as Array<
+      Record<string, unknown>
+    >;
+    return {
+      total,
+      rows: rows.map((r) => ({
+        id: String(r.id),
+        sourceType: "record" as const,
+        occurredAt: r.occurred_at == null ? null : String(r.occurred_at),
+        createdAt: String(r.created_at),
+      })),
+    };
+  }
+
+  countUnfiledRecordsBounded(params: {
+    orgId: string;
+    targetRealmId: string;
+    visibleRealmIds: string[];
+    cap: number;
+  }): { count: number; capped: boolean } {
+    if (params.visibleRealmIds.length === 0 || params.cap <= 0) {
+      return { count: 0, capped: false };
+    }
+    const visJson = JSON.stringify(params.visibleRealmIds);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM (
+           SELECT 1
+           FROM records r
+           WHERE r.org_id = ?
+             AND r.realm_id = ?
+             AND r.status = 'active'
+             AND r.redacted_at IS NULL
+             AND r.sensitivity != 'secret'
+             AND r.kind NOT IN ('rule', 'thing')
+             AND r.thing_id IS NULL
+             AND NOT EXISTS (
+               SELECT 1
+               FROM entry_objects eo
+               JOIN objects o ON o.id = eo.object_id
+               WHERE eo.org_id = r.org_id
+                 AND eo.entry_id = r.id
+                 AND o.org_id = r.org_id
+                 AND o.realm_id IN (SELECT value FROM json_each(?))
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM resource_tags rt
+               JOIN objects o ON o.org_id = rt.org_id
+                 AND LOWER(o.kind || ':' || o.name) = LOWER(rt.tag)
+               WHERE rt.org_id = r.org_id
+                 AND rt.entry_id = r.id
+                 AND o.realm_id IN (SELECT value FROM json_each(?))
+             )
+           LIMIT ?
+         )`,
+      )
+      .get(
+        params.orgId,
+        params.targetRealmId,
+        visJson,
+        visJson,
+        params.cap + 1,
+      ) as { c: number };
+    const c = Number(row.c);
+    if (c > params.cap) {
+      return { count: params.cap, capped: true };
+    }
+    return { count: c, capped: false };
+  }
+
+  listRecentUnfiledRecordIds(params: {
+    orgId: string;
+    visibleRealmIds: string[];
+    createdSinceIso: string;
+    kinds?: RecordKind[];
+    limit: number;
+  }): string[] {
+    if (params.visibleRealmIds.length === 0 || params.limit <= 0) {
+      return [];
+    }
+    const visJson = JSON.stringify(params.visibleRealmIds);
+    const where: string[] = [
+      `r.org_id = ?`,
+      `r.realm_id IN (SELECT value FROM json_each(?))`,
+      `r.status = 'active'`,
+      `r.redacted_at IS NULL`,
+      `r.sensitivity != 'secret'`,
+      `r.kind NOT IN ('rule', 'thing')`,
+      `r.thing_id IS NULL`,
+      `r.created_at >= ?`,
+      `NOT EXISTS (
+        SELECT 1
+        FROM entry_objects eo
+        JOIN objects o ON o.id = eo.object_id
+        WHERE eo.org_id = r.org_id
+          AND eo.entry_id = r.id
+          AND o.org_id = r.org_id
+          AND o.realm_id IN (SELECT value FROM json_each(?))
+      )`,
+      `NOT EXISTS (
+        SELECT 1
+        FROM resource_tags rt
+        JOIN objects o ON o.org_id = rt.org_id
+          AND LOWER(o.kind || ':' || o.name) = LOWER(rt.tag)
+        WHERE rt.org_id = r.org_id
+          AND rt.entry_id = r.id
+          AND o.realm_id IN (SELECT value FROM json_each(?))
+      )`,
+    ];
+    const sqlParams: SQLInputValue[] = [
+      params.orgId,
+      visJson,
+      params.createdSinceIso,
+      visJson,
+      visJson,
+    ];
+    if (params.kinds && params.kinds.length > 0) {
+      where.push(`r.kind IN (${placeholders(params.kinds.length)})`);
+      sqlParams.push(...params.kinds);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT r.id
+         FROM records r
+         WHERE ${where.join(" AND ")}
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT ?`,
+      )
+      .all(...sqlParams, params.limit) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
   }
 
   // ---- Redaction & Blocklist ----

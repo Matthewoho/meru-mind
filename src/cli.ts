@@ -56,6 +56,7 @@ import {
   type DistillationLayer,
   type ImportMappingConfig,
   type ImportTargetLayer,
+  type LsMode,
   type LsOnlyFilter,
   type MindEngine,
   type MountScope,
@@ -122,6 +123,8 @@ const BOOLEAN_FLAGS = new Set([
   "check",
   "if-not-exists",
   "relocate",
+  "unfiled",
+  "mentions",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -453,18 +456,21 @@ Examples:
 `,
   ls: `Risk: read
 When to use: List sub-realms, objects, entries, and files in a realm, or all entries about an object.
-Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
+Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--unfiled | --mentions] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
 Flags:
   --only <type>          Filter output to realms, objects, entries, or files
+  --unfiled              List active non-rule/thing records in a realm with no visible object link or matching tag
+  --mentions             List recent (90d) unfiled visible records mentioning an object's aliases
   --kind <k1,k2>         Comma-separated record/raw kinds
   --about <objRef>       Filter realm entries by unified object ref (<kind>:<name>)
-  --since / --until      ISO timestamps filtering occurred_at (excludes undated)
+  --since / --until      ISO timestamps filtering occurred_at (excludes undated; forbidden with --mentions)
   --history              Include superseded entries
   --limit <n>            Page size (default: 20, max: 200)
   --cursor <c>           Pagination cursor from previous page
 Examples:
   meru-mind ls /ops --only files
-  meru-mind ls service:payment-api --limit 10
+  meru-mind ls /ops --unfiled
+  meru-mind ls service:payment-api --mentions
   meru-mind ls /ops/service:api --history
 `,
   show: `Risk: read
@@ -1474,6 +1480,8 @@ async function main(): Promise<void> {
         flags,
         [
           "only",
+          "unfiled",
+          "mentions",
           "kind",
           "about",
           "since",
@@ -1485,6 +1493,20 @@ async function main(): Promise<void> {
         ],
         "ls",
       );
+      const wantUnfiled = flagBool(flags, "unfiled");
+      const wantMentions = flagBool(flags, "mentions");
+      if (wantUnfiled && wantMentions) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Cannot combine --unfiled and --mentions",
+          { try: "meru-mind ls --help" },
+        );
+      }
+      const mode: LsMode | undefined = wantUnfiled
+        ? "unfiled"
+        : wantMentions
+          ? "mentions"
+          : undefined;
       const includeDescendantSeabed = flagBool(
         flags,
         "include-descendant-seabed",
@@ -1499,6 +1521,7 @@ async function main(): Promise<void> {
         viewerRealmId: ctx.boundViewerRealmId,
         ref: sub,
         only: flagStr(flags, "only") as LsOnlyFilter | undefined,
+        mode,
         kind: flagStr(flags, "kind"),
         about: flagStr(flags, "about"),
         since: flagStr(flags, "since"),

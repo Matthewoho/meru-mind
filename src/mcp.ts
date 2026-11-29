@@ -339,10 +339,11 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_ls",
-    "[read] List visible contents of a realm (/path, @mounted/<alias>) or entries about an object (kind:name, /realm/kind:name).",
+    "[read] List visible contents of a realm (/path, @mounted/<alias>) or entries about an object (kind:name, /realm/kind:name). Optional mode: unfiled|mentions.",
     {
       ref: z.string().optional(),
       only: z.enum(["realms", "objects", "entries", "files"]).optional(),
+      mode: z.enum(["unfiled", "mentions"]).optional(),
       kind: z.string().optional(),
       about: z.string().optional(),
       since: z.string().optional(),
@@ -362,6 +363,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             viewerRealmId: boundViewerRealmId,
             ref: args.ref,
             only: args.only,
+            mode: args.mode,
             kind: args.kind,
             about: args.about,
             since: args.since,

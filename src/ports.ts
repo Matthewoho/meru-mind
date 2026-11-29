@@ -166,6 +166,8 @@ export interface DbPort {
   dryRunTransaction<T>(fn: () => T): T;
   getQueryCount(): number;
   resetQueryCount(): void;
+  getFtsQueryCount(): number;
+  resetFtsQueryCount(): void;
 
   // Schema & Meta
   listSchemaMigrations(): SchemaMigrationRecord[];
@@ -374,6 +376,29 @@ export interface DbPort {
     limit: number;
     offset: number;
   }): { rows: UnifiedEntryRef[]; total: number };
+  lsUnfiledRecords(params: {
+    orgId: string;
+    targetRealmId: string;
+    visibleRealmIds: string[];
+    kinds?: RecordKind[];
+    since?: string;
+    until?: string;
+    limit: number;
+    offset: number;
+  }): { rows: UnifiedEntryRef[]; total: number };
+  countUnfiledRecordsBounded(params: {
+    orgId: string;
+    targetRealmId: string;
+    visibleRealmIds: string[];
+    cap: number;
+  }): { count: number; capped: boolean };
+  listRecentUnfiledRecordIds(params: {
+    orgId: string;
+    visibleRealmIds: string[];
+    createdSinceIso: string;
+    kinds?: RecordKind[];
+    limit: number;
+  }): string[];
   listAllRecords(): LedgerRecord[];
   listRecordsBatch(afterId: string, limit: number): LedgerRecord[];
 

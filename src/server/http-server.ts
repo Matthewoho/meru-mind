@@ -41,6 +41,7 @@ import {
   type ActorRole,
   type DistillationLayer,
   type ImportBatchInput,
+  type LsMode,
   type LsOnlyFilter,
   type OidcConfig,
   type OrgPolicy,
@@ -713,14 +714,11 @@ export async function startMindServer(
 
             if (method === "GET" && pathname === "/v1/ls") {
               const onlyRaw = sp.get("only");
-              const only =
-                onlyRaw &&
-                ["realms", "objects", "entries", "files"].includes(onlyRaw)
-                  ? (onlyRaw as LsOnlyFilter)
-                  : undefined;
+              const modeRaw = sp.get("mode");
               const out = await surface.ls({
                 ref: sp.get("ref") ?? undefined,
-                only,
+                only: (onlyRaw ?? undefined) as LsOnlyFilter | undefined,
+                mode: (modeRaw ?? undefined) as LsMode | undefined,
                 kind: sp.get("kind") ?? undefined,
                 about: sp.get("about") ?? undefined,
                 since: sp.get("since") ?? undefined,

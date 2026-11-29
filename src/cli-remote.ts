@@ -26,6 +26,7 @@ import {
   type ImportBatchResult,
   type ImportMappingConfig,
   type ImportTargetLayer,
+  type LsMode,
   type LsOnlyFilter,
   type MountScope,
   type ObjectState,
@@ -143,9 +144,24 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "ls") {
+      const wantUnfiled = bool(flags, "unfiled");
+      const wantMentions = bool(flags, "mentions");
+      if (wantUnfiled && wantMentions) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Cannot combine --unfiled and --mentions",
+          { try: "meru-mind ls --help" },
+        );
+      }
+      const mode: LsMode | undefined = wantUnfiled
+        ? "unfiled"
+        : wantMentions
+          ? "mentions"
+          : undefined;
       const res = await surface.ls({
         ref: sub,
         only: str(flags, "only") as LsOnlyFilter | undefined,
+        mode,
         kind: str(flags, "kind"),
         about: str(flags, "about"),
         since: str(flags, "since"),

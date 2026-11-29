@@ -452,6 +452,10 @@ export interface BriefOutput {
   };
   /** Objects owned by this realm grouped by root kind (omitted when 0 objects). */
   objectIndex?: BriefObjectIndexGroup[];
+  /** Bounded count (capped at 1000 via LIMIT 1001) of relative-to-visibility unfiled active records in this realm (omitted when 0). */
+  unfiledCount?: number;
+  /** Display string for `unfiledCount` (e.g. "42" or "1000+"; omitted when 0). */
+  unfiledCountDisplay?: string;
   recentConclusions: BriefSection<LedgerRecord>;
   omittedChildRealmsCount: number;
   surface: {
@@ -883,6 +887,8 @@ export interface TreeResult {
 
 export type LsTargetType = "realm" | "object" | "thing" | "resource";
 
+export type LsMode = "unfiled" | "mentions";
+
 export interface EntryLinkedObjectRef {
   id: string;
   ref: string;
@@ -947,6 +953,7 @@ export interface LsResult {
   viewerRealmId: string;
   realmArchived?: boolean;
   only?: LsOnlyFilter;
+  mode?: LsMode;
   items: LsEntry[];
   totalMatched: number;
   omittedCount: number;
@@ -954,6 +961,8 @@ export interface LsResult {
   subRealms?: Array<{ id: string; path: string; name: string; slug: string }>;
   objects?: LsObjectSummary[];
   driveFiles?: LsDriveFileItem[];
+  skippedGenericAliases?: string[];
+  approximate?: boolean;
 }
 
 export type WriteRouteSource =
@@ -1134,6 +1143,12 @@ export interface ObjectCard {
   coOccurring: ObjectBriefCoOccurring[];
   narrativeCard?: ObjectCardNarrative;
   cardFreshness?: ObjectCardFreshness;
+  /** Count of recent (90d) unfiled visible records mentioning this object's aliases (omitted when 0). */
+  unfiledMentionsCount?: number;
+  /** Generic aliases skipped by the >200 breaker during unfiled mention scan (omitted when empty). */
+  skippedGenericAliases?: string[];
+  /** True when the 90d unfiled candidate pool exceeded 5,000 records. */
+  unfiledMentionsApproximate?: boolean;
   latestSeq: number;
   recentEntries: LsEntry[];
   try: string;

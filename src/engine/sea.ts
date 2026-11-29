@@ -54,6 +54,7 @@ import {
   type LedgerRecordSummary,
   type LsDriveFileItem,
   type LsEntry,
+  type LsMode,
   type LsObjectSummary,
   type LsOnlyFilter,
   type LsResult,
@@ -117,6 +118,11 @@ import {
   sanitizeNarrativeForAgent,
 } from "./object-rules.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
+import {
+  BRIEF_UNFILED_COUNT_CAP,
+  findUnfiledMentionsForObject,
+  UNFILED_RECORD_KINDS_SET,
+} from "./unfiled.js";
 import {
   createVisibilityHelpers,
   filterVisibleChangeFrames,
@@ -690,6 +696,16 @@ export class SeaEngine {
       }
     }
 
+    // Bounded relative-to-visibility unfiled count (LIMIT 1001; omitted when 0)
+    const unfiledBrief = canSeeSelfLedger
+      ? this.db.countUnfiledRecordsBounded({
+          orgId: targetRealm.orgId,
+          targetRealmId: targetRealm.id,
+          visibleRealmIds: scope.readableLedgerIds,
+          cap: BRIEF_UNFILED_COUNT_CAP,
+        })
+      : { count: 0, capped: false };
+
     return {
       realm: sanitizedCenterRealm,
       ...(targetRealmArchived ? { realmArchived: true } : {}),
@@ -701,6 +717,14 @@ export class SeaEngine {
         raw: rawTotal,
       },
       ...(objectIndex && objectIndex.length > 0 ? { objectIndex } : {}),
+      ...(unfiledBrief.count > 0
+        ? {
+            unfiledCount: unfiledBrief.count,
+            unfiledCountDisplay: unfiledBrief.capped
+              ? `${BRIEF_UNFILED_COUNT_CAP}+`
+              : String(unfiledBrief.count),
+          }
+        : {}),
       recentConclusions: {
         items: recentConclusionsRes.items.map(vis.sanitizeRecord),
         totalCount: recentConclusionsRes.total,
@@ -3036,6 +3060,7 @@ export class SeaEngine {
     target?: string;
     targetType?: LsTargetType;
     only?: LsOnlyFilter;
+    mode?: LsMode;
     kind?: string;
     kinds?: string[];
     tag?: string;
@@ -3082,6 +3107,14 @@ export class SeaEngine {
       );
     }
 
+    const mode = params.mode;
+    if (mode !== undefined && mode !== "unfiled" && mode !== "mentions") {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid ls mode "${String(mode)}". Allowed: unfiled, mentions`,
+      );
+    }
+
     const kindList = Array.from(
       new Set(
         [
@@ -3100,6 +3133,54 @@ export class SeaEngine {
         throw new MindError(
           "INVALID_INPUT",
           `Invalid kind filter "${k}". Allowed record kinds: decision, finding, claim, proposal, verdict, thing, rule; raw kinds: message, artifact, evidence, signal`,
+        );
+      }
+    }
+
+    // Centralized mode mutual-exclusion gate (S15: enforced identically for CLI, stdio MCP, HTTP, HTTP MCP)
+    if (mode !== undefined) {
+      if (includeSuperseded) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `ls --${mode} cannot be combined with --history`,
+        );
+      }
+      if (params.about?.trim()) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `ls --${mode} cannot be combined with --about`,
+        );
+      }
+      if (includeDescendantSeabed) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `ls --${mode} cannot be combined with --include-descendant-seabed`,
+        );
+      }
+      if (params.tag?.trim()) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `ls --${mode} cannot be combined with --tag`,
+        );
+      }
+      if (onlyFilter !== undefined && onlyFilter !== "entries") {
+        throw new MindError(
+          "INVALID_INPUT",
+          `ls --${mode} only allows --only entries (got "${onlyFilter}")`,
+        );
+      }
+      for (const k of kindList) {
+        if (!UNFILED_RECORD_KINDS_SET.has(k)) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `ls --${mode} only allows everyday record kinds (decision, finding, claim, proposal, verdict); "${k}" is not allowed`,
+          );
+        }
+      }
+      if (mode === "mentions" && (params.since?.trim() || params.until?.trim())) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "ls --mentions cannot be combined with --since or --until (window is fixed to created_at within the last 90 days)",
         );
       }
     }
@@ -3212,12 +3293,120 @@ export class SeaEngine {
     let driveFiles: LsDriveFileItem[] | undefined;
     let subRealms: LsResult["subRealms"] | undefined;
     let objectsList: LsObjectSummary[] | undefined;
+    let skippedGenericAliases: string[] | undefined;
+    let mentionsApproximate = false;
     let unifiedRes: { rows: UnifiedEntryRef[]; total: number } = {
       rows: [],
       total: 0,
     };
 
-    if (targetType === "realm") {
+    if (mode === "unfiled") {
+      if (targetType !== "realm") {
+        throw new MindError(
+          "INVALID_INPUT",
+          'ls --unfiled requires a realm reference (e.g. /ops or omitted for bound realm)',
+          { try: "meru-mind ls / --unfiled" },
+        );
+      }
+      const targetRealm = resolveVisibleRealm({
+        realms,
+        orgId: viewerRealm.orgId,
+        ref: normalizedRef,
+        scope,
+      });
+      resolvedId = targetRealm.id;
+      displayTarget = targetRealm.path;
+      targetRealmArchived = isRealmEffectivelyArchived(realms, targetRealm.id);
+      if (readableLedgerSet.has(targetRealm.id)) {
+        unifiedRes = this.db.lsUnfiledRecords({
+          orgId: viewerRealm.orgId,
+          targetRealmId: targetRealm.id,
+          visibleRealmIds: scope.readableLedgerIds,
+          kinds: kindList.length > 0 ? (kindList as RecordKind[]) : undefined,
+          since: params.since,
+          until: params.until,
+          limit,
+          offset,
+        });
+      }
+    } else if (mode === "mentions") {
+      if (targetType !== "unified_object" && targetType !== "object") {
+        throw new MindError(
+          "INVALID_INPUT",
+          'ls --mentions requires an object reference (<kind>:<name>, /<realm>/<kind>:<name>, or obj_...)',
+          { try: "meru-mind ls service:api --mentions" },
+        );
+      }
+      let targetObj: MindObject | null = null;
+      if (targetType === "unified_object" && parsedUnifiedObj) {
+        const resolved = resolveUnifiedObjectRead({
+          db: this.db,
+          realms,
+          orgId: viewerRealm.orgId,
+          parsed: parsedUnifiedObj,
+          scope,
+          vis,
+          verb: "ls",
+        });
+        if (!resolved.object) {
+          throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+        }
+        targetObj = resolved.object;
+        resolvedId = resolved.object.id;
+        displayTarget = resolved.canonicalRef;
+      } else {
+        const visibleObjects = vis.sanitizeObjects(
+          this.db.listObjects({
+            orgId: viewerRealm.orgId,
+            realmIds: scope.readableLedgerIds,
+          }),
+        );
+        targetObj =
+          visibleObjects.find((o) => o.id === normalizedRef) ??
+          visibleObjects.find(
+            (o) =>
+              o.name.toLowerCase() === normalizedRef.toLowerCase() ||
+              `${o.kind}:${o.name}`.toLowerCase() === normalizedRef.toLowerCase(),
+          ) ??
+          null;
+        if (!targetObj) {
+          throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+        }
+        resolvedId = targetObj.id;
+        const dupKeys = computeDuplicateObjectKeys(visibleObjects);
+        displayTarget = formatCanonicalObjectRef(
+          targetObj,
+          vis.getSanitizedRealmPath(targetObj.realmId),
+          dupKeys,
+        );
+      }
+
+      const mentionsRes = findUnfiledMentionsForObject({
+        db: this.db,
+        orgId: viewerRealm.orgId,
+        object: targetObj,
+        visibleRealmIds: scope.readableLedgerIds,
+        kinds: kindList.length > 0 ? (kindList as RecordKind[]) : undefined,
+      });
+      if (mentionsRes.skippedGenericAliases.length > 0) {
+        skippedGenericAliases = mentionsRes.skippedGenericAliases;
+      }
+      mentionsApproximate = mentionsRes.approximate;
+
+      if (mentionsRes.matchedRecordIds.length > 0) {
+        unifiedRes = this.db.lsEntriesByIdsUnified({
+          orgId: viewerRealm.orgId,
+          entryIds: mentionsRes.matchedRecordIds,
+          ledgerRealmIds: scope.readableLedgerIds,
+          seabedRealmIds: [],
+          includeSuperseded: false,
+          kinds: kindList.length > 0 ? kindList : undefined,
+          excludeSensitivities: ["secret"],
+          limit,
+          offset,
+        });
+      }
+    } else if (targetType === "realm") {
       const targetRealm = resolveVisibleRealm({
         realms,
         orgId: viewerRealm.orgId,
@@ -3457,6 +3646,7 @@ export class SeaEngine {
       viewerRealmId: viewerRealm.id,
       ...(targetRealmArchived ? { realmArchived: true } : {}),
       ...(onlyFilter ? { only: onlyFilter } : {}),
+      ...(mode ? { mode } : {}),
       items: page,
       totalMatched: unifiedRes.total,
       omittedCount,
@@ -3464,6 +3654,10 @@ export class SeaEngine {
       ...(subRealms !== undefined ? { subRealms } : {}),
       ...(objectsList !== undefined ? { objects: objectsList } : {}),
       ...(driveFiles !== undefined ? { driveFiles } : {}),
+      ...(skippedGenericAliases && skippedGenericAliases.length > 0
+        ? { skippedGenericAliases }
+        : {}),
+      ...(mentionsApproximate ? { approximate: true } : {}),
     };
   }
 
@@ -4801,6 +4995,15 @@ export class SeaEngine {
             ),
           )
         : [];
+      const unfiledMentions = resolved.object
+        ? findUnfiledMentionsForObject({
+            db: this.db,
+            orgId: viewerRealm.orgId,
+            object: resolved.object,
+            visibleRealmIds: scope.readableLedgerIds,
+          })
+        : null;
+
       const card: ObjectCard = {
         ref: resolved.canonicalRef,
         kind: resolved.objectKind,
@@ -4834,6 +5037,15 @@ export class SeaEngine {
         children,
         coOccurring,
         ...(narrativeCard ? { narrativeCard, cardFreshness } : {}),
+        ...(unfiledMentions && unfiledMentions.matchedRecordIds.length > 0
+          ? { unfiledMentionsCount: unfiledMentions.matchedRecordIds.length }
+          : {}),
+        ...(unfiledMentions && unfiledMentions.skippedGenericAliases.length > 0
+          ? { skippedGenericAliases: unfiledMentions.skippedGenericAliases }
+          : {}),
+        ...(unfiledMentions && unfiledMentions.approximate
+          ? { unfiledMentionsApproximate: true }
+          : {}),
         latestSeq,
         recentEntries,
         try: `meru-mind ls ${resolved.canonicalRef}`,

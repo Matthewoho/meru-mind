@@ -344,6 +344,7 @@ export class LocalMindSurface implements MindSurface {
       viewerRealmId: this.principal.boundRealmId,
       ref: params?.ref,
       only: params?.only,
+      mode: params?.mode,
       kind: params?.kind,
       about: params?.about,
       since: params?.since,

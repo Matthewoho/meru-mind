@@ -16,6 +16,7 @@ import type {
   ImportBatchInput,
   ImportBatchResult,
   LedgerRecord,
+  LsMode,
   LsOnlyFilter,
   LsResult,
   MindObject,
@@ -57,6 +58,7 @@ export interface SurfaceTreeParams {
 export interface SurfaceLsParams {
   ref?: string;
   only?: LsOnlyFilter;
+  mode?: LsMode;
   kind?: string;
   about?: string;
   since?: string;

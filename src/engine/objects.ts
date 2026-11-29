@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import { assertSafeIdentifier } from "../adapters/local-drive.js";
-import { parseSearchQuery } from "../adapters/sqlite-db.js";
 import { assertValidObjectRefParts } from "./refs.js";
 import {
   compileAliasMatcher,
@@ -42,6 +41,7 @@ import {
   type TokenWriteScope,
 } from "../types.js";
 import { normalizeScopeText } from "./scope-text.js";
+import { buildAliasFtsExpr } from "./unfiled.js";
 import { createVisibilityHelpers, sanitizeRealmsForScope } from "./visibility.js";
 import { hasActiveRulesOnObjectHierarchy } from "./object-rules.js";
 
@@ -847,20 +847,6 @@ export class ObjectEngine {
       const allMatchedMentionIds = new Set<string>();
       const aliasHits: Record<string, number> = {};
       let mentionsApproximate = false;
-
-      const buildAliasFtsExpr = (aliasNorm: string): string | null => {
-        const parsed = parseSearchQuery(aliasNorm);
-        const clauses: string[] = [];
-        if (parsed.ftsAndExpression) {
-          clauses.push(`(${parsed.ftsAndExpression})`);
-        }
-        if (aliasNorm.includes(" ") && /^[a-z0-9 ]+$/.test(aliasNorm)) {
-          const underscored = aliasNorm.replace(/ /g, "_");
-          clauses.push(`"${underscored.replace(/"/g, '""')}"`);
-        }
-        if (clauses.length === 0) return null;
-        return clauses.length === 1 ? clauses[0]! : clauses.join(" OR ");
-      };
 
       const MAX_FTS_CANDIDATES = 500;
       for (const alias of aliases) {
