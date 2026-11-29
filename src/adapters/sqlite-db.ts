@@ -3018,10 +3018,10 @@ export class SqliteDb implements DbPort {
     const sql = `
       SELECT realm_id, COUNT(DISTINCT entry_id) AS c FROM (
         SELECT o.realm_id AS realm_id, eo.entry_id AS entry_id
-        FROM entry_objects eo
-        JOIN objects o ON o.id = eo.object_id AND o.org_id = eo.org_id
-        JOIN records r ON r.id = eo.entry_id AND r.org_id = eo.org_id
-        WHERE eo.org_id = ?
+        FROM objects o
+        CROSS JOIN entry_objects eo ON eo.org_id = o.org_id AND eo.object_id = o.id
+        JOIN records r ON r.id = eo.entry_id AND +r.org_id = o.org_id
+        WHERE o.org_id = ?
           AND o.realm_id IN (${placeholders(filter.realmIds.length)})
           AND r.realm_id != o.realm_id
           AND r.status = 'active'
@@ -3029,10 +3029,10 @@ export class SqliteDb implements DbPort {
           ${sensClauseRec}
         UNION
         SELECT o.realm_id AS realm_id, eo.entry_id AS entry_id
-        FROM entry_objects eo
-        JOIN objects o ON o.id = eo.object_id AND o.org_id = eo.org_id
-        JOIN seabed_entries s ON s.id = eo.entry_id AND s.org_id = eo.org_id
-        WHERE eo.org_id = ?
+        FROM objects o
+        CROSS JOIN entry_objects eo ON eo.org_id = o.org_id AND eo.object_id = o.id
+        JOIN seabed_entries s ON s.id = eo.entry_id AND +s.org_id = o.org_id
+        WHERE o.org_id = ?
           AND o.realm_id IN (${placeholders(filter.realmIds.length)})
           AND s.realm_id != o.realm_id
           AND s.redacted_at IS NULL
@@ -3098,7 +3098,7 @@ export class SqliteDb implements DbPort {
       fromParams: SQLInputValue[] = [],
     ) => {
       const where: string[] = [
-        `r.org_id = ?`,
+        `+r.org_id = ?`,
         ...realmConditions,
         `r.redacted_at IS NULL`,
         params.includeSuperseded ? `r.status != 'retracted'` : `r.status = 'active'`,
@@ -3148,7 +3148,7 @@ export class SqliteDb implements DbPort {
       fromParams: SQLInputValue[] = [],
     ) => {
       const where: string[] = [
-        `s.org_id = ?`,
+        `+s.org_id = ?`,
         ...realmConditions,
         `s.redacted_at IS NULL`,
       ];
@@ -3292,9 +3292,9 @@ export class SqliteDb implements DbPort {
 
     if (params.ledgerRealmIds.length > 0) {
       const where: string[] = [
-        `r.org_id = ?`,
+        `+r.org_id = ?`,
         `r.id IN (${placeholders(uniqueIds.length)})`,
-        `r.realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
+        `+r.realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
         `r.redacted_at IS NULL`,
         params.includeSuperseded ? `r.status != 'retracted'` : `r.status = 'active'`,
       ];
@@ -3333,9 +3333,9 @@ export class SqliteDb implements DbPort {
 
     if (params.seabedRealmIds.length > 0) {
       const where: string[] = [
-        `s.org_id = ?`,
+        `+s.org_id = ?`,
         `s.id IN (${placeholders(uniqueIds.length)})`,
-        `s.realm_id IN (${placeholders(params.seabedRealmIds.length)})`,
+        `+s.realm_id IN (${placeholders(params.seabedRealmIds.length)})`,
         `s.redacted_at IS NULL`,
       ];
       const bParams: SQLInputValue[] = [
@@ -3401,6 +3401,63 @@ export class SqliteDb implements DbPort {
     };
   }
 
+  private buildUnfiledVisibleObjectsCteAndPredicates(params: {
+    orgId: string;
+    visibleRealmIds: string[];
+    realmConditionSql: string;
+    realmConditionParams: SQLInputValue[];
+    extraConditionsSql?: string[];
+    extraParams?: SQLInputValue[];
+  }): {
+    ctePrefix: string;
+    whereClause: string;
+    sqlParams: SQLInputValue[];
+  } {
+    const visJson = JSON.stringify(params.visibleRealmIds);
+    const ctePrefix = `WITH vis_objs(id, ltag) AS MATERIALIZED (
+      SELECT o.id, LOWER(o.kind || ':' || o.name)
+      FROM objects o
+      WHERE o.org_id = ?
+        AND o.realm_id IN (SELECT value FROM json_each(?))
+    )`;
+    const where: string[] = [
+      `+r.org_id = ?`,
+      params.realmConditionSql,
+      `r.status = 'active'`,
+      `r.redacted_at IS NULL`,
+      `r.sensitivity != 'secret'`,
+      `r.kind NOT IN ('rule', 'thing')`,
+      `r.thing_id IS NULL`,
+      ...(params.extraConditionsSql ?? []),
+      `NOT EXISTS (
+        SELECT 1
+        FROM entry_objects eo
+        WHERE eo.entry_id = r.id
+          AND +eo.org_id = r.org_id
+          AND +eo.object_id IN (SELECT id FROM vis_objs)
+      )`,
+      `NOT EXISTS (
+        SELECT 1
+        FROM resource_tags rt
+        WHERE rt.entry_id = r.id
+          AND +rt.org_id = r.org_id
+          AND LOWER(rt.tag) IN (SELECT ltag FROM vis_objs)
+      )`,
+    ];
+    const sqlParams: SQLInputValue[] = [
+      params.orgId,
+      visJson,
+      params.orgId,
+      ...params.realmConditionParams,
+      ...(params.extraParams ?? []),
+    ];
+    return {
+      ctePrefix,
+      whereClause: where.join(" AND "),
+      sqlParams,
+    };
+  }
+
   lsUnfiledRecords(params: {
     orgId: string;
     targetRealmId: string;
@@ -3414,57 +3471,33 @@ export class SqliteDb implements DbPort {
     if (params.visibleRealmIds.length === 0) {
       return { rows: [], total: 0 };
     }
-    const visJson = JSON.stringify(params.visibleRealmIds);
-    const where: string[] = [
-      `r.org_id = ?`,
-      `r.realm_id = ?`,
-      `r.status = 'active'`,
-      `r.redacted_at IS NULL`,
-      `r.sensitivity != 'secret'`,
-      `r.kind NOT IN ('rule', 'thing')`,
-      `r.thing_id IS NULL`,
-      `NOT EXISTS (
-        SELECT 1
-        FROM entry_objects eo
-        JOIN objects o ON o.id = eo.object_id
-        WHERE eo.org_id = r.org_id
-          AND eo.entry_id = r.id
-          AND o.org_id = r.org_id
-          AND o.realm_id IN (SELECT value FROM json_each(?))
-      )`,
-      `NOT EXISTS (
-        SELECT 1
-        FROM resource_tags rt
-        JOIN objects o ON o.org_id = rt.org_id
-          AND LOWER(o.kind || ':' || o.name) = LOWER(rt.tag)
-        WHERE rt.org_id = r.org_id
-          AND rt.entry_id = r.id
-          AND o.realm_id IN (SELECT value FROM json_each(?))
-      )`,
-    ];
-    const sqlParams: SQLInputValue[] = [
-      params.orgId,
-      params.targetRealmId,
-      visJson,
-      visJson,
-    ];
-
+    const extraWhere: string[] = [];
+    const extraParams: SQLInputValue[] = [];
     if (params.kinds && params.kinds.length > 0) {
-      where.push(`r.kind IN (${placeholders(params.kinds.length)})`);
-      sqlParams.push(...params.kinds);
+      extraWhere.push(`r.kind IN (${placeholders(params.kinds.length)})`);
+      extraParams.push(...params.kinds);
     }
     if (params.since) {
-      where.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
-      sqlParams.push(params.since);
+      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
+      extraParams.push(params.since);
     }
     if (params.until) {
-      where.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
-      sqlParams.push(params.until);
+      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
+      extraParams.push(params.until);
     }
 
-    const whereClause = where.join(" AND ");
+    const { ctePrefix, whereClause, sqlParams } =
+      this.buildUnfiledVisibleObjectsCteAndPredicates({
+        orgId: params.orgId,
+        visibleRealmIds: params.visibleRealmIds,
+        realmConditionSql: `r.realm_id = ?`,
+        realmConditionParams: [params.targetRealmId],
+        extraConditionsSql: extraWhere,
+        extraParams,
+      });
+
     const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS c FROM records r WHERE ${whereClause}`)
+      .prepare(`${ctePrefix} SELECT COUNT(*) AS c FROM records r WHERE ${whereClause}`)
       .get(...sqlParams) as { c: number };
     const total = Number(totalRow.c);
     if (total === 0) {
@@ -3472,7 +3505,8 @@ export class SqliteDb implements DbPort {
     }
     const rows = this.db
       .prepare(
-        `SELECT r.id, r.occurred_at, r.created_at
+        `${ctePrefix}
+         SELECT r.id, r.occurred_at, r.created_at
          FROM records r
          WHERE ${whereClause}
          ORDER BY (r.occurred_at IS NULL) ASC, r.occurred_at DESC, r.created_at DESC, r.id DESC
@@ -3501,47 +3535,24 @@ export class SqliteDb implements DbPort {
     if (params.visibleRealmIds.length === 0 || params.cap <= 0) {
       return { count: 0, capped: false };
     }
-    const visJson = JSON.stringify(params.visibleRealmIds);
+    const { ctePrefix, whereClause, sqlParams } =
+      this.buildUnfiledVisibleObjectsCteAndPredicates({
+        orgId: params.orgId,
+        visibleRealmIds: params.visibleRealmIds,
+        realmConditionSql: `r.realm_id = ?`,
+        realmConditionParams: [params.targetRealmId],
+      });
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS c FROM (
+        `${ctePrefix}
+         SELECT COUNT(*) AS c FROM (
            SELECT 1
            FROM records r
-           WHERE r.org_id = ?
-             AND r.realm_id = ?
-             AND r.status = 'active'
-             AND r.redacted_at IS NULL
-             AND r.sensitivity != 'secret'
-             AND r.kind NOT IN ('rule', 'thing')
-             AND r.thing_id IS NULL
-             AND NOT EXISTS (
-               SELECT 1
-               FROM entry_objects eo
-               JOIN objects o ON o.id = eo.object_id
-               WHERE eo.org_id = r.org_id
-                 AND eo.entry_id = r.id
-                 AND o.org_id = r.org_id
-                 AND o.realm_id IN (SELECT value FROM json_each(?))
-             )
-             AND NOT EXISTS (
-               SELECT 1
-               FROM resource_tags rt
-               JOIN objects o ON o.org_id = rt.org_id
-                 AND LOWER(o.kind || ':' || o.name) = LOWER(rt.tag)
-               WHERE rt.org_id = r.org_id
-                 AND rt.entry_id = r.id
-                 AND o.realm_id IN (SELECT value FROM json_each(?))
-             )
+           WHERE ${whereClause}
            LIMIT ?
          )`,
       )
-      .get(
-        params.orgId,
-        params.targetRealmId,
-        visJson,
-        visJson,
-        params.cap + 1,
-      ) as { c: number };
+      .get(...sqlParams, params.cap + 1) as { c: number };
     const c = Number(row.c);
     if (c > params.cap) {
       return { count: params.cap, capped: true };
@@ -3560,50 +3571,27 @@ export class SqliteDb implements DbPort {
       return [];
     }
     const visJson = JSON.stringify(params.visibleRealmIds);
-    const where: string[] = [
-      `r.org_id = ?`,
-      `r.realm_id IN (SELECT value FROM json_each(?))`,
-      `r.status = 'active'`,
-      `r.redacted_at IS NULL`,
-      `r.sensitivity != 'secret'`,
-      `r.kind NOT IN ('rule', 'thing')`,
-      `r.thing_id IS NULL`,
-      `r.created_at >= ?`,
-      `NOT EXISTS (
-        SELECT 1
-        FROM entry_objects eo
-        JOIN objects o ON o.id = eo.object_id
-        WHERE eo.org_id = r.org_id
-          AND eo.entry_id = r.id
-          AND o.org_id = r.org_id
-          AND o.realm_id IN (SELECT value FROM json_each(?))
-      )`,
-      `NOT EXISTS (
-        SELECT 1
-        FROM resource_tags rt
-        JOIN objects o ON o.org_id = rt.org_id
-          AND LOWER(o.kind || ':' || o.name) = LOWER(rt.tag)
-        WHERE rt.org_id = r.org_id
-          AND rt.entry_id = r.id
-          AND o.realm_id IN (SELECT value FROM json_each(?))
-      )`,
-    ];
-    const sqlParams: SQLInputValue[] = [
-      params.orgId,
-      visJson,
-      params.createdSinceIso,
-      visJson,
-      visJson,
-    ];
+    const extraWhere: string[] = [`r.created_at >= ?`];
+    const extraParams: SQLInputValue[] = [params.createdSinceIso];
     if (params.kinds && params.kinds.length > 0) {
-      where.push(`r.kind IN (${placeholders(params.kinds.length)})`);
-      sqlParams.push(...params.kinds);
+      extraWhere.push(`r.kind IN (${placeholders(params.kinds.length)})`);
+      extraParams.push(...params.kinds);
     }
+    const { ctePrefix, whereClause, sqlParams } =
+      this.buildUnfiledVisibleObjectsCteAndPredicates({
+        orgId: params.orgId,
+        visibleRealmIds: params.visibleRealmIds,
+        realmConditionSql: `r.realm_id IN (SELECT value FROM json_each(?))`,
+        realmConditionParams: [visJson],
+        extraConditionsSql: extraWhere,
+        extraParams,
+      });
     const rows = this.db
       .prepare(
-        `SELECT r.id
+        `${ctePrefix}
+         SELECT r.id
          FROM records r
-         WHERE ${where.join(" AND ")}
+         WHERE ${whereClause}
          ORDER BY r.created_at DESC, r.id DESC
          LIMIT ?`,
       )
@@ -4212,7 +4200,7 @@ export class SqliteDb implements DbPort {
            JOIN records r ON r.id = eo.entry_id
            WHERE eo.org_id = ?
              AND eo.object_id = ?
-             AND r.org_id = ?
+             AND +r.org_id = ?
              AND r.realm_id IN (${placeholders(params.ledgerRealmIds.length)})
              AND r.status = 'active'
              AND r.redacted_at IS NULL
@@ -4241,7 +4229,7 @@ export class SqliteDb implements DbPort {
            JOIN seabed_entries s ON s.id = eo.entry_id
            WHERE eo.org_id = ?
              AND eo.object_id = ?
-             AND s.org_id = ?
+             AND +s.org_id = ?
              AND s.realm_id IN (${placeholders(params.seabedRealmIds.length)})
              AND s.redacted_at IS NULL
              AND s.sensitivity != 'secret'${excludeClause}`,
@@ -4320,7 +4308,7 @@ export class SqliteDb implements DbPort {
     const rows = orgId
       ? (this.db
           .prepare(
-            `SELECT object_id FROM entry_objects WHERE entry_id = ? AND org_id = ? ORDER BY object_id ASC`,
+            `SELECT object_id FROM entry_objects WHERE entry_id = ? AND +org_id = ? ORDER BY object_id ASC`,
           )
           .all(entryId, orgId) as Array<{ object_id: string }>)
       : (this.db
@@ -4344,7 +4332,7 @@ export class SqliteDb implements DbPort {
       const rows = this.db
         .prepare(
           `SELECT entry_id, object_id FROM entry_objects
-           WHERE org_id = ? AND entry_id IN (${placeholders(slice.length)})
+           WHERE +org_id = ? AND entry_id IN (${placeholders(slice.length)})
            ORDER BY object_id ASC`,
         )
         .all(orgId, ...slice) as Array<{ entry_id: string; object_id: string }>;
@@ -4364,7 +4352,7 @@ export class SqliteDb implements DbPort {
         `SELECT DISTINCT o.realm_id
          FROM entry_objects eo
          JOIN objects o ON o.id = eo.object_id
-         WHERE eo.entry_id = ? AND eo.org_id = ? AND o.org_id = ?`,
+         WHERE eo.entry_id = ? AND +eo.org_id = ? AND +o.org_id = ?`,
       )
       .all(entryId, orgId, orgId) as Array<{ realm_id: string }>;
     return rows.map((r) => String(r.realm_id));
@@ -4385,7 +4373,7 @@ export class SqliteDb implements DbPort {
           `SELECT DISTINCT eo.entry_id, o.realm_id
            FROM entry_objects eo
            JOIN objects o ON o.id = eo.object_id
-           WHERE eo.org_id = ? AND o.org_id = ? AND eo.entry_id IN (${placeholders(slice.length)})`,
+           WHERE +eo.org_id = ? AND +o.org_id = ? AND eo.entry_id IN (${placeholders(slice.length)})`,
         )
         .all(orgId, orgId, ...slice) as Array<{
         entry_id: string;
@@ -4452,7 +4440,7 @@ export class SqliteDb implements DbPort {
     const rows = orgId
       ? (this.db
           .prepare(
-            `SELECT tag FROM resource_tags WHERE entry_id = ? AND org_id = ? ORDER BY tag ASC`,
+            `SELECT tag FROM resource_tags WHERE entry_id = ? AND +org_id = ? ORDER BY tag ASC`,
           )
           .all(entryId, orgId) as Array<{ tag: string }>)
       : (this.db
@@ -4476,7 +4464,7 @@ export class SqliteDb implements DbPort {
       const rows = this.db
         .prepare(
           `SELECT entry_id, tag FROM resource_tags
-           WHERE org_id = ? AND entry_id IN (${placeholders(slice.length)})
+           WHERE +org_id = ? AND entry_id IN (${placeholders(slice.length)})
            ORDER BY tag ASC`,
         )
         .all(orgId, ...slice) as Array<{ entry_id: string; tag: string }>;
@@ -5491,7 +5479,7 @@ export class SqliteDb implements DbPort {
         sqlParams.push(...objIds);
         // 3. Record, seabed, and resource_tag events for entries linked via entry_objects
         aboutClauses.push(
-          `(cl.entity_type IN ('record', 'seabed', 'resource_tag') AND EXISTS (SELECT 1 FROM entry_objects eo WHERE eo.org_id = cl.org_id AND eo.entry_id = cl.entity_id AND eo.object_id IN (${objPh})))`,
+          `(cl.entity_type IN ('record', 'seabed', 'resource_tag') AND EXISTS (SELECT 1 FROM entry_objects eo WHERE +eo.org_id = cl.org_id AND eo.entry_id = cl.entity_id AND +eo.object_id IN (${objPh})))`,
         );
         sqlParams.push(...objIds);
         // 4. card_object distillations settled for the target object (or its visible descendants)

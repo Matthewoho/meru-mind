@@ -521,12 +521,12 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(JSON.stringify(localTools).length).toBeLessThanOrEqual(6000);
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
 
-    // 5. v0.8.0 parity across package.json, MERU_MIND_VERSION, compose, docs, README, THREAT_MODEL
+    // 5. Version parity across package.json, MERU_MIND_VERSION, compose, docs, README, THREAT_MODEL
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.0");
-    expect(MERU_MIND_VERSION).toBe("0.8.0");
+    expect(pkg.version).toBe("0.8.1");
+    expect(MERU_MIND_VERSION).toBe("0.8.1");
     for (const rel of [
       "deploy/docker-compose.yml",
       "deploy/docker-compose.oidc-pocketid.yml",
@@ -534,13 +534,15 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
       "docs/deployment-and-frontend.md",
     ]) {
       expect(fs.readFileSync(path.resolve(rel), "utf8")).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.0}",
+        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.1}",
       );
     }
-    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("Known Limitations (`v0.8.0`)");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("Known Limitations (`v0.8.1`)");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.0`**:");
-    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("已知局限（`v0.8.0`）");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.1`**:");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("已知局限（`v0.8.1`）");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.0`**：");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.1`**：");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.8.0`)");
   });
 

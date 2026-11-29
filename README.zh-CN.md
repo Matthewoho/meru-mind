@@ -134,7 +134,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.8.0`）
+### 已知局限（`v0.8.1`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -163,7 +163,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.8.0`）
+## 已交付能力演进（`v0.2.0` → `v0.8.1`）
 
 完整云端自托管部署方案、安全模型与自定义前端指南见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -182,6 +182,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.6.6`**：Studio UI 沙箱化离线 Mermaid 渲染（SHA-256 校验内置 `mermaid@11.17.2`，通过 HTTP `Content-Security-Policy: sandbox allow-scripts` 在不透明 `null` 源隔离 iframe 中渲染，`securityLevel: "strict"` + `connect-src 'none'` + 懒加载串行队列 + 单图 50,000 字符 / 单篇 20 图上限 + 图表/源码/展开/复制工具栏 + 深浅主题原地同步 + 源码优先降级）、全站防跳顶滚动保活（独立 `#meru-popover-layer` / `#meru-modal-layer`、局部在线面板刷新、增量「加载更多」像素级保位与极简分页底栏）、基于真实挂载尺寸的弹窗精确定位，以及去黑话的在线状态视图（移除「未挂事」合成桶，统一「按任务 / 按成员 / 未关联任务」大白话文案）。
 - **`v0.7.0`**：零 Schema 迁移（保持 Schema v14）的对象中心记忆内核与 Studio 中央对象主视图——Slice 0 可见性安全收敛（仅统计可见非 secret 非 redacted 对象计数与 ID、统一 `filterVisibleChangeFrames` 覆盖 `changes`/Pump/WebSocket/`write` 碰撞提示、`import verify --check-realm` 显式 `--target` 与无探针 `show sea_<id>` 下潜提示）、Slice 1 对象级规矩与 `show <object> [--with <objRef>...]` 完整对象简报（`within` 祖先上行继承、永不截断的 `realm > object > with` 规矩分层、识界简报拆分识界规矩与对象规矩、治理域内 I4 减法写守卫与 I3 写时绑定规矩回显）、Slice 3 L3 `card_object` 对象叙事卡（`POST /v1/settle` + secret-guard + 32 KB 上限、L5 源码闭包失败即隐藏、按读者现算的 V3 新鲜度 `fresh | soft_stale | hard_stale`、`hard_stale` 自动隐藏旧叙事与仅人类可读历史叙事、防提示词注入标题降级与 SQL 级 `changes --about <objRef>`），以及 Studio 全宽中央 Object Page（`?object=...`、默认收起右栏、单行线性 SVG 信号条、活跃决定收束、三态 L3 叙事卡与保位加载记录流）。
 - **`v0.8.0`**：Slice 2 对象发现、未归位分拣与 Studio 对象森林（Schema v15 仅增单可空列 `objects.scope`，零新表、零新索引、`src/policy.ts` 零改动、MCP 严守 7 工具且 wire JSON `<= 6000`）——人工管理员 `object set --scope`（280 字单行 NFC/bidi/secret-guard 校验、Cookie `403`、不进 `tree` 且空值省略保兼容）、相对可见性 `unfiled` 谓词（SQL 层排除 `rule`/`thing`、零隐藏兄弟域存在性神谕）驱动 `ls <realm> --unfiled`、`ls <object> --mentions`（90 天 `created_at` 窗口、空候选集 0 次 FTS 与可见集内 `>200` 泛词熔断）及 `show /realm` 有界 `unfiledCount`（`1000+`）、仅限 CLI/stdio 入口读取的默认 `--about`（`--about` > `MERU_MIND_DEFAULT_ABOUT` > 非符号链接 `.meru-mind-about`，退出口 `--about none` / `about: []`，仅作用于日常 `write` 并在零 `about` 时通过统一 `buildWriteEcho()` 返回 `unfiled: true` 与 `suggestedObjects`）、独立前导 `/` 路径别名命名空间与只读 `show`/`ls` 不透明报错后回退（V8），以及 Studio 左栏默认折叠懒渲染 Root-`kind` 对象森林、底部 `未归位 N` 单条并发 `<= 4` 批量归位视图、对象页 `scope` 与可点击 `[SVG提及] N` 一键归位面板、`⌘K` 即时对象搜索、25 行 `SKILL.md`、Curator Workflow 3 与 `REALM_METHOD.md` 第 5 节。
+- **`v0.8.1`**：零迁移 SQLite 冷规划器性能修复（保持 Schema v15、零 `ANALYZE` / `sqlite_stat1`、`src/policy.ts` 零改动）——消除无统计信息单组织库下的单列 `(org_id=?)` 误选索引扫描：抽离共享 `MATERIALIZED` 可见对象 CTE 与 `+org_id`/`+eo.object_id` 重写 3 条 unfiled 查询（`lsUnfiledRecords`、`countUnfiledRecordsBounded`、`listRecentUnfiledRecordIds`），在 6 条按 `entry_id` 查表方法上固定主键寻址，同步修复 `lsRealmEntriesUnified`、`lsEntriesByIdsUnified`、`countVisibleLinkedEntriesForObject`、`countLinkedEntriesByObjectRealm` 与 `listChangeLogForPump` 的冷规划器退化；`v02a-perf` 升级为冷库（无统计信息）与 `ANALYZE` 后双跑门禁，并新增动态冷规划器 EQP 与旧版 SQL 语义对拍门禁（`test/v081-cold-planner-gate.test.ts`）。
 
 ## 开源协议
 

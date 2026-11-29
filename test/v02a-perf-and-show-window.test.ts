@@ -180,8 +180,8 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     }
 
     // Hook rawDb.prepare to EXPLAIN QUERY PLAN the ACTUAL SQL statements emitted by SqliteDb
+    // Verify BOTH cold planner (zero sqlite_stat1, matching production) AND warm planner (after ANALYZE)
     const rawDb = (engine.db as unknown as { rawDb: DatabaseSync }).rawDb;
-    rawDb.exec("ANALYZE");
     const origPrepare = rawDb.prepare.bind(rawDb);
     const captured: Array<{ sql: string; params: unknown[] }> = [];
     (rawDb as unknown as { prepare: unknown }).prepare = (sql: string) => {
@@ -210,7 +210,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       );
     };
 
-    try {
+    const assertAllEqpInvariants = (phase: "cold" | "warm") => {
       for (const sens of [
         ["secret"] as const,
         ["secret", "confidential"] as const,
@@ -226,8 +226,12 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
           pCountActive!.some((d) =>
             /USING COVERING INDEX idx_records_live_(counts|ls)/.test(d),
           ),
+          `[${phase}] countActiveRecordsByRealm (${sens.join(",")})`,
         ).toBe(true);
-        expect(pCountActive!.some((d) => /TEMP B-TREE/.test(d))).toBe(false);
+        expect(
+          pCountActive!.some((d) => /TEMP B-TREE/.test(d)),
+          `[${phase}] countActiveRecordsByRealm no TEMP B-TREE`,
+        ).toBe(false);
 
         const [pCountKind] = explainEmitted(() =>
           engine.db.countRecordsByKind({
@@ -239,6 +243,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
           pCountKind!.some((d) =>
             /USING COVERING INDEX idx_records_live_(counts|ls)/.test(d),
           ),
+          `[${phase}] countRecordsByKind (${sens.join(",")})`,
         ).toBe(true);
 
         const [pCountSea] = explainEmitted(() =>
@@ -251,6 +256,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
           pCountSea!.some((d) =>
             /USING COVERING INDEX idx_seabed_live_ls/.test(d),
           ),
+          `[${phase}] countSeabedByRealm (${sens.join(",")})`,
         ).toBe(true);
 
         const lsPlans = explainEmitted(() =>
@@ -270,17 +276,21 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
         for (const p of lsPlans) {
           expect(
             p.some((d) => /SEARCH r USING COVERING INDEX idx_records_live_ls/.test(d)),
+            `[${phase}] lsRealmEntriesUnified records covering index`,
           ).toBe(true);
           expect(
             p.some((d) => /SEARCH s USING COVERING INDEX idx_seabed_live_ls/.test(d)),
+            `[${phase}] lsRealmEntriesUnified seabed covering index`,
           ).toBe(true);
           expect(
             p.some((d) => /SEARCH r USING INDEX sqlite_autoindex_records_1/.test(d)),
+            `[${phase}] lsRealmEntriesUnified linked records PK`,
           ).toBe(true);
           expect(
             p.some((d) =>
               /SEARCH s USING INDEX sqlite_autoindex_seabed_entries_1/.test(d),
             ),
+            `[${phase}] lsRealmEntriesUnified linked seabed PK`,
           ).toBe(true);
           expect(
             p.some(
@@ -288,9 +298,23 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
                 /^SCAN (r|s)\b/.test(d) ||
                 /idx_records_org_external_ref/.test(d),
             ),
+            `[${phase}] lsRealmEntriesUnified no full scan or org_external_ref`,
           ).toBe(false);
         }
       }
+    };
+
+    try {
+      // 1. Cold DB (no sqlite_stat% tables — matches production)
+      const statBefore = origPrepare(
+        `SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'`,
+      ).all();
+      expect(statBefore).toHaveLength(0);
+      assertAllEqpInvariants("cold");
+
+      // 2. Warm DB (after ANALYZE)
+      rawDb.exec("ANALYZE");
+      assertAllEqpInvariants("warm");
     } finally {
       (rawDb as unknown as { prepare: unknown }).prepare = origPrepare;
     }
