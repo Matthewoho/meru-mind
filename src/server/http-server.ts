@@ -852,6 +852,15 @@ export async function startMindServer(
                   'Field "about" must be an array of strings',
                 );
               }
+              if (
+                raw.strictAbout !== undefined &&
+                typeof raw.strictAbout !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "strictAbout" must be a boolean',
+                );
+              }
               const body = raw as unknown as SurfaceWriteInput;
               const lastSeqHeader = req.headers["x-meru-last-read-seq"];
               const parsedHeaderSeq =

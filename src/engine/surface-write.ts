@@ -115,6 +115,127 @@ export interface WriteEchoResult {
 export const MAX_WRITE_ECHO_VISIBLE_ALIASES = 5000;
 export const MAX_WRITE_ECHO_SUGGESTIONS = 3;
 
+/**
+ * Parses `MERU_MIND_STRICT_ABOUT` (truthy: `"1"`, `"true"`, `"yes"`, case-insensitive).
+ * MUST ONLY be read at CLI / remote-client entrypoints, never inside `LocalMindSurface` or `meru-mind serve`.
+ */
+export function parseStrictAboutEnv(
+  raw: string | undefined = process.env.MERU_MIND_STRICT_ABOUT,
+): boolean {
+  if (typeof raw !== "string") return false;
+  const norm = raw.trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes";
+}
+
+/**
+ * Pre-routing zero-side-effect strict `--about` validator (v0.8.2 C7).
+ * MUST be invoked strictly BEFORE `resolveWriteTargetRealm` (so `open`-mode Tier 4 never lazily
+ * creates `/inbox`), BEFORE idempotency checks, and BEFORE any DB write!
+ *
+ * - No-op when `strictAbout !== true` or `about.length === 0` (explicit `--about none` / `about: []` succeeds).
+ * - Ambiguous visible same-kind alias (>= 2 visible matches) -> throws `AMBIGUOUS_REF` listing strictly visible candidates.
+ * - Unresolved ref (missed exact, `thing`, and unique visible alias/normalized name) -> throws `NOT_FOUND`
+ *   with visible cross-kind candidates (if any) and `createObjectHint` in `try`, strictly byte-for-byte
+ *   identical whether a hidden object exists or no object exists at all (zero existence oracle).
+ */
+export function assertStrictAboutResolved(params: {
+  db: DbPort;
+  realms: Realm[];
+  mounts: RealmMount[];
+  scope: AccessScope;
+  orgId: string;
+  actor: Actor;
+  viewerRealmId: string;
+  about: string[];
+  allowAliasResolution?: boolean;
+  strictAbout?: boolean;
+}): ResolveAboutRefsForWriteResult | null {
+  if (params.strictAbout !== true || params.about.length === 0) {
+    return null;
+  }
+
+  const vis = createVisibilityHelpers({
+    db: params.db,
+    realms: params.realms,
+    mounts: params.mounts,
+    actor: params.actor,
+    viewerRealmId: params.viewerRealmId,
+    scope: params.scope,
+    includeDescendantSeabed: false,
+  });
+
+  const resolved = resolveAboutRefsForWrite({
+    db: params.db,
+    realms: params.realms,
+    orgId: params.orgId,
+    about: params.about,
+    scope: params.scope,
+    vis,
+    allowAliasResolution: params.allowAliasResolution,
+  });
+
+  if (resolved.ambiguousAliases.length > 0) {
+    const firstAmb = resolved.ambiguousAliases[0]!;
+    const candidates = firstAmb.candidates.map((c) => c.ref);
+    const firstSafe = formatShellSafeObjectRef(
+      firstAmb.candidates[0]!.ref,
+      firstAmb.candidates[0]!.id,
+    );
+    throw new MindError(
+      "AMBIGUOUS_REF",
+      `Object alias "${firstAmb.input}" matched ${candidates.length} visible "${firstAmb.objectKind}" objects`,
+      {
+        candidates,
+        try: `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${firstSafe}`,
+      },
+    );
+  }
+
+  if (resolved.unresolvedRefs.length > 0) {
+    const firstMissing = resolved.unresolvedRefs[0]!;
+    const allVisibleObjects = vis.sanitizeObjects(
+      params.db.listObjects({
+        orgId: params.orgId,
+        realmIds: params.scope.readableLedgerIds,
+      }),
+    );
+    const aliasesByObject = new Map<string, ObjectAlias[]>();
+    if (allVisibleObjects.length > 0) {
+      const rows = params.db.listObjectAliases(
+        allVisibleObjects.map((o) => o.id),
+      );
+      for (const row of rows) {
+        const list = aliasesByObject.get(row.objectId);
+        if (list) list.push(row);
+        else aliasesByObject.set(row.objectId, [row]);
+      }
+    }
+    const dupKeys = computeDuplicateObjectKeys(allVisibleObjects);
+    const crossMatches = findCrossKindVisibleObjectsForUnresolvedAbout({
+      unresolved: firstMissing,
+      allVisibleObjects,
+      aliasesByObject,
+      vis,
+      dupKeys,
+    });
+    const candidates = crossMatches
+      .slice(0, MAX_WRITE_ECHO_SUGGESTIONS)
+      .map((m) => m.ref);
+    const createObjectHint = `meru-mind object create --kind ${formatShellSafeArg(firstMissing.objectKind)} --name ${formatShellSafeArg(firstMissing.objectName)}`;
+    throw new MindError(
+      "NOT_FOUND",
+      `Object "${firstMissing.normalizedTag}" was not found in visible scope`,
+      {
+        ...(candidates.length > 0 ? { candidates } : {}),
+        createObjectHint,
+        try: createObjectHint,
+      },
+    );
+  }
+
+  return resolved;
+}
+
 export interface ResolveWriteTargetParams {
   db: DbPort;
   ledger: LedgerEngine;
@@ -292,6 +413,8 @@ export interface SurfaceWriteParams {
   about?: string[];
   /** Default true; must be false when `about` originated from default-about configs (.meru-mind-about / MERU_MIND_DEFAULT_ABOUT). */
   allowAliasResolution?: boolean;
+  /** Optional strict mode (v0.8.2 C7): reject unresolved or ambiguous `--about` refs with zero DB side effects. */
+  strictAbout?: boolean;
   supersedes?: string[];
   because?: string[];
   occurredAt?: string | null;
@@ -377,15 +500,29 @@ export async function writeEverydayConclusion(
     includeDescendantSeabed: false,
   });
 
-  const resolvedAbout = resolveAboutRefsForWrite({
-    db: params.db,
-    realms: params.realms,
-    orgId: targetRealm.orgId,
-    about: params.about ?? [],
-    scope: params.scope,
-    vis,
-    allowAliasResolution: params.allowAliasResolution,
-  });
+  const resolvedAbout =
+    params.strictAbout === true && (params.about?.length ?? 0) > 0
+      ? assertStrictAboutResolved({
+          db: params.db,
+          realms: params.realms,
+          mounts: params.mounts,
+          scope: params.scope,
+          orgId: targetRealm.orgId,
+          actor: params.actor,
+          viewerRealmId: params.viewerRealmId,
+          about: params.about ?? [],
+          allowAliasResolution: params.allowAliasResolution,
+          strictAbout: true,
+        })!
+      : resolveAboutRefsForWrite({
+          db: params.db,
+          realms: params.realms,
+          orgId: targetRealm.orgId,
+          about: params.about ?? [],
+          scope: params.scope,
+          vis,
+          allowAliasResolution: params.allowAliasResolution,
+        });
 
   const supersedesIds = Array.from(
     new Set((params.supersedes ?? []).map((s) => s.trim()).filter(Boolean)),

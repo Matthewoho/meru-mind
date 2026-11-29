@@ -255,12 +255,15 @@ export async function runRemoteCliCommand(
       } else if (params.defaultAboutEnvError) {
         throw params.defaultAboutEnvError;
       }
+      const strictAbout =
+        "strict-about" in flags ? bool(flags, "strict-about") : undefined;
       const res = await surface.write({
         in: str(flags, "in"),
         title: reqStr(flags, "title", "write"),
         body: reqStr(flags, "body", "write"),
         kind: str(flags, "kind"),
         about: explicitAbout,
+        ...(strictAbout !== undefined ? { strictAbout } : {}),
         defaultAboutHint:
           explicitAbout === undefined
             ? (params.defaultAboutHint ?? undefined)

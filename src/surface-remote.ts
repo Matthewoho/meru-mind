@@ -1,3 +1,4 @@
+import { parseStrictAboutEnv } from "./engine/surface-write.js";
 import { resolveHarnessSessionContext } from "./harness-session.js";
 import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
@@ -112,6 +113,8 @@ export interface RemoteMindSurfaceOptions {
   clientHint?: string | null;
   /** Optional session intent note for MindPulse (`X-Meru-Pulse-Note`, percent-encoded UTF-8); defaults to `MERU_MIND_PULSE_NOTE` env */
   pulseNote?: string | null;
+  /** Optional default strict `--about` mode for `write()`; defaults to `MERU_MIND_STRICT_ABOUT` env when omitted */
+  strictAbout?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -129,6 +132,7 @@ export class RemoteMindSurface implements MindSurface {
   private readonly parentSessionId: string | null;
   private readonly clientHint: string | null;
   private readonly encodedPulseNote: string | null;
+  private readonly defaultStrictAbout: boolean | undefined;
   private readonly fetchImpl: typeof fetch;
   private lastReadSeq = 0;
 
@@ -161,6 +165,7 @@ export class RemoteMindSurface implements MindSurface {
         ? options.pulseNote
         : (process.env.MERU_MIND_PULSE_NOTE ?? null);
     this.encodedPulseNote = encodePulseNoteHeader(rawPulseNote);
+    this.defaultStrictAbout = options.strictAbout;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this._principal = initialPrincipal;
   }
@@ -402,9 +407,17 @@ export class RemoteMindSurface implements MindSurface {
   async write(params: SurfaceWriteInput): Promise<SurfaceWriteResult> {
     const lastReadSeq =
       params.lastReadSeq !== undefined ? params.lastReadSeq : this.lastReadSeq;
+    const effectiveStrictAbout =
+      params.strictAbout !== undefined
+        ? params.strictAbout
+        : this.defaultStrictAbout !== undefined
+          ? this.defaultStrictAbout
+          : parseStrictAboutEnv();
+    const { strictAbout: _omitStrict, ...rest } = params;
     return this.request<SurfaceWriteResult>("POST", "/v1/write", {
       body: {
-        ...params,
+        ...rest,
+        ...(effectiveStrictAbout ? { strictAbout: true } : {}),
         ...(lastReadSeq > 0 ? { lastReadSeq } : {}),
       },
     });

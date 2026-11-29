@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import {
+  assertStrictAboutResolved,
   buildWriteEcho,
   buildWriteRecordPayload,
   createAuthToken,
@@ -35,6 +36,7 @@ import {
   OPAQUE_OBJECT_NOT_FOUND,
   OPAQUE_REALM_NOT_FOUND,
   parseRefSyntax,
+  parseStrictAboutEnv,
   resolveAboutRefsForWrite,
   resolveAccessScope,
   resolveEffectiveWriteAbout,
@@ -127,6 +129,7 @@ const BOOLEAN_FLAGS = new Set([
   "relocate",
   "unfiled",
   "mentions",
+  "strict-about",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -522,7 +525,7 @@ Examples:
 `,
   write: `Risk: write
 When to use: Record a conclusion (finding, decision, claim, proposal, verdict). Rules require 'meru-mind rule add --as-human'.
-Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
+Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
 Routing (when --in is omitted): bound realm / .meru-mind-realm -> unanimous --about owner -> /inbox (open mode).
 Flags:
   --in <realm>           Optional target writable realm (/path or realm_...); auto-routed if omitted
@@ -530,6 +533,7 @@ Flags:
   --body <text>          Conclusion details [required]
   --kind <kind>          decision|finding|claim|proposal|verdict (default: finding; rule forbidden)
   --about <objRef|none>  Repeatable unified object ref (<kind>:<name>, /<realm>/<k>:<n>, obj_...); 'none' opts out of MERU_MIND_DEFAULT_ABOUT / .meru-mind-about
+  --strict-about         Reject unresolved or ambiguous --about refs before routing (zero side effects; also enabled via MERU_MIND_STRICT_ABOUT=1)
   --supersedes <entryId> Repeatable active record ID(s) to supersede atomically
   --because <ref>        Repeatable evidence/entry reference IDs
   --occurred-at <iso|none> Declared ISO timestamp or 'none' for undated (default: now)
@@ -1691,6 +1695,7 @@ async function main(): Promise<void> {
           "body",
           "kind",
           "about",
+          "strict-about",
           "supersedes",
           "because",
           "occurred-at",
@@ -1725,6 +1730,24 @@ async function main(): Promise<void> {
         defaultAboutEnvError: defaultAboutDiscovered.envError,
       });
       const allowAliasResolution = aboutRes.aboutSource === "explicit";
+      const strictAbout =
+        "strict-about" in flags
+          ? flagBool(flags, "strict-about")
+          : parseStrictAboutEnv();
+      // Pre-routing zero-side-effect strict `--about` validation (v0.8.2 C7):
+      // MUST run strictly BEFORE resolveWriteTargetRealm so open-mode Tier 4 never lazily creates `/inbox`.
+      assertStrictAboutResolved({
+        db: engine.db,
+        realms: ctx.realms,
+        mounts,
+        scope: ctx.boundScope,
+        orgId: ctx.org.id,
+        actor,
+        viewerRealmId: ctx.boundViewerRealmId,
+        about: aboutRes.effectiveAbout,
+        allowAliasResolution,
+        strictAbout,
+      });
       const routed = resolveWriteTargetRealm({
         db: engine.db,
         ledger: engine.ledger,
@@ -1765,6 +1788,7 @@ async function main(): Promise<void> {
         kind: flagStr(flags, "kind"),
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
+        strictAbout,
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
         occurredAt: parseOccurredAtFlag(flags),

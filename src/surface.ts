@@ -120,6 +120,8 @@ export interface SurfaceWriteInput {
   kind?: string;
   extKind?: string | null;
   about?: string[];
+  /** Optional strict mode (v0.8.2 C7): reject unresolved or ambiguous `--about` refs pre-routing with zero side effects */
+  strictAbout?: boolean;
   supersedes?: string[];
   because?: string[];
   occurredAt?: string | null;

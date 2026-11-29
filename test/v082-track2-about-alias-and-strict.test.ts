@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -950,5 +951,697 @@ describe("v0.8.2 Track 2 Commit C6: --about same-kind alias & normalized-name re
     expect(
       srv.engine.db.listResourceTagsForEntry(httpRule.id, httpOrg.id),
     ).toEqual([]);
+  });
+});
+
+function snapshotCoreRowCounts(homeDir: string): {
+  records: number;
+  entryObjects: number;
+  resourceTags: number;
+  changeLog: number;
+  idempotencyKeys: number;
+  realms: number;
+  latestSeq: number;
+} {
+  const db = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const count = (table: string) =>
+      Number(
+        (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number })
+          .c,
+      );
+    const seqRow = db
+      .prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM change_log")
+      .get() as { s: number };
+    return {
+      records: count("records"),
+      entryObjects: count("entry_objects"),
+      resourceTags: count("resource_tags"),
+      changeLog: count("change_log"),
+      idempotencyKeys: count("idempotency_keys"),
+      realms: count("realms"),
+      latestSeq: Number(seqRow.s),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+describe("v0.8.2 Track 2 Commit C7: Optional strict mode (--strict-about / strictAbout / MERU_MIND_STRICT_ABOUT)", () => {
+  it("T1 C7-1: Strict rejection in open mode (without --in) leaves 0 rows across all tables, NO lazy /inbox created, and unchanged latestSeq (local CLI & HTTP)", async () => {
+    // 1. Local CLI in open mode (would normally Tier-4 lazy-create /inbox!)
+    const localHome = makeTempDir("meru-v082-c7-open-local-");
+    const initEng = await createMindEngine({
+      homeDir: localHome,
+      enableVector: false,
+    });
+    const { org: localOrg } = initEng.ledger.createOrg({
+      name: "StrictOpenLocal",
+      policy: "open",
+    });
+    expect(initEng.db.getRealmByPath(localOrg.id, "/inbox")).toBeNull();
+    await initEng.close();
+
+    const beforeLocal = snapshotCoreRowCounts(localHome);
+    const cliReject = await runCli(localHome, [
+      "write",
+      "--title",
+      "Strict miss without --in",
+      "--body",
+      "Must reject pre-routing without creating /inbox.",
+      "--about",
+      "service:does-not-exist",
+      "--strict-about",
+      "--idempotency-key",
+      "strict-local-idem-1",
+      "--json",
+    ]);
+    expect(cliReject.exitCode).not.toBe(0);
+    const cliErrPayload = JSON.parse(
+      cliReject.stderr || cliReject.stdout,
+    ) as { error: string; message: string; try?: string };
+    expect(cliErrPayload.error).toBe("not_found");
+    expect(cliErrPayload.try).toBe(
+      "meru-mind object create --kind service --name does-not-exist",
+    );
+
+    const afterLocal = snapshotCoreRowCounts(localHome);
+    expect(afterLocal).toEqual(beforeLocal);
+
+    const verifyLocal = await createMindEngine({
+      homeDir: localHome,
+      enableVector: false,
+    });
+    openEngines.push(verifyLocal);
+    expect(verifyLocal.db.getRealmByPath(localOrg.id, "/inbox")).toBeNull();
+
+    // 2. HTTP POST /v1/write in open mode (unbound token, no `in` -> would normally lazy-create /inbox!)
+    const httpHome = makeTempDir("meru-v082-c7-open-http-");
+    const srv = await startMindServer({
+      homeDir: httpHome,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+    const httpOrg = srv.engine.db.listOrgs()[0]!;
+    expect(srv.engine.db.getRealmByPath(httpOrg.id, "/inbox")).toBeNull();
+    const tok = srv.createToken({
+      actorId: "open-agent",
+      actorKind: "agent",
+      boundRealmId: null,
+    });
+
+    const beforeHttp = snapshotCoreRowCounts(httpHome);
+    const httpRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "HTTP strict miss without in",
+        body: "Must reject pre-routing with zero side effects.",
+        about: ["service:missing-http-svc"],
+        strictAbout: true,
+        idempotencyKey: "strict-http-idem-1",
+      }),
+    });
+    expect(httpRes.status).toBe(404);
+    const httpErr = (await httpRes.json()) as {
+      error: string;
+      message: string;
+      try?: string;
+    };
+    expect(httpErr.error).toBe("not_found");
+    expect(httpErr.try).toBe(
+      "meru-mind object create --kind service --name missing-http-svc",
+    );
+
+    const afterHttp = snapshotCoreRowCounts(httpHome);
+    expect(afterHttp).toEqual(beforeHttp);
+    expect(srv.engine.db.getRealmByPath(httpOrg.id, "/inbox")).toBeNull();
+
+    // Non-boolean strictAbout rejected cleanly with 400 invalid_input
+    const badTypeRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "Bad strictAbout type",
+        body: "Should reject invalid boolean.",
+        strictAbout: "yes",
+      }),
+    });
+    expect(badTypeRes.status).toBe(400);
+    const badTypeErr = (await badTypeRes.json()) as { error: string };
+    expect(badTypeErr.error).toBe("invalid_input");
+  });
+
+  it("T1 C7-2: Hidden object vs nonexistent object produces byte-for-byte identical not_found error (local CLI & HTTP)", async () => {
+    const runProbe = async (withHidden: boolean) => {
+      const homeDir = makeTempDir(`meru-v082-c7-oracle-${withHidden}-`);
+      const srv = await startMindServer({
+        homeDir,
+        host: "127.0.0.1",
+        port: 0,
+        enableVector: false,
+        accessLog: false,
+      });
+      openServers.push(srv);
+      const engine = srv.engine;
+      const org = engine.db.listOrgs()[0]!;
+      engine.ledger.setOrgPolicy({
+        orgId: org.id,
+        policy: "tree",
+        actor: humanAlice,
+      });
+      const rootRealm = engine.db.getRealmByPath(org.id, "/")!;
+      const ops = engine.ledger.createRealm({
+        orgId: org.id,
+        actor: humanAlice,
+        viewerRealmId: rootRealm.id,
+        parentId: rootRealm.id,
+        slug: "ops",
+        name: "Ops",
+      });
+      const secret = engine.ledger.createRealm({
+        orgId: org.id,
+        actor: humanAlice,
+        viewerRealmId: rootRealm.id,
+        parentId: rootRealm.id,
+        slug: "secret",
+        name: "Secret",
+      });
+
+      if (withHidden) {
+        const hiddenObj = engine.objects.createObject({
+          actor: humanAlice,
+          viewerRealmId: secret.id,
+          kind: "service",
+          name: "stealth-api",
+        });
+        engine.objects.updateObjectAliases({
+          actor: humanAlice,
+          viewerRealmId: secret.id,
+          objectId: hiddenObj.id,
+          add: ["stealth-gw"],
+        });
+      }
+
+      const opsTok = srv.createToken({
+        actorId: "ops-agent",
+        actorKind: "agent",
+        boundRealmId: ops.id,
+      });
+
+      const httpExactRes = await fetch(`${srv.url}/v1/write`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${opsTok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          in: "/ops",
+          title: "Probe hidden exact",
+          body: "Should be byte-identical.",
+          about: ["service:stealth-api"],
+          strictAbout: true,
+        }),
+      });
+      const httpExactText = await httpExactRes.text();
+
+      const httpAliasRes = await fetch(`${srv.url}/v1/write`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${opsTok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          in: "/ops",
+          title: "Probe hidden alias",
+          body: "Should be byte-identical.",
+          about: ["service:stealth-gw"],
+          strictAbout: true,
+        }),
+      });
+      const httpAliasText = await httpAliasRes.text();
+
+      await srv.close();
+      openServers.pop();
+
+      const localCliRes = await runCli(
+        homeDir,
+        [
+          "write",
+          "--in",
+          "/ops",
+          "--title",
+          "Probe hidden local CLI",
+          "--body",
+          "Should be byte-identical.",
+          "--about",
+          "service:stealth-gw",
+          "--strict-about",
+          "--json",
+        ],
+        { env: { MERU_MIND_VIEWER_REALM_ID: "/ops" } },
+      );
+
+      return {
+        httpExactStatus: httpExactRes.status,
+        httpExactText,
+        httpAliasStatus: httpAliasRes.status,
+        httpAliasText,
+        localCliExit: localCliRes.exitCode,
+        localCliStderr: localCliRes.stderr,
+        localCliStdout: localCliRes.stdout,
+      };
+    };
+
+    const withoutHidden = await runProbe(false);
+    const withHidden = await runProbe(true);
+    expect(withHidden.httpExactStatus).toBe(404);
+    expect(withHidden.httpAliasStatus).toBe(404);
+    expect(withHidden.localCliExit).not.toBe(0);
+    expect(withHidden).toEqual(withoutHidden);
+  });
+
+  it("T1 C7-3: Ambiguous visible alias in strict mode returns ambiguous_ref listing ONLY visible candidates (never hidden), with zero DB side effects and unchanged latestSeq", async () => {
+    const homeDir = makeTempDir("meru-v082-c7-ambig-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+    const engine = srv.engine;
+    const org = engine.db.listOrgs()[0]!;
+    engine.ledger.setOrgPolicy({
+      orgId: org.id,
+      policy: "tree",
+      actor: humanAlice,
+    });
+    const rootRealm = engine.db.getRealmByPath(org.id, "/")!;
+    const ops = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    const secret = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "secret",
+      name: "Secret",
+    });
+
+    const gwA = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "gw-alpha",
+    });
+    const gwB = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "gw-beta",
+    });
+    const gwHidden = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: secret.id,
+      kind: "service",
+      name: "gw-secret",
+    });
+    for (const [realmId, objId] of [
+      [ops.id, gwA.id],
+      [ops.id, gwB.id],
+      [secret.id, gwHidden.id],
+    ] as const) {
+      engine.objects.updateObjectAliases({
+        actor: humanAlice,
+        viewerRealmId: realmId,
+        objectId: objId,
+        add: ["core-gw"],
+      });
+    }
+
+    const opsTok = srv.createToken({
+      actorId: "ops-agent",
+      actorKind: "agent",
+      boundRealmId: ops.id,
+    });
+
+    const before = snapshotCoreRowCounts(homeDir);
+    const ambRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opsTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        in: "/ops",
+        title: "Ambiguous strict write",
+        body: "Must fail with ambiguous_ref.",
+        about: ["service:core-gw"],
+        strictAbout: true,
+        idempotencyKey: "strict-ambig-1",
+      }),
+    });
+    expect(ambRes.status).toBe(400);
+    const ambJson = (await ambRes.json()) as {
+      error: string;
+      candidates?: string[];
+      try?: string;
+    };
+    expect(ambJson.error).toBe("ambiguous_ref");
+    expect(ambJson.candidates).toEqual(["service:gw-alpha", "service:gw-beta"]);
+    expect(JSON.stringify(ambJson)).not.toContain("gw-secret");
+
+    // Cross-kind strict rejection includes visible cross-kind candidate (still zero side effects!)
+    const xkindRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opsTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        in: "/ops",
+        title: "Cross-kind strict write",
+        body: "Wrong kind should reject and suggest visible service.",
+        about: ["repo:gw-alpha"],
+        strictAbout: true,
+        idempotencyKey: "strict-xkind-1",
+      }),
+    });
+    expect(xkindRes.status).toBe(404);
+    const xkindJson = (await xkindRes.json()) as {
+      error: string;
+      candidates?: string[];
+      try?: string;
+    };
+    expect(xkindJson.error).toBe("not_found");
+    expect(xkindJson.candidates).toEqual(["service:gw-alpha"]);
+
+    const after = snapshotCoreRowCounts(homeDir);
+    expect(after).toEqual(before);
+  });
+
+  it("T1 C7-4: Valid exact, unique alias, normalized own-name, and --about none (about: []) ALL succeed under strictAbout: true", async () => {
+    const homeDir = makeTempDir("meru-v082-c7-valid-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "StrictValidOrg",
+      policy: "open",
+    });
+    const ops = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    const svc = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "file-hub-server",
+    });
+    engine.objects.updateObjectAliases({
+      actor: humanAlice,
+      viewerRealmId: ops.id,
+      objectId: svc.id,
+      add: ["fh-core"],
+    });
+
+    const surf = new LocalMindSurface({
+      engine,
+      principal: {
+        tokenId: null,
+        orgId: org.id,
+        actor: agentBot,
+        boundRealmId: ops.id,
+        boundSource: "test",
+        authKind: "bearer",
+      },
+      ownsEngine: false,
+    });
+
+    // 1. Exact ref
+    const r1 = await surf.write({
+      in: "/ops",
+      title: "Strict exact",
+      body: "Exact ref succeeds.",
+      about: ["service:file-hub-server"],
+      strictAbout: true,
+    });
+    expect(engine.db.listObjectIdsForEntry(r1.record.id, org.id)).toEqual([
+      svc.id,
+    ]);
+
+    // 2. Unique explicit alias
+    const r2 = await surf.write({
+      in: "/ops",
+      title: "Strict alias",
+      body: "Unique alias succeeds.",
+      about: ["service:fh-core"],
+      strictAbout: true,
+    });
+    expect(engine.db.listObjectIdsForEntry(r2.record.id, org.id)).toEqual([
+      svc.id,
+    ]);
+
+    // 3. Normalized own-name
+    const r3 = await surf.write({
+      in: "/ops",
+      title: "Strict normalized name",
+      body: "Normalized own name succeeds.",
+      about: ["service:file_hub_server"],
+      strictAbout: true,
+    });
+    expect(engine.db.listObjectIdsForEntry(r3.record.id, org.id)).toEqual([
+      svc.id,
+    ]);
+
+    // 4. Explicit opt-out: about: [] and --about none
+    const r4 = await surf.write({
+      in: "/ops",
+      title: "Strict opt-out empty array",
+      body: "Explicit about: [] succeeds.",
+      about: [],
+      strictAbout: true,
+    });
+    expect(r4.aboutSource).toBe("none");
+
+    const r5 = await surf.write({
+      in: "/ops",
+      title: "Strict opt-out none token",
+      body: "Explicit about: ['none'] succeeds.",
+      about: ["none"],
+      strictAbout: true,
+    });
+    expect(r5.aboutSource).toBe("none");
+
+    await surf.close();
+  });
+
+  it("T1 C7-5: MERU_MIND_STRICT_ABOUT=1 works end-to-end across local CLI, remote CLI, and RemoteMindSurface; TOP_LEVEL_HELP stays <= 30 lines", async () => {
+    // 1. Local CLI with MERU_MIND_STRICT_ABOUT=1
+    const localHome = makeTempDir("meru-v082-c7-env-local-");
+    const localEng = await createMindEngine({
+      homeDir: localHome,
+      enableVector: false,
+    });
+    const { org: localOrg, rootRealm: localRoot } = localEng.ledger.createOrg({
+      name: "StrictEnvLocal",
+      policy: "open",
+    });
+    const localOps = localEng.ledger.createRealm({
+      orgId: localOrg.id,
+      actor: humanAlice,
+      viewerRealmId: localRoot.id,
+      parentId: localRoot.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    localEng.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: localOps.id,
+      kind: "service",
+      name: "known-svc",
+    });
+    await localEng.close();
+
+    const envRejectLocal = await runCli(
+      localHome,
+      [
+        "write",
+        "--in",
+        "/ops",
+        "--title",
+        "Env strict local reject",
+        "--body",
+        "Must fail via MERU_MIND_STRICT_ABOUT=1.",
+        "--about",
+        "service:unknown-env-svc",
+        "--json",
+      ],
+      { env: { MERU_MIND_STRICT_ABOUT: "1" } },
+    );
+    expect(envRejectLocal.exitCode).not.toBe(0);
+    expect(
+      (JSON.parse(envRejectLocal.stderr || envRejectLocal.stdout) as { error: string })
+        .error,
+    ).toBe("not_found");
+
+    // Explicit --about none still succeeds under MERU_MIND_STRICT_ABOUT=1
+    const envOptOutLocal = await runCli(
+      localHome,
+      [
+        "write",
+        "--in",
+        "/ops",
+        "--title",
+        "Env strict local opt-out",
+        "--body",
+        "Explicit --about none passes.",
+        "--about",
+        "none",
+        "--json",
+      ],
+      { env: { MERU_MIND_STRICT_ABOUT: "1" } },
+    );
+    expect(envOptOutLocal.exitCode).toBe(0);
+
+    // 2. HTTP server + RemoteMindSurface + Remote CLI with MERU_MIND_STRICT_ABOUT=1
+    const httpHome = makeTempDir("meru-v082-c7-env-http-");
+    const srv = await startMindServer({
+      homeDir: httpHome,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+    const httpOrg = srv.engine.db.listOrgs()[0]!;
+    const httpRoot = srv.engine.db.getRealmByPath(httpOrg.id, "/")!;
+    const httpOps = srv.engine.ledger.createRealm({
+      orgId: httpOrg.id,
+      actor: humanAlice,
+      viewerRealmId: httpRoot.id,
+      parentId: httpRoot.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    const httpSvc = srv.engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: httpOps.id,
+      kind: "service",
+      name: "remote-svc",
+    });
+    const tok = srv.createToken({
+      actorId: "remote-agent",
+      actorKind: "agent",
+      boundRealmId: httpOps.id,
+    });
+
+    const prevEnv = process.env.MERU_MIND_STRICT_ABOUT;
+    try {
+      process.env.MERU_MIND_STRICT_ABOUT = "1";
+      const remote = await RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: tok.token,
+      });
+
+      await expect(
+        remote.write({
+          in: "/ops",
+          title: "RemoteMindSurface env strict reject",
+          body: "Should reject via MERU_MIND_STRICT_ABOUT=1.",
+          about: ["service:missing-remote-svc"],
+        }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+      // Explicit override strictAbout: false bypasses MERU_MIND_STRICT_ABOUT=1
+      const overridden = await remote.write({
+        in: "/ops",
+        title: "RemoteMindSurface explicit non-strict override",
+        body: "Explicit false overrides env var.",
+        about: ["service:allowed-when-overridden"],
+        strictAbout: false,
+      });
+      expect(overridden.record.id).toMatch(/^rec_/);
+
+      // Valid ref succeeds under MERU_MIND_STRICT_ABOUT=1
+      const okRemote = await remote.write({
+        in: "/ops",
+        title: "RemoteMindSurface valid strict write",
+        body: "Valid object binds cleanly.",
+        about: ["service:remote_svc"],
+      });
+      expect(
+        srv.engine.db.listObjectIdsForEntry(okRemote.record.id, httpOrg.id),
+      ).toEqual([httpSvc.id]);
+    } finally {
+      if (prevEnv === undefined) delete process.env.MERU_MIND_STRICT_ABOUT;
+      else process.env.MERU_MIND_STRICT_ABOUT = prevEnv;
+    }
+
+    // Remote CLI with MERU_MIND_STRICT_ABOUT=1
+    const remoteCliReject = await runCli(
+      localHome,
+      [
+        "write",
+        "--in",
+        "/ops",
+        "--title",
+        "Remote CLI env strict reject",
+        "--body",
+        "Should fail over HTTP via MERU_MIND_STRICT_ABOUT=1.",
+        "--about",
+        "service:missing-remote-cli",
+        "--json",
+      ],
+      {
+        env: {
+          MERU_MIND_URL: srv.url,
+          MERU_MIND_TOKEN: tok.token,
+          MERU_MIND_STRICT_ABOUT: "1",
+        },
+      },
+    );
+    expect(remoteCliReject.exitCode).not.toBe(0);
+    expect(
+      (
+        JSON.parse(remoteCliReject.stderr || remoteCliReject.stdout) as {
+          error: string;
+        }
+      ).error,
+    ).toBe("not_found");
+
+    // 3. Help budget check: TOP_LEVEL_HELP <= 30 lines (no --strict-about), write --help includes --strict-about
+    const topHelp = await runCli(localHome, ["--help"]);
+    expect(topHelp.exitCode).toBe(0);
+    expect(topHelp.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(30);
+    expect(topHelp.stdout).not.toContain("--strict-about");
+
+    const writeHelp = await runCli(localHome, ["write", "--help"]);
+    expect(writeHelp.exitCode).toBe(0);
+    expect(writeHelp.stdout).toContain("--strict-about");
+    expect(writeHelp.stdout).toContain("MERU_MIND_STRICT_ABOUT");
   });
 });

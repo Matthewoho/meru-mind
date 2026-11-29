@@ -357,10 +357,12 @@ export {
   type UnifiedObjectResolution,
 } from "./engine/refs.js";
 export {
+  assertStrictAboutResolved,
   writeEverydayConclusion,
   findBoundRulesForEcho,
   findCrossKindVisibleObjectsForUnresolvedAbout,
   findRelatedActiveForEcho,
+  parseStrictAboutEnv,
   resolveWriteTargetRealm,
   EVERYDAY_WRITE_KINDS,
   buildWriteEcho,

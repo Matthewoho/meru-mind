@@ -22,6 +22,7 @@ import {
 } from "./engine/visibility.js";
 import { assertNoAccidentalSecret } from "./engine/secret-guard.js";
 import {
+  assertStrictAboutResolved,
   buildWriteEcho,
   resolveEffectiveWriteAbout,
   resolveWriteTargetRealm,
@@ -483,6 +484,21 @@ export class LocalMindSurface implements MindSurface {
     });
 
     const allowAliasResolution = aboutRes.aboutSource === "explicit";
+    // Pre-routing zero-side-effect strict `--about` validation (v0.8.2 C7):
+    // MUST run strictly BEFORE resolveWriteTargetRealm (which can lazily create `/inbox` in open mode).
+    assertStrictAboutResolved({
+      db: this.engine.db,
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      scope: ctx.scope,
+      orgId: ctx.org.id,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      about: aboutRes.effectiveAbout,
+      allowAliasResolution,
+      strictAbout: params.strictAbout,
+    });
+
     const routed = resolveWriteTargetRealm({
       db: this.engine.db,
       ledger: this.engine.ledger,
@@ -588,6 +604,7 @@ export class LocalMindSurface implements MindSurface {
       extKind: params.extKind,
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
+      strictAbout: params.strictAbout,
       supersedes: params.supersedes,
       because: params.because,
       occurredAt: params.occurredAt,
