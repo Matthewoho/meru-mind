@@ -1,3 +1,8 @@
+import { resolveVisibleRealm } from "../engine/objects.js";
+import { parseRefSyntax, resolveUnifiedObjectRead } from "../engine/refs.js";
+import { detectPlaintextSecret } from "../engine/secret-guard.js";
+import { createVisibilityHelpers } from "../engine/visibility.js";
+import { getAncestorIds, resolveAccessScope } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import type { MindSurface } from "../surface.js";
 import type { Principal, PulseActionKind, PulseMode, ShowResult } from "../types.js";
@@ -59,6 +64,96 @@ export function withLivePulse(
 
   const isPublicOrInternal = (sensitivity?: string | null): boolean =>
     sensitivity !== "confidential" && sensitivity !== "secret";
+
+  const canExposeObjectKeyInRealm = (
+    objRealmId: string,
+    targetRealmId: string,
+  ): boolean => {
+    if (objRealmId === targetRealmId) return true;
+    try {
+      const org = ctx.db.getOrg(ctx.principal.orgId);
+      if (!org) return false;
+      if (org.policy === "open") return true;
+      const realmsById = new Map(ctx.db.listRealms().map((r) => [r.id, r]));
+      return getAncestorIds(realmsById, targetRealmId).includes(objRealmId);
+    } catch {
+      return false;
+    }
+  };
+
+  const resolveObjectMetaSafe = (
+    rawRef: string,
+  ): { realmId: string; key: string } | null => {
+    try {
+      const trimmed = rawRef.trim();
+      if (!trimmed) return null;
+      const org = ctx.db.getOrg(ctx.principal.orgId);
+      if (!org) return null;
+      const realms = ctx.db.listRealms();
+      const mounts = ctx.db.listMounts();
+      const scope = resolveAccessScope({
+        realms,
+        mounts,
+        viewerRealmId: ctx.principal.boundRealmId,
+        orgPolicy: org.policy,
+        includeDescendantSeabed: false,
+      });
+      if (trimmed.startsWith("obj_")) {
+        const direct = ctx.db.getObject(trimmed);
+        if (
+          direct &&
+          direct.orgId === org.id &&
+          scope.readableLedgerIds.includes(direct.realmId)
+        ) {
+          return {
+            realmId: direct.realmId,
+            key: `${direct.kind}:${direct.name}`,
+          };
+        }
+        return null;
+      }
+      const parsed = parseRefSyntax(trimmed);
+      if (parsed.kind !== "object") return null;
+      const vis = createVisibilityHelpers({
+        db: ctx.db,
+        realms,
+        mounts,
+        actor: ctx.principal.actor,
+        viewerRealmId: ctx.principal.boundRealmId,
+        scope,
+      });
+      const resolved = resolveUnifiedObjectRead({
+        db: ctx.db,
+        realms,
+        orgId: org.id,
+        parsed,
+        scope,
+        vis,
+        verb: "show",
+      });
+      if (!resolved.object) return null;
+      return {
+        realmId: resolved.object.realmId,
+        key: `${resolved.object.kind}:${resolved.object.name}`,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveEntryRealmIdSafe = (entryId: string): string | null => {
+    try {
+      const trimmed = entryId.trim();
+      if (!trimmed) return null;
+      const rec = ctx.db.getRecord(trimmed);
+      if (rec && rec.orgId === ctx.principal.orgId) return rec.realmId;
+      const sea = ctx.db.getSeabedEntry(trimmed);
+      if (sea && sea.orgId === ctx.principal.orgId) return sea.realmId;
+      return null;
+    } catch {
+      return null;
+    }
+  };
 
   return {
     get mode() {
@@ -181,15 +276,64 @@ export function withLivePulse(
 
     async search(params) {
       const out = await inner.search(params);
+      const org = ctx.db.getOrg(ctx.principal.orgId);
+      const isHuman = ctx.principal.actor.kind === "human";
+      let targetRealmId: string | null = null;
+      let targetRealmRef: string | null = null;
+      let targetIsRoot = true;
+
       if (params.in?.trim()) {
+        targetRealmRef = params.in.trim();
+        if (org) {
+          try {
+            const realms = ctx.db.listRealms();
+            const mounts = ctx.db.listMounts();
+            const scope = resolveAccessScope({
+              realms,
+              mounts,
+              viewerRealmId: ctx.principal.boundRealmId,
+              orgPolicy: org.policy,
+              includeDescendantSeabed: false,
+            });
+            const resolved = resolveVisibleRealm({
+              realms,
+              orgId: org.id,
+              ref: targetRealmRef,
+              scope,
+            });
+            targetRealmId = resolved.id;
+            targetIsRoot = resolved.parentId === null;
+          } catch {
+            targetRealmId = null;
+            targetIsRoot = true;
+          }
+        }
+      } else {
+        targetRealmId = ctx.principal.boundRealmId;
+        const boundRealm = ctx.db.getRealm(ctx.principal.boundRealmId);
+        targetIsRoot = boundRealm ? boundRealm.parentId === null : true;
+      }
+
+      // Privacy invariant: human search terms are NEVER published; tree-mode org-root agent
+      // search terms are NEVER published org-wide.
+      const suppressQuery =
+        isHuman || (org?.policy === "tree" && targetIsRoot);
+      if (suppressQuery) {
         safeObserve({
-          realmRef: params.in.trim(),
+          realmId: targetRealmId,
+          realmRef: targetRealmId ? null : targetRealmRef,
           actionKind: "search",
-          activity: `searching "${params.query}"`,
-          keys: extractDeterministicKeysFromText(params.query),
+          activity: "searching",
         });
       } else {
-        safeObserve();
+        const hasSecret = detectPlaintextSecret(params.query) !== null;
+        safeObserve({
+          realmId: targetRealmId,
+          realmRef: targetRealmId ? null : targetRealmRef,
+          actionKind: "search",
+          activity: hasSecret ? null : `searching "${params.query}"`,
+          keys: hasSecret ? undefined : extractDeterministicKeysFromText(params.query),
+        });
       }
       return out;
     },
@@ -235,10 +379,68 @@ export function withLivePulse(
       return out;
     },
 
-    settle: (params) => inner.settle(params),
-    move: (params) => inner.move(params),
+    async settle(params) {
+      const out = await inner.settle(params);
+      let aboutKey: string | null = null;
+      if (params.about?.trim()) {
+        const meta = resolveObjectMetaSafe(params.about);
+        if (meta && canExposeObjectKeyInRealm(meta.realmId, out.realmId)) {
+          aboutKey = meta.key;
+        } else {
+          const extracted = extractDeterministicKeysFromText(params.about);
+          aboutKey = extracted[0] ?? null;
+        }
+      }
+      safeObserve({
+        realmId: out.realmId,
+        actionKind: "settle",
+        activity: aboutKey
+          ? `settled ${out.layer} for ${aboutKey}`
+          : `settled ${out.layer} (${out.periodKey})`,
+        keys: aboutKey ? [aboutKey] : undefined,
+        targetRef: aboutKey ?? out.id,
+        mode: "working",
+      });
+      return out;
+    },
+
+    async move(params) {
+      const out = await inner.move(params);
+      if (out.dryRun) {
+        safeObserve();
+        return out;
+      }
+      safeObserve({
+        realmId: out.targetRealmId,
+        actionKind: "move",
+        activity: `moved ${out.moved.length} ${out.moved.length === 1 ? "entry" : "entries"}`,
+        mode: "working",
+      });
+      return out;
+    },
+
     getEntryChain: (entryId) => inner.getEntryChain(entryId),
-    addRule: (params) => inner.addRule(params),
+
+    async addRule(params) {
+      const out = await inner.addRule(params);
+      const safe = isPublicOrInternal(out.sensitivity);
+      const ruleKeys = safe
+        ? [
+            ...(params.about ?? []),
+            ...extractDeterministicKeysFromText(out.title),
+          ]
+        : [];
+      safeObserve({
+        realmId: out.realmId,
+        actionKind: "write",
+        activity: safe ? `added rule: "${out.title}"` : "added rule",
+        keys: ruleKeys.length > 0 ? ruleKeys : undefined,
+        targetRef: safe ? out.id : undefined,
+        mode: "working",
+      });
+      return out;
+    },
+
     redact: (params) => inner.redact(params),
     createRealm: (params) => inner.createRealm(params),
     updateRealm: (params) => inner.updateRealm(params),
@@ -250,14 +452,136 @@ export function withLivePulse(
     listTokens: (params) => inner.listTokens(params),
     createToken: (params) => inner.createToken(params),
     revokeToken: (params) => inner.revokeToken(params),
-    createObject: (params) => inner.createObject(params),
-    moveObject: (params) => inner.moveObject(params),
-    deleteObject: (params) => inner.deleteObject(params),
-    linkObject: (params) => inner.linkObject(params),
-    unlinkObject: (params) => inner.unlinkObject(params),
-    setObjectState: (params) => inner.setObjectState(params),
-    setObjectScope: (params) => inner.setObjectScope(params),
-    updateObjectAliases: (params) => inner.updateObjectAliases(params),
+
+    async createObject(params) {
+      const out = await inner.createObject(params);
+      const objKey = `${out.object.kind}:${out.object.name}`;
+      safeObserve({
+        realmId: out.object.realmId,
+        actionKind: "object",
+        activity: out.created ? `created ${objKey}` : `ensured ${objKey}`,
+        keys: [objKey],
+        targetRef: objKey,
+        mode: "working",
+      });
+      return out;
+    },
+
+    async moveObject(params) {
+      const out = await inner.moveObject(params);
+      const objKey = `${out.kind}:${out.name}`;
+      safeObserve({
+        realmId: out.realmId,
+        actionKind: "object",
+        activity: `moved ${objKey}`,
+        keys: [objKey],
+        targetRef: objKey,
+        mode: "working",
+      });
+      return out;
+    },
+
+    async deleteObject(params) {
+      const preObj = resolveObjectMetaSafe(params.ref);
+      const removed = await inner.deleteObject(params);
+      if (removed && preObj) {
+        safeObserve({
+          realmId: preObj.realmId,
+          actionKind: "object",
+          activity: `deleted ${preObj.key}`,
+          keys: [preObj.key],
+          targetRef: preObj.key,
+          mode: "working",
+        });
+      }
+      return removed;
+    },
+
+    async linkObject(params) {
+      const out = await inner.linkObject(params);
+      const entryRealmId = resolveEntryRealmIdSafe(out.entryId);
+      if (entryRealmId) {
+        const obj = ctx.db.getObject(out.objectId);
+        const objKey =
+          obj && canExposeObjectKeyInRealm(obj.realmId, entryRealmId)
+            ? `${obj.kind}:${obj.name}`
+            : null;
+        safeObserve({
+          realmId: entryRealmId,
+          actionKind: "object",
+          activity: objKey ? `linked ${objKey}` : "linked object",
+          keys: objKey ? [objKey] : undefined,
+          targetRef: objKey ?? undefined,
+          mode: "working",
+        });
+      }
+      return out;
+    },
+
+    async unlinkObject(params) {
+      const removed = await inner.unlinkObject(params);
+      if (removed) {
+        const entryRealmId = resolveEntryRealmIdSafe(params.entryId);
+        if (entryRealmId) {
+          const objMeta = resolveObjectMetaSafe(params.objectRef);
+          const objKey =
+            objMeta && canExposeObjectKeyInRealm(objMeta.realmId, entryRealmId)
+              ? objMeta.key
+              : null;
+          safeObserve({
+            realmId: entryRealmId,
+            actionKind: "object",
+            activity: objKey ? `unlinked ${objKey}` : "unlinked object",
+            keys: objKey ? [objKey] : undefined,
+            targetRef: objKey ?? undefined,
+            mode: "working",
+          });
+        }
+      }
+      return removed;
+    },
+
+    async setObjectState(params) {
+      const out = await inner.setObjectState(params);
+      const objKey = `${out.object.kind}:${out.object.name}`;
+      safeObserve({
+        realmId: out.object.realmId,
+        actionKind: "object",
+        activity: `set ${objKey} state=${out.object.state ?? params.state}`,
+        keys: [objKey],
+        targetRef: objKey,
+        mode: "working",
+      });
+      return out;
+    },
+
+    async setObjectScope(params) {
+      const out = await inner.setObjectScope(params);
+      const objKey = `${out.object.kind}:${out.object.name}`;
+      safeObserve({
+        realmId: out.object.realmId,
+        actionKind: "object",
+        activity: `updated scope for ${objKey}`,
+        keys: [objKey],
+        targetRef: objKey,
+        mode: "working",
+      });
+      return out;
+    },
+
+    async updateObjectAliases(params) {
+      const out = await inner.updateObjectAliases(params);
+      const objKey = `${out.object.kind}:${out.object.name}`;
+      safeObserve({
+        realmId: out.object.realmId,
+        actionKind: "object",
+        activity: `updated aliases for ${objKey}`,
+        keys: [objKey],
+        targetRef: objKey,
+        mode: "working",
+      });
+      return out;
+    },
     importBatch: (params) => inner.importBatch(params),
     verifyImport: (params) => inner.verifyImport(params),
     bindWork: (params) => inner.bindWork(params),

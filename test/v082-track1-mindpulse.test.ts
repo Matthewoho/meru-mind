@@ -855,3 +855,434 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
     await admin.close();
   });
 });
+
+describe("v0.8.2 Track 1 C3 — Passive Observation Coverage & Human/Root Search Privacy Rules", () => {
+  it("C3.1 Root human (Bearer & Cookie) reading /personal entry/object & running global/scoped search leaks ZERO /personal path, title, object, or search term to /acme agent; tree-mode root agent search also omits query text", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v082-c3-privacy-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const adminTok = srv.createToken({ actorId: "root-admin", actorKind: "human" });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+      sessionId: "root-human-bearer",
+      clientHint: "cli",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "personal",
+      name: "Personal",
+      scope: "Include: private personal notes.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "acme",
+      name: "Acme",
+      scope: "Include: Acme team work.",
+    });
+    await admin.createRealm({
+      parentRef: "/acme",
+      slug: "infra",
+      name: "Infra",
+      scope: "Include: Acme infra.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "meru",
+      name: "Meru",
+      scope: "Include: Meru project.",
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    // Seed /personal entry and object using a /personal-bound token
+    const personalTok = await admin.createToken({
+      actorId: "personal-writer",
+      actorKind: "human",
+      boundRealmRef: "/personal",
+    });
+    const personalSurf = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: personalTok.token,
+    });
+    await personalSurf.createObject({
+      in: "/personal",
+      kind: "project",
+      name: "private-tax-2026",
+    });
+    const personalEntry = await personalSurf.write({
+      in: "/personal",
+      kind: "finding",
+      title: "PERSONAL_PRIVATE_MEDICAL_RECORD_9981",
+      body: "Private details about PERSONAL_SECRET_QUERY_TOKEN.",
+      about: ["project:private-tax-2026"],
+    });
+
+    // 1. Root human (Bearer) reads /personal entry, reads /personal object, runs global search AND scoped search
+    await admin.show({ ref: personalEntry.record.id });
+    await admin.show({ ref: "/personal/project:private-tax-2026" });
+    await admin.search({ query: "PERSONAL_SECRET_QUERY_TOKEN PER-777" });
+    await admin.search({
+      in: "/personal",
+      query: "PERSONAL_SCOPED_QUERY_TOKEN PER-888",
+    });
+
+    // 2. Root human (Cookie) does the exact same reads & searches via HTTP with Cookie!
+    const cookiePair = await mintCookiePair(srv.url, adminTok.token);
+    for (const urlPath of [
+      `/v1/show?ref=${encodeURIComponent(personalEntry.record.id)}`,
+      `/v1/show?ref=${encodeURIComponent("/personal/project:private-tax-2026")}`,
+      `/v1/search?query=${encodeURIComponent("COOKIE_GLOBAL_SECRET_TERM PER-999")}`,
+      `/v1/search?in=%2Fpersonal&query=${encodeURIComponent("COOKIE_SCOPED_SECRET_TERM")}`,
+    ]) {
+      const r = await fetch(`${srv.url}${urlPath}`, {
+        headers: { Cookie: cookiePair },
+      });
+      expect(r.status).toBe(200);
+    }
+
+    // 3. Tree-mode root-bound agent runs search without --in AND with --in /
+    const rootAgentTok = await admin.createToken({
+      actorId: "root-agent",
+      actorKind: "agent",
+    });
+    const rootAgent = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: rootAgentTok.token,
+      sessionId: "root-agent-sess",
+      clientHint: "codex",
+    });
+    await rootAgent.search({ query: "ROOT_AGENT_PRIVATE_QUERY_4444 ROOT-444" });
+    await rootAgent.search({ in: "/", query: "ROOT_AGENT_SCOPED_QUERY_5555" });
+
+    // 4. Now /acme agent inspects GET /v1/pulse AND `show /`!
+    const acmeTok = await admin.createToken({
+      actorId: "acme-agent",
+      actorKind: "agent",
+      boundRealmRef: "/acme",
+      writeScope: "subtree",
+    });
+    const acmePulseRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${acmeTok.token}` },
+    });
+    expect(acmePulseRes.status).toBe(200);
+    const acmePulse = (await acmePulseRes.json()) as PulseListResult;
+    const pulseRaw = JSON.stringify(acmePulse);
+
+    const acmeSurf = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: acmeTok.token,
+      sessionId: "acme-viewer",
+    });
+    const rootShow = await acmeSurf.show({ ref: "/" });
+    const showRaw = JSON.stringify(rootShow);
+
+    for (const payload of [pulseRaw, showRaw]) {
+      expect(payload).not.toContain("/personal");
+      expect(payload).not.toContain("PERSONAL_PRIVATE_MEDICAL_RECORD_9981");
+      expect(payload).not.toContain("private-tax-2026");
+      expect(payload).not.toContain("PERSONAL_SECRET_QUERY_TOKEN");
+      expect(payload).not.toContain("PERSONAL_SCOPED_QUERY_TOKEN");
+      expect(payload).not.toContain("COOKIE_GLOBAL_SECRET_TERM");
+      expect(payload).not.toContain("COOKIE_SCOPED_SECRET_TERM");
+      expect(payload).not.toContain("PER-777");
+      expect(payload).not.toContain("PER-888");
+      expect(payload).not.toContain("PER-999");
+      expect(payload).not.toContain("ROOT_AGENT_PRIVATE_QUERY_4444");
+      expect(payload).not.toContain("ROOT_AGENT_SCOPED_QUERY_5555");
+      expect(payload).not.toContain("ROOT-444");
+    }
+
+    // Both root human and root agent show ONLY generic "searching" (never query text)
+    const rootAgentRow = acmePulse.pulses.find(
+      (p) => p.actorId === "root-agent" && p.sessionTag === "root-agent-sess",
+    );
+    expect(rootAgentRow).toBeDefined();
+    expect(rootAgentRow!.activity).toBe("searching");
+    expect(rootAgentRow!.keys).toEqual([]);
+
+    const rootHumanRow = acmePulse.pulses.find(
+      (p) => p.actorId === "root-admin" && p.sessionTag === "root-human-bearer",
+    );
+    expect(rootHumanRow).toBeDefined();
+    expect(rootHumanRow!.activity).toBe("searching");
+    expect(rootHumanRow!.keys).toEqual([]);
+
+    // 5. Sub-realm subtree agent searches in /acme/infra -> /acme/infra peer sees it; /meru does NOT
+    const infraPeerTok = await admin.createToken({
+      actorId: "infra-peer",
+      actorKind: "agent",
+      boundRealmRef: "/acme/infra",
+    });
+    const meruPeerTok = await admin.createToken({
+      actorId: "meru-peer",
+      actorKind: "agent",
+      boundRealmRef: "/meru",
+    });
+
+    await acmeSurf.search({
+      in: "/acme/infra",
+      query: "INFRA_REDIS_TIMEOUT SLA-62",
+    });
+
+    const infraView = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${infraPeerTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const seenByInfra = infraView.pulses.find(
+      (p) => p.actorId === "acme-agent" && p.sessionTag === "acme-viewer",
+    );
+    expect(seenByInfra).toBeDefined();
+    expect(seenByInfra!.activity).toContain("INFRA_REDIS_TIMEOUT");
+    expect(seenByInfra!.keys).toContain("work:linear:SLA-62");
+
+    const meruView = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${meruPeerTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const meruRaw = JSON.stringify(meruView);
+    expect(meruRaw).not.toContain("INFRA_REDIS_TIMEOUT");
+    expect(meruRaw).not.toContain("SLA-62");
+    expect(meruRaw).not.toContain("/acme/infra");
+
+    await personalSurf.close();
+    await rootAgent.close();
+    await acmeSurf.close();
+    await admin.close();
+  });
+
+  it("C3.2 Confidential/secret write & show NEVER expose title; object mutations, settle, and move record into actual landing realm with mode working and object keys", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v082-c3-coverage-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const adminTok = srv.createToken({ actorId: "admin", actorKind: "human" });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "ops",
+      name: "Operations",
+      scope: "Include: ops.",
+    });
+    await admin.createRealm({
+      parentRef: "/ops",
+      slug: "infra",
+      name: "Infra",
+      scope: "Include: infra.",
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    const opsSubtreeTok = await admin.createToken({
+      actorId: "ops-bot",
+      actorKind: "agent",
+      boundRealmRef: "/ops",
+      writeScope: "subtree",
+    });
+    const opsHumanTok = await admin.createToken({
+      actorId: "ops-human",
+      actorKind: "human",
+      boundRealmRef: "/ops",
+      writeScope: "subtree",
+    });
+    const infraHumanTok = await admin.createToken({
+      actorId: "infra-human",
+      actorKind: "human",
+      boundRealmRef: "/ops/infra",
+    });
+
+    // 1. Confidential write & show MUST NEVER expose title in trail, lastWrite, or activity
+    const confBot = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: opsSubtreeTok.token,
+      sessionId: "conf-sess",
+      clientHint: "codex",
+    });
+    const confRec = await confBot.write({
+      in: "/ops/infra",
+      kind: "finding",
+      title: "ULTRA_CONFIDENTIAL_INCIDENT_TITLE_777",
+      body: "Restricted.",
+      sensitivity: "confidential",
+    });
+    await confBot.show({ ref: confRec.record.id });
+
+    const pulseConf = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const confRow = pulseConf.pulses.find((p) => p.sessionTag === "conf-sess")!;
+    expect(JSON.stringify(confRow)).not.toContain("ULTRA_CONFIDENTIAL_INCIDENT_TITLE_777");
+    expect(confRow.activity).toBe("reading entry");
+    expect(confRow.lastWrite?.summary).toBe("wrote entry");
+    expect(confRow.lastWrite?.realmPath).toBe("/ops/infra");
+
+    // 2. Object mutations: createObject, setObjectScope, updateObjectAliases, setObjectState, linkObject, unlinkObject, moveObject, deleteObject
+    const objBot = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: opsSubtreeTok.token,
+      sessionId: "obj-sess",
+      clientHint: "codex",
+    });
+    const createdObj = await objBot.createObject({
+      in: "/ops/infra",
+      kind: "service",
+      name: "billing-api",
+    });
+    expect(createdObj.object.name).toBe("billing-api");
+
+    const afterCreate = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const objRow1 = afterCreate.pulses.find((p) => p.sessionTag === "obj-sess")!;
+    expect(objRow1.realmPath).toBe("/ops/infra");
+    expect(objRow1.mode).toBe("working");
+    expect(objRow1.lastWrite?.kind).toBe("object");
+    expect(objRow1.lastWrite?.summary).toContain("service:billing-api");
+    expect(objRow1.keys).toContain("service:billing-api");
+
+    // Link entry to service:billing-api in /ops/infra
+    const publicRec = await objBot.write({
+      in: "/ops/infra",
+      kind: "finding",
+      title: "Billing latency observation",
+      body: "Observed p99 latency.",
+    });
+    await objBot.linkObject({
+      entryId: publicRec.record.id,
+      objectRef: "/ops/infra/service:billing-api",
+    });
+    const afterLink = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const objRow2 = afterLink.pulses.find((p) => p.sessionTag === "obj-sess")!;
+    expect(objRow2.lastWrite?.kind).toBe("object");
+    expect(objRow2.lastWrite?.summary).toBe("linked service:billing-api");
+    expect(objRow2.lastWrite?.realmPath).toBe("/ops/infra");
+    expect(objRow2.keys).toContain("service:billing-api");
+
+    // setObjectScope (human on /ops/infra)
+    const infraHuman = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: infraHumanTok.token,
+      sessionId: "infra-human-sess",
+      clientHint: "cli",
+    });
+    await infraHuman.setObjectScope({
+      ref: "service:billing-api",
+      scope: "Include: billing API runtime. Exclude: frontend.",
+    });
+    const afterScope = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const scopeRow = afterScope.pulses.find((p) => p.sessionTag === "infra-human-sess")!;
+    expect(scopeRow.mode).toBe("working");
+    expect(scopeRow.lastWrite?.kind).toBe("object");
+    expect(scopeRow.lastWrite?.summary).toBe("updated scope for service:billing-api");
+    expect(scopeRow.lastWrite?.realmPath).toBe("/ops/infra");
+    expect(scopeRow.keys).toContain("service:billing-api");
+
+    // settle in /ops/infra
+    const settleBot = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: opsSubtreeTok.token,
+      sessionId: "settle-sess",
+      clientHint: "codex",
+    });
+    await settleBot.settle({
+      in: "/ops/infra",
+      layer: "card_realm",
+      periodKey: "2026-11",
+      narrativeMd: `Settled infra findings [${publicRec.record.id}].`,
+      sourceIds: [publicRec.record.id],
+    });
+    const afterSettle = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const settleRow = afterSettle.pulses.find((p) => p.sessionTag === "settle-sess")!;
+    expect(settleRow.mode).toBe("working");
+    expect(settleRow.realmPath).toBe("/ops/infra");
+    expect(settleRow.lastWrite?.kind).toBe("settle");
+    expect(settleRow.lastWrite?.summary).toContain("settled card_realm");
+
+    // move entry from /ops -> /ops/infra (human with subtree writeScope on /ops)
+    const opsHuman = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: opsHumanTok.token,
+      sessionId: "move-sess",
+      clientHint: "cli",
+    });
+    const toMove = await opsHuman.write({
+      in: "/ops",
+      kind: "finding",
+      title: "Entry destined for infra",
+      body: "Needs triage.",
+    });
+    await opsHuman.move({
+      entryIds: [toMove.record.id],
+      targetRealmRef: "/ops/infra",
+    });
+    const afterMove = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const moveRow = afterMove.pulses.find((p) => p.sessionTag === "move-sess")!;
+    expect(moveRow.mode).toBe("working");
+    expect(moveRow.realmPath).toBe("/ops/infra");
+    expect(moveRow.lastWrite?.kind).toBe("move");
+    expect(moveRow.lastWrite?.summary).toBe("moved 1 entry");
+    expect(moveRow.lastWrite?.realmPath).toBe("/ops/infra");
+
+    // deleteObject records deletion cleanly on /ops/infra
+    const tempObj = await infraHuman.createObject({
+      in: "/ops/infra",
+      kind: "service",
+      name: "ephemeral-worker",
+    });
+    expect(tempObj.created).toBe(true);
+    const deleted = await infraHuman.deleteObject({
+      ref: "service:ephemeral-worker",
+    });
+    expect(deleted).toBe(true);
+    const afterDelete = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const delRow = afterDelete.pulses.find((p) => p.sessionTag === "infra-human-sess")!;
+    expect(delRow.lastWrite?.kind).toBe("object");
+    expect(delRow.lastWrite?.summary).toBe("deleted service:ephemeral-worker");
+    expect(delRow.lastWrite?.realmPath).toBe("/ops/infra");
+
+    await confBot.close();
+    await objBot.close();
+    await infraHuman.close();
+    await settleBot.close();
+    await opsHuman.close();
+    await admin.close();
+  });
+});
