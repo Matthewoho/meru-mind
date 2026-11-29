@@ -515,9 +515,14 @@ export async function startMindServer(
         };
       }
       if (clientHint || workspaceHint) {
-        const fallback = [clientHint ?? "client", workspaceHint ?? ""]
-          .filter(Boolean)
-          .join(":");
+        const safeClient = clientHint ?? "client";
+        const fallback = workspaceHint
+          ? `${safeClient}:${crypto
+              .createHash("sha256")
+              .update(workspaceHint, "utf8")
+              .digest("hex")
+              .slice(0, 8)}`
+          : safeClient;
         return {
           sessionTag: fallback.slice(0, 64),
           parentSessionTag,

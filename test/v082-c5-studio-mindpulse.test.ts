@@ -257,6 +257,49 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     expect(clearedPulse.focus).toEqual([]);
     expect(clearedPulse.keys).toEqual([]);
 
+    // 4.5 Cookie `keys` defense-in-depth (R1 P2-2): cross-realm / unverified `keys` submitted via Cookie
+    //     are silently dropped (200 OK, zero leak to siblings), while same-realm object keys are kept
+    const cookieCrossKeysResp = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: cookieHeaders,
+      body: JSON.stringify({
+        realmRef: "/",
+        focus: [],
+        keys: [
+          "project:secret-diary",
+          "/personal/project:secret-diary",
+          "service:nonexistent-tag",
+          "ENG-999",
+        ],
+        clientHint: "browser",
+      }),
+    });
+    expect(cookieCrossKeysResp.status).toBe(200);
+    const cookieCrossKeysPulse = (await cookieCrossKeysResp.json()) as PulseEntry;
+    expect(cookieCrossKeysPulse.keys).toEqual([]);
+
+    const opsAfterCookieKeys = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${opsTok.token}` },
+    });
+    const opsAfterCookieKeysRaw = await opsAfterCookieKeys.text();
+    expect(opsAfterCookieKeysRaw).not.toContain("secret-diary");
+    expect(opsAfterCookieKeysRaw).not.toContain("nonexistent-tag");
+    expect(opsAfterCookieKeysRaw).not.toContain("ENG-999");
+
+    const cookieValidKeyResp = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: cookieHeaders,
+      body: JSON.stringify({
+        realmRef: "/",
+        focus: [],
+        keys: ["service:root-portal", "project:secret-diary"],
+        clientHint: "browser",
+      }),
+    });
+    expect(cookieValidKeyResp.status).toBe(200);
+    const cookieValidKeyPulse = (await cookieValidKeyResp.json()) as PulseEntry;
+    expect(cookieValidKeyPulse.keys).toEqual(["service:root-portal"]);
+
     // 5. Explicit Cookie declare targeting a read-only child realm still returns 403 (server write-permission invariant intact)
     const explicitChildResp = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",

@@ -159,9 +159,9 @@ const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const UNICODE_CTRL_AND_BIDI_RE =
-  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
 const CREDENTIAL_LIKE_RE =
-  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
+  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b[sr]k_live_[A-Za-z0-9]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bpassword\s*[:=]|\bapi[_-]?key\s*[:=]|https?:\/\/[^/\s:@]+:[^/\s@]+@|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
 const VALID_ACTION_KINDS = new Set<PulseActionKind>([
   "read",
@@ -249,7 +249,8 @@ export function sanitizeClientHint(raw?: string | null): string | null {
 export function sanitizeObservedActivity(raw?: string | null): string | null {
   if (!raw) return null;
   const cleaned = String(raw)
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
@@ -354,9 +355,16 @@ function arraysEqual(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolea
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+function sameStringSet(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  return b.every((v) => setA.has(v));
+}
+
 function sanitizeExposedSessionTag(tag: string): string | null {
   if (!tag || tag === "default") return null;
-  if (CREDENTIAL_LIKE_RE.test(tag)) return null;
+  if (isCredentialLikeText(tag)) return null;
   if (!SAFE_EXPOSED_TAG_RE.test(tag)) return null;
   return tag;
 }
@@ -777,22 +785,27 @@ export class MindPulseStore {
   }
 
   /**
-   * Projects a stored pulse strictly through the viewer's `sanitizedMap`.
-   * Every item (home fields, trail entries, pinned `lastWrite`, keys) is filtered by
-   * its own `realmId` provenance so unreadable realms NEVER leak titles, notes,
-   * focus refs, keys, paths, or timestamps.
+   * Projects a stored pulse strictly through the viewer's ledger readability (`ledgerSet`),
+   * using `sanitizedMap` ONLY for sanitized display realm paths (e.g. `@mounted/<alias>`).
+   * Every item (home fields, trail entries, pinned `lastWrite`, navigation realm, keys) is
+   * gated strictly on `ledgerSet.has(realmId)` so unreadable or `drive`-only mounted realms
+   * NEVER leak titles, notes, focus refs, keys, paths, or timestamps.
    */
   private projectForViewer(
     stored: StoredPulse,
     sanitizedMap: Map<string, Realm>,
+    ledgerSet: ReadonlySet<string>,
     nowMs: number,
   ): PulseEntry | null {
-    const homeRealm = sanitizedMap.get(stored.homeRealmId) ?? null;
+    const homeRealm = ledgerSet.has(stored.homeRealmId)
+      ? (sanitizedMap.get(stored.homeRealmId) ?? null)
+      : null;
     const homeReadable = homeRealm !== null;
 
     const visibleTrail: PulseTrailItem[] = [];
     let newestTrailMs: number | null = null;
     for (const item of stored.trail) {
+      if (!ledgerSet.has(item.realmId)) continue;
       const itemRealm = sanitizedMap.get(item.realmId);
       if (!itemRealm) continue;
       if (newestTrailMs === null) {
@@ -811,7 +824,7 @@ export class MindPulseStore {
 
     let visibleLastWrite: PulseTrailItem | null = null;
     let visibleLastWriteMs: number | null = null;
-    if (stored.lastWrite) {
+    if (stored.lastWrite && ledgerSet.has(stored.lastWrite.realmId)) {
       const lwRealm = sanitizedMap.get(stored.lastWrite.realmId);
       if (lwRealm) {
         visibleLastWriteMs = stored.lastWrite.atMs;
@@ -829,7 +842,7 @@ export class MindPulseStore {
       }
     }
 
-    // Visibility gate: viewer must be able to read homeRealmId OR >= 1 trail item OR lastWrite
+    // Visibility gate: viewer must be able to read ledger of homeRealmId OR >= 1 trail item OR lastWrite
     if (!homeReadable && visibleTrail.length === 0 && !visibleLastWrite) {
       return null;
     }
@@ -867,9 +880,10 @@ export class MindPulseStore {
     const lastActionAt =
       lastActionMs !== null ? new Date(lastActionMs).toISOString() : null;
 
-    const visibleNavRealm = stored.lastNavRealmId
-      ? (sanitizedMap.get(stored.lastNavRealmId) ?? null)
-      : null;
+    const visibleNavRealm =
+      stored.lastNavRealmId && ledgerSet.has(stored.lastNavRealmId)
+        ? (sanitizedMap.get(stored.lastNavRealmId) ?? null)
+        : null;
 
     let displayRealmId: string;
     let displayRealmPath: string;
@@ -1174,6 +1188,7 @@ export class MindPulseStore {
         `Pulse note must be <= ${MAX_NOTE_CHARS} characters (got ${noteRaw.length})`,
       );
     }
+    const sanitizedNote = noteRaw ? sanitizePulseNoteText(noteRaw) : null;
 
     const org = params.db.getOrg(params.principal.orgId);
     if (!org) {
@@ -1230,8 +1245,8 @@ export class MindPulseStore {
     const existing = this.entries.get(compositeKey);
     const sameHomeRealm = existing?.homeRealmId === targetRealm.id;
 
-    // Server-side Cookie focus guard (v0.8.2 C5): silently drop cross-realm or
-    // unverified focus refs for Cookie sessions (never 403, never broadcast to wider scope)
+    // Server-side Cookie focus & keys guard (v0.8.2 C5 + R1 hardening): silently drop
+    // cross-realm or unverified focus/keys refs for Cookie sessions (never 403, never broadcast)
     const isCookie = params.principal.authKind === "cookie";
     const safeFocus = isCookie
       ? filterCookieFocusForRealm({
@@ -1243,18 +1258,32 @@ export class MindPulseStore {
           focus,
         })
       : focus;
+    const safeKeysRaw = isCookie
+      ? filterCookieFocusForRealm({
+          db: params.db,
+          orgId: org.id,
+          realms,
+          scope,
+          targetRealmId: targetRealm.id,
+          focus: keysRaw.map((k) => String(k ?? "").trim()).filter(Boolean),
+        })
+      : keysRaw.map((k) => String(k ?? ""));
 
-    // Extract deterministic keys from explicit keys, focus, and note (e.g. `meru-mind@fix/eng-42`)
-    const extractedFromNote = noteRaw ? extractDeterministicKeysFromText(noteRaw) : [];
+    // Extract deterministic keys from explicit keys, focus, and sanitized note (e.g. `meru-mind@fix/eng-42`)
+    const extractedFromNote = sanitizedNote
+      ? extractDeterministicKeysFromText(sanitizedNote)
+      : [];
     const candidateKeys = [
-      ...keysRaw.map((k) => String(k ?? "")),
+      ...safeKeysRaw,
       ...safeFocus,
-      ...(noteRaw ? [noteRaw.split(" · ")[0] ?? ""] : []),
+      ...(sanitizedNote ? [sanitizedNote.split(" · ")[0] ?? ""] : []),
       ...extractedFromNote,
     ];
     const incomingKeys = normalizeTargetKeys(candidateKeys);
     const replaceCookieFocusKeys =
-      isCookie && params.focus !== undefined && keysRaw.length === 0;
+      isCookie &&
+      (params.focus !== undefined || params.keys !== undefined) &&
+      safeKeysRaw.length === 0;
     const nextDeclaredKeys =
       reqEvent === "turn_start" || replaceCookieFocusKeys
         ? incomingKeys
@@ -1327,30 +1356,35 @@ export class MindPulseStore {
       params.focus !== undefined ? safeFocus : retainedExistingFocus;
     const nextNote =
       params.note !== undefined
-        ? noteRaw || null
+        ? sanitizedNote
         : sameHomeRealm
           ? (existing?.note ?? null)
           : null;
 
+    const isLifecycleEvent = reqEvent === "turn_start" || reqEvent === "turn_end";
+    const fieldsChanged =
+      !existing ||
+      !sameHomeRealm ||
+      existing.note !== nextNote ||
+      !arraysEqual(existing.focus, nextFocus) ||
+      !sameStringSet(existing.declaredKeys, nextDeclaredKeys) ||
+      existing.declaredMode !== nextDeclaredMode;
     const hasSubstantiveDeclaration =
       nextNote !== null ||
       nextFocus.length > 0 ||
       nextDeclaredKeys.length > 0 ||
-      reqEvent !== undefined ||
+      isLifecycleEvent ||
       nextDeclaredMode === "working";
+    // Keepalive heartbeats with unchanged note/focus/keys/mode refresh `lastSeenMs` ONLY
+    // without advancing `declaredMs` (preserving `lastActionAt` ranking and cross-realm `workingRoots`).
     const declarationChanged =
-      !existing ||
-      !sameHomeRealm ||
-      existing.declaredMs === null ||
-      existing.note !== nextNote ||
-      !arraysEqual(existing.focus, nextFocus) ||
-      !arraysEqual(existing.declaredKeys, nextDeclaredKeys) ||
-      existing.declaredMode !== nextDeclaredMode ||
-      reqEvent !== undefined;
+      fieldsChanged ||
+      isLifecycleEvent ||
+      (reqEvent !== "heartbeat" && existing.declaredMs === null);
     const nextDeclaredMs = hasSubstantiveDeclaration
       ? declarationChanged
         ? nowMs
-        : existing!.declaredMs
+        : (existing?.declaredMs ?? null)
       : sameHomeRealm
         ? (existing?.declaredMs ?? null)
         : null;
@@ -1386,7 +1420,8 @@ export class MindPulseStore {
     this.entries.set(compositeKey, stored);
 
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
-    const selfEntry = this.projectForViewer(stored, sanitizedMap, nowMs);
+    const ledgerSet = new Set(scope.readableLedgerIds);
+    const selfEntry = this.projectForViewer(stored, sanitizedMap, ledgerSet, nowMs);
     if (!selfEntry) {
       throw new MindError("NOT_FOUND", "Bound realm not found");
     }
@@ -1641,11 +1676,12 @@ export class MindPulseStore {
       includeDescendantSeabed: false,
     });
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
+    const ledgerSet = new Set(scope.readableLedgerIds);
 
     const out: PulseEntry[] = [];
     for (const stored of this.entries.values()) {
       if (stored.orgId !== org.id) continue;
-      const projected = this.projectForViewer(stored, sanitizedMap, nowMs);
+      const projected = this.projectForViewer(stored, sanitizedMap, ledgerSet, nowMs);
       if (!projected) continue;
       out.push(projected);
     }
@@ -1677,6 +1713,16 @@ export class MindPulseStore {
           ref: params.realmRef.trim(),
           scope,
         });
+        if (!ledgerSet.has(resolved.id)) {
+          return {
+            now: nowIso,
+            pulses: out,
+            inFlight,
+            unkeyedCount,
+            overlaps: [],
+            unkeyedPeers: 0,
+          };
+        }
         filterRealmId = resolved.id;
       } catch {
         // Unresolvable or invisible realm returns empty overlaps (zero existence oracle)
@@ -1946,13 +1992,9 @@ export class MindPulseStore {
           }
         }
         const lastWrite = sanitizeTrailItemFromSnapshot(item.lastWrite);
-        const restoredNote =
-          typeof item.note === "string"
-            ? item.note.slice(0, MAX_NOTE_CHARS)
-            : null;
         const safeNote =
-          restoredNote && !isCredentialLikeText(restoredNote)
-            ? restoredNote
+          typeof item.note === "string"
+            ? sanitizePulseNoteText(item.note)
             : null;
         const restored: StoredPulse = {
           compositeKey: item.compositeKey,

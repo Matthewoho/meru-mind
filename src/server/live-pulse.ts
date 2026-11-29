@@ -158,6 +158,109 @@ export function withLivePulse(
     }
   };
 
+  /**
+   * Collects safe, canonical pulse keys for a committed ledger entry (`write` / `addRule`):
+   * - Linked `MindObject` rows emit canonical `<kind>:<name>` ONLY when `canExposeObjectKeyInRealm` passes
+   *   (never raw `params.about`, never uncanonicalized alias text, never cross-realm object leaks).
+   * - Persisted lightweight `resource_tags` are included ONLY when not backed by a non-exposable `thing`
+   *   record or a realm-qualified `--about` targeting a non-exposable realm.
+   * - Deterministic ticket/work keys are extracted from the non-confidential title as before.
+   */
+  const collectSafeEntryPulseKeys = (
+    record: {
+      id: string;
+      realmId: string;
+      title: string;
+      thingId?: string | null;
+    },
+    rawAbout?: string[],
+  ): string[] => {
+    const keys: string[] = [];
+    try {
+      const orgId = ctx.principal.orgId;
+      const landingRealmId = record.realmId;
+
+      const linkedObjIds = ctx.db.listObjectIdsForEntry(record.id, orgId);
+      if (linkedObjIds.length > 0) {
+        const objects = ctx.db.getObjectsByIds(linkedObjIds);
+        for (const obj of objects) {
+          if (
+            obj.orgId === orgId &&
+            canExposeObjectKeyInRealm(obj.realmId, landingRealmId)
+          ) {
+            keys.push(`${obj.kind}:${obj.name}`);
+          }
+        }
+      }
+
+      const linkedTags = ctx.db.listResourceTagsForEntry(record.id, orgId);
+      if (linkedTags.length > 0) {
+        const blockedTags = new Set<string>();
+        if (record.thingId) {
+          const thingRec = ctx.db.getRecord(record.thingId);
+          if (
+            thingRec &&
+            thingRec.orgId === orgId &&
+            !canExposeObjectKeyInRealm(thingRec.realmId, landingRealmId) &&
+            thingRec.externalRef?.trim()
+          ) {
+            const ext = thingRec.externalRef.trim().toLowerCase();
+            blockedTags.add(ext);
+            if (!ext.includes(":")) {
+              blockedTags.add(`thing:${ext}`);
+            }
+          }
+        }
+        if (rawAbout && rawAbout.length > 0) {
+          const org = ctx.db.getOrg(orgId);
+          const realms = org ? ctx.db.listRealms() : [];
+          const mounts = org ? ctx.db.listMounts() : [];
+          const scope = org
+            ? resolveAccessScope({
+                realms,
+                mounts,
+                viewerRealmId: ctx.principal.boundRealmId,
+                orgPolicy: org.policy,
+                includeDescendantSeabed: false,
+              })
+            : null;
+          for (const raw of rawAbout) {
+            const parsed = parseRefSyntax(raw.trim());
+            if (parsed.kind === "object" && parsed.realmRef && scope && org) {
+              try {
+                const scopedRealm = resolveVisibleRealm({
+                  realms,
+                  orgId: org.id,
+                  ref: parsed.realmRef,
+                  scope,
+                });
+                if (!canExposeObjectKeyInRealm(scopedRealm.id, landingRealmId)) {
+                  if (parsed.objectKind && parsed.objectName) {
+                    blockedTags.add(
+                      `${parsed.objectKind.toLowerCase()}:${parsed.objectName.toLowerCase()}`,
+                    );
+                  }
+                }
+              } catch {
+                // Ignore unresolvable scoped realm refs
+              }
+            }
+          }
+        }
+        for (const tag of linkedTags) {
+          if (!blockedTags.has(tag.toLowerCase())) {
+            keys.push(tag);
+          }
+        }
+      }
+    } catch {
+      // Telemetry lookup must never disrupt committed writes
+    }
+
+    keys.push(...extractDeterministicKeysFromText(record.title));
+    return keys;
+  };
+
   return {
     get mode() {
       return inner.mode;
@@ -356,10 +459,7 @@ export function withLivePulse(
       // Strictly post-commit and write-only into pulseStore (never calls listVisible)
       const safe = isPublicOrInternal(out.record.sensitivity);
       const writeKeys = safe
-        ? [
-            ...(params.about ?? []),
-            ...extractDeterministicKeysFromText(out.record.title),
-          ]
+        ? collectSafeEntryPulseKeys(out.record, params.about)
         : [];
       safeObserve({
         realmId: out.record.realmId,
@@ -394,8 +494,10 @@ export function withLivePulse(
       let aboutKey: string | null = null;
       if (params.about?.trim()) {
         const meta = resolveObjectMetaSafe(params.about);
-        if (meta && canExposeObjectKeyInRealm(meta.realmId, out.realmId)) {
-          aboutKey = meta.key;
+        if (meta) {
+          if (canExposeObjectKeyInRealm(meta.realmId, out.realmId)) {
+            aboutKey = meta.key;
+          }
         } else {
           const extracted = extractDeterministicKeysFromText(params.about);
           aboutKey = extracted[0] ?? null;
@@ -435,10 +537,7 @@ export function withLivePulse(
       const out = await inner.addRule(params);
       const safe = isPublicOrInternal(out.sensitivity);
       const ruleKeys = safe
-        ? [
-            ...(params.about ?? []),
-            ...extractDeterministicKeysFromText(out.title),
-          ]
+        ? collectSafeEntryPulseKeys(out, params.about)
         : [];
       safeObserve({
         realmId: out.realmId,
