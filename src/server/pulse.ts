@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveVisibleRealm } from "../engine/objects.js";
+import { detectPlaintextSecret } from "../engine/secret-guard.js";
 import { sanitizeRealmsForScope } from "../engine/visibility.js";
 import {
   effectiveWriteScope,
@@ -13,10 +14,13 @@ import {
   MindError,
   type ActivePeerSummary,
   type Principal,
+  type PulseActionKind,
   type PulseEventKind,
   type PulseMode,
   type PulseSessionState,
   type PulseSource,
+  type PulseTrailItem,
+  type Realm,
 } from "../types.js";
 import {
   describeTargetKey,
@@ -45,8 +49,14 @@ export interface PulseEntry {
   /** Deterministic normalized work/target keys (`work:linear:ENG-42`, `service:auth`, `branch:repo@fix/x`, `file:a.ts`) */
   keys: string[];
   note: string | null;
-  /** Server-observed latest safe action in this realm (never populated from confidential/secret entries or read-only realms) */
+  /** Server-observed latest safe action visible to the viewer (never populated from confidential/secret entries or unreadable realms) */
   activity: string | null;
+  /** Timestamp of newest visible substantive action or home declaration (never bumped by navigation) */
+  lastActionAt: string | null;
+  /** Up to 5 most recent visible substantive actions (newest first, strictly filtered per viewer) */
+  trail: PulseTrailItem[];
+  /** Pinned latest visible write/mutation action (never evicted by reads or navigation, filtered per viewer) */
+  lastWrite: PulseTrailItem | null;
   mode: PulseMode;
   state: PulseSessionState;
   source: PulseSource;
@@ -79,6 +89,7 @@ export interface PulseOverlap {
   source: PulseSource;
   activity: string | null;
   note: string | null;
+  lastActionAt: string | null;
   lastSeenAt: string;
   ageSeconds: number;
   online: boolean;
@@ -122,6 +133,8 @@ export const MAX_FOCUS_REFS = 3;
 export const MAX_FOCUS_ITEM_CHARS = 120;
 export const MAX_NOTE_CHARS = 140;
 export const MAX_ACTIVITY_CHARS = 96;
+export const MAX_TRAIL_ITEMS = 5;
+export const PULSE_SNAPSHOT_VERSION = 2;
 export const MAX_SESSION_TAG_CHARS = 64;
 export const MAX_CLIENT_HINT_CHARS = 32;
 export const MAX_SESSIONS_PER_PRINCIPAL = 16;
@@ -132,13 +145,47 @@ export const ACTIVE_PEER_WINDOW_MS = 15 * 60_000;
 export const STALE_EVICT_MS = 45 * 60_000;
 export const TURN_ENDED_EVICT_MS = 24 * 60 * 60_000;
 
+const MAX_TARGET_REF_CHARS = 120;
 const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const CREDENTIAL_LIKE_RE =
-  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9]{10,}|ghp_[a-z0-9]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|xox[bpas]-[a-z0-9-]+|Bearer\s+[a-z0-9._-]{10,}|-----BEGIN\s+[A-Z ]+KEY-----)/i;
+  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|MERU_MIND_TOKEN\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
+
+const VALID_ACTION_KINDS = new Set<PulseActionKind>([
+  "read",
+  "search",
+  "write",
+  "raw",
+  "settle",
+  "move",
+  "object",
+]);
+
+function isWriteActionKind(kind: PulseActionKind): boolean {
+  return (
+    kind === "write" ||
+    kind === "raw" ||
+    kind === "settle" ||
+    kind === "move" ||
+    kind === "object"
+  );
+}
+
+function isCredentialLikeText(text: string): boolean {
+  return CREDENTIAL_LIKE_RE.test(text) || detectPlaintextSecret(text) !== null;
+}
 
 type TurnPhase = "none" | "in_turn" | "turn_ended";
+
+interface StoredTrailItem {
+  realmId: string;
+  atMs: number;
+  kind: PulseActionKind;
+  summary: string;
+  keys: string[];
+  targetRef?: string;
+}
 
 interface StoredPulse {
   compositeKey: string;
@@ -147,15 +194,27 @@ interface StoredPulse {
   parentSessionTag: string | null;
   externalSessionId: string;
   orgId: string;
-  realmId: string;
+  /** Anchored home realm (set by declare or initial writable observe; never moved by subsequent observe) */
+  homeRealmId: string;
+  /** Most recent writable navigation realm (e.g. show <realm>), used only when no trail/declared action exists */
+  lastNavRealmId: string | null;
   actorId: string;
   actorKind: "human" | "agent" | "system";
   clientHint: string | null;
+  /** Anchored to homeRealmId */
   focus: string[];
-  keys: string[];
+  /** Deterministic keys declared on homeRealmId */
+  declaredKeys: string[];
+  /** Anchored to homeRealmId */
   note: string | null;
-  activity: string | null;
-  mode: PulseMode;
+  /** Timestamp of last substantive declaration on homeRealmId (null if never declared) */
+  declaredMs: number | null;
+  /** Mode declared on homeRealmId */
+  declaredMode: PulseMode;
+  /** Up to MAX_TRAIL_ITEMS most recent substantive actions, newest first, each tagged with its writable realmId */
+  trail: StoredTrailItem[];
+  /** Pinned latest substantive write/mutation action (never evicted by reads or navigation) */
+  lastWrite: StoredTrailItem | null;
   source: PulseSource;
   turnPhase: TurnPhase;
   turnEndedMs: number | null;
@@ -164,7 +223,7 @@ interface StoredPulse {
 }
 
 interface SnapshotPayload {
-  version: 1;
+  version: typeof PULSE_SNAPSHOT_VERSION;
   savedAt: string;
   entries: Array<Omit<StoredPulse, "externalSessionId">>;
 }
@@ -183,9 +242,59 @@ export function sanitizeObservedActivity(raw?: string | null): string | null {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
-  if (CREDENTIAL_LIKE_RE.test(cleaned)) return null;
+  if (isCredentialLikeText(cleaned)) return null;
   if (cleaned.length <= MAX_ACTIVITY_CHARS) return cleaned;
   return `${cleaned.slice(0, MAX_ACTIVITY_CHARS - 1).trimEnd()}…`;
+}
+
+function sanitizeTargetRef(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = String(raw)
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || cleaned.length > MAX_TARGET_REF_CHARS) return undefined;
+  if (isCredentialLikeText(cleaned)) return undefined;
+  return cleaned;
+}
+
+function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.realmId !== "string" ||
+    !rec.realmId ||
+    typeof rec.atMs !== "number" ||
+    !Number.isFinite(rec.atMs) ||
+    typeof rec.kind !== "string" ||
+    !VALID_ACTION_KINDS.has(rec.kind as PulseActionKind)
+  ) {
+    return null;
+  }
+  const summary = sanitizeObservedActivity(
+    typeof rec.summary === "string" ? rec.summary : null,
+  );
+  if (!summary) return null;
+  const keys = Array.isArray(rec.keys)
+    ? normalizeTargetKeys(
+        rec.keys.filter((x): x is string => typeof x === "string"),
+      )
+    : [];
+  const targetRef = sanitizeTargetRef(
+    typeof rec.targetRef === "string" ? rec.targetRef : null,
+  );
+  return {
+    realmId: rec.realmId,
+    atMs: rec.atMs,
+    kind: rec.kind as PulseActionKind,
+    summary,
+    keys,
+    ...(targetRef ? { targetRef } : {}),
+  };
+}
+
+function arraysEqual(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 function sanitizeExposedSessionTag(tag: string): string | null {
@@ -389,6 +498,7 @@ export class MindPulseStore {
 
   private computeSessionState(
     stored: StoredPulse,
+    mode: PulseMode,
     ageMs: number,
   ): PulseSessionState {
     if (stored.turnPhase === "turn_ended") {
@@ -397,7 +507,7 @@ export class MindPulseStore {
     if (stored.turnPhase === "in_turn") {
       return ageMs <= SILENT_WINDOW_MS ? "working" : "silent";
     }
-    if (stored.heartbeat && stored.mode === "working" && ageMs <= SILENT_WINDOW_MS) {
+    if (stored.heartbeat && mode === "working" && ageMs <= SILENT_WINDOW_MS) {
       return "working";
     }
     return ageMs <= ACTIVE_PEER_WINDOW_MS ? "active" : "quiet";
@@ -435,14 +545,144 @@ export class MindPulseStore {
     }
   }
 
-  private toPublicEntry(
+  /**
+   * Projects a stored pulse strictly through the viewer's `sanitizedMap`.
+   * Every item (home fields, trail entries, pinned `lastWrite`, keys) is filtered by
+   * its own `realmId` provenance so unreadable realms NEVER leak titles, notes,
+   * focus refs, keys, paths, or timestamps.
+   */
+  private projectForViewer(
     stored: StoredPulse,
-    realmPath: string,
+    sanitizedMap: Map<string, Realm>,
     nowMs: number,
-  ): PulseEntry {
+  ): PulseEntry | null {
+    const homeRealm = sanitizedMap.get(stored.homeRealmId) ?? null;
+    const homeReadable = homeRealm !== null;
+
+    const visibleTrail: PulseTrailItem[] = [];
+    let newestTrailMs: number | null = null;
+    for (const item of stored.trail) {
+      const itemRealm = sanitizedMap.get(item.realmId);
+      if (!itemRealm) continue;
+      if (newestTrailMs === null) {
+        newestTrailMs = item.atMs;
+      }
+      visibleTrail.push({
+        realmId: item.realmId,
+        realmPath: itemRealm.path,
+        at: new Date(item.atMs).toISOString(),
+        kind: item.kind,
+        summary: item.summary,
+        keys: [...item.keys],
+        ...(item.targetRef ? { targetRef: item.targetRef } : {}),
+      });
+    }
+
+    let visibleLastWrite: PulseTrailItem | null = null;
+    let visibleLastWriteMs: number | null = null;
+    if (stored.lastWrite) {
+      const lwRealm = sanitizedMap.get(stored.lastWrite.realmId);
+      if (lwRealm) {
+        visibleLastWriteMs = stored.lastWrite.atMs;
+        visibleLastWrite = {
+          realmId: stored.lastWrite.realmId,
+          realmPath: lwRealm.path,
+          at: new Date(stored.lastWrite.atMs).toISOString(),
+          kind: stored.lastWrite.kind,
+          summary: stored.lastWrite.summary,
+          keys: [...stored.lastWrite.keys],
+          ...(stored.lastWrite.targetRef
+            ? { targetRef: stored.lastWrite.targetRef }
+            : {}),
+        };
+      }
+    }
+
+    // Visibility gate: viewer must be able to read homeRealmId OR >= 1 trail item OR lastWrite
+    if (!homeReadable && visibleTrail.length === 0 && !visibleLastWrite) {
+      return null;
+    }
+
+    const visibleFocus = homeReadable ? [...stored.focus] : [];
+    const visibleNote = homeReadable ? stored.note : null;
+    const visibleDeclaredKeys = homeReadable ? stored.declaredKeys : [];
+    const visibleDeclaredMs = homeReadable ? stored.declaredMs : null;
+
+    // Aggregate keys strictly from viewer-visible provenanced sources (feeds inFlight index!)
+    const keySet = new Set<string>();
+    const appendKeys = (list: ReadonlyArray<string>) => {
+      for (const k of list) {
+        if (keySet.size >= MAX_TARGET_KEYS) return;
+        keySet.add(k);
+      }
+    };
+    appendKeys(visibleDeclaredKeys);
+    if (visibleLastWrite) {
+      appendKeys(visibleLastWrite.keys);
+    }
+    for (const item of visibleTrail) {
+      appendKeys(item.keys);
+    }
+    const visibleKeys = Array.from(keySet);
+
+    const activity =
+      visibleTrail[0]?.summary ?? visibleLastWrite?.summary ?? null;
+    let lastActionMs: number | null = null;
+    for (const ts of [newestTrailMs, visibleLastWriteMs, visibleDeclaredMs]) {
+      if (ts !== null && (lastActionMs === null || ts > lastActionMs)) {
+        lastActionMs = ts;
+      }
+    }
+    const lastActionAt =
+      lastActionMs !== null ? new Date(lastActionMs).toISOString() : null;
+
+    const visibleNavRealm = stored.lastNavRealmId
+      ? (sanitizedMap.get(stored.lastNavRealmId) ?? null)
+      : null;
+
+    let displayRealmId: string;
+    let displayRealmPath: string;
+    if (homeReadable) {
+      if (
+        visibleTrail.length > 0 &&
+        (visibleDeclaredMs === null ||
+          (newestTrailMs !== null && newestTrailMs >= visibleDeclaredMs))
+      ) {
+        displayRealmId = visibleTrail[0]!.realmId;
+        displayRealmPath = visibleTrail[0]!.realmPath;
+      } else if (visibleDeclaredMs !== null) {
+        displayRealmId = stored.homeRealmId;
+        displayRealmPath = homeRealm!.path;
+      } else if (visibleLastWrite) {
+        displayRealmId = visibleLastWrite.realmId;
+        displayRealmPath = visibleLastWrite.realmPath;
+      } else if (visibleNavRealm) {
+        displayRealmId = visibleNavRealm.id;
+        displayRealmPath = visibleNavRealm.path;
+      } else {
+        displayRealmId = stored.homeRealmId;
+        displayRealmPath = homeRealm!.path;
+      }
+    } else if (visibleTrail.length > 0) {
+      displayRealmId = visibleTrail[0]!.realmId;
+      displayRealmPath = visibleTrail[0]!.realmPath;
+    } else {
+      displayRealmId = visibleLastWrite!.realmId;
+      displayRealmPath = visibleLastWrite!.realmPath;
+    }
+
+    const hasRecentVisibleWrite =
+      visibleLastWriteMs !== null &&
+      (visibleDeclaredMs === null || visibleLastWriteMs >= visibleDeclaredMs);
+    const mode: PulseMode =
+      (homeReadable && stored.declaredMode === "working") ||
+      hasRecentVisibleWrite
+        ? "working"
+        : "observing";
+
     const ageMs = Math.max(0, nowMs - stored.lastSeenMs);
     const { parentSessionId, rootSessionId } = this.resolveTreeLinks(stored);
-    const state = this.computeSessionState(stored, ageMs);
+    const state = this.computeSessionState(stored, mode, ageMs);
     const online =
       stored.heartbeat &&
       stored.turnPhase !== "turn_ended" &&
@@ -459,16 +699,19 @@ export class MindPulseStore {
       parentSessionId,
       rootSessionId,
       orgId: stored.orgId,
-      realmId: stored.realmId,
-      realmPath,
+      realmId: displayRealmId,
+      realmPath: displayRealmPath,
       actorId: stored.actorId,
       actorKind: stored.actorKind,
       clientHint: stored.clientHint,
-      focus: [...stored.focus],
-      keys: [...stored.keys],
-      note: stored.note,
-      activity: stored.activity,
-      mode: stored.mode,
+      focus: visibleFocus,
+      keys: visibleKeys,
+      note: visibleNote,
+      activity,
+      lastActionAt,
+      trail: visibleTrail,
+      lastWrite: visibleLastWrite,
+      mode,
       state,
       source: stored.source,
       turnEndedAt:
@@ -608,6 +851,7 @@ export class MindPulseStore {
         source: entry.source,
         activity: entry.activity,
         note: entry.note,
+        lastActionAt: entry.lastActionAt,
         lastSeenAt: entry.lastSeenAt,
         ageSeconds: entry.ageSeconds,
         online: entry.online,
@@ -622,6 +866,10 @@ export class MindPulseStore {
       const aWorking = a.mode === "working" ? 1 : 0;
       const bWorking = b.mode === "working" ? 1 : 0;
       if (aWorking !== bWorking) return bWorking - aWorking;
+      const aRank = a.lastActionAt ?? a.lastSeenAt;
+      const bRank = b.lastActionAt ?? b.lastSeenAt;
+      const cmp = bRank.localeCompare(aRank);
+      if (cmp !== 0) return cmp;
       return b.lastSeenAt.localeCompare(a.lastSeenAt);
     });
 
@@ -749,7 +997,7 @@ export class MindPulseStore {
       normalizedTag,
     );
     const existing = this.entries.get(compositeKey);
-    const sameRealm = existing?.realmId === targetRealm.id;
+    const sameHomeRealm = existing?.homeRealmId === targetRealm.id;
 
     // Extract deterministic keys from explicit keys, focus, and note (e.g. `meru-mind@fix/eng-42`)
     const extractedFromNote = noteRaw ? extractDeterministicKeysFromText(noteRaw) : [];
@@ -760,14 +1008,14 @@ export class MindPulseStore {
       ...extractedFromNote,
     ];
     const incomingKeys = normalizeTargetKeys(candidateKeys);
-    const nextKeys =
+    const nextDeclaredKeys =
       reqEvent === "turn_start"
         ? incomingKeys
-        : sameRealm && existing
-          ? mergeDeterministicKeys(existing.keys, incomingKeys)
+        : sameHomeRealm && existing
+          ? mergeDeterministicKeys(existing.declaredKeys, incomingKeys)
           : incomingKeys;
 
-    // Derive monotonic turn state & mode
+    // Derive monotonic turn state & mode anchored to homeRealmId
     let nextTurnPhase: TurnPhase = existing?.turnPhase ?? "none";
     let nextTurnEndedMs: number | null = existing?.turnEndedMs ?? null;
     if (reqEvent === "turn_start") {
@@ -783,18 +1031,25 @@ export class MindPulseStore {
       nextTurnEndedMs = null;
     }
 
-    let nextMode: PulseMode;
+    const existingWasWorking =
+      existing !== undefined &&
+      sameHomeRealm &&
+      (existing.declaredMode === "working" ||
+        (existing.lastWrite !== null &&
+          existing.lastWrite.realmId === targetRealm.id));
+
+    let nextDeclaredMode: PulseMode;
     if (reqEvent === "turn_start") {
-      nextMode = reqMode ?? "observing";
+      nextDeclaredMode = reqMode ?? "observing";
     } else if (reqEvent === "turn_end") {
-      nextMode = reqMode ?? existing?.mode ?? "working";
+      nextDeclaredMode = reqMode ?? (existingWasWorking ? "working" : (existing?.declaredMode ?? "working"));
     } else if (reqMode === "working") {
-      nextMode = "working";
-    } else if (existing?.mode === "working" && sameRealm && reqMode !== "observing") {
+      nextDeclaredMode = "working";
+    } else if (existingWasWorking && reqMode !== "observing") {
       // Monotonic during an active turn: heartbeats never downgrade `working` back to `observing`
-      nextMode = "working";
+      nextDeclaredMode = "working";
     } else {
-      nextMode = reqMode ?? (existing && sameRealm ? existing.mode : "observing");
+      nextDeclaredMode = reqMode ?? (existing && sameHomeRealm ? existing.declaredMode : "observing");
     }
 
     const nextSource: PulseSource =
@@ -808,8 +1063,41 @@ export class MindPulseStore {
         ? sanitizeClientHint(params.clientHint)
         : (existing?.clientHint ?? null);
 
+    const nextFocus =
+      params.focus !== undefined
+        ? focus
+        : sameHomeRealm && existing
+          ? [...existing.focus]
+          : [];
     const nextNote =
-      params.note !== undefined ? (noteRaw || null) : (sameRealm ? (existing?.note ?? null) : null);
+      params.note !== undefined
+        ? noteRaw || null
+        : sameHomeRealm
+          ? (existing?.note ?? null)
+          : null;
+
+    const hasSubstantiveDeclaration =
+      nextNote !== null ||
+      nextFocus.length > 0 ||
+      nextDeclaredKeys.length > 0 ||
+      reqEvent !== undefined ||
+      nextDeclaredMode === "working";
+    const declarationChanged =
+      !existing ||
+      !sameHomeRealm ||
+      existing.declaredMs === null ||
+      existing.note !== nextNote ||
+      !arraysEqual(existing.focus, nextFocus) ||
+      !arraysEqual(existing.declaredKeys, nextDeclaredKeys) ||
+      existing.declaredMode !== nextDeclaredMode ||
+      reqEvent !== undefined;
+    const nextDeclaredMs = hasSubstantiveDeclaration
+      ? declarationChanged
+        ? nowMs
+        : existing!.declaredMs
+      : sameHomeRealm
+        ? (existing?.declaredMs ?? null)
+        : null;
 
     const stored: StoredPulse = {
       compositeKey,
@@ -821,15 +1109,18 @@ export class MindPulseStore {
           : (existing?.parentSessionTag ?? null),
       externalSessionId,
       orgId: org.id,
-      realmId: targetRealm.id,
+      homeRealmId: targetRealm.id,
+      lastNavRealmId: sameHomeRealm ? (existing?.lastNavRealmId ?? null) : null,
       actorId: params.principal.actor.id,
       actorKind: params.principal.actor.kind,
       clientHint,
-      focus: params.focus !== undefined ? focus : (sameRealm && existing ? [...existing.focus] : []),
-      keys: nextKeys,
+      focus: nextFocus,
+      declaredKeys: nextDeclaredKeys,
       note: nextNote,
-      activity: sameRealm && existing ? existing.activity : null,
-      mode: nextMode,
+      declaredMs: nextDeclaredMs,
+      declaredMode: nextDeclaredMode,
+      trail: existing ? [...existing.trail] : [],
+      lastWrite: existing?.lastWrite ?? null,
       source: nextSource,
       turnPhase: nextTurnPhase,
       turnEndedMs: nextTurnEndedMs,
@@ -839,8 +1130,10 @@ export class MindPulseStore {
     this.entries.set(compositeKey, stored);
 
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
-    const sanitizedPath = sanitizedMap.get(targetRealm.id)?.path ?? targetRealm.path;
-    const selfEntry = this.toPublicEntry(stored, sanitizedPath, nowMs);
+    const selfEntry = this.projectForViewer(stored, sanitizedMap, nowMs);
+    if (!selfEntry) {
+      throw new MindError("NOT_FOUND", "Bound realm not found");
+    }
 
     // Compute visible overlaps strictly inside `listVisible` (zero tree-mode cross-branch oracle)
     const visible = this.listVisible({
@@ -851,7 +1144,7 @@ export class MindPulseStore {
     const { overlaps, unkeyedPeers } = this.computeOverlaps({
       visible,
       matchKeys: selfEntry.keys,
-      realmId: stored.realmId,
+      realmId: stored.homeRealmId,
       excludeSessionId: selfEntry.sessionId,
       excludeRootSessionId: selfEntry.rootSessionId,
     });
@@ -867,6 +1160,11 @@ export class MindPulseStore {
    * Passive server-side activity observation invoked STRICTLY AFTER successful MindSurface calls.
    * Never throws into caller flows; enforces write-permission invariant so reading a shared ancestor
    * or @mounted realm in `tree` mode NEVER publishes presence, keys, or activity to siblings.
+   *
+   * Home realm fields (`note`, `focus`, `declaredKeys`, `declaredMs`) stay permanently anchored
+   * to `homeRealmId` and NEVER drift on passive observation in another realm.
+   * Navigation calls (omitting `actionKind` and `activity`) refresh liveness (`lastSeenMs`) ONLY
+   * and NEVER push into `trail` or evict pinned `lastWrite`.
    */
   observe(params: {
     db: DbPort;
@@ -876,8 +1174,10 @@ export class MindPulseStore {
     clientHint?: string | null;
     realmId?: string | null;
     realmRef?: string | null;
+    actionKind?: PulseActionKind;
     activity?: string | null;
     keys?: string[];
+    targetRef?: string | null;
     mode?: PulseMode;
     nowMs?: number;
   }): void {
@@ -937,39 +1237,58 @@ export class MindPulseStore {
       return access === "write";
     };
 
-    const targetWritable = isWritable(resolvedTargetRealmId);
-    let nextRealmId: string | null = null;
-    if (targetWritable) {
-      nextRealmId = resolvedTargetRealmId;
-    } else if (isWritable(existing?.realmId)) {
-      nextRealmId = existing!.realmId;
-    } else if (isWritable(params.principal.boundRealmId)) {
-      nextRealmId = params.principal.boundRealmId;
-    }
-    if (!nextRealmId) return;
-
-    const sameRealm = existing?.realmId === nextRealmId;
-
-    // Security invariant: NEVER attach activity or keys observed from a read-only / @mounted realm
-    const safeActivity = targetWritable
-      ? sanitizeObservedActivity(params.activity)
+    const writableTargetRealmId = isWritable(resolvedTargetRealmId)
+      ? resolvedTargetRealmId
       : null;
-    const nextActivity =
-      safeActivity ?? (sameRealm && existing ? existing.activity : null);
 
-    const safeIncomingKeys =
-      targetWritable && params.keys?.length ? normalizeTargetKeys(params.keys) : [];
-    const nextKeys =
-      sameRealm && existing
-        ? mergeDeterministicKeys(existing.keys, safeIncomingKeys)
-        : safeIncomingKeys;
+    // Home realm is anchored: never move an existing session's homeRealmId on passive observation
+    let homeRealmId: string | null = null;
+    if (existing && realmById.has(existing.homeRealmId)) {
+      homeRealmId = existing.homeRealmId;
+    } else if (writableTargetRealmId) {
+      homeRealmId = writableTargetRealmId;
+    } else if (isWritable(params.principal.boundRealmId)) {
+      homeRealmId = params.principal.boundRealmId;
+    }
+    if (!homeRealmId) return;
 
-    const nextMode: PulseMode =
-      targetWritable && params.mode === "working"
-        ? "working"
-        : sameRealm && existing
-          ? existing.mode
-          : "observing";
+    const inferredActionKind: PulseActionKind | null =
+      params.actionKind ??
+      (params.activity
+        ? params.mode === "working"
+          ? "write"
+          : "read"
+        : null);
+
+    let nextTrail = existing ? [...existing.trail] : [];
+    let nextLastWrite = existing?.lastWrite ?? null;
+    let nextLastNavRealmId = existing?.lastNavRealmId ?? null;
+
+    if (inferredActionKind === null) {
+      // Navigation / liveness-only observation (tree, ls, show <realm>)
+      if (writableTargetRealmId) {
+        nextLastNavRealmId = writableTargetRealmId;
+      }
+    } else if (writableTargetRealmId) {
+      // Substantive action in a writable realm: record with explicit realm provenance
+      const safeSummary = sanitizeObservedActivity(params.activity);
+      if (safeSummary) {
+        const itemKeys = params.keys?.length ? normalizeTargetKeys(params.keys) : [];
+        const targetRef = sanitizeTargetRef(params.targetRef);
+        const trailItem: StoredTrailItem = {
+          realmId: writableTargetRealmId,
+          atMs: nowMs,
+          kind: inferredActionKind,
+          summary: safeSummary,
+          keys: itemKeys,
+          ...(targetRef ? { targetRef } : {}),
+        };
+        nextTrail = [trailItem, ...nextTrail].slice(0, MAX_TRAIL_ITEMS);
+        if (isWriteActionKind(inferredActionKind) || params.mode === "working") {
+          nextLastWrite = trailItem;
+        }
+      }
+    }
 
     const nextParentTag =
       params.parentSessionTag?.trim()
@@ -986,15 +1305,18 @@ export class MindPulseStore {
       parentSessionTag: nextParentTag,
       externalSessionId,
       orgId: org.id,
-      realmId: nextRealmId,
+      homeRealmId,
+      lastNavRealmId: nextLastNavRealmId,
       actorId: params.principal.actor.id,
       actorKind: params.principal.actor.kind,
       clientHint: sanitizedHint ?? existing?.clientHint ?? null,
       focus: existing ? [...existing.focus] : [],
-      keys: nextKeys,
+      declaredKeys: existing ? [...existing.declaredKeys] : [],
       note: existing ? existing.note : null,
-      activity: nextActivity,
-      mode: nextMode,
+      declaredMs: existing ? existing.declaredMs : null,
+      declaredMode: existing ? existing.declaredMode : "observing",
+      trail: nextTrail,
+      lastWrite: nextLastWrite,
       source: existing?.source ?? "observed",
       turnPhase:
         existing?.turnPhase === "turn_ended" ? "in_turn" : (existing?.turnPhase ?? "none"),
@@ -1006,9 +1328,10 @@ export class MindPulseStore {
   }
 
   /**
-   * Lists visible pulses strictly filtered by `policy.ts` and sanitized via `sanitizeRealmsForScope`
-   * so hidden ancestor paths under `@mounted/<alias>` are NEVER exposed.
-   * Also projects the work-first `inFlight` reverse index and optional `?match=` pre-dispatch overlaps.
+   * Lists visible pulses strictly filtered per viewer via `sanitizeRealmsForScope`
+   * so hidden ancestor paths under `@mounted/<alias>` and unreadable child realms
+   * NEVER leak titles, notes, focus, keys, or trail items.
+   * Sessions are ranked by action recency (`lastActionAt` desc, falling back to `lastSeenAt` desc).
    */
   listVisibleWithNow(params: {
     db: DbPort;
@@ -1041,11 +1364,17 @@ export class MindPulseStore {
     const out: PulseEntry[] = [];
     for (const stored of this.entries.values()) {
       if (stored.orgId !== org.id) continue;
-      const sanitizedRealm = sanitizedMap.get(stored.realmId);
-      if (!sanitizedRealm) continue;
-      out.push(this.toPublicEntry(stored, sanitizedRealm.path, nowMs));
+      const projected = this.projectForViewer(stored, sanitizedMap, nowMs);
+      if (!projected) continue;
+      out.push(projected);
     }
-    out.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+    out.sort((a, b) => {
+      const aRank = a.lastActionAt ?? a.lastSeenAt;
+      const bRank = b.lastActionAt ?? b.lastSeenAt;
+      const cmp = bRank.localeCompare(aRank);
+      if (cmp !== 0) return cmp;
+      return b.lastSeenAt.localeCompare(a.lastSeenAt);
+    });
 
     const { inFlight, unkeyedCount } = this.buildInFlightIndex(out);
 
@@ -1144,6 +1473,9 @@ export class MindPulseStore {
       ...(matchedKeys && matchedKeys.length > 0 ? { matchedKeys } : {}),
       note: entry.note,
       activity: entry.activity,
+      lastActionAt: entry.lastActionAt,
+      trail: entry.trail,
+      lastWrite: entry.lastWrite,
       mode: entry.mode,
       state: entry.state,
       source: entry.source,
@@ -1284,7 +1616,7 @@ export class MindPulseStore {
       ({ externalSessionId: _omit, ...rest }) => rest,
     );
     const payload: SnapshotPayload = {
-      version: 1,
+      version: PULSE_SNAPSHOT_VERSION,
       savedAt: new Date(nowMs).toISOString(),
       entries,
     };
@@ -1299,15 +1631,17 @@ export class MindPulseStore {
   }
 
   /**
-   * Reloads non-expired sessions from a previous clean shutdown snapshot.
-   * Silently ignores missing or corrupt files (disposable telemetry only).
+   * Reloads non-expired sessions from a previous clean shutdown snapshot (v2 only).
+   * Silently discards missing, corrupt, or older-version snapshots (disposable telemetry only).
    */
   loadSnapshot(filePath: string, nowMs = Date.now()): number {
     try {
       if (!fs.existsSync(filePath)) return 0;
       const raw = fs.readFileSync(filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<SnapshotPayload>;
-      if (parsed.version !== 1 || !Array.isArray(parsed.entries)) return 0;
+      if (parsed.version !== PULSE_SNAPSHOT_VERSION || !Array.isArray(parsed.entries)) {
+        return 0;
+      }
       let loaded = 0;
       for (const item of parsed.entries) {
         if (
@@ -1315,11 +1649,30 @@ export class MindPulseStore {
           typeof item.compositeKey !== "string" ||
           typeof item.principalNamespace !== "string" ||
           typeof item.orgId !== "string" ||
-          typeof item.realmId !== "string" ||
-          typeof item.lastSeenMs !== "number"
+          typeof item.homeRealmId !== "string" ||
+          !item.homeRealmId ||
+          typeof item.lastSeenMs !== "number" ||
+          !Number.isFinite(item.lastSeenMs)
         ) {
           continue;
         }
+        const trail: StoredTrailItem[] = [];
+        if (Array.isArray(item.trail)) {
+          for (const rawItem of item.trail) {
+            if (trail.length >= MAX_TRAIL_ITEMS) break;
+            const parsedItem = sanitizeTrailItemFromSnapshot(rawItem);
+            if (parsedItem) trail.push(parsedItem);
+          }
+        }
+        const lastWrite = sanitizeTrailItemFromSnapshot(item.lastWrite);
+        const restoredNote =
+          typeof item.note === "string"
+            ? item.note.slice(0, MAX_NOTE_CHARS)
+            : null;
+        const safeNote =
+          restoredNote && !isCredentialLikeText(restoredNote)
+            ? restoredNote
+            : null;
         const restored: StoredPulse = {
           compositeKey: item.compositeKey,
           principalNamespace: item.principalNamespace,
@@ -1328,7 +1681,11 @@ export class MindPulseStore {
             typeof item.parentSessionTag === "string" ? item.parentSessionTag : null,
           externalSessionId: this.toExternalSessionId(item.compositeKey),
           orgId: item.orgId,
-          realmId: item.realmId,
+          homeRealmId: item.homeRealmId,
+          lastNavRealmId:
+            typeof item.lastNavRealmId === "string" && item.lastNavRealmId
+              ? item.lastNavRealmId
+              : null,
           actorId: typeof item.actorId === "string" ? item.actorId : "unknown",
           actorKind:
             item.actorKind === "human" ||
@@ -1338,16 +1695,23 @@ export class MindPulseStore {
               : "agent",
           clientHint: sanitizeClientHint(item.clientHint),
           focus: Array.isArray(item.focus)
-            ? item.focus.filter((x): x is string => typeof x === "string").slice(0, MAX_FOCUS_REFS)
+            ? item.focus
+                .filter((x): x is string => typeof x === "string")
+                .slice(0, MAX_FOCUS_REFS)
             : [],
-          keys: Array.isArray(item.keys)
+          declaredKeys: Array.isArray(item.declaredKeys)
             ? normalizeTargetKeys(
-                item.keys.filter((x): x is string => typeof x === "string"),
+                item.declaredKeys.filter((x): x is string => typeof x === "string"),
               )
             : [],
-          note: typeof item.note === "string" ? item.note.slice(0, MAX_NOTE_CHARS) : null,
-          activity: sanitizeObservedActivity(item.activity),
-          mode: item.mode === "working" ? "working" : "observing",
+          note: safeNote,
+          declaredMs:
+            typeof item.declaredMs === "number" && Number.isFinite(item.declaredMs)
+              ? item.declaredMs
+              : null,
+          declaredMode: item.declaredMode === "working" ? "working" : "observing",
+          trail,
+          lastWrite,
           source:
             item.source === "observed" ||
             item.source === "hook" ||
@@ -1359,7 +1723,10 @@ export class MindPulseStore {
             item.turnPhase === "in_turn" || item.turnPhase === "turn_ended"
               ? item.turnPhase
               : "none",
-          turnEndedMs: typeof item.turnEndedMs === "number" ? item.turnEndedMs : null,
+          turnEndedMs:
+            typeof item.turnEndedMs === "number" && Number.isFinite(item.turnEndedMs)
+              ? item.turnEndedMs
+              : null,
           heartbeat: Boolean(item.heartbeat),
           lastSeenMs: item.lastSeenMs,
         };

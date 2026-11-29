@@ -1161,6 +1161,24 @@ export type PulseMode = "observing" | "working";
 export type PulseSource = "observed" | "hook" | "host" | "declared";
 export type PulseEventKind = "turn_start" | "heartbeat" | "turn_end" | "session_end";
 export type PulseSessionState = "working" | "turn_ended" | "silent" | "active" | "quiet";
+export type PulseActionKind =
+  | "read"
+  | "search"
+  | "write"
+  | "raw"
+  | "settle"
+  | "move"
+  | "object";
+
+export interface PulseTrailItem {
+  realmId: string;
+  realmPath: string;
+  at: string;
+  kind: PulseActionKind;
+  summary: string;
+  keys: string[];
+  targetRef?: string;
+}
 
 export interface ActivePeerSummary {
   sessionId: string;
@@ -1183,6 +1201,12 @@ export interface ActivePeerSummary {
   note: string | null;
   /** Server-observed latest safe action in this realm (e.g. `wrote decision: "..."`, `inspecting service:auth`) */
   activity?: string | null;
+  /** Timestamp of newest visible substantive action or home declaration (never bumped by navigation) */
+  lastActionAt?: string | null;
+  /** Up to 5 most recent visible substantive actions (newest first) */
+  trail?: PulseTrailItem[];
+  /** Pinned latest visible write/mutation action (never evicted by reads or navigation) */
+  lastWrite?: PulseTrailItem | null;
   mode?: PulseMode;
   state?: PulseSessionState;
   source?: PulseSource;

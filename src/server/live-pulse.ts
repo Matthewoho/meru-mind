@@ -1,6 +1,6 @@
 import type { DbPort } from "../ports.js";
 import type { MindSurface } from "../surface.js";
-import type { Principal, PulseMode, ShowResult } from "../types.js";
+import type { Principal, PulseActionKind, PulseMode, ShowResult } from "../types.js";
 import type { MindPulseStore } from "./pulse.js";
 import { extractDeterministicKeysFromText } from "./pulse-keys.js";
 
@@ -31,8 +31,10 @@ export function withLivePulse(
   const safeObserve = (opts?: {
     realmId?: string | null;
     realmRef?: string | null;
+    actionKind?: PulseActionKind;
     activity?: string | null;
     keys?: string[];
+    targetRef?: string | null;
     mode?: PulseMode;
   }): void => {
     try {
@@ -44,8 +46,10 @@ export function withLivePulse(
         clientHint: ctx.clientHint,
         realmId: opts?.realmId ?? null,
         realmRef: opts?.realmRef ?? null,
+        actionKind: opts?.actionKind,
         activity: opts?.activity ?? null,
         keys: opts?.keys,
+        targetRef: opts?.targetRef ?? null,
         mode: opts?.mode,
       });
     } catch {
@@ -102,11 +106,17 @@ export function withLivePulse(
       }
       if (out.refType === "object") {
         const objKey = `${out.card.kind}:${out.card.name}`;
-        safeObserve({
-          realmId: out.card.object?.realmId ?? null,
-          activity: out.card.object ? `inspecting ${objKey}` : null,
-          keys: out.card.object ? [objKey] : undefined,
-        });
+        if (out.card.object) {
+          safeObserve({
+            realmId: out.card.object.realmId,
+            actionKind: "read",
+            activity: `inspecting ${objKey}`,
+            keys: [objKey],
+            targetRef: objKey,
+          });
+        } else {
+          safeObserve();
+        }
         try {
           const activePeers = ctx.pulseStore.listActivePeersForTarget({
             db: ctx.db,
@@ -129,20 +139,25 @@ export function withLivePulse(
           const safe = isPublicOrInternal(entry.record.sensitivity);
           safeObserve({
             realmId: entry.record.realmId,
-            activity: safe ? `reading "${entry.record.title}"` : null,
+            actionKind: "read",
+            activity: safe ? `reading "${entry.record.title}"` : "reading entry",
             keys: safe ? extractDeterministicKeysFromText(entry.record.title) : undefined,
+            targetRef: safe ? entry.record.id : undefined,
           });
         } else if (entry.kind === "seabed") {
           safeObserve({
             realmId: entry.seabed.realmId,
+            actionKind: "read",
             activity: isPublicOrInternal(entry.seabed.sensitivity)
               ? `reading raw (${entry.seabed.kind})`
-              : null,
+              : "reading raw entry",
           });
         } else if (entry.kind === "distillation") {
           safeObserve({
             realmId: entry.distillation.realmId,
+            actionKind: "read",
             activity: `reading distillation (${entry.distillation.periodKey})`,
+            targetRef: entry.distillation.id,
           });
         } else {
           safeObserve();
@@ -153,8 +168,10 @@ export function withLivePulse(
         const baseName = out.file.relPath.split("/").pop() || "file";
         safeObserve({
           realmId: out.file.realmId,
+          actionKind: "read",
           activity: `reading file:${baseName}`,
           keys: [`file:${baseName}`],
+          targetRef: `file:${baseName}`,
         });
         return out;
       }
@@ -167,6 +184,7 @@ export function withLivePulse(
       if (params.in?.trim()) {
         safeObserve({
           realmRef: params.in.trim(),
+          actionKind: "search",
           activity: `searching "${params.query}"`,
           keys: extractDeterministicKeysFromText(params.query),
         });
@@ -191,10 +209,12 @@ export function withLivePulse(
         : [];
       safeObserve({
         realmId: out.record.realmId,
+        actionKind: "write",
         activity: safe
           ? `wrote ${out.record.kind}: "${out.record.title}"`
           : "wrote entry",
         keys: writeKeys.length > 0 ? writeKeys : undefined,
+        targetRef: safe ? out.record.id : undefined,
         mode: "working",
       });
       return out;
@@ -202,11 +222,14 @@ export function withLivePulse(
 
     async rawAdd(params) {
       const out = await inner.rawAdd(params);
+      const safe = isPublicOrInternal(out.sensitivity);
       safeObserve({
         realmId: out.realmId,
-        activity: isPublicOrInternal(out.sensitivity)
+        actionKind: "raw",
+        activity: safe
           ? `added raw (${out.kind})`
           : "added raw entry",
+        targetRef: safe ? out.id : undefined,
         mode: "working",
       });
       return out;
