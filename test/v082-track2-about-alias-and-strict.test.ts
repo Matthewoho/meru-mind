@@ -46,7 +46,7 @@ async function runCli(
     if (v === undefined) delete env[k];
   }
   try {
-    const res = await execFileAsync(process.execPath, [cliBin, ...args], {
+    const res = await execFileAsync(process.execPath, ["--no-warnings", cliBin, ...args], {
       cwd: opts?.cwd,
       env,
       timeout: 30_000,
