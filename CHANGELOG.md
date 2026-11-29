@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to `@meru-mind/core` are documented in this file.
+
+## [0.8.2] - 2026-11-30
+
+Zero SQLite schema migration release (Schema stays `v15`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays `25` lines).
+
+### Track 1 — MindPulse Home Realm, Provenanced Trail, Task Intent & Studio Redesign
+- **Unified write-permission & Cookie downgrade**: Replaced legacy `resolveAccess` presence checks with `resolveWriteAccess(category: "content")` and shared `effectiveWriteScope()` so `--write-scope subtree` agents accept descendant-realm presence/activity while Cookie sessions remain strictly `self` and `@mount`/ancestor/sibling writes stay denied.
+- **Home Realm + 5-item provenanced `trail` + pinned `lastWrite`**: Anchored `note`, `focus`, and declared keys permanently to `homeRealmId` (zero cross-realm drift). Each substantive action appends a realm-provenanced item to `trail` (capped at `5`, newest first) and pins `lastWrite` so reads/navigation never evict the latest write. `GET /v1/pulse` filters every trail item, `lastWrite`, and aggregated `inFlight` key per viewer through `sanitizeRealmsForScope` and ranks sessions by `lastActionAt` descending. Disposable shutdown snapshot upgraded to `v2` (older snapshots cleanly discarded).
+- **Expanded passive coverage & search privacy**: Observed `settle`, `move`, and object mutations in their actual writable realm; navigation calls (`tree`, `ls`, `show <realm>`) refresh liveness only without entering `trail` or bumping `lastActionAt`. Human search queries and `tree`-mode root-bound agent searches never publish raw search terms.
+- **Dispatcher-injected intent (`MERU_MIND_PULSE_NOTE`)**: Added percent-encoded UTF-8 `X-Meru-Pulse-Note` propagation on `RemoteMindSurface` with control/bidi stripping, credential-pattern dropping, surrogate-safe truncation, and deterministic key extraction into `inFlight`.
+- **Studio MindPulse UI & zero-403 heartbeat**:
+  - Fixed `getWritablePulseRealm` and `buildStudioPulsePayload` so Studio Cookie sessions never POST read-only child realms or descendant object/entry refs (zero `POST /v1/pulse 403` errors across navigation and 40s heartbeats).
+  - Added server-side Cookie focus guard on `POST /v1/pulse` that silently drops cross-realm or unverified `focus` references without returning `403` or broadcasting them.
+  - Replaced plain-name unkeyed actor rows (`buildFlatActorRow`) with a unified single-line session row (`status dot` + `1.5px` linear SVG action glyph + `note || trail[0].summary` + muted `lastActionAt` time) shared across both task and member views, surfaced the latest session's summary in collapsed actor headers, and upgraded the member-card popover to a flat hairline up-to-5-item trail (plus pinned `lastWrite` indicator) with zero card-in-card nesting.
+
+### Track 2 — `--about` Alias Resolution & Strict Mode
+- **Unique same-kind alias & normalized-name resolution**: Inside `resolveAboutRefsForWrite` (shared across routing votes, daily `write`, and `rule add`), unmatched `--about` refs now resolve unique visible same-kind aliases and hyphen/underscore-normalized names before falling back to `resource_tag` (excluding leading-`/` path aliases; counting uniqueness strictly over visible objects; binding inactive objects with an inactive echo badge; preserving exact match for `.meru-mind-about` and `MERU_MIND_DEFAULT_ABOUT`).
+- **Cross-kind suggestions**: Unmatched `--about` refs whose name/alias matches a visible object of another kind now surface in `suggestedObjects`.
+- **Pre-routing strict mode**: Added optional CLI `--strict-about`, HTTP `strictAbout`, and dispatcher env var `MERU_MIND_STRICT_ABOUT` validated strictly before routing (zero DB rows, zero `change_log`, zero lazy `/inbox` creation on reject; byte-identical `NOT_FOUND` for hidden vs nonexistent objects; visible-only candidates on `AMBIGUOUS_REF`).
+
+### Track 3 — Verified Org-Root Human Admin Symmetry
+- **Policy-layer `orgAdmin` rule**: Added an explicit 5-condition descendant rule in `resolveWriteAccess()` (`category === "admin"`, `assetKind !== "rule"`, `actor.kind === "human"`, `viewer.parentId === null`, `orgAdmin === true` with Cookie strictly `false`), enabling verified org-root human admins (Bearer/local) to administer descendant objects (`set --scope`, `move`, `delete`, alias removal, path-alias addition) while preserving archive-freeze enforcement, `content`/`rule` isolation, and non-root `subtree` boundaries.
+- **Inverted-cliff fallback**: Ordinary object alias addition and `object set --state` now fall back to `category: "admin"` when a verified org-root human admin is denied under `content`.
+
+## [0.8.1] - 2026-11-30
+
+- Zero-migration SQLite cold-planner performance fix (Schema remains `v15`, zero `ANALYZE` / `sqlite_stat1`): eliminated single-org `(org_id=?)` index scans across unfiled queries, `entry_id` lookup helpers, unified realm/entry listing, and pump change-log queries, with dynamic cold/warm EQP and semantic-parity regression gates.
+
+## [0.8.0] - 2026-11-29
+
+- Slice 2 Object Discovery, Unfiled Triage & Studio Object Forest (Schema `v15`: single nullable `objects.scope` column): `object set --scope`, relative-to-visibility `ls --unfiled` and `ls --mentions`, CLI/stdio default `--about`, isolated leading-`/` path aliases, Studio Object Forest + Unfiled Triage + instant `⌘K` object search, and 25-line `skills/meru-mind/SKILL.md`.

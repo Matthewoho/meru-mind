@@ -1,0 +1,220 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  LocalMindSurface,
+  MERU_MIND_VERSION,
+  startMindServer,
+  type MindServerHandle,
+} from "../src/index.js";
+import { createMindMcpServer } from "../src/mcp.js";
+import { createSurfaceMcpServer } from "../src/server/mcp-http.js";
+
+const execFileAsync = promisify(execFile);
+
+const tempDirs: string[] = [];
+const openServers: MindServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (openServers.length > 0) {
+    await openServers.pop()!.close().catch(() => {});
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => {
+  it("Gate 1: Zero SQLite schema migrations (Schema v15, 31 core tables, 37 core indexes, 0 sqlite_stat%)", async () => {
+    const homeDir = makeTempDir("meru-v082-gate-schema-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const db = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const schemaRow = db
+        .prepare("SELECT MAX(version) AS v FROM schema_migrations")
+        .get() as { v: number };
+      const coreTables = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .all() as Array<{ name: string }>;
+      const coreIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
+        )
+        .all() as Array<{ name: string }>;
+      const statTables = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
+        )
+        .all() as Array<{ name: string }>;
+
+      expect(schemaRow.v).toBe(15);
+      expect(coreTables.length).toBe(31);
+      expect(coreIndexes.length).toBe(37);
+      expect(statTables.length).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Gate 2: MCP strictly 7 tools on stdio & HTTP with wire JSON <= 6000 chars", async () => {
+    const mcpHome = makeTempDir("meru-v082-gate-mcp-stdio-");
+    const localMcp = await createMindMcpServer({
+      homeDir: mcpHome,
+      actorId: "budget-agent",
+    });
+    const [lt1, lt2] = InMemoryTransport.createLinkedPair();
+    await localMcp.server.connect(lt1);
+    const localClient = new Client({ name: "v082-gate-local", version: "1.0.0" });
+    await localClient.connect(lt2);
+    const localTools = (await localClient.listTools()).tools;
+    await localClient.close();
+    await localMcp.server.close();
+    await localMcp.engine.close();
+
+    const srvHome = makeTempDir("meru-v082-gate-mcp-http-");
+    const srv = await startMindServer({
+      homeDir: srvHome,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const surface = new LocalMindSurface({
+      engine: srv.engine,
+      principal: {
+        tokenId: null,
+        orgId: org.id,
+        actor: { id: "budget-agent", kind: "agent" },
+        boundRealmId: rootRealm.id,
+        boundSource: "test",
+        authKind: "local",
+      },
+      ownsEngine: false,
+    });
+    const httpMcp = createSurfaceMcpServer(surface);
+    const [rt1, rt2] = InMemoryTransport.createLinkedPair();
+    await httpMcp.connect(rt1);
+    const httpClient = new Client({ name: "v082-gate-http", version: "1.0.0" });
+    await httpClient.connect(rt2);
+    const httpTools = (await httpClient.listTools()).tools;
+    await httpClient.close();
+    await httpMcp.close();
+    await surface.close();
+
+    const expectedNames = [
+      "mind_whoami",
+      "mind_tree",
+      "mind_ls",
+      "mind_show",
+      "mind_search",
+      "mind_changes",
+      "mind_write",
+    ];
+    expect(localTools).toHaveLength(7);
+    expect(httpTools).toHaveLength(7);
+    expect(localTools.map((t) => t.name)).toEqual(expectedNames);
+    expect(httpTools.map((t) => t.name)).toEqual(expectedNames);
+    expect(JSON.stringify(localTools).length).toBeLessThanOrEqual(6000);
+    expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
+  });
+
+  it("Gate 3: TOP_LEVEL_HELP <= 30 lines & skills/meru-mind/SKILL.md === 25 lines", async () => {
+    const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
+    const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
+    expect(helpMatch).not.toBeNull();
+    const sourceHelpLines = helpMatch![1]!.trimEnd().split("\n").length;
+    expect(sourceHelpLines).toBeLessThanOrEqual(30);
+
+    const { stdout: cliHelpOut } = await execFileAsync(process.execPath, [
+      path.resolve("dist/cli.js"),
+      "--help",
+    ]);
+    const liveHelpLines = cliHelpOut.trimEnd().split("\n").length;
+    expect(liveHelpLines).toBeLessThanOrEqual(30);
+
+    const skillLines = fs
+      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
+      .trimEnd()
+      .split("\n").length;
+    expect(skillLines).toBe(25);
+  });
+
+  it("Gate 4: Version 0.8.2 parity across package.json, src/version.ts, Compose, CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(pkg.version).toBe("0.8.2");
+    expect(MERU_MIND_VERSION).toBe("0.8.2");
+
+    const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
+    expect(versionTs).toContain('return "0.8.2"');
+
+    for (const rel of [
+      "deploy/docker-compose.yml",
+      "deploy/docker-compose.oidc-pocketid.yml",
+      "deploy/docker-compose.oidc-dex.yml",
+      "docs/deployment-and-frontend.md",
+    ]) {
+      const content = fs.readFileSync(path.resolve(rel), "utf8");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.2}");
+      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.1");
+    }
+
+    const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
+    expect(changelog).toContain("## [0.8.2] - 2026-11-30");
+    expect(changelog).toContain("MERU_MIND_PULSE_NOTE");
+    expect(changelog).toContain("--strict-about");
+    expect(changelog).toContain("orgAdmin");
+
+    const threatModel = fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8");
+    expect(threatModel).toContain("(`v0.8.2`)");
+    expect(threatModel).toContain("Server-side Cookie focus guard");
+    expect(threatModel).toContain("5-condition `orgAdmin` policy rule");
+    expect(threatModel).toContain("pre-routing `--strict-about`");
+
+    const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
+    expect(readme).toContain("Known Limitations (`v0.8.2`)");
+    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.8.2`)");
+    expect(readme).toContain("MERU_MIND_PULSE_NOTE");
+    expect(readme).toContain("MERU_MIND_STRICT_ABOUT");
+
+    const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
+    expect(readmeZh).toContain("已知局限（`v0.8.2`）");
+    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.8.2`）");
+    expect(readmeZh).toContain("MERU_MIND_PULSE_NOTE");
+    expect(readmeZh).toContain("MERU_MIND_STRICT_ABOUT");
+
+    // Open-source hygiene check passes cleanly
+    const { stdout: ossOut } = await execFileAsync(process.execPath, [
+      path.resolve("scripts/check-oss.mjs"),
+    ]);
+    expect(ossOut).toContain("PASSED");
+  });
+});
