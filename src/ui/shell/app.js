@@ -171,6 +171,10 @@ const VOCAB = {
     composerSaving: "Saving...",
     composerTitleRequired: "Please enter a title before saving.",
     composerSavedToast: (realm) => "Saved to " + realm,
+    composerSupersedesLabel: (title, id) =>
+      "Supersedes proposal: " + (title ? (title + " (" + id + ")") : id),
+    composerClearSupersedes: "Detach superseded proposal",
+    composerLinkedAboutLabel: (refs) => "Linked: " + refs.join(", "),
     composerSecretBlocked: (pattern) =>
       "This looks like it contains a secret" +
       (pattern ? " (" + pattern + ")" : "") +
@@ -178,6 +182,8 @@ const VOCAB = {
     composerWriteFailed: "Could not save entry.",
 
     // Document Reader
+    readerResolveProposal: "Resolve…",
+    readerResolveProposalTooltip: "Write a decision or finding that supersedes this proposal",
     md: "Markdown view",
     raw: "Raw source",
     html: "HTML preview",
@@ -357,7 +363,6 @@ const VOCAB = {
 
     // Center Object Page (v0.7.0)
     signalRules: "Rules",
-    signalPending: "Pending",
     signalPeers: "Active peers",
     ruleGroupWall: "Realm rules",
     ruleGroupWallTooltip: "Binding rules inherited from this realm and ancestors",
@@ -365,7 +370,13 @@ const VOCAB = {
     ruleGroupObjectTooltip: "Binding rules scoped to this object and its ancestors",
     ruleGroupWith: "Related object rules",
     ruleGroupWithTooltip: "Rules from linked comparison objects",
-    objSecPending: "Pending Decisions",
+    objSecRecentProposals: "Recent proposals",
+    objOlderProposalsNote: (n, days) =>
+      n + " older proposal" + (n === 1 ? "" : "s") + " (>" + days + "d) not yet superseded",
+    objViewAllProposals: "View all proposals",
+    objMoreProposals: (n) => "+" + n + " more",
+    objStreamFilterProposals: "Proposals",
+    objStreamFilterClear: "Show all entries",
     objSecActiveDecisions: "Active Decisions",
     objSecNarrative: "Summary",
     objSecChildren: "Children",
@@ -581,6 +592,10 @@ const VOCAB = {
     composerSaving: "保存中…",
     composerTitleRequired: "请先填写标题再保存。",
     composerSavedToast: (realm) => "已保存到 " + realm,
+    composerSupersedesLabel: (title, id) =>
+      "取代提议：" + (title ? (title + " (" + id + ")") : id),
+    composerClearSupersedes: "取消关联此提议",
+    composerLinkedAboutLabel: (refs) => "关联对象：" + refs.join("、"),
     composerSecretBlocked: (pattern) =>
       "内容里疑似包含密钥或敏感凭据" +
       (pattern ? "（" + pattern + "）" : "") +
@@ -588,6 +603,8 @@ const VOCAB = {
     composerWriteFailed: "保存失败，请稍后重试。",
 
     // Document Reader
+    readerResolveProposal: "写结论…",
+    readerResolveProposalTooltip: "写入新决定或发现并取代该提议",
     md: "Markdown 阅读视图",
     raw: "查看原文",
     html: "HTML 沙箱预览",
@@ -767,7 +784,6 @@ const VOCAB = {
 
     // Center Object Page (v0.7.0)
     signalRules: "规矩",
-    signalPending: "待拍板",
     signalPeers: "活跃协作",
     ruleGroupWall: "识界规矩",
     ruleGroupWallTooltip: "继承自当前及上级识界的硬约束",
@@ -775,7 +791,12 @@ const VOCAB = {
     ruleGroupObjectTooltip: "绑定到当前对象及其上级对象的硬约束",
     ruleGroupWith: "关联对象规矩",
     ruleGroupWithTooltip: "通过联动对比引入的对象规矩",
-    objSecPending: "待拍板",
+    objSecRecentProposals: "近期提议",
+    objOlderProposalsNote: (n, days) => "另有 " + n + " 条 " + days + " 天前的提议未被取代",
+    objViewAllProposals: "查看全部提议",
+    objMoreProposals: (n) => "另有 +" + n + " 条",
+    objStreamFilterProposals: "提议",
+    objStreamFilterClear: "显示全部记录",
     objSecActiveDecisions: "现行决定",
     objSecNarrative: "简介",
     objSecChildren: "下级对象",
@@ -1922,6 +1943,7 @@ const state = {
   objectEntriesReqSeq: 0,
   selectObjectSeq: 0,
   objectShowHistory: false,
+  objectEntryKindFilter: "all",
   objectMentionsExpanded: false,
   objectMentionsLoading: false,
   objectMentionsItems: [],
@@ -1948,6 +1970,10 @@ const state = {
   writeKind: "finding",
   writeTitle: "",
   writeBody: "",
+  writeTargetRealmPath: null,
+  writeSupersedes: [],
+  writeSupersedesMeta: null,
+  writeAbout: [],
   writeSubmitting: false,
   writeError: null, // null | { kind: "secret" | "error", text: string }
   createObjectKind: "service",
@@ -2695,10 +2721,11 @@ function isRealmArchivedInTree(realmPath) {
 
 function isPulseRealmWritable(candidatePath) {
   if (!candidatePath) return false;
+  if (isRealmArchivedInTree(candidatePath)) return false;
   const orgPolicy = state.whoami?.org?.policy || state.whoami?.read?.policy || "tree";
   const boundPath = state.whoami?.bound?.realmPath || "/";
   if (orgPolicy === "open") {
-    return !isRealmArchivedInTree(candidatePath);
+    return true;
   }
   // Studio Cookie sessions always downgrade writeScope to "self" (never "subtree")
   return candidatePath === boundPath;
@@ -2785,6 +2812,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.objectEntriesHasMore = false;
       state.objectEntriesCursor = null;
       state.objectEntriesLoadingMore = false;
+      state.objectEntryKindFilter = "all";
       if (prevRealm !== realmPath) {
         state.savedListScrollTop = 0;
       }
@@ -3143,6 +3171,9 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       ref: objRef,
       limit,
       cursor: reset ? undefined : (state.objectEntriesCursor || undefined),
+      kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
+        ? state.objectEntryKindFilter
+        : undefined,
       history: state.objectShowHistory ? "true" : undefined,
     });
   } catch (err) {
@@ -3226,6 +3257,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.objectStaleCardHistoricCardId = null;
         state.objectEntriesLoadingMore = false;
         state.objectShowHistory = false;
+        state.objectEntryKindFilter = "all";
         state.objectMentionsExpanded = false;
         state.objectMentionsLoading = false;
         state.objectMentionsItems = [];
@@ -3443,9 +3475,26 @@ async function refreshAll(opts = {}) {
   }
 }
 
-function openWriteModal() {
+function openWriteModal(opts = {}) {
   closePopover();
   state.writeError = null;
+  if (opts && Array.isArray(opts.supersedes) && opts.supersedes.length > 0) {
+    state.writeTargetRealmPath = opts.realmPath || state.activeRealmPath;
+    state.writeKind = (opts.kind === "finding" || opts.kind === "decision") ? opts.kind : "decision";
+    state.writeSupersedes = opts.supersedes.filter(Boolean).map(String);
+    state.writeSupersedesMeta = opts.supersedesMeta || {
+      id: state.writeSupersedes[0],
+      title: "",
+    };
+    state.writeAbout = Array.isArray(opts.about)
+      ? opts.about.filter(Boolean).map(String)
+      : [];
+  } else {
+    state.writeTargetRealmPath = null;
+    state.writeSupersedes = [];
+    state.writeSupersedesMeta = null;
+    state.writeAbout = [];
+  }
   state.modal = "write";
   renderModalLayer();
   const inp = document.getElementById("composer-title-input");
@@ -3453,21 +3502,25 @@ function openWriteModal() {
 }
 
 function buildCreateObjectCliCommand(realmPath, rawKind, rawName, rawParent) {
-  const r = String(realmPath || "/").trim() || "/";
-  const k = String(rawKind || "").trim().toLowerCase() || "service";
-  const n = String(rawName || "").trim() || "my-object";
-  const p = String(rawParent || "").trim();
-  const quoteArg = (val) => {
-    const singleLine = String(val).replace(/[\r\n\0]+/g, " ");
-    if (/^[A-Za-z0-9._:/@-]+$/.test(singleLine) && !singleLine.startsWith("-")) {
-      return singleLine;
+  const stripCtrl = (val) =>
+    String(val)
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, "");
+  const posixShellQuote = (val) => {
+    const cleaned = stripCtrl(val);
+    if (/^[A-Za-z0-9._:/@-]+$/.test(cleaned) && !cleaned.startsWith("-")) {
+      return cleaned;
     }
-    return "'" + singleLine.replaceAll("'", "'\\''") + "'";
+    return "'" + cleaned.replaceAll("'", "'\\''") + "'";
   };
+  const r = stripCtrl(realmPath || "/").trim() || "/";
+  const k = stripCtrl(rawKind || "").trim().toLowerCase() || "service";
+  const n = stripCtrl(rawName || "").trim() || "my-object";
+  const p = stripCtrl(rawParent || "").trim();
   const fmtFlag = (flag, val) => {
-    const singleLine = String(val).replace(/[\r\n\0]+/g, " ");
-    const quoted = quoteArg(singleLine);
-    return singleLine.startsWith("-") ? (flag + "=" + quoted) : (flag + " " + quoted);
+    const cleaned = stripCtrl(val);
+    const quoted = posixShellQuote(cleaned);
+    return cleaned.startsWith("-") ? (flag + "=" + quoted) : (flag + " " + quoted);
   };
   let cmd =
     "meru-mind object create " +
@@ -5609,6 +5662,60 @@ function buildEntriesSection(rules, rc) {
 
 /* ==================== Center Full Document Reader ==================== */
 
+function canResolveProposalEntry(entry) {
+  if (!entry) return false;
+  const isRedacted = Boolean(entry.redactedAt) || entry.status === "retracted";
+  if (isRedacted) return false;
+  const kind = String(entry.extKind || entry.kind || "").trim().toLowerCase();
+  if (kind !== "proposal") return false;
+  if (entry.status !== "active") return false;
+  if (entry.supersededById) return false;
+  if (!state.whoami) return false;
+  return isPulseRealmWritable(entry.realmPath || state.activeRealmPath);
+}
+
+function extractProposalAboutRefs(entry, fallbackObjectRef = null) {
+  const refs = [];
+  const seen = new Set();
+  const pushRef = (raw) => {
+    const val = typeof raw === "string"
+      ? raw.trim()
+      : (raw && typeof raw.ref === "string" ? raw.ref.trim() : "");
+    if (!val) return;
+    const key = val.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push(val);
+  };
+  if (Array.isArray(entry?.objectRefs)) {
+    for (const o of entry.objectRefs) pushRef(o);
+  }
+  if (Array.isArray(entry?.objects)) {
+    for (const o of entry.objects) pushRef(o);
+  }
+  if (Array.isArray(entry?.about)) {
+    for (const o of entry.about) pushRef(o);
+  }
+  if (Array.isArray(entry?.refs)) {
+    for (const o of entry.refs) {
+      if (typeof o === "string" && OBJECT_TAG_CHIP_RE.test(o.trim())) {
+        pushRef(o);
+      }
+    }
+  }
+  if (Array.isArray(entry?.resourceTags)) {
+    for (const t of entry.resourceTags) {
+      if (typeof t === "string" && OBJECT_TAG_CHIP_RE.test(t.trim())) {
+        pushRef(t);
+      }
+    }
+  }
+  if (refs.length === 0 && fallbackObjectRef) {
+    pushRef(fallbackObjectRef);
+  }
+  return refs;
+}
+
 function buildDocumentReader() {
   const main = document.createElement("main");
   main.className = "workspace-col doc-reader-col";
@@ -5652,6 +5759,28 @@ function buildDocumentReader() {
 
   const rightControls = document.createElement("div");
   rightControls.className = "reader-toolbar-right";
+
+  if (canResolveProposalEntry(e)) {
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.className = "meru-btn reader-resolve-btn";
+    resolveBtn.dataset.ui = "reader-resolve-proposal-btn";
+    resolveBtn.title = st("readerResolveProposalTooltip");
+    resolveBtn.appendChild(ICONS.kindDecision(14));
+    const resolveLbl = document.createElement("span");
+    resolveLbl.textContent = st("readerResolveProposal");
+    resolveBtn.appendChild(resolveLbl);
+    resolveBtn.addEventListener("click", () => {
+      openWriteModal({
+        realmPath: e.realmPath || state.activeRealmPath,
+        kind: "decision",
+        supersedes: [e.id],
+        supersedesMeta: { id: e.id, title: String(e.title || e.id) },
+        about: extractProposalAboutRefs(e, state.selectedObject?.ref || state.previousObject?.ref || null),
+      });
+    });
+    rightControls.appendChild(resolveBtn);
+  }
 
   const bodyWrap = document.createElement("div");
   bodyWrap.className = "reader-doc-body";
@@ -5890,33 +6019,28 @@ function buildObjectBriefSummaryRow(item, kindFallback) {
   iconWrap.appendChild(km.icon(14));
   row.appendChild(iconWrap);
 
-  const main = document.createElement("div");
-  main.className = "object-brief-row-main";
-
-  const title = document.createElement("div");
+  const titleText = String(item.title || item.id);
+  const title = document.createElement("span");
   title.className = "object-brief-row-title";
-  title.textContent = String(item.title || item.id);
-  main.appendChild(title);
+  title.textContent = titleText;
+  row.appendChild(title);
 
-  const snippet = String(item.snippet || "").replace(/\s+/g, " ").trim();
-  if (snippet && snippet !== String(item.title || "").trim()) {
-    const snipEl = document.createElement("p");
-    snipEl.className = "object-brief-row-snippet";
-    snipEl.textContent = snippet;
-    main.appendChild(snipEl);
-  }
-
-  const meta = document.createElement("div");
-  meta.className = "object-brief-row-meta";
   const metaParts = [];
-  if (item.authorId) metaParts.push("@" + item.authorId);
   const tsIso = item.occurredAt || item.createdAt;
   if (tsIso) metaParts.push(formatRelativeTime(tsIso));
   if (item.realmPath) metaParts.push(item.realmPath);
-  meta.textContent = metaParts.join(" · ");
-  main.appendChild(meta);
+  if (metaParts.length > 0) {
+    const meta = document.createElement("span");
+    meta.className = "object-brief-row-meta";
+    meta.textContent = metaParts.join(" · ");
+    row.appendChild(meta);
+  }
 
-  row.appendChild(main);
+  const snippet = String(item.snippet || "").replace(/\s+/g, " ").trim();
+  row.title = snippet && snippet !== titleText.trim()
+    ? (titleText + " — " + snippet)
+    : titleText;
+
   row.addEventListener("click", () => {
     void openEntryInCenter(item.id, { fromObject: true });
   });
@@ -6036,10 +6160,17 @@ function buildObjectPage() {
 
   // 2. Single-Row Linear SVG Signal Bar (V5: zero count-0 items, V6: zero inventory numbers, V7: exact untruncated rules)
   const rules = Array.isArray(card.rules) ? card.rules : [];
-  const pendingItems = Array.isArray(card.pendingDecisions?.items) ? card.pendingDecisions.items : [];
-  const pendingTotal = typeof card.pendingDecisions?.totalCount === "number"
-    ? card.pendingDecisions.totalCount
-    : pendingItems.length;
+  const proposalSummary = card.recentProposals || card.pendingDecisions || {};
+  const recentProposalItems = Array.isArray(proposalSummary.items) ? proposalSummary.items : [];
+  const recentProposalTotal = typeof proposalSummary.totalCount === "number"
+    ? proposalSummary.totalCount
+    : recentProposalItems.length;
+  const olderProposalCount = typeof proposalSummary.olderCount === "number"
+    ? proposalSummary.olderCount
+    : 0;
+  const proposalWindowDays = typeof proposalSummary.windowDays === "number" && proposalSummary.windowDays > 0
+    ? proposalSummary.windowDays
+    : 30;
   const activeDecItems = Array.isArray(card.activeDecisions?.items) ? card.activeDecisions.items : [];
   const activeDecTotal = typeof card.activeDecisions?.totalCount === "number"
     ? card.activeDecisions.totalCount
@@ -6047,7 +6178,7 @@ function buildObjectPage() {
   const objectPeers = getObjectActivePeers(card);
   const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
 
-  if (rules.length > 0 || pendingTotal > 0 || objectPeers.length > 0 || mentionsCount > 0) {
+  if (rules.length > 0 || objectPeers.length > 0 || mentionsCount > 0) {
     const signalBar = document.createElement("div");
     signalBar.className = "object-signal-bar";
     signalBar.dataset.ui = "object-signal-bar";
@@ -6078,29 +6209,6 @@ function buildObjectPage() {
         render();
       });
       signalBar.appendChild(rulesBtn);
-    }
-
-    if (pendingTotal > 0) {
-      const pendBtn = document.createElement("button");
-      pendBtn.type = "button";
-      pendBtn.className = "signal-pill signal-warn";
-      pendBtn.dataset.ui = "signal-pending-btn";
-      pendBtn.appendChild(ICONS.kindProposal(14));
-      const lbl = document.createElement("span");
-      lbl.className = "signal-pill-label";
-      lbl.textContent = st("signalPending");
-      pendBtn.appendChild(lbl);
-      const cnt = document.createElement("span");
-      cnt.className = "signal-pill-count";
-      cnt.textContent = fmtNum(pendingTotal);
-      pendBtn.appendChild(cnt);
-      pendBtn.addEventListener("click", () => {
-        const targetSec = canvas.querySelector('[data-section="object-pending-decisions"]');
-        if (targetSec && typeof targetSec.scrollIntoView === "function") {
-          targetSec.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-      });
-      signalBar.appendChild(pendBtn);
     }
 
     if (objectPeers.length > 0) {
@@ -6471,34 +6579,19 @@ function buildObjectPage() {
     canvas.appendChild(mentionsPanel);
   }
 
-  // 3. Pending Decisions (pinned; omitted if 0)
-  if (pendingTotal > 0 && pendingItems.length > 0) {
-    const sec = document.createElement("section");
-    sec.className = "object-section";
-    sec.dataset.section = "object-pending-decisions";
+  const filterObjectStreamToProposals = async () => {
+    state.objectEntryKindFilter = "proposal";
+    await loadObjectEntries(card.ref, true);
+    render();
+    requestAnimationFrame(() => {
+      const targetSec = document.querySelector('[data-section="object-record-stream"]');
+      if (targetSec && typeof targetSec.scrollIntoView === "function") {
+        targetSec.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+  };
 
-    const secHead = document.createElement("div");
-    secHead.className = "object-section-head";
-    const secTitle = document.createElement("h2");
-    secTitle.className = "object-section-title";
-    secTitle.textContent = st("objSecPending");
-    const secCount = document.createElement("span");
-    secCount.className = "object-section-count";
-    secCount.textContent = fmtNum(pendingTotal);
-    secHead.appendChild(secTitle);
-    secHead.appendChild(secCount);
-    sec.appendChild(secHead);
-
-    const list = document.createElement("div");
-    list.className = "object-brief-list";
-    for (const item of pendingItems) {
-      list.appendChild(buildObjectBriefSummaryRow(item, "proposal"));
-    }
-    sec.appendChild(list);
-    canvas.appendChild(sec);
-  }
-
-  // 4. Active Decisions (pinned top 5 + expand-more toggle; omitted if 0)
+  // 3. Active Decisions (pinned top 5 + expand-more toggle; omitted if 0)
   if (activeDecTotal > 0 && activeDecItems.length > 0) {
     const sec = document.createElement("section");
     sec.className = "object-section";
@@ -6539,6 +6632,72 @@ function buildObjectPage() {
         render();
       });
       sec.appendChild(moreBtn);
+    }
+
+    canvas.appendChild(sec);
+  }
+
+  // 4. Recent Proposals (calm, placed AFTER Active Decisions; omitted if both recent and older are 0)
+  if (recentProposalTotal > 0 || olderProposalCount > 0) {
+    const sec = document.createElement("section");
+    sec.className = "object-section";
+    sec.dataset.section = "object-recent-proposals";
+
+    const secHead = document.createElement("div");
+    secHead.className = "object-section-head";
+    const secTitle = document.createElement("h2");
+    secTitle.className = "object-section-title";
+    secTitle.textContent = st("objSecRecentProposals");
+    secHead.appendChild(secTitle);
+    if (recentProposalTotal > 0) {
+      const secCount = document.createElement("span");
+      secCount.className = "object-section-count";
+      secCount.textContent = fmtNum(recentProposalTotal);
+      secHead.appendChild(secCount);
+    }
+    sec.appendChild(secHead);
+
+    if (recentProposalTotal > 0 && recentProposalItems.length > 0) {
+      const shownProposals = recentProposalItems.slice(0, 5);
+      const list = document.createElement("div");
+      list.className = "object-brief-list";
+      for (const item of shownProposals) {
+        list.appendChild(buildObjectBriefSummaryRow(item, "proposal"));
+      }
+      sec.appendChild(list);
+
+      if (recentProposalTotal > shownProposals.length) {
+        const moreCount = recentProposalTotal - shownProposals.length;
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "object-proposals-link-btn";
+        moreBtn.dataset.ui = "object-recent-proposals-more";
+        moreBtn.textContent = st("objMoreProposals", moreCount);
+        moreBtn.addEventListener("click", () => {
+          void filterObjectStreamToProposals();
+        });
+        sec.appendChild(moreBtn);
+      }
+    }
+
+    if (olderProposalCount > 0) {
+      const olderFoot = document.createElement("div");
+      olderFoot.className = "object-proposals-older";
+      olderFoot.dataset.ui = "object-proposals-older";
+      const olderText = document.createElement("span");
+      olderText.textContent = st("objOlderProposalsNote", olderProposalCount, proposalWindowDays);
+      olderFoot.appendChild(olderText);
+
+      const viewAllBtn = document.createElement("button");
+      viewAllBtn.type = "button";
+      viewAllBtn.className = "object-proposals-link-btn";
+      viewAllBtn.dataset.ui = "object-view-all-proposals-btn";
+      viewAllBtn.textContent = st("objViewAllProposals");
+      viewAllBtn.addEventListener("click", () => {
+        void filterObjectStreamToProposals();
+      });
+      olderFoot.appendChild(viewAllBtn);
+      sec.appendChild(olderFoot);
     }
 
     canvas.appendChild(sec);
@@ -6775,6 +6934,29 @@ function buildObjectPage() {
   streamTitle.className = "object-section-title";
   streamTitle.textContent = st("objSecRecordStream");
   streamHeadLeft.appendChild(streamTitle);
+
+  if (state.objectEntryKindFilter && state.objectEntryKindFilter !== "all") {
+    const fKm = kindMeta(state.objectEntryKindFilter);
+    const filterChip = document.createElement("button");
+    filterChip.type = "button";
+    filterChip.className = "object-stream-filter-chip";
+    filterChip.dataset.ui = "object-stream-kind-filter-chip";
+    filterChip.dataset.filterKind = state.objectEntryKindFilter;
+    filterChip.title = st("objStreamFilterClear");
+    filterChip.appendChild(fKm.icon(12));
+    const chipLbl = document.createElement("span");
+    chipLbl.textContent = state.objectEntryKindFilter === "proposal"
+      ? st("objStreamFilterProposals")
+      : fKm.label;
+    filterChip.appendChild(chipLbl);
+    filterChip.appendChild(ICONS.close());
+    filterChip.addEventListener("click", async () => {
+      state.objectEntryKindFilter = "all";
+      await loadObjectEntries(card.ref, true);
+      render();
+    });
+    streamHeadLeft.appendChild(filterChip);
+  }
   streamHead.appendChild(streamHeadLeft);
 
   const histToggle = document.createElement("label");
@@ -6807,7 +6989,23 @@ function buildObjectPage() {
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.dataset.ui = "object-empty-stream";
-      empty.textContent = st("objEmptyStream");
+      if (state.objectEntryKindFilter && state.objectEntryKindFilter !== "all") {
+        const msg = document.createElement("span");
+        msg.textContent = st("noFilteredEntries");
+        empty.appendChild(msg);
+        const clr = document.createElement("button");
+        clr.type = "button";
+        clr.className = "object-proposals-link-btn";
+        clr.textContent = st("clearFilter");
+        clr.addEventListener("click", async () => {
+          state.objectEntryKindFilter = "all";
+          await loadObjectEntries(card.ref, true);
+          render();
+        });
+        empty.appendChild(clr);
+      } else {
+        empty.textContent = st("objEmptyStream");
+      }
       streamWrap.appendChild(empty);
       return;
     }
@@ -8540,21 +8738,52 @@ async function submitComposer() {
   state.writeSubmitting = true;
   state.writeError = null;
   renderModalLayer();
+  const targetRealm = state.writeTargetRealmPath || state.activeRealmPath;
+  const prevObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+  const writePayload = {
+    kind: state.writeKind,
+    title: state.writeTitle.trim(),
+    body: state.writeBody.trim(),
+    in: targetRealm,
+  };
+  if (Array.isArray(state.writeSupersedes) && state.writeSupersedes.length > 0) {
+    writePayload.supersedes = state.writeSupersedes.slice();
+  }
+  if (Array.isArray(state.writeAbout) && state.writeAbout.length > 0) {
+    writePayload.about = state.writeAbout.slice();
+  }
   try {
-    const res = await client.write({
-      kind: state.writeKind,
-      title: state.writeTitle.trim(),
-      body: state.writeBody.trim(),
-      in: state.activeRealmPath,
-    });
+    const res = await client.write(writePayload);
     state.writeTitle = "";
     state.writeBody = "";
+    state.writeTargetRealmPath = null;
+    state.writeSupersedes = [];
+    state.writeSupersedesMeta = null;
+    state.writeAbout = [];
     state.writeSubmitting = false;
     state.writeError = null;
     closeModal();
-    showToast(st("composerSavedToast", state.activeRealmPath));
+    showToast(st("composerSavedToast", targetRealm));
     await refreshAll();
-    if (res?.record?.id) await openEntryInCenter(res.record.id);
+    if (prevObjRef) {
+      const [freshObj] = await Promise.all([
+        client.show(prevObjRef).catch(() => null),
+        loadObjectEntries(prevObjRef, true, { preserveLoadedCount: state.objectEntries.length > 25 }).catch(() => null),
+      ]);
+      if (freshObj?.refType === "object" && freshObj.card) {
+        if (state.selectedObject?.ref === prevObjRef) {
+          state.selectedObject = freshObj.card;
+        }
+        if (state.previousObject?.ref === prevObjRef) {
+          state.previousObject = freshObj.card;
+        }
+      }
+    }
+    if (res?.record?.id) {
+      await openEntryInCenter(res.record.id, { fromObject: Boolean(prevObjRef) });
+    } else if (prevObjRef) {
+      render();
+    }
   } catch (err) {
     state.writeSubmitting = false;
     const secretNotice = parseSecretGuardError(err);
@@ -8892,12 +9121,14 @@ function renderModal() {
     panel.appendChild(body);
   } else if (state.modal === "write") {
     panel.dataset.ui = "composer-modal";
+    const composerRealm = state.writeTargetRealmPath || state.activeRealmPath;
+    const isResolvingProposal = Array.isArray(state.writeSupersedes) && state.writeSupersedes.length > 0;
 
     const head = document.createElement("div");
     head.className = "composer-header";
     const ctx = document.createElement("span");
     ctx.className = "composer-context";
-    ctx.textContent = st("composerTitle", state.activeRealmPath);
+    ctx.textContent = st("composerTitle", composerRealm);
     head.appendChild(ctx);
     head.appendChild(makeIconBtn(ICONS.close(), st("composerClose"), () => {
       // Keep draft intact when dismissing
@@ -8907,6 +9138,45 @@ function renderModal() {
 
     const body = document.createElement("div");
     body.className = "composer-body";
+
+    if (isResolvingProposal) {
+      const supBar = document.createElement("div");
+      supBar.className = "composer-supersedes-bar";
+      supBar.dataset.ui = "composer-supersedes-context";
+
+      const supText = document.createElement("span");
+      supText.className = "composer-supersedes-text";
+      const supId = state.writeSupersedes[0];
+      const supTitle = state.writeSupersedesMeta?.title || "";
+      const supMain = document.createElement("span");
+      supMain.textContent = st("composerSupersedesLabel", supTitle, supId);
+      supText.appendChild(supMain);
+
+      if (Array.isArray(state.writeAbout) && state.writeAbout.length > 0) {
+        const aboutSpan = document.createElement("span");
+        aboutSpan.className = "composer-supersedes-about";
+        aboutSpan.dataset.ui = "composer-supersedes-about";
+        aboutSpan.textContent = st("composerLinkedAboutLabel", state.writeAbout);
+        supText.appendChild(aboutSpan);
+      }
+      supBar.appendChild(supText);
+
+      const clearSupBtn = makeIconBtn(
+        ICONS.close(),
+        st("composerClearSupersedes"),
+        () => {
+          state.writeSupersedes = [];
+          state.writeSupersedesMeta = null;
+          state.writeAbout = [];
+          state.writeTargetRealmPath = null;
+          renderModalLayer(true);
+        },
+        "composer-supersedes-clear",
+      );
+      clearSupBtn.dataset.ui = "composer-clear-supersedes";
+      supBar.appendChild(clearSupBtn);
+      body.appendChild(supBar);
+    }
 
     const titleInp = document.createElement("input");
     titleInp.id = "composer-title-input";
@@ -8965,7 +9235,12 @@ function renderModal() {
     kindSwitcher.setAttribute("role", "radiogroup");
     kindSwitcher.setAttribute("aria-label", st("composerKindLabel"));
 
-    const kindOptions = ["finding", "decision", "proposal"];
+    const kindOptions = isResolvingProposal
+      ? ["decision", "finding"]
+      : ["finding", "decision", "proposal"];
+    if (isResolvingProposal && !kindOptions.includes(state.writeKind)) {
+      state.writeKind = "decision";
+    }
     const kindBtns = [];
     const applyKindSelection = (nextKind) => {
       state.writeKind = nextKind;

@@ -872,6 +872,16 @@ export async function startMindServer(
                 );
               }
               if (
+                raw.supersedes !== undefined &&
+                (!Array.isArray(raw.supersedes) ||
+                  !raw.supersedes.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "supersedes" must be an array of strings',
+                );
+              }
+              if (
                 raw.strictAbout !== undefined &&
                 typeof raw.strictAbout !== "boolean"
               ) {
