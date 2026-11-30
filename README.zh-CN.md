@@ -139,7 +139,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.8.4`）
+### 已知局限（`v0.8.5`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -168,7 +168,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.8.4`）
+## 已交付能力演进（`v0.2.0` → `v0.8.5`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -190,7 +190,8 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.8.1`**：零迁移 SQLite 冷规划器性能修复（保持 Schema v15、零 `ANALYZE` / `sqlite_stat1`、`src/policy.ts` 零改动）——消除无统计信息单组织库下的单列 `(org_id=?)` 误选索引扫描：抽离共享 `MATERIALIZED` 可见对象 CTE 与 `+org_id`/`+eo.object_id` 重写 3 条 unfiled 查询（`lsUnfiledRecords`、`countUnfiledRecordsBounded`、`listRecentUnfiledRecordIds`），在 6 条按 `entry_id` 查表方法上固定主键寻址，同步修复 `lsRealmEntriesUnified`、`lsEntriesByIdsUnified`、`countVisibleLinkedEntriesForObject`、`countLinkedEntriesByObjectRealm` 与 `listChangeLogForPump` 的冷规划器退化；`v02a-perf` 升级为冷库（无统计信息）与 `ANALYZE` 后双跑门禁，并新增动态冷规划器 EQP 与旧版 SQL 语义对拍门禁（`test/v081-cold-planner-gate.test.ts`）。
 - **`v0.8.2`**：零迁移 MindPulse 家域轨迹与 Studio 极简重构、`--about` 别名解析与严格模式、以及根人类对象管理对称性（保持 Schema v15、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`、MCP 严守 `7` 工具且 `<= 6000` 字符、`TOP_LEVEL_HELP <= 30` 行、`SKILL.md` 恰好 `25` 行）——MindPulse 统一改用 `resolveWriteAccess(category: "content")` 与共享 `effectiveWriteScope()`，升级为「家域 + 5 条带出处 `trail` + 置顶 `lastWrite` + 逐查看者 `sanitizeRealmsForScope` 过滤 + `lastActionAt` 排序 + 快照 `v2`」，补齐 `settle`/`move`/对象变更被动覆盖与人类/根域搜索词隐私，新增派发意图环境变量 `MERU_MIND_PULSE_NOTE`（`X-Meru-Pulse-Note` 编码清洗与凭据拦截），重构 Studio MindPulse（按任务/按成员共用统一会话行、无 key 区彻底取代纯名字行、折叠成员预览、弹层最多 5 条平铺轨迹与置顶写入、零 403 心跳与服务端 Cookie focus 守卫）；`resolveAboutRefsForWrite` 支持可见范围内唯一同 kind 别名与连字符/下划线归一化解析、跨 kind `suggestedObjects` 建议以及路由前零副作用零神谕 `--strict-about` / `MERU_MIND_STRICT_ABOUT`；`src/policy.ts` 新增五条件 `orgAdmin` 后代对象管理规则（Cookie 恒为 `false`、归档冻结完整保留）并补齐普通别名与 `object set --state` 的管理回退。
 - **`v0.8.3`**：修复 Node 22 远程 CLI 测试子进程 `stderr` `ExperimentalWarning: SQLite` 兼容问题，并以不可变补丁版本号发布包含完整 `v0.8.2` 能力的多架构 GHCR 镜像（零运行时与 Schema 变动）。
-- **`v0.8.4`**：MindPulse 稳健性与出处投影统一、Studio 自解释抛光与 Linear 风格对象目录重构（Schema `v16` 仅增 `tokens.no_pulse` 列，严守 `31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%` 与迁移前自动 `VACUUM INTO` 备份；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——管理员签发 `--no-pulse` 探针 Token、解除单主理人 16 会话上限并按 `turn_ended` → `observing` → `working` 优先级执行 `MAX_TOTAL_SESSIONS = 4096` 淘汰、冷导航不新建空壳会话、`N1–N4` 统一投影出处校验（逐键 `ownerRealmId` 仅放行 `readableLedgerIds`、`assetClass: "drive"` 仅放行 `readableDriveIds`、移除 `settle` 原始回退、进程内 HMAC 派生 `sessionTag` 且对外返回 `null`、快照升级 `v3`）与 `N5`/`N9` 加固、`examples/hooks/heartbeat.sh` 节流前置免无效 git 子进程；Studio 拆分 10s 在线列表轮询与 40s 自身心跳并补齐 5 项零干扰自解释优化（区分实时绿/蓝点、被动灰空心点、回合结束青空心环与撞车专属琥珀点、图标与主文案同源、消除空任务矛盾横幅与静默切页、未归位/待分拣/提及与 AI 摘要/规矩分组大白话提示）、新增 26+1 单色线性 SVG 图标集与任意自定义分类（`kind`）新建弹窗（只读域自动切换可复制 CLI 命令，零 `403`），以及 `max-width: 960px` 无框分组对象目录（带定位范围的 1 列对齐行 + 无定位范围长名单的 3 列极简名录）。
+- **`v0.8.4`**：MindPulse 稳健性与出处投影统一、Studio 自解释抛光与 Linear 风格对象目录重构（Schema `v16` 仅增 `tokens.no_pulse` 列，严守 `31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%` 与迁移前自动 `VACUUM INTO` 备份；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——管理员签发 `--no-pulse` 探针 Token、解除单主理人 16 会话上限并按跨主理人公平淘汰与 `turn_ended` → `observing` → `working` 优先级执行 `MAX_TOTAL_SESSIONS = 4096` 淘汰、冷导航不新建空壳会话、`N1–N4` 统一投影出处校验（`N1` 逐键 `ownerRealmId` 仅放行 `readableLedgerIds`、`N2` 移除 `settle` 原始回退、`N3` 进程内 HMAC 派生 `sessionTag` 且对外返回 `null`、`N4` `assetClass: "drive"` 仅放行 `readableDriveIds`、快照升级 `v3`）与 `N5`/`N9` 加固、`examples/hooks/heartbeat.sh` 节流前置免无效 git 子进程；Studio 拆分 10s 在线列表轮询与 40s 自身心跳并补齐 5 项零干扰自解释优化（区分实时绿/蓝点、被动灰空心点、回合结束青空心环与撞车专属琥珀点、图标与主文案同源、消除空任务矛盾横幅与静默切页、未归位/待分拣/提及与 AI 摘要/规矩分组大白话提示）、新增 26+1 单色线性 SVG 图标集与任意自定义分类（`kind`）新建弹窗（只读域自动切换可复制 CLI 命令，零 `403`），以及 `max-width: 960px` 无框分组对象目录（带定位范围的 1 列对齐行 + 无定位范围长名单的 3 列极简名录）。
+- **`v0.8.5`**：零迁移「近期提议」语义统一、提议收口流、纯净摘要与 MindPulse 可读性升级（保持 Schema `v16`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——对象卡片、识界简报与 Markdown 统一 30 天 `recentProposals` 窗口（超期折叠为 `olderCount`），支持 `finding -> proposal` 取代闭环与写入期关联提议中性提示、摘要生成自动去 Markdown 符号、MindPulse 全链路与快照 `v3` 安全透传 `actorDisplayName`；Studio 移除琥珀色「待拍板」改在「现行决定」下方以克制排版呈现「近期提议」并联动记录流筛选、阅读器为可写未取代提议提供一键「写结论…」收口流程、补齐深色模式原生控件 `color-scheme` / 单行置顶简报行 / CLI 回退控制字符清洗，以及 MindPulse 展示 `actorDisplayName`、多会话清晰计数标签、会话卡片主副信息翻转与浏览器线性显示器图标。
 
 ## 开源协议
 

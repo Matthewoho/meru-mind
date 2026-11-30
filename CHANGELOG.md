@@ -2,6 +2,25 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.5] - 2026-12-01
+
+Zero SQLite schema migration release (Schema stays `v16`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays strictly `25` lines).
+
+### Kernel — Recent Proposals Semantics, Proposal Closure, Clean Snippets & Pulse Display Names
+- **Unified 30-Day Recent Proposals (`C1`)**: Unified unresolved proposal windowing (`RECENT_PROPOSAL_WINDOW_DAYS = 30`, anchored on `occurredAt ?? createdAt`) across Object Card (`recentProposals`, with backward-compatible `pendingDecisions` mirror), Realm Brief (`upperLedger.recentProposals`, mirrored to `pendingQuestions`), and Markdown rendering, folding older unresolved proposals into `olderCount` and placing `近期提议` calmly after `现行决定` (removing `待拍板`).
+- **`finding -> proposal` Closure, Related-Proposal Write Hint & Markdown-Free Snippets (`C2`)**: Extended `isAllowedSupersedeKind()` so both `decision` and `finding` can supersede active `proposal` records, added a neutral `proposalHint` echo when writing entries related to active proposals, and upgraded snippet synthesis (`src/format/snippet.ts`) to strip Markdown formatting cleanly before excerpting.
+- **MindPulse `actorDisplayName` Propagation (`C3`)**: Propagated sanitized `actorDisplayName` (`sanitizeActorDisplayName`, control/bidi/credential filtering, surrogate-safe 80-char cap) across MindPulse `observe`, `declare`, `ActivePeerSummary`, and Snapshot `v3` persistence.
+
+### Studio UI — Recent Proposals Flow, `写结论…`/`Resolve…` Closure, Polish & MindPulse Labels
+- **Recent Proposals Relocation, `写结论…`/`Resolve…` Closure & 3 Polish Fixes (`C4`)**:
+  - Replaced `待拍板`/`Pending Decisions` and the amber `signal-warn` pill with a calm `近期提议`/`Recent proposals` section placed after `现行决定`/`Active Decisions` (omitted when both `totalCount` and `olderCount` are 0; shows up to 5 recent proposals with `+N` overflow link and a muted `olderCount` footer that filters the object's Record Stream to `proposal` and scrolls smoothly to it).
+  - Added a `写结论…`/`Resolve…` action button (`1.5px` linear SVG icon) in the Center Reader for active unsuperseded proposals in writable realms, pre-filling the Composer with `realmPath`, `decision` (switchable to `finding`), `supersedes: [entry.id]` (removable context bar), and linked `about` object refs, wired end-to-end through `POST /v1/write` with immediate view refresh.
+  - Applied 3 UI polish fixes: explicit `color-scheme: light` / `color-scheme: dark` for native dark-mode controls, compact single-line pinned brief summary rows contrasting with the chronological Record Stream underneath, and full control-character stripping (`[\u0000-\u001f\u007f-\u009f\u2028\u2029]`) inside `posixShellQuote` for read-only CLI fallback commands.
+- **MindPulse `actorDisplayName`, Primary/Secondary Label Flip & Browser Icon (`C5`)**:
+  - Rendered human-friendly `actorDisplayName` across People actor group headers, popovers, and peer chips while preserving strict `actorId` grouping and exposing `@actorId` in tooltips/subtitles when distinct; replaced ambiguous bare multi-session numbers with clear `N 个会话`/`N sessions` counts.
+  - Flipped MindPulse popover session cards to elevate active work (`note` → `keys[0]` → `trail[0].summary` → `lastWrite.summary` → `activity` → realm path) as the crisp primary line and demote `actorLabel · client #handle` to subtle muted secondary metadata.
+  - Replaced the hollow idle circle icon on browser sessions with a crisp `1.5px` linear monitor SVG icon so live browser rows never render two adjacent circles.
+
 ## [0.8.4] - 2026-11-30
 
 Minimal single-column SQLite migration release (Schema `v16`: `tokens.no_pulse`, preserving `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows, and automatic pre-migration `VACUUM INTO` backup; MCP strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` strictly `25` lines).
