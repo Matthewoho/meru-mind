@@ -504,6 +504,7 @@ export {
 } from "./format/snippet.js";
 export {
   isProposalWithinRecentWindow,
+  parseStrictSqlCompatibleIsoMs,
   RECENT_PROPOSAL_WINDOW_DAYS,
   RECENT_PROPOSAL_WINDOW_MS,
   resolveProposalTimestampMs,

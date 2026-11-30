@@ -366,7 +366,7 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     const compactGridRule = /\.objects-compact-grid\s*\{([^}]*)\}/.exec(DEFAULT_SHELL_CSS);
     expect(compactGridRule).not.toBeNull();
     expect(compactGridRule![1]).toContain("auto-fill");
-    expect(compactGridRule![1]).toContain("360px");
+    expect(compactGridRule![1]).toContain("385px");
     expect(compactGridRule![1]).toContain("/ 4");
     const mediaBlocks = DEFAULT_SHELL_CSS.match(/@media[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g) ?? [];
     for (const block of mediaBlocks) {

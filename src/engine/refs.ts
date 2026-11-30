@@ -48,7 +48,7 @@ const CONTROL_CHAR_RE =
 export const SAFE_SHELL_OBJECT_REF_RE =
   /^((?:@mounted\/[a-zA-Z0-9._-]+|\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)\/|\/)?[a-z][a-z0-9_-]*:[\p{L}\p{N}._:/@-]+$/u;
 
-const SAFE_SHELL_ARG_RE = /^[\p{L}\p{N}._:/@-]+$/u;
+const SAFE_SHELL_ARG_RE = /^[\p{L}\p{N}._:/@][\p{L}\p{N}._:/@-]*$/u;
 
 /**
  * Formats an object reference for copy-and-run CLI command hints.

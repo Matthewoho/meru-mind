@@ -183,7 +183,7 @@ describe("v0.8.6 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
     expect(DEFAULT_SHELL_JS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
     expect(DEFAULT_SHELL_CSS).not.toMatch(/\.objects-directory\s*\{[^}]*max-width/s);
     expect(DEFAULT_SHELL_CSS).toContain(
-      "repeat(auto-fill, minmax(min(100%, max(360px, calc((100% - 60px) / 4))), 1fr))",
+      "repeat(auto-fill, minmax(min(100%, max(385px, calc((100% - 60px) / 4))), 1fr))",
     );
     expect(DEFAULT_SHELL_JS).toContain("function dedupTooltipParts(");
   });

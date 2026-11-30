@@ -8,28 +8,88 @@ export const RECENT_PROPOSAL_WINDOW_DAYS = 30;
 export const RECENT_PROPOSAL_WINDOW_MS =
   RECENT_PROPOSAL_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 
+const STRICT_SQL_ISO_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-](\d{2}):(\d{2}))?)?$/;
+
+/**
+ * Strict ISO-8601 UTC/offset timestamp parser matching guarded SQLite `unixepoch(..., 'subsec')`
+ * semantics down to the millisecond:
+ * - Accepts `YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM[:SS[.fff...]][Z|±HH:MM]` (after ASCII whitespace trim).
+ * - Rejects non-ISO dates (`Sep 1 2026`, `2026/09/01`), bare numbers (`2099`), colon-less offsets
+ *   (`+0800`), invalid calendar dates (`2026-02-31`, `2026-02-29`), hour `24`, and offsets `> ±14:59`.
+ * - Treats timezone-less timestamps strictly as UTC (never local timezone), matching SQLite.
+ * - Truncates sub-millisecond fractional digits to ms precision, matching SQLite `unixepoch(..., 'subsec')`.
+ */
+export function parseStrictSqlCompatibleIsoMs(
+  raw: string | null | undefined,
+): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  if (!trimmed) return null;
+  const m = STRICT_SQL_ISO_RE.exec(trimmed);
+  if (!m) return null;
+
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let ms = 0;
+  let tzOffsetMin = 0;
+
+  if (m[4] !== undefined) {
+    hour = Number(m[4]);
+    minute = Number(m[5]);
+    second = m[6] !== undefined ? Number(m[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    if (m[7] !== undefined) {
+      ms = Number(m[7].slice(0, 3).padEnd(3, "0"));
+    }
+    if (m[8] && m[8] !== "Z") {
+      const sign = m[8][0] === "-" ? -1 : 1;
+      const tzHour = Number(m[9]);
+      const tzMin = Number(m[10]);
+      if (tzHour > 14 || tzMin > 59) return null;
+      tzOffsetMin = sign * (tzHour * 60 + tzMin);
+    }
+  }
+
+  // Use setUTCFullYear so years 0000..0099 do not map to 1900..1999, and reject calendar rollovers (e.g. 2026-02-31).
+  const dt = new Date(0);
+  dt.setUTCFullYear(year, month - 1, day);
+  dt.setUTCHours(hour, minute, second, ms);
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const epochMs = dt.getTime() - tzOffsetMin * 60_000;
+  return Number.isFinite(epochMs) ? epochMs : null;
+}
+
 /**
  * Resolves the authoritative epoch timestamp (ms) of a proposal for recency windowing.
- * Uses monotonic `min(occurredAt, createdAt)` so `occurredAt` may backdate imported
- * historical documents while future `occurredAt` values (or `"now"`) can never extend
- * expiry or resurrect a proposal after the recency window.
+ * Uses monotonic `min(occurredAt, createdAt)` parsed with `parseStrictSqlCompatibleIsoMs`
+ * so `occurredAt` may backdate imported historical documents while future `occurredAt`
+ * values, `"now"`, or non-ISO strings can never diverge from SQLite, extend expiry,
+ * or resurrect a proposal after the recency window.
  * Returns `null` when `createdAt` is missing or unparseable (matching SQL `MIN(x, NULL)`).
  */
 export function resolveProposalTimestampMs(
   record: Pick<LedgerRecord, "occurredAt" | "createdAt">,
 ): number | null {
-  if (typeof record.createdAt !== "string" || !record.createdAt.trim()) {
+  const createdMs = parseStrictSqlCompatibleIsoMs(record.createdAt);
+  if (createdMs === null) {
     return null;
   }
-  const createdMs = Date.parse(record.createdAt);
-  if (!Number.isFinite(createdMs)) {
-    return null;
-  }
-  if (typeof record.occurredAt === "string" && record.occurredAt.trim()) {
-    const occurredMs = Date.parse(record.occurredAt);
-    if (Number.isFinite(occurredMs)) {
-      return Math.min(occurredMs, createdMs);
-    }
+  const occurredMs = parseStrictSqlCompatibleIsoMs(record.occurredAt);
+  if (occurredMs !== null) {
+    return Math.min(occurredMs, createdMs);
   }
   return createdMs;
 }

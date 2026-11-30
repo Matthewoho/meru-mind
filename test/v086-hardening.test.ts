@@ -13,6 +13,7 @@ import {
   formatShellSafeArg,
   formatShowMarkdown,
   isProposalWithinRecentWindow,
+  parseStrictSqlCompatibleIsoMs,
   RECENT_PROPOSAL_WINDOW_MS,
   resolveProposalTimestampMs,
   restoreWritablePermissions,
@@ -298,7 +299,108 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
         createdAt: "corrupt-created-at",
         expectRecent: false,
       },
+      // P1 strict ISO-8601 JS-vs-SQL parser parity fixtures
+      {
+        id: "rec_fix_sep1_noniso",
+        label: "non-ISO 'Sep 1 2026' (created 2d ago -> NULL in both JS & SQL -> fallback createdAt -> recent)",
+        occurredAt: "Sep 1 2026",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: true,
+      },
+      {
+        id: "rec_fix_slash_noniso",
+        label: "non-ISO '2026/09/01' (created 2d ago -> NULL in both JS & SQL -> fallback createdAt -> recent)",
+        occurredAt: "2026/09/01",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: true,
+      },
+      {
+        id: "rec_fix_nocolon_tz",
+        label: "colon-less offset '2026-09-01T00:00:00+0800' (NULL in both JS & SQL -> fallback createdAt -> recent)",
+        occurredAt: "2026-09-01T00:00:00+0800",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: true,
+      },
+      {
+        id: "rec_fix_julian_2099",
+        label: "bare year '2099' (must NOT parse as Julian Day 2099 in SQLite -> fallback createdAt -> recent)",
+        occurredAt: "2099",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: true,
+      },
+      {
+        id: "rec_fix_space_notz_old",
+        label: "timezone-less space '2026-09-01 00:00:00' (UTC in both JS & SQL -> older)",
+        occurredAt: "2026-09-01 00:00:00",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: false,
+      },
+      {
+        id: "rec_fix_t_notz_old",
+        label: "timezone-less T '2026-09-01T00:00:00' (UTC in both JS & SQL -> older)",
+        occurredAt: "2026-09-01T00:00:00",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: false,
+      },
+      {
+        id: "rec_fix_date_only_old",
+        label: "date-only '2026-09-01' (UTC midnight in both JS & SQL -> older)",
+        occurredAt: "2026-09-01",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: false,
+      },
+      {
+        id: "rec_fix_hhmm_old",
+        label: "HH:MM without seconds '2026-09-01T12:34' (UTC in both JS & SQL -> older)",
+        occurredAt: "2026-09-01T12:34",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: false,
+      },
+      {
+        id: "rec_fix_feb31_invalid",
+        label: "invalid calendar rollover '2026-02-31' (NULL in both JS & SQL -> fallback createdAt -> recent)",
+        occurredAt: "2026-02-31",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: true,
+      },
+      {
+        id: "rec_fix_future2099_z",
+        label: "future '2099-01-01T00:00:00Z' (created 2d ago -> clamped to createdAt -> recent)",
+        occurredAt: "2099-01-01T00:00:00Z",
+        createdAt: iso(nowMs - 2 * dayMs),
+        expectRecent: true,
+      },
+      {
+        id: "rec_fix_notz_utc_boundary",
+        label: "timezone-less UTC 29d 20h ago (recent in UTC even on UTC+8 hosts!)",
+        occurredAt: iso(nowMs - (29 * dayMs + 20 * 3600 * 1000))
+          .slice(0, 19)
+          .replace("T", " "),
+        createdAt: iso(nowMs - 1 * dayMs),
+        expectRecent: true,
+      },
     ];
+
+    // Direct strict parser invariants (no local-TZ drift, rejects non-ISO / Julian / rollover / >±14:59)
+    expect(parseStrictSqlCompatibleIsoMs("Sep 1 2026")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("2026/09/01")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("2026-09-01T00:00:00+0800")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("2099")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("2026-02-31")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("2026-09-01T24:00:00Z")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("now")).toBeNull();
+    expect(parseStrictSqlCompatibleIsoMs("2026-09-01 00:00:00")).toBe(
+      Date.UTC(2026, 8, 1, 0, 0, 0),
+    );
+    expect(parseStrictSqlCompatibleIsoMs("2026-09-01T00:00:00")).toBe(
+      Date.UTC(2026, 8, 1, 0, 0, 0),
+    );
+    expect(parseStrictSqlCompatibleIsoMs("2026-09-01")).toBe(
+      Date.UTC(2026, 8, 1, 0, 0, 0),
+    );
+    expect(parseStrictSqlCompatibleIsoMs("2026-09-01T12:34")).toBe(
+      Date.UTC(2026, 8, 1, 12, 34, 0),
+    );
 
     for (const f of fixtures) {
       engine.db.insertRecord({
@@ -327,6 +429,11 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
         redactedBy: null,
         redactedReason: null,
         createdAt: f.createdAt,
+      });
+      engine.db.insertEntryObject({
+        entryId: f.id,
+        orgId: org.id,
+        objectId: svcObj.id,
       });
     }
 
@@ -367,6 +474,32 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
         createdAt: "corrupt-created-at",
       }),
     ).toBeNull();
+
+    // Live end-to-end parity across show <object>, Realm Brief (listPendingHumanQuestions) & countPendingQuestionsByRealm
+    const liveObjectShown = await engine.sea.show({
+      actor: agentBot,
+      viewerRealmId: engRealm.id,
+      ref: "service:scheduler",
+    });
+    if (liveObjectShown.refType !== "object") throw new Error("expected object");
+    const liveBrief = engine.sea.brief({
+      actor: agentBot,
+      viewerRealmId: engRealm.id,
+      target: "/eng",
+    });
+    const liveSqlCount =
+      engine.db.countPendingQuestionsByRealm({ realmIds: [engRealm.id] }).get(engRealm.id) ??
+      0;
+    expect(liveObjectShown.card.recentProposals.totalCount).toBe(
+      liveBrief.upperLedger.recentProposals.totalCount,
+    );
+    expect(liveObjectShown.card.recentProposals.olderCount).toBe(
+      liveBrief.upperLedger.recentProposals.olderCount,
+    );
+    expect(liveObjectShown.card.recentProposals.totalCount).toBe(liveSqlCount);
+    expect(liveObjectShown.card.recentProposals.items.map((x) => x.id)).toEqual(
+      liveBrief.upperLedger.recentProposals.items.slice(0, 5).map((x) => x.id),
+    );
 
     // Resurrection regression: future-dated proposal (createdAt = T0, occurredAt = T0 + 90d)
     // MUST NOT be recent at createdAt + 31d AND MUST NOT resurrect at occurredAt - 1d!
@@ -759,6 +892,7 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
       { input: "bidi\u202eoverride", expected: "bidioverride" },
       { input: "iso\u2066isolate\u2069", expected: "isoisolate" },
       { input: "a\nb", expected: "'a b'" },
+      { input: "-rf", expected: "'-rf'" },
       { input: "👨‍👩‍👧", expected: "'👨‍👩‍👧'" },
       { input: "⚠️", expected: "'⚠️'" },
       { input: "می\u200cخواهم", expected: "'می\u200cخواهم'" },
@@ -793,7 +927,7 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
     const gridMatch = /\.objects-compact-grid\s*\{([^}]*)\}/.exec(DEFAULT_SHELL_CSS);
     expect(gridMatch).not.toBeNull();
     expect(gridMatch![1]).toContain(
-      "repeat(auto-fill, minmax(min(100%, max(360px, calc((100% - 60px) / 4))), 1fr))",
+      "repeat(auto-fill, minmax(min(100%, max(385px, calc((100% - 60px) / 4))), 1fr))",
     );
     const mediaBlocks =
       DEFAULT_SHELL_CSS.match(/@media[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g) ?? [];

@@ -97,9 +97,19 @@ export const CURRENT_SCHEMA_VERSION = 16;
 
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
+/**
+ * Guarded strict ISO-8601 `unixepoch(..., 'subsec')` expression matching `parseStrictSqlCompatibleIsoMs`:
+ * rejects bare Julian-day numbers (`'2099'`), calendar rollovers (`'2026-02-31'`), non-T/space
+ * separators, and hour `'24'` so SQLite and JS never diverge on proposal recency windowing.
+ */
+function strictIsoUnixEpochSql(col: string): string {
+  const t = `trim(${col}, ' ' || char(9, 10, 13))`;
+  return `CASE WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND date(substr(${t}, 1, 10)) = substr(${t}, 1, 10) AND (length(${t}) = 10 OR (substr(${t}, 11, 1) IN ('T', ' ') AND substr(${t}, 12, 2) GLOB '[0-2][0-9]' AND substr(${t}, 12, 2) < '24')) THEN unixepoch(${t}, 'subsec') ELSE NULL END`;
+}
+const OCCURRED_TS_SQL = strictIsoUnixEpochSql("p.occurred_at");
+const CREATED_TS_SQL = strictIsoUnixEpochSql("p.created_at");
 /** Monotonic proposal window timestamp matching `resolveProposalTimestampMs`: min(occurred_at, created_at). */
-const PROPOSAL_TS_SQL =
-  "MIN(COALESCE(unixepoch(p.occurred_at, 'subsec'), unixepoch(p.created_at, 'subsec')), unixepoch(p.created_at, 'subsec'))";
+const PROPOSAL_TS_SQL = `MIN(COALESCE(${OCCURRED_TS_SQL}, ${CREATED_TS_SQL}), ${CREATED_TS_SQL})`;
 
 function appendSensitivityExclusion(
   where: string[],

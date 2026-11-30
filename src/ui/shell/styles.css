@@ -2631,10 +2631,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   transform: translateX(1px);
 }
 
-/* Mode B: Container-driven compact hairline directory (max 4 cols, >= 360px/col) */
+/* Mode B: Container-driven compact hairline directory (max 4 cols, >= 385px/col) */
 .objects-compact-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(360px, calc((100% - 60px) / 4))), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(385px, calc((100% - 60px) / 4))), 1fr));
   column-gap: 20px;
   row-gap: 0;
 }
