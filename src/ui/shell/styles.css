@@ -776,9 +776,24 @@ button, input, textarea {
 .status-dot.collision {
   background: #d97706;
 }
-.status-dot.paused {
-  background: #d97706;
-  opacity: 0.8;
+.status-dot.working {
+  background: #3b82f6;
+}
+.status-dot.passive {
+  width: 7px;
+  height: 7px;
+  background: transparent;
+  border: 1.5px solid var(--meru-fg-muted);
+  opacity: 0.85;
+}
+.status-dot.turn-ended {
+  width: 7px;
+  height: 7px;
+  background: transparent;
+  border: 1.5px solid #0d9488;
+}
+html[data-theme="dark"] .status-dot.turn-ended {
+  border-color: #2dd4bf;
 }
 
 .member-avatar {
@@ -1932,12 +1947,16 @@ button, input, textarea {
 }
 
 .narrative-nonbinding-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   color: var(--meru-fg-muted);
   padding: 1px 7px;
   border-radius: 999px;
   border: 1px solid var(--meru-rule);
   background: var(--meru-surface);
+  cursor: help;
 }
 
 .freshness-badge {
