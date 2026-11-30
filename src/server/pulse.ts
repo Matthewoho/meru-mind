@@ -145,8 +145,7 @@ export const MAX_TRAIL_ITEMS = 5;
 export const PULSE_SNAPSHOT_VERSION = 2;
 export const MAX_SESSION_TAG_CHARS = 64;
 export const MAX_CLIENT_HINT_CHARS = 32;
-export const MAX_SESSIONS_PER_PRINCIPAL = 16;
-export const MAX_TOTAL_SESSIONS = 1_000;
+export const MAX_TOTAL_SESSIONS = 4_096;
 export const ONLINE_WINDOW_MS = 90_000;
 export const SILENT_WINDOW_MS = 5 * 60_000;
 export const ACTIVE_PEER_WINDOW_MS = 15 * 60_000;
@@ -653,6 +652,14 @@ function filterCookieFocusForRealm(params: {
 export class MindPulseStore {
   private readonly entries = new Map<string, StoredPulse>();
   private readonly idSalt = crypto.randomBytes(16);
+  private readonly maxTotalSessions: number;
+
+  constructor(options?: { maxTotalSessions?: number }) {
+    this.maxTotalSessions = Math.max(
+      1,
+      Math.floor(options?.maxTotalSessions ?? MAX_TOTAL_SESSIONS),
+    );
+  }
 
   private toExternalSessionId(compositeKey: string): string {
     const hash = crypto
@@ -752,35 +759,68 @@ export class MindPulseStore {
     return ageMs <= ACTIVE_PEER_WINDOW_MS ? "active" : "quiet";
   }
 
-  private enforceCapacity(principalNamespace: string, incomingKey: string): void {
+  private entryLastActionMs(entry: StoredPulse): number | null {
+    let latest: number | null = null;
+    for (const ts of [
+      entry.trail[0]?.atMs ?? null,
+      entry.lastWrite?.atMs ?? null,
+      entry.declaredMs,
+    ]) {
+      if (ts !== null && (latest === null || ts > latest)) {
+        latest = ts;
+      }
+    }
+    return latest;
+  }
+
+  private evictionRank(entry: StoredPulse): {
+    tier: 0 | 1 | 2;
+    primaryMs: number;
+    secondaryMs: number;
+  } {
+    if (entry.turnPhase === "turn_ended") {
+      return { tier: 0, primaryMs: entry.lastSeenMs, secondaryMs: entry.lastSeenMs };
+    }
+    const hasRecentWrite =
+      entry.lastWrite !== null &&
+      (entry.declaredMs === null || entry.lastWrite.atMs >= entry.declaredMs);
+    const isWorking = entry.declaredMode === "working" || hasRecentWrite;
+    if (!isWorking) {
+      const actionMs = this.entryLastActionMs(entry);
+      return {
+        tier: 1,
+        primaryMs: actionMs ?? entry.lastSeenMs,
+        secondaryMs: entry.lastSeenMs,
+      };
+    }
+    return { tier: 2, primaryMs: entry.lastSeenMs, secondaryMs: entry.lastSeenMs };
+  }
+
+  private enforceCapacity(incomingKey: string, nowMs: number): void {
     if (this.entries.has(incomingKey)) return;
 
-    let principalCount = 0;
-    let oldestPrincipalKey: string | null = null;
-    let oldestPrincipalMs = Infinity;
-    for (const [k, entry] of this.entries.entries()) {
-      if (entry.principalNamespace !== principalNamespace) continue;
-      principalCount += 1;
-      if (entry.lastSeenMs < oldestPrincipalMs) {
-        oldestPrincipalMs = entry.lastSeenMs;
-        oldestPrincipalKey = k;
-      }
-    }
-    if (principalCount >= MAX_SESSIONS_PER_PRINCIPAL && oldestPrincipalKey) {
-      this.entries.delete(oldestPrincipalKey);
-    }
+    this.prune(nowMs);
 
-    while (this.entries.size >= MAX_TOTAL_SESSIONS) {
-      let oldestKey: string | null = null;
-      let oldestMs = Infinity;
+    while (this.entries.size >= this.maxTotalSessions) {
+      let victimKey: string | null = null;
+      let victimRank: { tier: 0 | 1 | 2; primaryMs: number; secondaryMs: number } | null =
+        null;
       for (const [k, entry] of this.entries.entries()) {
-        if (entry.lastSeenMs < oldestMs) {
-          oldestMs = entry.lastSeenMs;
-          oldestKey = k;
+        const rank = this.evictionRank(entry);
+        if (
+          victimRank === null ||
+          rank.tier < victimRank.tier ||
+          (rank.tier === victimRank.tier &&
+            (rank.primaryMs < victimRank.primaryMs ||
+              (rank.primaryMs === victimRank.primaryMs &&
+                rank.secondaryMs < victimRank.secondaryMs)))
+        ) {
+          victimRank = rank;
+          victimKey = k;
         }
       }
-      if (!oldestKey) break;
-      this.entries.delete(oldestKey);
+      if (!victimKey) break;
+      this.entries.delete(victimKey);
     }
   }
 
@@ -1338,7 +1378,7 @@ export class MindPulseStore {
       reqSource ??
       (reqEvent ? "hook" : existing?.source && existing.source !== "observed" ? existing.source : "declared");
 
-    this.enforceCapacity(principalNamespace, compositeKey);
+    this.enforceCapacity(compositeKey, nowMs);
 
     const clientHint =
       params.clientHint !== undefined
@@ -1497,6 +1537,20 @@ export class MindPulseStore {
       normalizedTag,
     );
     const existing = this.entries.get(compositeKey);
+    const safeHeaderNote = sanitizePulseNoteText(params.pulseNote);
+    const inferredActionKind: PulseActionKind | null =
+      params.actionKind ??
+      (params.activity
+        ? params.mode === "working"
+          ? "write"
+          : "read"
+        : null);
+
+    // Navigation / liveness-only observations (tree, ls, show <realm>) without an explicit
+    // pulseNote refresh existing sessions ONLY and NEVER create brand-new empty shell rows.
+    if (inferredActionKind === null && !safeHeaderNote && !existing) {
+      return;
+    }
 
     let resolvedTargetRealmId: string | null = params.realmId ?? null;
     if (!resolvedTargetRealmId && params.realmRef?.trim()) {
@@ -1540,7 +1594,6 @@ export class MindPulseStore {
     const writableTargetRealmId = isWritable(resolvedTargetRealmId)
       ? resolvedTargetRealmId
       : null;
-    const safeHeaderNote = sanitizePulseNoteText(params.pulseNote);
 
     // Home realm is anchored: never move an existing session's homeRealmId on passive observation.
     // When a brand-new session carries X-Meru-Pulse-Note, anchor homeRealmId to the principal's
@@ -1556,14 +1609,6 @@ export class MindPulseStore {
       homeRealmId = params.principal.boundRealmId;
     }
     if (!homeRealmId) return;
-
-    const inferredActionKind: PulseActionKind | null =
-      params.actionKind ??
-      (params.activity
-        ? params.mode === "working"
-          ? "write"
-          : "read"
-        : null);
 
     let nextTrail = existing ? [...existing.trail] : [];
     let nextLastWrite = existing?.lastWrite ?? null;
@@ -1618,7 +1663,7 @@ export class MindPulseStore {
         ? normalizeSessionTagSafe(params.parentSessionTag)
         : (existing?.parentSessionTag ?? null);
 
-    this.enforceCapacity(principalNamespace, compositeKey);
+    this.enforceCapacity(compositeKey, nowMs);
 
     const sanitizedHint = sanitizeClientHint(params.clientHint);
     const stored: StoredPulse = {
@@ -2061,7 +2106,7 @@ export class MindPulseStore {
           lastSeenMs: item.lastSeenMs,
         };
         if (this.isExpired(restored, nowMs)) continue;
-        this.enforceCapacity(restored.principalNamespace, restored.compositeKey);
+        this.enforceCapacity(restored.compositeKey, nowMs);
         this.entries.set(restored.compositeKey, restored);
         loaded += 1;
       }

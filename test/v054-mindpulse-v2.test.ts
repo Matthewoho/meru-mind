@@ -4,7 +4,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_FOCUS_ITEM_CHARS,
-  MAX_SESSIONS_PER_PRINCIPAL,
   MAX_SESSION_TAG_CHARS,
   RemoteMindSurface,
   startMindServer,
@@ -308,7 +307,8 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
     });
     expect(tooLongFocus.status).toBe(400);
 
-    for (let i = 0; i < MAX_SESSIONS_PER_PRINCIPAL + 5; i += 1) {
+    // Per-principal cap removed in v0.8.4 (global OOM cap only): 24 concurrent sessions coexist cleanly
+    for (let i = 0; i < 24; i += 1) {
       const r = await fetch(`${srv.url}/v1/pulse`, {
         method: "POST",
         headers: {
@@ -325,7 +325,7 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
       })
     ).json()) as { pulses: Array<{ actorId: string }> };
     const bobCount = listCap.pulses.filter((p) => p.actorId === "bob").length;
-    expect(bobCount).toBeLessThanOrEqual(MAX_SESSIONS_PER_PRINCIPAL);
+    expect(bobCount).toBe(25);
   });
 
   it("3. Unified withLivePulse via /mcp & REST: passive agent observation, show <realm> activePeers, stateless /mcp collisionHints, and Invariant #2 (write never calls listVisible)", async () => {
@@ -353,20 +353,20 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
     const botATok = await admin.createToken({ actorId: "bot-claude", actorKind: "agent" });
     const botBTok = await admin.createToken({ actorId: "bot-codex", actorKind: "agent" });
 
-    // Bot A works over stateless /mcp -> mind_show /ops registers passive observation!
-    const mcpShowA = await mcpCall({
+    // Bot A works over stateless /mcp -> mind_search in /ops registers passive observation!
+    const mcpSearchA = await mcpCall({
       url: srv.url,
       token: botATok.token,
       method: "tools/call",
       id: 1,
-      toolName: "mind_show",
-      toolArgs: { ref: "/ops" },
+      toolName: "mind_search",
+      toolArgs: { in: "/ops", query: "deploy status" },
       headers: {
         "X-Meru-Session-Id": "claude-term-1",
         "X-Meru-Client": "claude-code",
       },
     });
-    expect(mcpShowA.status).toBe(200);
+    expect(mcpSearchA.status).toBe(200);
 
     // Bot B calls mind_show /ops over /mcp -> sees Bot A in activePeers!
     const mcpShowB = await mcpCall({

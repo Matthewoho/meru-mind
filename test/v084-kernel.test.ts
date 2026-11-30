@@ -9,10 +9,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   createMindEngine,
   CURRENT_SCHEMA_VERSION,
+  MAX_TOTAL_SESSIONS,
+  MindPulseStore,
   RemoteMindSurface,
   startMindServer,
   type MindEngine,
   type MindServerHandle,
+  type Principal,
   type PulseListResult,
 } from "../src/index.js";
 
@@ -513,5 +516,288 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
     await normalSurf.close();
     await secretSurf.close();
     await admin.close();
+  });
+});
+
+describe("v0.8.4 C2 — Remove 16-Session Cap, Priority Eviction & Eliminate Empty Navigation Shells", () => {
+  it("C2.1 30 distinct sessions sharing ONE principal token all coexist in GET /v1/pulse and global cap is raised to 4096", async () => {
+    expect(MAX_TOTAL_SESSIONS).toBe(4_096);
+
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v084-c2-nocap-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const sharedTok = srv.createToken({
+      actorId: "shared-swarm",
+      actorKind: "agent",
+    });
+
+    for (let i = 0; i < 30; i += 1) {
+      const r = await fetch(`${srv.url}/v1/pulse`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sharedTok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sessionId: `swarm-worker-${i}`,
+          mode: "working",
+          note: `Handling shard ${i}`,
+        }),
+      });
+      expect(r.status).toBe(200);
+    }
+
+    const listRes = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${sharedTok.token}` },
+      })
+    ).json()) as PulseListResult;
+
+    const tags = new Set(
+      listRes.pulses
+        .filter((p) => p.actorId === "shared-swarm")
+        .map((p) => p.sessionTag),
+    );
+    expect(tags.size).toBe(30);
+    expect(tags.has("swarm-worker-0")).toBe(true);
+    expect(tags.has("swarm-worker-15")).toBe(true);
+    expect(tags.has("swarm-worker-29")).toBe(true);
+  });
+
+  it("C2.2 Priority eviction evicts expired first, then turn_ended, then observing/passive, and active working ONLY as last resort", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v084-c2-evict-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const rootRealm = srv.engine.db.listRealms()[0]!;
+    const principal: Principal = {
+      tokenId: "tok_evict",
+      orgId: srv.orgId,
+      actor: { id: "evict-bot", kind: "agent" },
+      boundRealmId: rootRealm.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+
+    const store = new MindPulseStore({ maxTotalSessions: 4 });
+    const t0 = 1_760_000_000_000;
+
+    // Seed 2 working sessions (older timestamps!), 1 observing session (newer), 1 turn_ended session (newest!)
+    store.declare({
+      db: srv.engine.db,
+      principal,
+      sessionId: "work-old",
+      mode: "working",
+      nowMs: t0,
+    });
+    store.declare({
+      db: srv.engine.db,
+      principal,
+      sessionId: "work-new",
+      mode: "working",
+      nowMs: t0 + 10_000,
+    });
+    store.observe({
+      db: srv.engine.db,
+      principal,
+      sessionTag: "passive-idle",
+      realmId: rootRealm.id,
+      actionKind: "search",
+      activity: 'searching "docs"',
+      nowMs: t0 + 20_000,
+    });
+    store.declare({
+      db: srv.engine.db,
+      principal,
+      sessionId: "ended-recent",
+      event: "turn_end",
+      mode: "working",
+      nowMs: t0 + 30_000,
+    });
+    expect(store.size()).toBe(4);
+
+    // 5th session arrives -> MUST evict `ended-recent` FIRST (even though it has the newest lastSeenMs!)
+    store.declare({
+      db: srv.engine.db,
+      principal,
+      sessionId: "work-3",
+      mode: "working",
+      nowMs: t0 + 40_000,
+    });
+    const tagsAfter5 = new Set(
+      store.listVisible({ db: srv.engine.db, principal, nowMs: t0 + 40_000 }).map((p) => p.sessionTag),
+    );
+    expect(tagsAfter5.has("ended-recent")).toBe(false);
+    expect(tagsAfter5.has("passive-idle")).toBe(true);
+    expect(tagsAfter5.has("work-old")).toBe(true);
+    expect(tagsAfter5.has("work-new")).toBe(true);
+    expect(tagsAfter5.has("work-3")).toBe(true);
+
+    // 6th session arrives -> MUST evict `passive-idle` SECOND (before any active working session!)
+    store.declare({
+      db: srv.engine.db,
+      principal,
+      sessionId: "work-4",
+      mode: "working",
+      nowMs: t0 + 50_000,
+    });
+    const tagsAfter6 = new Set(
+      store.listVisible({ db: srv.engine.db, principal, nowMs: t0 + 50_000 }).map((p) => p.sessionTag),
+    );
+    expect(tagsAfter6.has("passive-idle")).toBe(false);
+    expect(tagsAfter6.has("work-old")).toBe(true);
+    expect(tagsAfter6.has("work-new")).toBe(true);
+    expect(tagsAfter6.has("work-3")).toBe(true);
+    expect(tagsAfter6.has("work-4")).toBe(true);
+
+    // 7th session arrives (all 4 are active working) -> ONLY NOW evicts oldest working (`work-old`)
+    store.declare({
+      db: srv.engine.db,
+      principal,
+      sessionId: "work-5",
+      mode: "working",
+      nowMs: t0 + 60_000,
+    });
+    const tagsAfter7 = new Set(
+      store.listVisible({ db: srv.engine.db, principal, nowMs: t0 + 60_000 }).map((p) => p.sessionTag),
+    );
+    expect(tagsAfter7.has("work-old")).toBe(false);
+    expect(tagsAfter7.has("work-new")).toBe(true);
+    expect(tagsAfter7.has("work-3")).toBe(true);
+    expect(tagsAfter7.has("work-4")).toBe(true);
+    expect(tagsAfter7.has("work-5")).toBe(true);
+  });
+
+  it("C2.3 Navigation calls (tree/ls/show <realm>) never create empty shell rows in open or tree mode, while refreshing existing sessions without touching lastWrite or lastActionAt", async () => {
+    for (const policy of ["open", "tree"] as const) {
+      const srv = await startMindServer({
+        homeDir: makeTempDir(`meru-v084-c2-nav-${policy}-`),
+        host: "127.0.0.1",
+        port: 0,
+        enableVector: false,
+        accessLog: false,
+      });
+      openServers.push(srv);
+
+      const adminTok = srv.createToken({
+        actorId: "admin",
+        actorKind: "human",
+        actorRole: "admin",
+      });
+      const admin = await RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: adminTok.token,
+        sessionId: "admin-setup",
+      });
+      const ops = await admin.createRealm({
+        parentRef: "/",
+        slug: "ops",
+        name: "Operations",
+        scope: "Include: ops.",
+      });
+      if (policy === "tree") {
+        await admin.setOrgPolicy({ policy: "tree" });
+      }
+
+      const workerTok = await admin.createToken({
+        actorId: "nav-worker",
+        actorKind: "agent",
+        boundRealmRef: "/ops",
+      });
+
+      // Cold navigation-only session (no MERU_MIND_PULSE_NOTE) -> ZERO pulse row created!
+      const coldNav = await RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: workerTok.token,
+        sessionId: "cold-nav-sess",
+        clientHint: "codex",
+      });
+      await coldNav.tree();
+      await coldNav.ls({ ref: "/ops" });
+      await coldNav.show({ ref: "/ops" });
+
+      const afterCold = (await (
+        await fetch(`${srv.url}/v1/pulse`, {
+          headers: { Authorization: `Bearer ${adminTok.token}` },
+        })
+      ).json()) as PulseListResult;
+      expect(
+        afterCold.pulses.some((p) => p.sessionTag === "cold-nav-sess"),
+      ).toBe(false);
+
+      // Cold navigation WITH explicit pulseNote DOES create a row carrying the note
+      const notedNav = await RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: workerTok.token,
+        sessionId: "noted-nav-sess",
+        pulseNote: "Triaging OPS-502 rollout",
+      });
+      await notedNav.ls({ ref: "/ops" });
+      const afterNoted = (await (
+        await fetch(`${srv.url}/v1/pulse`, {
+          headers: { Authorization: `Bearer ${adminTok.token}` },
+        })
+      ).json()) as PulseListResult;
+      const notedRow = afterNoted.pulses.find(
+        (p) => p.sessionTag === "noted-nav-sess",
+      );
+      expect(notedRow).toBeDefined();
+      expect(notedRow!.note).toBe("Triaging OPS-502 rollout");
+
+      // After a real write, subsequent tree/ls/show <realm> refresh lastSeenAt WITHOUT overwriting lastWrite or lastActionAt
+      const store = new MindPulseStore();
+      const t0 = 1_760_000_000_000;
+      const p: Principal = {
+        tokenId: workerTok.record.id,
+        orgId: srv.orgId,
+        actor: { id: "nav-worker", kind: "agent" },
+        boundRealmId: ops.id,
+        boundSource: "token",
+        authKind: "bearer",
+      };
+      // Cold nav on unit store creates nothing
+      store.observe({ db: srv.engine.db, principal: p, sessionTag: "unit-nav", realmId: ops.id, nowMs: t0 });
+      expect(store.size()).toBe(0);
+
+      // Real write creates session at t0
+      store.observe({
+        db: srv.engine.db,
+        principal: p,
+        sessionTag: "unit-nav",
+        realmId: ops.id,
+        actionKind: "write",
+        activity: 'wrote finding: "Saved finding"',
+        mode: "working",
+        nowMs: t0,
+      });
+      // Navigation at t0+60s refreshes lastSeenAt without clobbering lastWrite or lastActionAt
+      store.observe({
+        db: srv.engine.db,
+        principal: p,
+        sessionTag: "unit-nav",
+        realmId: ops.id,
+        nowMs: t0 + 60_000,
+      });
+      const rows = store.listVisible({ db: srv.engine.db, principal: p, nowMs: t0 + 60_000 });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.lastSeenAt).toBe(new Date(t0 + 60_000).toISOString());
+      expect(rows[0]!.lastActionAt).toBe(new Date(t0).toISOString());
+      expect(rows[0]!.lastWrite?.summary).toBe('wrote finding: "Saved finding"');
+
+      await coldNav.close();
+      await notedNav.close();
+      await admin.close();
+    }
   });
 });

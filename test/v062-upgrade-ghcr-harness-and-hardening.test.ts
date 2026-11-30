@@ -817,7 +817,7 @@ describe("v0.6.2 Upgrade CLI, GHCR/Compose, Multi-Harness Session Propagation & 
         baseUrl: srv.url,
         token: agentTok.token,
       });
-      await surface.show({ ref: "/" });
+      await surface.search({ query: "status" });
       await surface.close();
 
       const pulseAfterSdk = (await (

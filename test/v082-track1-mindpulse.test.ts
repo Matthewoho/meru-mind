@@ -1896,7 +1896,7 @@ describe("v0.8.2 R1 Audit Regression Suite — Drive-Mount Gate, Workspace-Hint 
     });
 
     // Root human sends remote read requests WITHOUT X-Meru-Session-Id and WITH sensitive workspace hints
-    const r1 = await fetch(`${srv.url}/v1/show?ref=%2F`, {
+    const r1 = await fetch(`${srv.url}/v1/search?query=status`, {
       headers: {
         Authorization: `Bearer ${rootTok.token}`,
         "X-Meru-Workspace-Hint": "/personal/secret-dir",
@@ -1904,7 +1904,7 @@ describe("v0.8.2 R1 Audit Regression Suite — Drive-Mount Gate, Workspace-Hint 
     });
     expect(r1.status).toBe(200);
 
-    const r2 = await fetch(`${srv.url}/v1/show?ref=%2F`, {
+    const r2 = await fetch(`${srv.url}/v1/search?query=status`, {
       headers: {
         Authorization: `Bearer ${rootTok.token}`,
         "X-Meru-Workspace-Hint": "/personal/other-dir",

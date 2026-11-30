@@ -133,7 +133,7 @@ describe("v0.5.8 Center Full Reader, URL SSOT SPA Fallback, Paginated Presence &
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "mind_ls", arguments: { ref: "/" } },
+      params: { name: "mind_search", arguments: { query: "status" } },
     };
     const callA = await mcpPost(srv.url, tok.token, callPayload, {
       "Mcp-Session-Id": sidA,
