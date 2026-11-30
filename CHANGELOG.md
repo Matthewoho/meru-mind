@@ -2,6 +2,23 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.6] - 2026-12-01
+
+Zero SQLite schema migration release (Schema stays `v16`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays strictly `25` lines).
+
+### Kernel — ReDoS-Safe Code-Aware Snippets, Unified Shell Sanitization, Monotonic Proposal Window & Markdown Polish
+- **ReDoS-Safe, Code-Aware Markdown Snippet Stripping (`src/format/snippet.ts`)**: Replaced the backtracking HTML comment regex with an O(n) `indexOf` scanner (removing unclosed `<!--` openers without swallowing trailing prose), bounded link/image and backtick matchers for guaranteed linear-time execution on malformed inputs, preserved fenced code block lines verbatim (` ``` ` / `~~~`), and restricted inline emphasis (`**`, `__`, `~~`) to paired spans at ASCII identifier boundaries so code identifiers/operators (`window.__xss=1`, `__init__.py`, `obj.__dict__`, `2**10`, `**kwargs`, `src/**/*.ts`) stay intact while CJK emphasis (`这是**重点**内容`) strips cleanly.
+- **Unified Safe Shell-Arg Sanitization & Widened `CONTROL_CHAR_RE` (`src/engine/refs.ts`)**: Updated `formatShellSafeArg` to flatten `[\t\n\r\u2028\u2029]+` to spaces and strip explicit C0/C1/bidi/invisible control characters (intentionally preserving emoji ZWJ, VS16, and Persian ZWNJ) BEFORE testing `SAFE_SHELL_ARG_RE`, and widened `CONTROL_CHAR_RE` on object names so server validation and CLI hints cannot diverge.
+- **Monotonic `min(occurredAt, createdAt)` Proposal Window & Consistent Sorting (`src/engine/proposals.ts`, `src/adapters/sqlite-db.ts`, `src/engine/sea.ts`)**: Clamped effective proposal window timestamps to `min(occurredAt, createdAt)` via shared `PROPOSAL_TS_SQL` across both `listPendingHumanQuestions` and `countPendingQuestionsByRealm` plus JS `resolveProposalTimestampMs`, preventing future `occurredAt` values or `"now"` from extending expiry, resurrecting after 30 days, or pinning #1 in Object Cards (now sorted descending by effective monotonic timestamp to match Realm Brief SQL).
+- **Markdown Heading & Proposal Date Symmetry (`src/format/markdown.ts`, `src/engine/slice.ts`)**: Omitted redundant `(0/0)` counts on `## 近期提议` / `## Recent Proposals` when `totalCount === 0 && olderCount > 0`, and added `@ <occurredAt>` date labels to Realm Brief proposal lines matching Active Decisions and Recent Findings.
+
+### Studio UI — Full-Width Container-Math Objects Grid, Aligned Shell Quoting & Tooltip Deduplication
+- **Full-Width Objects Directory & Pure Container-Math Compact Grid (`src/ui/shell/styles.css`)**: Removed `.objects-directory { max-width: 960px; }` so Objects aligns 100% full-width with sibling realm tabs, replaced viewport `@media` overrides on `.objects-compact-grid` with pure container-width CSS (`repeat(auto-fill, minmax(min(100%, max(360px, calc((100% - 60px) / 4))), 1fr))` — max 4 columns, >= 360px/col, immune to the 320px Inspector drawer toggle), while keeping narrow-screen `.object-dir-ident` rules intact.
+- **Aligned Browser `posixShellQuote` & MindPulse Tooltip Deduplication (`src/ui/shell/app.js`)**: Aligned Studio's read-only CLI fallback control/bidi stripping to the exact server `formatShellSafeArg` character classes and added `dedupTooltipParts` (splitting on `" · "` and deduplicating preserving order) across MindPulse session, actor, work-flight, and peer-chip tooltips so nested and non-nested idle browser rows render zero repeated segments.
+
+### Security & Documentation
+- **Updated `THREAT_MODEL.md`**: Documented `v0.8.5` server-authoritative two-layer `actorDisplayName` sanitization & snapshot restore, plus `v0.8.6` shell-arg/control-char hardening, monotonic proposal window semantics, and linear-time snippet stripping (including the bare-prose `__init__` known limitation).
+
 ## [0.8.5] - 2026-12-01
 
 Zero SQLite schema migration release (Schema stays `v16`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays strictly `25` lines).
