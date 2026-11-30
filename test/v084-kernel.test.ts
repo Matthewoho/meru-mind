@@ -1279,3 +1279,112 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
     await admin.close();
   });
 });
+
+describe("v0.8.4 C4 — Optimize examples/hooks/heartbeat.sh Throttle-Before-Git", () => {
+  it("C4.1 Throttled heartbeat.sh tool calls exit early with ZERO git subprocess spawns, while unthrottled and working-promotion calls still run git and publish", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v084-c4-hook-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const tok = srv.createToken({ actorId: "hook-bot", actorKind: "agent" });
+    const workDir = makeTempDir("meru-v084-c4-work-");
+    const cacheDir = makeTempDir("meru-v084-c4-cache-");
+    const fakeBinDir = makeTempDir("meru-v084-c4-bin-");
+    const gitLogFile = path.join(cacheDir, "git-invocations.log");
+    fs.writeFileSync(path.join(workDir, ".meru-mind-realm"), "/\n", "utf8");
+
+    // Canary `git` shim earlier in PATH logs every invocation cleanly without touching real git state
+    const fakeGitPath = path.join(fakeBinDir, "git");
+    fs.writeFileSync(
+      fakeGitPath,
+      [
+        "#!/usr/bin/env bash",
+        `echo "$@" >> "${gitLogFile}"`,
+        'if [[ "$*" == *"--abbrev-ref"* ]]; then echo "feat/c4-throttle"; else echo "' + workDir + '"; fi',
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    const hookScript = path.resolve("examples/hooks/heartbeat.sh");
+    const runHeartbeat = (stdinObj: Record<string, unknown>): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const child = execFile(
+          "bash",
+          [hookScript],
+          {
+            cwd: workDir,
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+              XDG_CACHE_HOME: cacheDir,
+              MERU_MIND_URL: srv.url,
+              MERU_MIND_TOKEN: tok.token,
+              MERU_MIND_CLIENT: "claude-code",
+            },
+          },
+          (err, stdout) => {
+            if (err) reject(err);
+            else resolve(stdout);
+          },
+        );
+        child.stdin?.end(JSON.stringify(stdinObj));
+      });
+
+    const readGitCount = (): number =>
+      fs.existsSync(gitLogFile)
+        ? fs
+            .readFileSync(gitLogFile, "utf8")
+            .split("\n")
+            .filter(Boolean).length
+        : 0;
+
+    const sid = `c4-sess-${Date.now()}`;
+
+    // 1. First read tool call (unthrottled) -> runs git (2 calls) & publishes heartbeat
+    const out1 = await runHeartbeat({
+      session_id: sid,
+      cwd: workDir,
+      tool_name: "Read",
+      tool_input: { file_path: path.join(workDir, "src/index.ts") },
+    });
+    expect(out1).toBe("");
+    const countAfter1 = readGitCount();
+    expect(countAfter1).toBe(2);
+
+    // 2. Immediate second read tool call (within 60s throttle window) -> exits early with ZERO git spawns!
+    const out2 = await runHeartbeat({
+      session_id: sid,
+      cwd: workDir,
+      tool_name: "Read",
+      tool_input: { file_path: path.join(workDir, "src/other.ts") },
+    });
+    expect(out2).toBe("");
+    expect(readGitCount()).toBe(countAfter1);
+
+    // 3. Mutation tool call (Edit) promotes to working -> bypasses throttle, runs git & publishes working + file key
+    const out3 = await runHeartbeat({
+      session_id: sid,
+      cwd: workDir,
+      tool_name: "Edit",
+      tool_input: { file_path: path.join(workDir, "src/app.ts") },
+    });
+    expect(out3).toBe("");
+    expect(readGitCount()).toBe(countAfter1 + 2);
+
+    const pulseAfter = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${tok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const row = pulseAfter.pulses.find((p) => p.sessionTag === sid);
+    expect(row).toBeDefined();
+    expect(row!.mode).toBe("working");
+    expect(row!.keys).toContain("file:app.ts");
+  });
+});

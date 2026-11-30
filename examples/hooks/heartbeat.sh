@@ -144,13 +144,19 @@ async function main() {
       process.cwd();
     const workDir = fs.existsSync(rawCwd) ? rawCwd : process.cwd();
 
-    let gitBranch = "";
-    let repoName = path.basename(workDir);
-    try {
-      gitBranch = execFileSync("git", ["-C", workDir, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      const top = execFileSync("git", ["-C", workDir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      if (top) repoName = path.basename(top);
-    } catch {}
+    let gitMeta = null;
+    const getGitMeta = () => {
+      if (gitMeta !== null) return gitMeta;
+      let gitBranch = "";
+      let repoName = path.basename(workDir);
+      try {
+        gitBranch = execFileSync("git", ["-C", workDir, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        const top = execFileSync("git", ["-C", workDir, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        if (top) repoName = path.basename(top);
+      } catch {}
+      gitMeta = { gitBranch, repoName };
+      return gitMeta;
+    };
 
     const nativeSid =
       sanitizeId(parsed.conversationId) ||
@@ -160,31 +166,15 @@ async function main() {
       sanitizeId(process.env.CODEX_THREAD_ID) ||
       sanitizeId(process.env.OPENCODE_SESSION_ID);
 
-    const defaultSid = nativeSid || sanitizeId(repoName + (gitBranch ? "@" + gitBranch : ""));
-    const sessionId = sanitizeId(process.env.MERU_MIND_SESSION_ID) || defaultSid || "default";
-
-    let parentSessionId =
-      sanitizeId(process.env.MERU_MIND_PARENT_SESSION_ID) ||
-      sanitizeId(parsed.parentConversationId) ||
-      sanitizeId(parsed.parent_session_id) ||
-      sanitizeId(process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID) ||
-      sanitizeId(process.env.CLAUDE_PARENT_SESSION_ID) ||
-      sanitizeId(process.env.CODEX_PARENT_THREAD_ID) ||
-      lookupParentFromMap(sessionId) ||
-      null;
-    if (parentSessionId === sessionId) parentSessionId = null;
-
-    const inferredClient =
-      isAgy || process.env.ANTIGRAVITY_CONVERSATION_ID
-        ? "antigravity"
-        : (process.env.CLAUDE_SESSION_ID || typeof parsed.session_id === "string")
-          ? "claude-code"
-          : process.env.CODEX_THREAD_ID
-            ? "codex"
-            : process.env.OPENCODE_SESSION_ID
-              ? "opencode"
-              : "claude-code";
-    const clientHint = sanitizeClient(process.env.MERU_MIND_CLIENT) || inferredClient;
+    const explicitSid = sanitizeId(process.env.MERU_MIND_SESSION_ID);
+    const sessionId =
+      explicitSid ||
+      nativeSid ||
+      (() => {
+        const { gitBranch, repoName } = getGitMeta();
+        return sanitizeId(repoName + (gitBranch ? "@" + gitBranch : ""));
+      })() ||
+      "default";
 
     const toolName =
       (typeof parsed.tool_name === "string" && parsed.tool_name.trim()) ||
@@ -224,6 +214,31 @@ async function main() {
     try {
       fs.writeFileSync(stampFile, JSON.stringify({ ts: nowSec, working: prev.working || isMutationTool, fileBase: fileBase || prev.fileBase }), { mode: 0o600 });
     } catch {}
+
+    const { gitBranch, repoName } = getGitMeta();
+
+    let parentSessionId =
+      sanitizeId(process.env.MERU_MIND_PARENT_SESSION_ID) ||
+      sanitizeId(parsed.parentConversationId) ||
+      sanitizeId(parsed.parent_session_id) ||
+      sanitizeId(process.env.ANTIGRAVITY_PARENT_CONVERSATION_ID) ||
+      sanitizeId(process.env.CLAUDE_PARENT_SESSION_ID) ||
+      sanitizeId(process.env.CODEX_PARENT_THREAD_ID) ||
+      lookupParentFromMap(sessionId) ||
+      null;
+    if (parentSessionId === sessionId) parentSessionId = null;
+
+    const inferredClient =
+      isAgy || process.env.ANTIGRAVITY_CONVERSATION_ID
+        ? "antigravity"
+        : (process.env.CLAUDE_SESSION_ID || typeof parsed.session_id === "string")
+          ? "claude-code"
+          : process.env.CODEX_THREAD_ID
+            ? "codex"
+            : process.env.OPENCODE_SESSION_ID
+              ? "opencode"
+              : "claude-code";
+    const clientHint = sanitizeClient(process.env.MERU_MIND_CLIENT) || inferredClient;
 
     const findRealm = (startDir) => {
       let dir = startDir;
