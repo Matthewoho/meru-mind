@@ -1209,6 +1209,7 @@ export interface ActivePeerSummary {
   /** Root session ID of the collaborator tree (same root = collaborator, distinct root = potential collision) */
   rootSessionId?: string;
   actorId: string;
+  actorDisplayName?: string | null;
   actorKind: "human" | "agent" | "system";
   /** Self-reported client label (e.g. "claude-code", "codex"); never used for auth or identity */
   clientHint: string | null;

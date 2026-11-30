@@ -194,6 +194,7 @@ export {
 export { createSurfaceMcpServer } from "./server/mcp-http.js";
 export {
   MindPulseStore,
+  sanitizeActorDisplayName,
   sanitizeClientHint,
   sanitizeObservedActivity,
   sanitizePulseNoteText,
@@ -206,6 +207,7 @@ export {
   PULSE_SNAPSHOT_VERSION,
   MAX_SESSION_TAG_CHARS,
   MAX_CLIENT_HINT_CHARS,
+  MAX_ACTOR_DISPLAY_NAME_CHARS,
   MAX_TOTAL_SESSIONS,
   ONLINE_WINDOW_MS,
   SILENT_WINDOW_MS,

@@ -50,6 +50,7 @@ export interface PulseEntry {
   realmId: string;
   realmPath: string;
   actorId: string;
+  actorDisplayName: string | null;
   actorKind: "human" | "agent" | "system";
   /** Self-reported client label (e.g. "claude-code", "codex"); never trusted for auth or actorKind */
   clientHint: string | null;
@@ -86,6 +87,7 @@ export interface PulseOverlap {
   parentSessionId: string | null;
   rootSessionId: string;
   actorId: string;
+  actorDisplayName: string | null;
   actorKind: "human" | "agent" | "system";
   clientHint: string | null;
   realmPath: string;
@@ -145,6 +147,7 @@ export const MAX_TRAIL_ITEMS = 5;
 export const PULSE_SNAPSHOT_VERSION = 3;
 export const MAX_SESSION_TAG_CHARS = 64;
 export const MAX_CLIENT_HINT_CHARS = 32;
+export const MAX_ACTOR_DISPLAY_NAME_CHARS = 80;
 export const MAX_TOTAL_SESSIONS = 4_096;
 export const ONLINE_WINDOW_MS = 90_000;
 export const SILENT_WINDOW_MS = 5 * 60_000;
@@ -222,6 +225,7 @@ interface StoredPulse {
   /** Most recent writable navigation realm (e.g. show <realm>), used only when no trail/declared action exists */
   lastNavRealmId: string | null;
   actorId: string;
+  actorDisplayName: string | null;
   actorKind: "human" | "agent" | "system";
   clientHint: string | null;
   /** Anchored to homeRealmId */
@@ -245,10 +249,37 @@ interface StoredPulse {
   lastSeenMs: number;
 }
 
+type SnapshotStoredPulse = Omit<
+  StoredPulse,
+  "externalSessionId" | "actorDisplayName"
+> & {
+  actorDisplayName?: string | null;
+};
+
 interface SnapshotPayload {
   version: typeof PULSE_SNAPSHOT_VERSION;
   savedAt: string;
-  entries: Array<Omit<StoredPulse, "externalSessionId">>;
+  entries: SnapshotStoredPulse[];
+}
+
+export function sanitizeActorDisplayName(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  if (isCredentialLikeText(cleaned)) return null;
+  if (cleaned.length <= MAX_ACTOR_DISPLAY_NAME_CHARS) return cleaned;
+  let cut = cleaned.slice(0, MAX_ACTOR_DISPLAY_NAME_CHARS);
+  if (cut.length > 0) {
+    const lastCode = cut.charCodeAt(cut.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut = cut.slice(0, -1);
+    }
+  }
+  return cut.trimEnd() || null;
 }
 
 export function sanitizeClientHint(raw?: string | null): string | null {
@@ -1137,6 +1168,7 @@ export class MindPulseStore {
       realmId: displayRealmId,
       realmPath: displayRealmPath,
       actorId: stored.actorId,
+      actorDisplayName: stored.actorDisplayName,
       actorKind: stored.actorKind,
       clientHint: stored.clientHint,
       focus: visibleFocus,
@@ -1275,6 +1307,7 @@ export class MindPulseStore {
         parentSessionId: entry.parentSessionId,
         rootSessionId: entry.rootSessionId,
         actorId: entry.actorId,
+        actorDisplayName: entry.actorDisplayName,
         actorKind: entry.actorKind,
         clientHint: entry.clientHint,
         realmPath: entry.realmPath,
@@ -1600,6 +1633,9 @@ export class MindPulseStore {
       homeRealmId: targetRealm.id,
       lastNavRealmId: sameHomeRealm ? (existing?.lastNavRealmId ?? null) : null,
       actorId: params.principal.actor.id,
+      actorDisplayName: sanitizeActorDisplayName(
+        params.principal.actor.displayName ?? null,
+      ),
       actorKind: params.principal.actor.kind,
       clientHint,
       focus: nextFocus,
@@ -1848,6 +1884,9 @@ export class MindPulseStore {
       homeRealmId,
       lastNavRealmId: nextLastNavRealmId,
       actorId: params.principal.actor.id,
+      actorDisplayName: sanitizeActorDisplayName(
+        params.principal.actor.displayName ?? null,
+      ),
       actorKind: params.principal.actor.kind,
       clientHint: sanitizedHint ?? existing?.clientHint ?? null,
       focus: existing ? [...existing.focus] : [],
@@ -2023,6 +2062,7 @@ export class MindPulseStore {
       parentSessionId: entry.parentSessionId,
       rootSessionId: entry.rootSessionId,
       actorId: entry.actorId,
+      actorDisplayName: entry.actorDisplayName,
       actorKind: entry.actorKind,
       clientHint: entry.clientHint,
       realmPath: entry.realmPath,
@@ -2247,6 +2287,11 @@ export class MindPulseStore {
               ? item.lastNavRealmId
               : null,
           actorId: typeof item.actorId === "string" ? item.actorId : "unknown",
+          actorDisplayName: sanitizeActorDisplayName(
+            typeof item.actorDisplayName === "string"
+              ? item.actorDisplayName
+              : null,
+          ),
           actorKind:
             item.actorKind === "human" ||
             item.actorKind === "agent" ||
