@@ -6,7 +6,12 @@ import { getAncestorIds, resolveAccessScope } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import type { MindSurface } from "../surface.js";
 import type { Principal, PulseActionKind, PulseMode, ShowResult } from "../types.js";
-import type { MindPulseStore } from "./pulse.js";
+import type {
+  MindPulseStore,
+  PulseAssetClass,
+  PulseKeyInput,
+} from "./pulse.js";
+import { sanitizeObservedActivity } from "./pulse.js";
 import { extractDeterministicKeysFromText } from "./pulse-keys.js";
 
 export interface LivePulseSessionContext {
@@ -39,8 +44,10 @@ export function withLivePulse(
     realmId?: string | null;
     realmRef?: string | null;
     actionKind?: PulseActionKind;
+    assetClass?: PulseAssetClass;
     activity?: string | null;
-    keys?: string[];
+    fallbackActivity?: string | null;
+    keys?: ReadonlyArray<string | PulseKeyInput>;
     targetRef?: string | null;
     mode?: PulseMode;
   }): void => {
@@ -55,7 +62,9 @@ export function withLivePulse(
         realmId: opts?.realmId ?? null,
         realmRef: opts?.realmRef ?? null,
         actionKind: opts?.actionKind,
+        assetClass: opts?.assetClass,
         activity: opts?.activity ?? null,
+        fallbackActivity: opts?.fallbackActivity ?? null,
         keys: opts?.keys,
         targetRef: opts?.targetRef ?? null,
         mode: opts?.mode,
@@ -175,8 +184,8 @@ export function withLivePulse(
       thingId?: string | null;
     },
     rawAbout?: string[],
-  ): string[] => {
-    const keys: string[] = [];
+  ): Array<string | PulseKeyInput> => {
+    const keys: Array<string | PulseKeyInput> = [];
     try {
       const orgId = ctx.principal.orgId;
       const landingRealmId = record.realmId;
@@ -189,7 +198,10 @@ export function withLivePulse(
             obj.orgId === orgId &&
             canExposeObjectKeyInRealm(obj.realmId, landingRealmId)
           ) {
-            keys.push(`${obj.kind}:${obj.name}`);
+            keys.push({
+              key: `${obj.kind}:${obj.name}`,
+              ownerRealmId: obj.realmId,
+            });
           }
         }
       }
@@ -258,7 +270,9 @@ export function withLivePulse(
       // Telemetry lookup must never disrupt committed writes
     }
 
-    keys.push(...extractDeterministicKeysFromText(record.title));
+    if (sanitizeObservedActivity(record.title) !== null) {
+      keys.push(...extractDeterministicKeysFromText(record.title));
+    }
     return keys;
   };
 
@@ -320,7 +334,7 @@ export function withLivePulse(
             realmId: out.card.object.realmId,
             actionKind: "read",
             activity: `inspecting ${objKey}`,
-            keys: [objKey],
+            keys: [{ key: objKey, ownerRealmId: out.card.object.realmId }],
             targetRef: objKey,
           });
         } else {
@@ -350,7 +364,11 @@ export function withLivePulse(
             realmId: entry.record.realmId,
             actionKind: "read",
             activity: safe ? `reading "${entry.record.title}"` : "reading entry",
-            keys: safe ? extractDeterministicKeysFromText(entry.record.title) : undefined,
+            fallbackActivity: "reading entry",
+            keys:
+              safe && sanitizeObservedActivity(entry.record.title) !== null
+                ? extractDeterministicKeysFromText(entry.record.title)
+                : undefined,
             targetRef: safe ? entry.record.id : undefined,
           });
         } else if (entry.kind === "seabed") {
@@ -378,6 +396,7 @@ export function withLivePulse(
         safeObserve({
           realmId: out.file.realmId,
           actionKind: "read",
+          assetClass: "drive",
           activity: `reading file:${baseName}`,
           keys: [`file:${baseName}`],
           targetRef: `file:${baseName}`,
@@ -468,6 +487,7 @@ export function withLivePulse(
         activity: safe
           ? `wrote ${out.record.kind}: "${out.record.title}"`
           : "wrote entry",
+        fallbackActivity: safe ? `wrote ${out.record.kind}` : "wrote entry",
         keys: writeKeys.length > 0 ? writeKeys : undefined,
         targetRef: safe ? out.record.id : undefined,
         mode: "working",
@@ -492,26 +512,26 @@ export function withLivePulse(
 
     async settle(params) {
       const out = await inner.settle(params);
-      let aboutKey: string | null = null;
+      let aboutKey: PulseKeyInput | null = null;
+      let sameRealmObjKey: string | null = null;
       if (params.about?.trim()) {
         const meta = resolveObjectMetaSafe(params.about);
-        if (meta) {
-          if (canExposeObjectKeyInRealm(meta.realmId, out.realmId)) {
-            aboutKey = meta.key;
+        if (meta && canExposeObjectKeyInRealm(meta.realmId, out.realmId)) {
+          aboutKey = { key: meta.key, ownerRealmId: meta.realmId };
+          if (meta.realmId === out.realmId) {
+            sameRealmObjKey = meta.key;
           }
-        } else {
-          const extracted = extractDeterministicKeysFromText(params.about);
-          aboutKey = extracted[0] ?? null;
         }
+        // N2: Never fall back to raw params.about text extraction when no visible object resolves
       }
       safeObserve({
         realmId: out.realmId,
         actionKind: "settle",
-        activity: aboutKey
-          ? `settled ${out.layer} for ${aboutKey}`
+        activity: sameRealmObjKey
+          ? `settled ${out.layer} for ${sameRealmObjKey}`
           : `settled ${out.layer} (${out.periodKey})`,
         keys: aboutKey ? [aboutKey] : undefined,
-        targetRef: aboutKey ?? out.id,
+        targetRef: sameRealmObjKey ?? out.id,
         mode: "working",
       });
       return out;
@@ -544,6 +564,7 @@ export function withLivePulse(
         realmId: out.realmId,
         actionKind: "write",
         activity: safe ? `added rule: "${out.title}"` : "added rule",
+        fallbackActivity: "added rule",
         keys: ruleKeys.length > 0 ? ruleKeys : undefined,
         targetRef: safe ? out.id : undefined,
         mode: "working",
@@ -570,7 +591,7 @@ export function withLivePulse(
         realmId: out.object.realmId,
         actionKind: "object",
         activity: out.created ? `created ${objKey}` : `ensured ${objKey}`,
-        keys: [objKey],
+        keys: [{ key: objKey, ownerRealmId: out.object.realmId }],
         targetRef: objKey,
         mode: "working",
       });
@@ -584,7 +605,7 @@ export function withLivePulse(
         realmId: out.realmId,
         actionKind: "object",
         activity: `moved ${objKey}`,
-        keys: [objKey],
+        keys: [{ key: objKey, ownerRealmId: out.realmId }],
         targetRef: objKey,
         mode: "working",
       });
@@ -599,7 +620,7 @@ export function withLivePulse(
           realmId: preObj.realmId,
           actionKind: "object",
           activity: `deleted ${preObj.key}`,
-          keys: [preObj.key],
+          keys: [{ key: preObj.key, ownerRealmId: preObj.realmId }],
           targetRef: preObj.key,
           mode: "working",
         });
@@ -612,16 +633,20 @@ export function withLivePulse(
       const entryRealmId = resolveEntryRealmIdSafe(out.entryId);
       if (entryRealmId) {
         const obj = ctx.db.getObject(out.objectId);
-        const objKey =
-          obj && canExposeObjectKeyInRealm(obj.realmId, entryRealmId)
-            ? `${obj.kind}:${obj.name}`
-            : null;
+        const canExpose =
+          obj !== null && canExposeObjectKeyInRealm(obj.realmId, entryRealmId);
+        const objKey = canExpose ? `${obj.kind}:${obj.name}` : null;
+        const sameRealmKey =
+          canExpose && obj.realmId === entryRealmId ? objKey : null;
         safeObserve({
           realmId: entryRealmId,
           actionKind: "object",
-          activity: objKey ? `linked ${objKey}` : "linked object",
-          keys: objKey ? [objKey] : undefined,
-          targetRef: objKey ?? undefined,
+          activity: sameRealmKey ? `linked ${sameRealmKey}` : "linked object",
+          keys:
+            objKey && obj
+              ? [{ key: objKey, ownerRealmId: obj.realmId }]
+              : undefined,
+          targetRef: sameRealmKey ?? undefined,
           mode: "working",
         });
       }
@@ -634,16 +659,21 @@ export function withLivePulse(
         const entryRealmId = resolveEntryRealmIdSafe(params.entryId);
         if (entryRealmId) {
           const objMeta = resolveObjectMetaSafe(params.objectRef);
-          const objKey =
-            objMeta && canExposeObjectKeyInRealm(objMeta.realmId, entryRealmId)
-              ? objMeta.key
-              : null;
+          const canExpose =
+            objMeta !== null &&
+            canExposeObjectKeyInRealm(objMeta.realmId, entryRealmId);
+          const objKey = canExpose ? objMeta.key : null;
+          const sameRealmKey =
+            canExpose && objMeta.realmId === entryRealmId ? objKey : null;
           safeObserve({
             realmId: entryRealmId,
             actionKind: "object",
-            activity: objKey ? `unlinked ${objKey}` : "unlinked object",
-            keys: objKey ? [objKey] : undefined,
-            targetRef: objKey ?? undefined,
+            activity: sameRealmKey ? `unlinked ${sameRealmKey}` : "unlinked object",
+            keys:
+              objKey && objMeta
+                ? [{ key: objKey, ownerRealmId: objMeta.realmId }]
+                : undefined,
+            targetRef: sameRealmKey ?? undefined,
             mode: "working",
           });
         }
@@ -658,7 +688,7 @@ export function withLivePulse(
         realmId: out.object.realmId,
         actionKind: "object",
         activity: `set ${objKey} state=${out.object.state ?? params.state}`,
-        keys: [objKey],
+        keys: [{ key: objKey, ownerRealmId: out.object.realmId }],
         targetRef: objKey,
         mode: "working",
       });
@@ -672,7 +702,7 @@ export function withLivePulse(
         realmId: out.object.realmId,
         actionKind: "object",
         activity: `updated scope for ${objKey}`,
-        keys: [objKey],
+        keys: [{ key: objKey, ownerRealmId: out.object.realmId }],
         targetRef: objKey,
         mode: "working",
       });
@@ -686,7 +716,7 @@ export function withLivePulse(
         realmId: out.object.realmId,
         actionKind: "object",
         activity: `updated aliases for ${objKey}`,
-        keys: [objKey],
+        keys: [{ key: objKey, ownerRealmId: out.object.realmId }],
         targetRef: objKey,
         mode: "working",
       });

@@ -213,6 +213,8 @@ export {
   STALE_EVICT_MS,
   TURN_ENDED_EVICT_MS,
   type PulseEntry,
+  type PulseAssetClass,
+  type PulseKeyInput,
   type PulseOverlap,
   type PulseDeclareResult,
   type InFlightWorkGroup,

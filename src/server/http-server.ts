@@ -473,6 +473,7 @@ export async function startMindServer(
       !["false", "0", "off", "no"].includes(
         (process.env.MERU_MIND_MCP_SESSION_HEADER ?? "").trim().toLowerCase(),
       );
+    const workspaceHintHmacSecret = crypto.randomBytes(32);
 
     const extractPulseMeta = (
       req: IncomingMessage,
@@ -515,17 +516,25 @@ export async function startMindServer(
           pulseNote,
         };
       }
-      if (clientHint || workspaceHint) {
+      if (workspaceHint) {
+        // N3: Keyed per-process HMAC internal bucket (`~derived:*`) so distinct workspaces
+        // receive distinct opaque `ps_*` sessionIds while `sessionTag` is NEVER exposed externally.
         const safeClient = clientHint ?? "client";
-        const fallback = workspaceHint
-          ? `${safeClient}:${crypto
-              .createHash("sha256")
-              .update(workspaceHint, "utf8")
-              .digest("hex")
-              .slice(0, 8)}`
-          : safeClient;
+        const hmac = crypto
+          .createHmac("sha256", workspaceHintHmacSecret)
+          .update(workspaceHint, "utf8")
+          .digest("hex")
+          .slice(0, 16);
         return {
-          sessionTag: fallback.slice(0, 64),
+          sessionTag: `~derived:${safeClient}:${hmac}`.slice(0, 64),
+          parentSessionTag,
+          clientHint,
+          pulseNote,
+        };
+      }
+      if (clientHint) {
+        return {
+          sessionTag: clientHint.slice(0, 64),
           parentSessionTag,
           clientHint,
           pulseNote,

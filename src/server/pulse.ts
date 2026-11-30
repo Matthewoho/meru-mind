@@ -142,7 +142,7 @@ export const MAX_FOCUS_ITEM_CHARS = 120;
 export const MAX_NOTE_CHARS = 140;
 export const MAX_ACTIVITY_CHARS = 96;
 export const MAX_TRAIL_ITEMS = 5;
-export const PULSE_SNAPSHOT_VERSION = 2;
+export const PULSE_SNAPSHOT_VERSION = 3;
 export const MAX_SESSION_TAG_CHARS = 64;
 export const MAX_CLIENT_HINT_CHARS = 32;
 export const MAX_TOTAL_SESSIONS = 4_096;
@@ -158,7 +158,7 @@ const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const UNICODE_CTRL_AND_BIDI_RE =
-  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 const CREDENTIAL_LIKE_RE =
   /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b[sr]k_live_[A-Za-z0-9]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bpassword\s*[:=]|\bapi[_-]?key\s*[:=]|https?:\/\/[^/\s:@]+:[^/\s@]+@|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
@@ -186,14 +186,27 @@ function isCredentialLikeText(text: string): boolean {
   return CREDENTIAL_LIKE_RE.test(text) || detectPlaintextSecret(text) !== null;
 }
 
+export type PulseAssetClass = "ledger" | "drive";
+
+export interface PulseKeyInput {
+  key: string;
+  ownerRealmId?: string | null;
+}
+
+interface StoredPulseKey {
+  key: string;
+  ownerRealmId: string | null;
+}
+
 type TurnPhase = "none" | "in_turn" | "turn_ended";
 
 interface StoredTrailItem {
   realmId: string;
+  assetClass: PulseAssetClass;
   atMs: number;
   kind: PulseActionKind;
   summary: string;
-  keys: string[];
+  keys: StoredPulseKey[];
   targetRef?: string;
 }
 
@@ -214,7 +227,7 @@ interface StoredPulse {
   /** Anchored to homeRealmId */
   focus: string[];
   /** Deterministic keys declared on homeRealmId */
-  declaredKeys: string[];
+  declaredKeys: StoredPulseKey[];
   /** Anchored to homeRealmId */
   note: string | null;
   /** Timestamp of last substantive declaration on homeRealmId (null if never declared) */
@@ -304,10 +317,76 @@ export function sanitizePulseHeaderNote(raw?: string | null): string | null {
   return sanitizePulseNoteText(decoded);
 }
 
+function sanitizeFocusItem(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  if (isCredentialLikeText(cleaned)) return null;
+  return cleaned.length <= MAX_FOCUS_ITEM_CHARS
+    ? cleaned
+    : cleaned.slice(0, MAX_FOCUS_ITEM_CHARS);
+}
+
+function normalizeProvenancedKeys(
+  rawKeys: ReadonlyArray<string | PulseKeyInput>,
+): StoredPulseKey[] {
+  const byKey = new Map<string, StoredPulseKey>();
+  for (const item of rawKeys) {
+    const rawKey = typeof item === "string" ? item : item?.key;
+    const rawOwner =
+      typeof item === "string"
+        ? null
+        : typeof item?.ownerRealmId === "string" && item.ownerRealmId.trim()
+          ? item.ownerRealmId.trim()
+          : null;
+    if (typeof rawKey !== "string") continue;
+    const stripped = rawKey.replace(UNICODE_CTRL_AND_BIDI_RE, "").trim();
+    if (!stripped || isCredentialLikeText(stripped)) continue;
+    const normalizedList = normalizeTargetKeys([stripped]);
+    for (let i = 0; i < normalizedList.length; i += 1) {
+      const norm = normalizedList[i]!;
+      // Only the primary normalized key inherits explicit object ownerRealmId;
+      // embedded ticket keys extracted from branch tokens follow the containing item's realm.
+      const ownerRealmId = i === 0 ? rawOwner : null;
+      const existing = byKey.get(norm);
+      if (existing) {
+        if (existing.ownerRealmId === null && ownerRealmId !== null) {
+          existing.ownerRealmId = ownerRealmId;
+        }
+        continue;
+      }
+      if (byKey.size >= MAX_TARGET_KEYS) break;
+      byKey.set(norm, { key: norm, ownerRealmId });
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+function sanitizeStoredKeysFromSnapshot(raw: unknown): StoredPulseKey[] {
+  if (!Array.isArray(raw)) return [];
+  const inputs: PulseKeyInput[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.key !== "string") continue;
+    const ownerRealmId =
+      typeof rec.ownerRealmId === "string" && rec.ownerRealmId.trim()
+        ? rec.ownerRealmId.trim()
+        : null;
+    inputs.push({ key: rec.key, ownerRealmId });
+  }
+  return normalizeProvenancedKeys(inputs);
+}
+
 function sanitizeTargetRef(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   const cleaned = String(raw)
     .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned || cleaned.length > MAX_TARGET_REF_CHARS) return undefined;
@@ -332,16 +411,15 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     typeof rec.summary === "string" ? rec.summary : null,
   );
   if (!summary) return null;
-  const keys = Array.isArray(rec.keys)
-    ? normalizeTargetKeys(
-        rec.keys.filter((x): x is string => typeof x === "string"),
-      )
-    : [];
+  const assetClass: PulseAssetClass =
+    rec.assetClass === "drive" ? "drive" : "ledger";
+  const keys = sanitizeStoredKeysFromSnapshot(rec.keys);
   const targetRef = sanitizeTargetRef(
     typeof rec.targetRef === "string" ? rec.targetRef : null,
   );
   return {
     realmId: rec.realmId,
+    assetClass,
     atMs: rec.atMs,
     kind: rec.kind as PulseActionKind,
     summary,
@@ -354,15 +432,19 @@ function arraysEqual(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolea
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
-function sameStringSet(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+function sameStoredKeySet(
+  a: ReadonlyArray<StoredPulseKey>,
+  b: ReadonlyArray<StoredPulseKey>,
+): boolean {
   if (a.length !== b.length) return false;
-  const setA = new Set(a);
+  const sig = (k: StoredPulseKey) => `${k.key}\0${k.ownerRealmId ?? ""}`;
+  const setA = new Set(a.map(sig));
   if (setA.size !== b.length) return false;
-  return b.every((v) => setA.has(v));
+  return b.every((k) => setA.has(sig(k)));
 }
 
 function sanitizeExposedSessionTag(tag: string): string | null {
-  if (!tag || tag === "default") return null;
+  if (!tag || tag === "default" || tag.startsWith("~derived:")) return null;
   if (isCredentialLikeText(tag)) return null;
   if (!SAFE_EXPOSED_TAG_RE.test(tag)) return null;
   return tag;
@@ -450,20 +532,25 @@ function buildPrincipalNamespace(principal: Principal): string {
   return `${principal.orgId}\0${principal.actor.id}\0${principal.tokenId ?? "none"}\0${principal.authKind}`;
 }
 
-function mergeDeterministicKeys(
-  base: ReadonlyArray<string>,
-  incoming: ReadonlyArray<string>,
-): string[] {
-  const out = new Set<string>();
-  for (const k of incoming) {
-    if (out.size >= MAX_TARGET_KEYS) break;
-    out.add(k);
-  }
-  for (const k of base) {
-    if (out.size >= MAX_TARGET_KEYS) break;
-    out.add(k);
-  }
-  return Array.from(out);
+function mergeProvenancedKeys(
+  base: ReadonlyArray<StoredPulseKey>,
+  incoming: ReadonlyArray<StoredPulseKey>,
+): StoredPulseKey[] {
+  const byKey = new Map<string, StoredPulseKey>();
+  const add = (k: StoredPulseKey) => {
+    const existing = byKey.get(k.key);
+    if (existing) {
+      if (existing.ownerRealmId === null && k.ownerRealmId !== null) {
+        existing.ownerRealmId = k.ownerRealmId;
+      }
+      return;
+    }
+    if (byKey.size >= MAX_TARGET_KEYS) return;
+    byKey.set(k.key, { key: k.key, ownerRealmId: k.ownerRealmId });
+  };
+  for (const k of incoming) add(k);
+  for (const k of base) add(k);
+  return Array.from(byKey.values());
 }
 
 /**
@@ -825,18 +912,41 @@ export class MindPulseStore {
   }
 
   /**
-   * Projects a stored pulse strictly through the viewer's ledger readability (`ledgerSet`),
-   * using `sanitizedMap` ONLY for sanitized display realm paths (e.g. `@mounted/<alias>`).
-   * Every item (home fields, trail entries, pinned `lastWrite`, navigation realm, keys) is
-   * gated strictly on `ledgerSet.has(realmId)` so unreadable or `drive`-only mounted realms
-   * NEVER leak titles, notes, focus refs, keys, paths, or timestamps.
+   * Projects a stored pulse strictly through the viewer's ledger & drive readability
+   * (`ledgerSet`, `driveSet`), using `sanitizedMap` ONLY for sanitized display realm paths
+   * (e.g. `@mounted/<alias>`).
+   * - Home fields (`note`, `focus`, `declaredKeys`, `declaredMs`) and navigation realm are
+   *   gated strictly on `ledgerSet.has(realmId)`.
+   * - Every trail item and `lastWrite` is gated on `driveSet.has(item.realmId)` when
+   *   `assetClass === "drive"`, and on `ledgerSet.has(item.realmId)` otherwise.
+   * - Every provenanced object key with non-null `ownerRealmId` is additionally gated on
+   *   `ledgerSet.has(k.ownerRealmId)` so cross-tree ledger mounts NEVER leak ancestor objects.
    */
   private projectForViewer(
     stored: StoredPulse,
     sanitizedMap: Map<string, Realm>,
     ledgerSet: ReadonlySet<string>,
+    driveSet: ReadonlySet<string>,
     nowMs: number,
   ): PulseEntry | null {
+    const filterVisibleKeys = (
+      storedKeys: ReadonlyArray<StoredPulseKey>,
+    ): string[] => {
+      const out: string[] = [];
+      for (const k of storedKeys) {
+        if (k.ownerRealmId !== null && !ledgerSet.has(k.ownerRealmId)) {
+          continue;
+        }
+        out.push(k.key);
+      }
+      return out;
+    };
+
+    const isTrailItemReadable = (item: StoredTrailItem): boolean =>
+      item.assetClass === "drive"
+        ? driveSet.has(item.realmId)
+        : ledgerSet.has(item.realmId);
+
     const homeRealm = ledgerSet.has(stored.homeRealmId)
       ? (sanitizedMap.get(stored.homeRealmId) ?? null)
       : null;
@@ -845,7 +955,7 @@ export class MindPulseStore {
     const visibleTrail: PulseTrailItem[] = [];
     let newestTrailMs: number | null = null;
     for (const item of stored.trail) {
-      if (!ledgerSet.has(item.realmId)) continue;
+      if (!isTrailItemReadable(item)) continue;
       const itemRealm = sanitizedMap.get(item.realmId);
       if (!itemRealm) continue;
       if (newestTrailMs === null) {
@@ -857,14 +967,14 @@ export class MindPulseStore {
         at: new Date(item.atMs).toISOString(),
         kind: item.kind,
         summary: item.summary,
-        keys: [...item.keys],
+        keys: filterVisibleKeys(item.keys),
         ...(item.targetRef ? { targetRef: item.targetRef } : {}),
       });
     }
 
     let visibleLastWrite: PulseTrailItem | null = null;
     let visibleLastWriteMs: number | null = null;
-    if (stored.lastWrite && ledgerSet.has(stored.lastWrite.realmId)) {
+    if (stored.lastWrite && isTrailItemReadable(stored.lastWrite)) {
       const lwRealm = sanitizedMap.get(stored.lastWrite.realmId);
       if (lwRealm) {
         visibleLastWriteMs = stored.lastWrite.atMs;
@@ -874,7 +984,7 @@ export class MindPulseStore {
           at: new Date(stored.lastWrite.atMs).toISOString(),
           kind: stored.lastWrite.kind,
           summary: stored.lastWrite.summary,
-          keys: [...stored.lastWrite.keys],
+          keys: filterVisibleKeys(stored.lastWrite.keys),
           ...(stored.lastWrite.targetRef
             ? { targetRef: stored.lastWrite.targetRef }
             : {}),
@@ -882,14 +992,16 @@ export class MindPulseStore {
       }
     }
 
-    // Visibility gate: viewer must be able to read ledger of homeRealmId OR >= 1 trail item OR lastWrite
+    // Visibility gate: viewer must be able to read homeRealmId OR >= 1 trail item OR lastWrite
     if (!homeReadable && visibleTrail.length === 0 && !visibleLastWrite) {
       return null;
     }
 
     const visibleFocus = homeReadable ? [...stored.focus] : [];
     const visibleNote = homeReadable ? stored.note : null;
-    const visibleDeclaredKeys = homeReadable ? stored.declaredKeys : [];
+    const visibleDeclaredKeys = homeReadable
+      ? filterVisibleKeys(stored.declaredKeys)
+      : [];
     const visibleDeclaredMs = homeReadable ? stored.declaredMs : null;
 
     // Aggregate keys strictly from viewer-visible provenanced sources (feeds inFlight index!)
@@ -1213,7 +1325,9 @@ export class MindPulseStore {
           `Each pulse focus item must be <= ${MAX_FOCUS_ITEM_CHARS} characters (got ${item.length})`,
         );
       }
-      focus.push(item);
+      const sanitized = sanitizeFocusItem(item);
+      if (!sanitized) continue;
+      focus.push(sanitized);
     }
 
     const keysRaw = params.keys ?? [];
@@ -1325,7 +1439,7 @@ export class MindPulseStore {
       ...(sanitizedNote ? [sanitizedNote.split(" · ")[0] ?? ""] : []),
       ...extractedFromNote,
     ];
-    const incomingKeys = normalizeTargetKeys(candidateKeys);
+    const incomingKeys = normalizeProvenancedKeys(candidateKeys);
     const replaceCookieFocusKeys =
       isCookie &&
       (params.focus !== undefined || params.keys !== undefined) &&
@@ -1334,7 +1448,7 @@ export class MindPulseStore {
       reqEvent === "turn_start" || replaceCookieFocusKeys
         ? incomingKeys
         : sameHomeRealm && existing
-          ? mergeDeterministicKeys(existing.declaredKeys, incomingKeys)
+          ? mergeProvenancedKeys(existing.declaredKeys, incomingKeys)
           : incomingKeys;
 
     // Derive monotonic turn state & mode anchored to homeRealmId
@@ -1413,7 +1527,7 @@ export class MindPulseStore {
       !sameHomeRealm ||
       existing.note !== nextNote ||
       !arraysEqual(existing.focus, nextFocus) ||
-      !sameStringSet(existing.declaredKeys, nextDeclaredKeys) ||
+      !sameStoredKeySet(existing.declaredKeys, nextDeclaredKeys) ||
       existing.declaredMode !== nextDeclaredMode;
     const hasSubstantiveDeclaration =
       nextNote !== null ||
@@ -1467,7 +1581,14 @@ export class MindPulseStore {
 
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
     const ledgerSet = new Set(scope.readableLedgerIds);
-    const selfEntry = this.projectForViewer(stored, sanitizedMap, ledgerSet, nowMs);
+    const driveSet = new Set(scope.readableDriveIds);
+    const selfEntry = this.projectForViewer(
+      stored,
+      sanitizedMap,
+      ledgerSet,
+      driveSet,
+      nowMs,
+    );
     if (!selfEntry) {
       throw new MindError("NOT_FOUND", "Bound realm not found");
     }
@@ -1512,8 +1633,11 @@ export class MindPulseStore {
     realmId?: string | null;
     realmRef?: string | null;
     actionKind?: PulseActionKind;
+    assetClass?: PulseAssetClass;
     activity?: string | null;
-    keys?: string[];
+    /** Safe generic fallback summary if `activity` is dropped by credential sanitization (N9) */
+    fallbackActivity?: string | null;
+    keys?: ReadonlyArray<string | PulseKeyInput>;
     targetRef?: string | null;
     mode?: PulseMode;
     /** Optional decoded intent note from `X-Meru-Pulse-Note` (anchored strictly to Home Realm) */
@@ -1575,7 +1699,12 @@ export class MindPulseStore {
     }
 
     const writeScope = effectiveWriteScope(params.principal);
-    const isWritable = (candidateId: string | null | undefined): candidateId is string => {
+    const itemAssetClass: PulseAssetClass =
+      params.assetClass === "drive" ? "drive" : "ledger";
+    const isWritable = (
+      candidateId: string | null | undefined,
+      assetKind: PulseAssetClass = "ledger",
+    ): candidateId is string => {
       if (!candidateId || !realmById.has(candidateId)) return false;
       const access = resolveWriteAccess({
         realms,
@@ -1583,7 +1712,7 @@ export class MindPulseStore {
         actor: params.principal.actor,
         viewerRealmId: params.principal.boundRealmId,
         targetRealmId: candidateId,
-        assetKind: "ledger",
+        assetKind,
         orgPolicy: org.policy,
         writeScope,
         category: "content",
@@ -1591,7 +1720,7 @@ export class MindPulseStore {
       return access === "write";
     };
 
-    const writableTargetRealmId = isWritable(resolvedTargetRealmId)
+    const writableTargetRealmId = isWritable(resolvedTargetRealmId, itemAssetClass)
       ? resolvedTargetRealmId
       : null;
 
@@ -1620,13 +1749,18 @@ export class MindPulseStore {
         nextLastNavRealmId = writableTargetRealmId;
       }
     } else if (writableTargetRealmId) {
-      // Substantive action in a writable realm: record with explicit realm provenance
-      const safeSummary = sanitizeObservedActivity(params.activity);
+      // Substantive action in a writable realm: record with explicit realm & assetClass provenance
+      const safeSummary =
+        sanitizeObservedActivity(params.activity) ??
+        sanitizeObservedActivity(params.fallbackActivity);
       if (safeSummary) {
-        const itemKeys = params.keys?.length ? normalizeTargetKeys(params.keys) : [];
+        const itemKeys = params.keys?.length
+          ? normalizeProvenancedKeys(params.keys)
+          : [];
         const targetRef = sanitizeTargetRef(params.targetRef);
         const trailItem: StoredTrailItem = {
           realmId: writableTargetRealmId,
+          assetClass: itemAssetClass,
           atMs: nowMs,
           kind: inferredActionKind,
           summary: safeSummary,
@@ -1646,13 +1780,13 @@ export class MindPulseStore {
 
     if (safeHeaderNote && isWritable(homeRealmId)) {
       const extracted = extractDeterministicKeysFromText(safeHeaderNote);
-      const headerKeys = normalizeTargetKeys([
+      const headerKeys = normalizeProvenancedKeys([
         safeHeaderNote.split(" · ")[0] ?? "",
         ...extracted,
       ]);
       const noteChanged = existing?.note !== safeHeaderNote;
       nextNote = safeHeaderNote;
-      nextDeclaredKeys = mergeDeterministicKeys(nextDeclaredKeys, headerKeys);
+      nextDeclaredKeys = mergeProvenancedKeys(nextDeclaredKeys, headerKeys);
       if (noteChanged || nextDeclaredMs === null) {
         nextDeclaredMs = nowMs;
       }
@@ -1729,11 +1863,18 @@ export class MindPulseStore {
     });
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
     const ledgerSet = new Set(scope.readableLedgerIds);
+    const driveSet = new Set(scope.readableDriveIds);
 
     const out: PulseEntry[] = [];
     for (const stored of this.entries.values()) {
       if (stored.orgId !== org.id) continue;
-      const projected = this.projectForViewer(stored, sanitizedMap, ledgerSet, nowMs);
+      const projected = this.projectForViewer(
+        stored,
+        sanitizedMap,
+        ledgerSet,
+        driveSet,
+        nowMs,
+      );
       if (!projected) continue;
       out.push(projected);
     }
@@ -2072,13 +2213,11 @@ export class MindPulseStore {
           focus: Array.isArray(item.focus)
             ? item.focus
                 .filter((x): x is string => typeof x === "string")
+                .map((x) => sanitizeFocusItem(x))
+                .filter((x): x is string => x !== null)
                 .slice(0, MAX_FOCUS_REFS)
             : [],
-          declaredKeys: Array.isArray(item.declaredKeys)
-            ? normalizeTargetKeys(
-                item.declaredKeys.filter((x): x is string => typeof x === "string"),
-              )
-            : [],
+          declaredKeys: sanitizeStoredKeysFromSnapshot(item.declaredKeys),
           note: safeNote,
           declaredMs:
             typeof item.declaredMs === "number" && Number.isFinite(item.declaredMs)

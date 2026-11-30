@@ -830,7 +830,7 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
       version: number;
     };
     expect(savedRaw.version).toBe(PULSE_SNAPSHOT_VERSION);
-    expect(savedRaw.version).toBe(2);
+    expect(savedRaw.version).toBe(3);
 
     const store2 = new MindPulseStore();
     expect(store2.loadSnapshot(snapPath, t0 + 20_000)).toBe(1);
@@ -1939,10 +1939,13 @@ describe("v0.8.2 R1 Audit Regression Suite — Drive-Mount Gate, Workspace-Hint 
       (p) => p.actorId === "root-owner" && p.sessionTag !== "admin-setup",
     );
     expect(fallbackRows.length).toBe(2);
-    const tags = fallbackRows.map((p) => p.sessionTag!);
-    expect(tags[0]).toMatch(/^client:[0-9a-f]{8}$/);
-    expect(tags[1]).toMatch(/^client:[0-9a-f]{8}$/);
-    expect(tags[0]).not.toBe(tags[1]);
+    // N3 hardening (v0.8.4): workspace-hint fallback NEVER exposes unsalted hash in sessionTag (returns null),
+    // while distinct workspaces still get distinct opaque `ps_*` sessionIds!
+    expect(fallbackRows[0]!.sessionTag).toBeNull();
+    expect(fallbackRows[1]!.sessionTag).toBeNull();
+    expect(fallbackRows[0]!.sessionId).toMatch(/^ps_[0-9a-f]{16}$/);
+    expect(fallbackRows[1]!.sessionId).toMatch(/^ps_[0-9a-f]{16}$/);
+    expect(fallbackRows[0]!.sessionId).not.toBe(fallbackRows[1]!.sessionId);
 
     await acmeSurf.close();
     await admin.close();

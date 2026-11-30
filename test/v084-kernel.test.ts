@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -11,7 +12,9 @@ import {
   CURRENT_SCHEMA_VERSION,
   MAX_TOTAL_SESSIONS,
   MindPulseStore,
+  PULSE_SNAPSHOT_VERSION,
   RemoteMindSurface,
+  sanitizePulseNoteText,
   startMindServer,
   type MindEngine,
   type MindServerHandle,
@@ -799,5 +802,480 @@ describe("v0.8.4 C2 — Remove 16-Session Cap, Priority Eviction & Eliminate Emp
       await notedNav.close();
       await admin.close();
     }
+  });
+});
+
+describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening & Snapshot v3", () => {
+  it("C3.1 N1 + N4 + Snapshot v3: cross-tree ledger mount hides ancestor object keys (ownerRealmId) AND drive file reads (assetClass=drive), surviving Snapshot v3 round-trip while discarding v2", async () => {
+    const dir = makeTempDir("meru-v084-c3-n1-n4-");
+    const srv = await startMindServer({
+      homeDir: dir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const adminTok = srv.createToken({
+      actorId: "admin",
+      actorKind: "human",
+      actorRole: "admin",
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+      sessionId: "admin-setup",
+    });
+    const hiddenParent = await admin.createRealm({
+      parentRef: "/",
+      slug: "hidden-parent",
+      name: "Hidden Parent",
+      scope: "Include: hidden parent.",
+    });
+    const branchB = await admin.createRealm({
+      parentRef: "/hidden-parent",
+      slug: "b",
+      name: "Branch B",
+      scope: "Include: B.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "c",
+      name: "Branch C",
+      scope: "Include: C.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "d",
+      name: "Branch D",
+      scope: "Include: D.",
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    // /c mounts /hidden-parent/b with scope: "ledger" (NO drive access, NO /hidden-parent access)
+    await admin.mountRealm({
+      viewerRef: "/c",
+      targetRef: "/hidden-parent/b",
+      scope: "ledger",
+    });
+    // /d mounts /hidden-parent/b with scope: "all" (HAS ledger + drive access, NO /hidden-parent access)
+    await admin.mountRealm({
+      viewerRef: "/d",
+      targetRef: "/hidden-parent/b",
+      scope: "all",
+    });
+
+    // Create ancestor object `service:parent-only` owned by `/hidden-parent` and local object `service:b-local` in `/hidden-parent/b`
+    const parentTok = await admin.createToken({
+      actorId: "parent-human",
+      actorKind: "human",
+      boundRealmRef: "/hidden-parent",
+    });
+    const parentSurf = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: parentTok.token,
+    });
+    await parentSurf.createObject({
+      in: "/hidden-parent",
+      kind: "service",
+      name: "parent-only",
+    });
+
+    const tokB = await admin.createToken({
+      actorId: "worker-b",
+      actorKind: "agent",
+      boundRealmRef: "/hidden-parent/b",
+    });
+    const tokC = await admin.createToken({
+      actorId: "viewer-c",
+      actorKind: "agent",
+      boundRealmRef: "/c",
+    });
+    const tokD = await admin.createToken({
+      actorId: "viewer-d",
+      actorKind: "agent",
+      boundRealmRef: "/d",
+    });
+
+    // Seed a drive file in /hidden-parent/b
+    await srv.engine.ledger.writeDriveFile({
+      actor: { id: "worker-b", kind: "agent" },
+      viewerRealmId: branchB.id,
+      relPath: "secret-notes.md",
+      content: "# Secret Drive Notes\nDo not expose to ledger-only mounts.",
+    });
+
+    const surfB = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: tokB.token,
+      sessionId: "b-sess",
+      clientHint: "codex",
+    });
+    await surfB.createObject({
+      in: "/hidden-parent/b",
+      kind: "service",
+      name: "b-local",
+    });
+    // N1: Agent in /hidden-parent/b writes entry linked to ancestor object `service:parent-only` AND local `service:b-local`
+    const recB = await surfB.write({
+      in: "/hidden-parent/b",
+      kind: "finding",
+      title: "Branch B rollout verification",
+      body: "Verified integration.",
+      about: ["service:parent-only", "service:b-local"],
+    });
+    // Also exercise linkObject against ancestor object
+    const recB2 = await surfB.write({
+      in: "/hidden-parent/b",
+      kind: "finding",
+      title: "Second B observation",
+      body: "Details.",
+    });
+    await surfB.linkObject({
+      entryId: recB2.record.id,
+      objectRef: "/hidden-parent/service:parent-only",
+    });
+    // N4: Agent in /hidden-parent/b reads drive file `secret-notes.md`
+    await surfB.show({ ref: "file:/hidden-parent/b/secret-notes.md" });
+    expect(recB.record.realmId).toBe(branchB.id);
+
+    // Inspect /c (ledger-only mount):
+    // - Sees /hidden-parent/b trail under @mounted/b and `service:b-local`
+    // - Contains ZERO `service:parent-only` in trail[].keys, lastWrite.keys, keys, or inFlight (N1)
+    // - Contains ZERO `secret-notes.md` anywhere (N4)
+    const pulseC = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${tokC.token}` },
+      })
+    ).json()) as PulseListResult;
+    const rawC = JSON.stringify(pulseC);
+    expect(rawC).not.toContain("parent-only");
+    expect(rawC).not.toContain("hidden-parent");
+    expect(rawC).not.toContain("secret-notes.md");
+    const rowBInC = pulseC.pulses.find((p) => p.actorId === "worker-b");
+    expect(rowBInC).toBeDefined();
+    expect(rowBInC!.realmPath).toBe("@mounted/b");
+    expect(rowBInC!.keys).toContain("service:b-local");
+    expect(rowBInC!.trail.some((t) => t.summary.includes("Branch B rollout verification"))).toBe(
+      true,
+    );
+
+    // Inspect /d (scope: "all" mount):
+    // - DOES see `reading file:secret-notes.md` (N4 positive check)
+    // - Still sees ZERO `service:parent-only` (N1 holds even for scope="all" mount of child!)
+    const pulseD = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${tokD.token}` },
+      })
+    ).json()) as PulseListResult;
+    const rawD = JSON.stringify(pulseD);
+    expect(rawD).toContain("secret-notes.md");
+    expect(rawD).not.toContain("parent-only");
+    expect(rawD).not.toContain("hidden-parent");
+    const rowBInD = pulseD.pulses.find((p) => p.actorId === "worker-b");
+    expect(rowBInD!.activity).toBe("reading file:secret-notes.md");
+    expect(rowBInD!.keys).toContain("file:secret-notes.md");
+
+    // Meanwhile worker-b (descendant of /hidden-parent) & admin DO see both `service:parent-only` and `secret-notes.md`!
+    const pulseB = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${tokB.token}` },
+      })
+    ).json()) as PulseListResult;
+    const rowBInB = pulseB.pulses.find((p) => p.actorId === "worker-b");
+    expect(rowBInB!.keys).toContain("service:parent-only");
+    expect(rowBInB!.keys).toContain("file:secret-notes.md");
+
+    // Snapshot v2 discarded cleanly; Snapshot v3 round-trips ownerRealmId & assetClass completely!
+    expect(PULSE_SNAPSHOT_VERSION).toBe(3);
+    const snapV2Path = path.join(dir, "legacy-v2.json");
+    fs.writeFileSync(
+      snapV2Path,
+      JSON.stringify({
+        version: 2,
+        savedAt: new Date().toISOString(),
+        entries: [
+          {
+            compositeKey: "legacy-v2",
+            principalNamespace: "legacy-v2",
+            sessionTag: "old-v2",
+            parentSessionTag: null,
+            orgId: srv.orgId,
+            homeRealmId: branchB.id,
+            lastNavRealmId: null,
+            actorId: "old-v2",
+            actorKind: "agent",
+            clientHint: null,
+            focus: [],
+            declaredKeys: ["service:parent-only"],
+            note: null,
+            declaredMs: null,
+            declaredMode: "observing",
+            trail: [],
+            lastWrite: null,
+            source: "observed",
+            turnPhase: "none",
+            turnEndedMs: null,
+            heartbeat: false,
+            lastSeenMs: Date.now(),
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const v2Loader = new MindPulseStore();
+    expect(v2Loader.loadSnapshot(snapV2Path)).toBe(0);
+    expect(v2Loader.size()).toBe(0);
+
+    const snapV3Path = path.join(dir, "pulse-v3.json");
+    srv.pulseStore.saveSnapshot(snapV3Path);
+    const savedV3 = JSON.parse(fs.readFileSync(snapV3Path, "utf8")) as {
+      version: number;
+      entries: Array<{
+        trail: Array<{
+          assetClass: string;
+          keys: Array<{ key: string; ownerRealmId: string | null }>;
+        }>;
+      }>;
+    };
+    expect(savedV3.version).toBe(3);
+    const savedBEntry = savedV3.entries.find((e) =>
+      e.trail.some((t) => t.assetClass === "drive"),
+    );
+    expect(savedBEntry).toBeDefined();
+    expect(
+      savedBEntry!.trail.some((t) =>
+        t.keys.some(
+          (k) =>
+            k.key === "service:parent-only" && k.ownerRealmId === hiddenParent.id,
+        ),
+      ),
+    ).toBe(true);
+
+    const reloadedStore = new MindPulseStore();
+    expect(reloadedStore.loadSnapshot(snapV3Path)).toBeGreaterThanOrEqual(1);
+    const realmC = srv.engine.db.getRealmByPath(srv.orgId, "/c")!;
+    const realmD = srv.engine.db.getRealmByPath(srv.orgId, "/d")!;
+    const cAfterReload = reloadedStore.listVisibleWithNow({
+      db: srv.engine.db,
+      principal: {
+        tokenId: tokC.record.id,
+        orgId: srv.orgId,
+        actor: { id: "viewer-c", kind: "agent" },
+        boundRealmId: realmC.id,
+        boundSource: "token",
+        authKind: "bearer",
+      },
+    });
+    const dAfterReload = reloadedStore.listVisibleWithNow({
+      db: srv.engine.db,
+      principal: {
+        tokenId: tokD.record.id,
+        orgId: srv.orgId,
+        actor: { id: "viewer-d", kind: "agent" },
+        boundRealmId: realmD.id,
+        boundSource: "token",
+        authKind: "bearer",
+      },
+    });
+    const bAfterReload = reloadedStore.listVisibleWithNow({
+      db: srv.engine.db,
+      principal: {
+        tokenId: tokB.record.id,
+        orgId: srv.orgId,
+        actor: { id: "worker-b", kind: "agent" },
+        boundRealmId: branchB.id,
+        boundSource: "token",
+        authKind: "bearer",
+      },
+    });
+    expect(JSON.stringify(cAfterReload)).not.toContain("parent-only");
+    expect(JSON.stringify(cAfterReload)).not.toContain("secret-notes.md");
+    expect(JSON.stringify(dAfterReload)).toContain("secret-notes.md");
+    expect(JSON.stringify(dAfterReload)).not.toContain("parent-only");
+    expect(JSON.stringify(bAfterReload)).toContain("parent-only");
+    expect(JSON.stringify(bAfterReload)).toContain("secret-notes.md");
+
+    await surfB.close();
+    await parentSurf.close();
+    await admin.close();
+  });
+
+  it("C3.2 N2 + N3 + N5 + N9: settle drops unresolvable about, workspace-hint fallback returns sessionTag=null with distinct ps_* IDs, Bearer focus sanitized, and credential-like write titles fall back to generic 'wrote <kind>'", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v084-c3-n2-n3-n5-n9-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const adminTok = srv.createToken({
+      actorId: "admin",
+      actorKind: "human",
+      actorRole: "admin",
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+      sessionId: "admin-setup",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "ops",
+      name: "Operations",
+      scope: "Include: ops.",
+    });
+    const workerTok = await admin.createToken({
+      actorId: "ops-worker",
+      actorKind: "agent",
+      boundRealmRef: "/ops",
+    });
+
+    // N2: Domain-level settle with unresolvable `--about` emits ZERO raw about text into keys/activity/inFlight
+    const settleSurf = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: workerTok.token,
+      sessionId: "n2-settle-sess",
+      clientHint: "codex",
+    });
+    const rec = await settleSurf.write({
+      in: "/ops",
+      kind: "finding",
+      title: "Ops baseline note",
+      body: "Baseline body.",
+    });
+    await settleSurf.settle({
+      in: "/ops",
+      about: "service:nonexistent-ghost-svc",
+      layer: "card_realm",
+      periodKey: "2026-11",
+      narrativeMd: `Settled ops [${rec.record.id}].`,
+      sourceIds: [rec.record.id],
+    });
+    const afterSettle = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const settleRow = afterSettle.pulses.find(
+      (p) => p.sessionTag === "n2-settle-sess",
+    )!;
+    expect(JSON.stringify(afterSettle)).not.toContain("nonexistent-ghost-svc");
+    expect(settleRow.lastWrite?.kind).toBe("settle");
+    expect(settleRow.lastWrite?.keys).toEqual([]);
+
+    // N3: Request with X-Meru-Workspace-Hint and NO X-Meru-Session-Id -> sessionTag === null,
+    // ZERO raw path AND ZERO unsalted SHA-256 hash, while distinct hints yield distinct opaque ps_* sessionIds
+    const hint1 = "/personal/secret-dir";
+    const hint2 = "/personal/other-dir";
+    const unsaltedHash1 = crypto
+      .createHash("sha256")
+      .update(hint1, "utf8")
+      .digest("hex")
+      .slice(0, 8);
+    const unsaltedHash2 = crypto
+      .createHash("sha256")
+      .update(hint2, "utf8")
+      .digest("hex")
+      .slice(0, 8);
+
+    const h1Res = await fetch(`${srv.url}/v1/search?query=status`, {
+      headers: {
+        Authorization: `Bearer ${workerTok.token}`,
+        "X-Meru-Workspace-Hint": hint1,
+      },
+    });
+    expect(h1Res.status).toBe(200);
+    const h2Res = await fetch(`${srv.url}/v1/search?query=status`, {
+      headers: {
+        Authorization: `Bearer ${workerTok.token}`,
+        "X-Meru-Workspace-Hint": hint2,
+      },
+    });
+    expect(h2Res.status).toBe(200);
+
+    const afterHints = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const rawHints = JSON.stringify(afterHints);
+    expect(rawHints).not.toContain(hint1);
+    expect(rawHints).not.toContain(hint2);
+    expect(rawHints).not.toContain(unsaltedHash1);
+    expect(rawHints).not.toContain(unsaltedHash2);
+    const derivedRows = afterHints.pulses.filter(
+      (p) => p.actorId === "ops-worker" && p.sessionTag === null,
+    );
+    expect(derivedRows).toHaveLength(2);
+    expect(derivedRows[0]!.sessionId).toMatch(/^ps_[0-9a-f]{16}$/);
+    expect(derivedRows[1]!.sessionId).toMatch(/^ps_[0-9a-f]{16}$/);
+    expect(derivedRows[0]!.sessionId).not.toBe(derivedRows[1]!.sessionId);
+
+    // N5: Bearer POST /v1/pulse focus strips bidi/zero-width and drops credential-like items
+    const fakeSecretFocus = `service:${["glpat", "abcdef1234567890"].join("-")}`;
+    const focusRes = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${workerTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "n5-focus-sess",
+        realmRef: "/ops",
+        focus: [fakeSecretFocus, "service:\u202e\u180e\u034f\u2061auth-api"],
+      }),
+    });
+    expect(focusRes.status).toBe(200);
+    const focusJson = (await focusRes.json()) as {
+      focus: string[];
+      keys: string[];
+    };
+    expect(JSON.stringify(focusJson)).not.toContain("abcdef1234567890");
+    expect(focusJson.focus).toEqual(["service:auth-api"]);
+    expect(focusJson.keys).toContain("service:auth-api");
+
+    // N9: Normal write with title tripping credential regex ("password: rotation") falls back to
+    // generic "wrote finding" instead of dropping the trail item; expanded invisible chars stripped
+    const n9Surf = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: workerTok.token,
+      sessionId: "n9-write-sess",
+      clientHint: "codex",
+    });
+    await n9Surf.write({
+      in: "/ops",
+      kind: "finding",
+      title: "password: rotation checklist",
+      body: "Rotate DB credentials quarterly.",
+    });
+    const afterN9 = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${adminTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    const n9Row = afterN9.pulses.find((p) => p.sessionTag === "n9-write-sess");
+    expect(n9Row).toBeDefined();
+    expect(n9Row!.activity).toBe("wrote finding");
+    expect(n9Row!.lastWrite?.summary).toBe("wrote finding");
+    expect(n9Row!.trail).toHaveLength(1);
+    expect(n9Row!.mode).toBe("working");
+    expect(JSON.stringify(n9Row)).not.toContain("password:");
+    expect(JSON.stringify(n9Row)).not.toContain("rotation checklist");
+
+    // N9 invisible character expansion (\u034f, \u180e, \u2061-\u2064)
+    expect(sanitizePulseNoteText(`pass\u034fword: s3cr3t`)).toBeNull();
+    expect(sanitizePulseNoteText(`api\u180e_key=xyz`)).toBeNull();
+    expect(sanitizePulseNoteText(`ghp_\u20611234567890abcdef`)).toBeNull();
+    expect(sanitizePulseNoteText(`Check\u180e\u034f\u2062\u2064 status`)).toBe(
+      "Check status",
+    );
+
+    await settleSurf.close();
+    await n9Surf.close();
+    await admin.close();
   });
 });
