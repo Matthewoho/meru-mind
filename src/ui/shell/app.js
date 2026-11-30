@@ -309,12 +309,51 @@ const VOCAB = {
     timeHourAgo: (h) => h + "h ago",
     timeDayAgo: (d) => d + "d ago",
 
-    // Object kinds
-    objKindPerson: "Person",
+    // Object kinds (26 curated categories + custom slug support)
     objKindProject: "Project",
     objKindService: "Service",
+    objKindPerson: "Person",
     objKindRepo: "Repo",
     objKindEnv: "Environment",
+    objKindDatabase: "Database",
+    objKindCluster: "Cluster",
+    objKindDomain: "Domain",
+    objKindVendor: "Vendor",
+    objKindAccount: "Account",
+    objKindTeam: "Team",
+    objKindChannel: "Channel",
+    objKindWorkflow: "Workflow",
+    objKindModel: "Model",
+    objKindAgent: "Agent",
+    objKindIncident: "Incident",
+    objKindTool: "Tool",
+    objKindDoc: "Document",
+    objKindQueue: "Queue",
+    objKindStorage: "Storage",
+    objKindNetwork: "Network",
+    objKindKey: "Key",
+    objKindMetric: "Metric",
+    objKindApp: "App",
+    objKindFeature: "Feature",
+    objKindRegion: "Region",
+
+    // New Object Modal & Directory
+    newObjectTooltip: "New object (custom categories supported)",
+    newObjectTitle: (realm) => "New Object · " + realm,
+    newObjectKindLabel: "Category (kind)",
+    newObjectKindPlaceholder: "service, database, or any custom slug...",
+    newObjectKindInvalid: "Use lowercase letters, digits, hyphens, or underscores (cannot be \"file\").",
+    newObjectNameLabel: "Name",
+    newObjectNamePlaceholder: "e.g. billing-api, prod-pg",
+    newObjectNameRequired: "Please enter an object name.",
+    newObjectParentLabel: "Parent (optional)",
+    newObjectParentPlaceholder: "e.g. project:platform",
+    newObjectSubmit: "Create",
+    newObjectSubmitting: "Creating...",
+    newObjectCreatedToast: (ref) => "Created " + ref,
+    newObjectCreateFailed: "Could not create object.",
+    newObjectReadOnlyHint: "This realm is read-only in the browser session. Run this command via CLI:",
+    objectsFilterAll: "All",
 
     // Center Object Page (v0.7.0)
     signalRules: "Rules",
@@ -680,12 +719,51 @@ const VOCAB = {
     timeHourAgo: (h) => h + " 小时前",
     timeDayAgo: (d) => d + " 天前",
 
-    // Object kinds
-    objKindPerson: "成员",
+    // Object kinds (26 curated categories + custom slug support)
     objKindProject: "项目",
     objKindService: "服务",
+    objKindPerson: "成员",
     objKindRepo: "代码库",
     objKindEnv: "环境",
+    objKindDatabase: "数据库",
+    objKindCluster: "集群",
+    objKindDomain: "域名",
+    objKindVendor: "供应商",
+    objKindAccount: "账号",
+    objKindTeam: "团队",
+    objKindChannel: "频道",
+    objKindWorkflow: "工作流",
+    objKindModel: "模型",
+    objKindAgent: "智能体",
+    objKindIncident: "事件",
+    objKindTool: "工具",
+    objKindDoc: "文档",
+    objKindQueue: "队列",
+    objKindStorage: "存储",
+    objKindNetwork: "网络",
+    objKindKey: "密钥",
+    objKindMetric: "指标",
+    objKindApp: "应用",
+    objKindFeature: "功能",
+    objKindRegion: "区域",
+
+    // New Object Modal & Directory
+    newObjectTooltip: "新建对象（支持自定义分类）",
+    newObjectTitle: (realm) => "新建对象 · " + realm,
+    newObjectKindLabel: "分类 (kind)",
+    newObjectKindPlaceholder: "选择或输入任意自定义分类，如 pg-cluster…",
+    newObjectKindInvalid: "分类须以小写字母开头，仅含小写字母、数字、- 或 _（不能为 file）。",
+    newObjectNameLabel: "名称",
+    newObjectNamePlaceholder: "例如 billing-api、prod-pg",
+    newObjectNameRequired: "请先填写对象名称。",
+    newObjectParentLabel: "上级对象（可选）",
+    newObjectParentPlaceholder: "例如 project:platform",
+    newObjectSubmit: "创建",
+    newObjectSubmitting: "创建中…",
+    newObjectCreatedToast: (ref) => "已创建 " + ref,
+    newObjectCreateFailed: "创建对象失败。",
+    newObjectReadOnlyHint: "当前浏览器会话对该识界为只读，请在终端运行以下 CLI 命令：",
+    objectsFilterAll: "全部",
 
     // Center Object Page (v0.7.0)
     signalRules: "规矩",
@@ -962,14 +1040,291 @@ function statusMeta(rawStatus, isRedacted = false) {
   return { key: "active", label: st("statusActive"), notable: false };
 }
 
+function makeObjIconSvg(elements, size = 15, strokeWidth = 1.5) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", String(strokeWidth));
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const item of elements) {
+    if (typeof item === "string") {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("d", item);
+      svg.appendChild(p);
+    } else if (item && item.tag) {
+      const el = document.createElementNS(SVG_NS, item.tag);
+      for (const [k, v] of Object.entries(item.attrs || {})) {
+        el.setAttribute(k, String(v));
+      }
+      svg.appendChild(el);
+    }
+  }
+  return svg;
+}
+
+const OBJECT_KIND_ICONS = {
+  project: [
+    "M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z",
+  ],
+  service: [
+    "M8 2L14 5.1 8 8.2 2 5.1 8 2Z",
+    "M2 8.1L8 11.2 14 8.1",
+    "M2 11L8 14.1 14 11",
+  ],
+  person: [
+    { tag: "circle", attrs: { cx: 8, cy: 5.2, r: 2.5 } },
+    "M3 13.5c.6-2.4 2.5-3.7 5-3.7s4.4 1.3 5 3.7",
+  ],
+  repo: [
+    { tag: "circle", attrs: { cx: 4.5, cy: 3.5, r: 1.5 } },
+    { tag: "circle", attrs: { cx: 11.5, cy: 5.5, r: 1.5 } },
+    { tag: "circle", attrs: { cx: 4.5, cy: 12.5, r: 1.5 } },
+    "M4.5 5v6",
+    "M11.5 7c0 2.5-1.8 4-7 4",
+  ],
+  env: [
+    "M2 5h3",
+    "M8 5h6",
+    { tag: "circle", attrs: { cx: 6.5, cy: 5, r: 1.5 } },
+    "M2 11h6",
+    "M11 11h3",
+    { tag: "circle", attrs: { cx: 9.5, cy: 11, r: 1.5 } },
+  ],
+  database: [
+    { tag: "ellipse", attrs: { cx: 8, cy: 4, rx: 5, ry: 2 } },
+    "M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4",
+    "M3 8c0 1.1 2.2 2 5 2s5-.9 5-2",
+  ],
+  cluster: [
+    { tag: "rect", attrs: { x: 2, y: 2.5, width: 12, height: 4.2, rx: 1.2 } },
+    { tag: "rect", attrs: { x: 2, y: 9.3, width: 12, height: 4.2, rx: 1.2 } },
+    "M4.8 4.6h.01",
+    "M4.8 11.4h.01",
+  ],
+  domain: [
+    { tag: "circle", attrs: { cx: 8, cy: 8, r: 5.8 } },
+    "M2.4 8h11.2",
+    "M8 2.2c1.8 1.6 2.6 3.7 2.6 5.8s-.8 4.2-2.6 5.8c-1.8-1.6-2.6-3.7-2.6-5.8S6.2 3.8 8 2.2Z",
+  ],
+  vendor: [
+    "M3 13.5V3.5A1 1 0 0 1 4 2.5h5a1 1 0 0 1 1 1v10",
+    "M10 6.5h2.5a1 1 0 0 1 1 1v6",
+    "M2 13.5h12",
+    "M5.5 5.5h2",
+    "M5.5 8.5h2",
+  ],
+  account: [
+    { tag: "rect", attrs: { x: 2, y: 3.5, width: 12, height: 9, rx: 1.5 } },
+    "M2 6.8h12",
+    "M4.8 10h2.4",
+  ],
+  team: [
+    { tag: "circle", attrs: { cx: 6, cy: 5.5, r: 2 } },
+    "M2 13c.5-2 2-3.2 4-3.2s3.5 1.2 4 3.2",
+    "M11 4a1.8 1.8 0 0 1 0 3.4",
+    "M11.8 9.8c1.3.4 2.1 1.4 2.4 3.2",
+  ],
+  channel: [
+    "M3 3.5h10a1.5 1.5 0 0 1 1.5 1.5v5.5A1.5 1.5 0 0 1 13 12H6.5L3.5 14v-2H3a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 3 3.5Z",
+  ],
+  workflow: [
+    { tag: "circle", attrs: { cx: 3.5, cy: 4, r: 1.5 } },
+    { tag: "circle", attrs: { cx: 12.5, cy: 8, r: 1.5 } },
+    { tag: "circle", attrs: { cx: 3.5, cy: 12, r: 1.5 } },
+    "M5 4h3a2 2 0 0 1 2 2v2h1",
+    "M5 12h3a2 2 0 0 0 2-2V8",
+  ],
+  model: [
+    { tag: "rect", attrs: { x: 4.5, y: 4.5, width: 7, height: 7, rx: 1.4 } },
+    "M6.5 2v2.5",
+    "M9.5 2v2.5",
+    "M6.5 11.5V14",
+    "M9.5 11.5V14",
+    "M2 6.5h2.5",
+    "M2 9.5h2.5",
+    "M11.5 6.5H14",
+    "M11.5 9.5H14",
+  ],
+  agent: [
+    { tag: "rect", attrs: { x: 2.5, y: 5, width: 11, height: 8, rx: 2 } },
+    "M8 2.2V5",
+    "M6 8.8h.01",
+    "M10 8.8h.01",
+    "M6 11h4",
+  ],
+  incident: [
+    "M9 2L3.5 9H8l-1 5 5.5-7H8l1-5Z",
+  ],
+  tool: [
+    { tag: "rect", attrs: { x: 1.5, y: 2.5, width: 13, height: 11, rx: 1.8 } },
+    "M4.2 5.8L6.8 8 4.2 10.2",
+    "M8.4 10.2h3.4",
+  ],
+  doc: [
+    "M4 2.5h5.2L12.5 5.8v7.7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z",
+    "M9 2.5v3.5h3.5",
+    "M5.5 8.5h5",
+    "M5.5 11h3.5",
+  ],
+  queue: [
+    "M2.5 4.5h9",
+    "M9.5 2.8L11.5 4.5 9.5 6.2",
+    "M2.5 8h11",
+    "M11.5 6.3L13.5 8 11.5 9.7",
+    "M2.5 11.5h7.5",
+  ],
+  storage: [
+    "M2.5 5h11v7.5a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V5Z",
+    "M2 2.8h12v2.2H2V2.8Z",
+    "M6.3 8.5h3.4",
+  ],
+  network: [
+    { tag: "circle", attrs: { cx: 8, cy: 3.5, r: 1.6 } },
+    { tag: "circle", attrs: { cx: 3.5, cy: 12.2, r: 1.6 } },
+    { tag: "circle", attrs: { cx: 12.5, cy: 12.2, r: 1.6 } },
+    "M8 5.1v3",
+    "M8 8.1L4.6 11",
+    "M8 8.1l3.4 2.9",
+  ],
+  key: [
+    { tag: "circle", attrs: { cx: 5.5, cy: 8.5, r: 2.8 } },
+    "M8.2 7.5L13.5 3.5",
+    "M11.3 5.2l1.4 1.4",
+    "M13 4l1.2 1.2",
+  ],
+  metric: [
+    "M2 12.5h12",
+    "M3.5 10l2.8-3.2 2.6 2.2 3.6-4.5",
+  ],
+  app: [
+    { tag: "rect", attrs: { x: 2, y: 2.5, width: 12, height: 11, rx: 1.8 } },
+    "M2 5.8h12",
+    "M4.5 4.2h.01",
+    "M6.8 4.2h.01",
+  ],
+  feature: [
+    "M3.5 14V2.5",
+    "M3.5 3h9l-1.8 3 1.8 3h-9",
+  ],
+  region: [
+    "M8 14s4.5-3.8 4.5-7.4a4.5 4.5 0 1 0-9 0C3.5 10.2 8 14 8 14Z",
+    { tag: "circle", attrs: { cx: 8, cy: 6.6, r: 1.5 } },
+  ],
+  object: [
+    "M8 2L13.5 5v6L8 14l-5.5-3V5L8 2Z",
+    "M8 8l5.5-3",
+    "M8 8v6",
+    "M8 8L2.5 5",
+  ],
+};
+
+const OBJECT_KIND_MATCH_RULES = [
+  { key: "cluster", tokens: ["cluster", "k8s", "kube", "vm", "node", "host", "fleet", "pod"], stems: ["cluster", "kube", "k8s"] },
+  { key: "database", tokens: ["database", "db", "pg", "postgres", "mysql", "redis", "sqlite", "mongo", "sql", "rds", "clickhouse"], stems: ["database", "postgres", "mysql", "redis", "sqlite", "mongo", "clickhouse"] },
+  { key: "account", tokens: ["account", "billing", "wallet", "sub", "subscription", "tenant"], stems: ["account", "billing", "wallet", "subscription"] },
+  { key: "channel", tokens: ["channel", "slack", "lark", "chat", "group", "room", "topic", "im"], stems: ["channel", "slack", "lark"] },
+  { key: "workflow", tokens: ["workflow", "ci", "cd", "pipeline", "cron", "job", "action", "build", "release", "deploy"], stems: ["workflow", "pipeline", "cron"] },
+  { key: "model", tokens: ["model", "llm", "ai", "embedding", "checkpoint", "weights"], stems: ["model", "embedding"] },
+  { key: "agent", tokens: ["agent", "bot", "worker", "assistant", "copilot"], stems: ["agent", "assistant", "worker"] },
+  { key: "incident", tokens: ["incident", "alert", "sla", "bug", "outage", "issue", "postmortem"], stems: ["incident", "outage", "alert", "postmortem"] },
+  { key: "tool", tokens: ["tool", "cli", "sdk", "mcp", "plugin", "script", "skill", "hook"], stems: ["plugin", "script"] },
+  { key: "doc", tokens: ["doc", "docs", "wiki", "spec", "rfc", "guide", "note", "playbook", "runbook", "sop"], stems: ["playbook", "runbook", "wiki", "guide"] },
+  { key: "queue", tokens: ["queue", "mq", "kafka", "pubsub", "stream", "event", "bus", "broker"], stems: ["queue", "kafka", "pubsub", "stream"] },
+  { key: "storage", tokens: ["storage", "bucket", "oss", "s3", "blob", "cdn", "disk", "volume", "gcs", "r2"], stems: ["storage", "bucket"] },
+  { key: "network", tokens: ["network", "gateway", "proxy", "vpn", "lb", "mesh", "firewall", "vpc", "ingress", "egress", "route"], stems: ["network", "gateway", "proxy", "firewall", "ingress"] },
+  { key: "key", tokens: ["key", "cert", "secret", "token", "auth", "sso", "oidc", "iam", "kms", "tls"], stems: ["secret", "token", "cert", "oidc"] },
+  { key: "metric", tokens: ["metric", "monitor", "prometheus", "grafana", "slo", "trace", "telemetry", "otel", "dashboard"], stems: ["metric", "monitor", "prometheus", "grafana", "telemetry"] },
+  { key: "app", tokens: ["app", "mobile", "ios", "android", "desktop", "client", "frontend", "console", "web-app", "portal"], stems: ["mobile", "android", "desktop", "frontend", "console"] },
+  { key: "vendor", tokens: ["vendor", "partner", "provider", "supplier", "company", "org", "saas"], stems: ["vendor", "partner", "provider", "supplier", "company"] },
+  { key: "domain", tokens: ["domain", "dns", "site", "web", "url", "endpoint", "website"], stems: ["domain", "website"] },
+  { key: "region", tokens: ["region", "cloud", "zone", "dc", "datacenter", "az"], stems: ["region", "datacenter"] },
+  { key: "team", tokens: ["team", "squad", "dept", "department", "guild"], stems: ["team", "squad", "department"] },
+  { key: "feature", tokens: ["feature", "flag", "experiment", "rollout"], stems: ["feature", "experiment"] },
+  { key: "service", tokens: ["service", "svc", "api", "backend", "server", "daemon"], stems: ["service", "backend"] },
+  { key: "project", tokens: ["project", "proj", "initiative", "epic", "program"], stems: ["project", "initiative"] },
+  { key: "repo", tokens: ["repo", "repository", "git", "pkg", "package", "lib", "library", "crate"], stems: ["repo", "package"] },
+  { key: "person", tokens: ["person", "user", "member", "owner", "human", "contact"], stems: ["person", "member"] },
+  { key: "env", tokens: ["env", "environment", "stage", "staging", "prod", "production", "dev", "sandbox"], stems: ["environment", "staging", "sandbox"] },
+];
+
+function resolveObjectIconKey(rawKind) {
+  const k = String(rawKind || "").trim().toLowerCase();
+  if (!k) return "object";
+  if (OBJECT_KIND_ICONS[k]) return k;
+  const parts = k.split(/[-_./:\s]+/).filter(Boolean);
+  for (const rule of OBJECT_KIND_MATCH_RULES) {
+    if (parts.some((p) => rule.tokens.includes(p))) {
+      return rule.key;
+    }
+  }
+  for (const rule of OBJECT_KIND_MATCH_RULES) {
+    if (rule.stems.some((s) => k.includes(s))) {
+      return rule.key;
+    }
+  }
+  return "object";
+}
+
+function iconForObjectKind(rawKind, size = 15) {
+  const iconKey = resolveObjectIconKey(rawKind);
+  const spec = OBJECT_KIND_ICONS[iconKey] || OBJECT_KIND_ICONS.object;
+  const svg = makeObjIconSvg(spec, size, 1.5);
+  svg.dataset.objIconKind = iconKey;
+  return svg;
+}
+
+const OBJECT_KIND_VOCAB_KEY = {
+  project: "objKindProject",
+  service: "objKindService",
+  person: "objKindPerson",
+  repo: "objKindRepo",
+  env: "objKindEnv",
+  database: "objKindDatabase",
+  cluster: "objKindCluster",
+  domain: "objKindDomain",
+  vendor: "objKindVendor",
+  account: "objKindAccount",
+  team: "objKindTeam",
+  channel: "objKindChannel",
+  workflow: "objKindWorkflow",
+  model: "objKindModel",
+  agent: "objKindAgent",
+  incident: "objKindIncident",
+  tool: "objKindTool",
+  doc: "objKindDoc",
+  queue: "objKindQueue",
+  storage: "objKindStorage",
+  network: "objKindNetwork",
+  key: "objKindKey",
+  metric: "objKindMetric",
+  app: "objKindApp",
+  feature: "objKindFeature",
+  region: "objKindRegion",
+};
+
+function formatCustomKindLabel(rawKind) {
+  const cleaned = String(rawKind || "").trim();
+  if (!cleaned) return st("tabObjects");
+  return cleaned
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => (part.length <= 3 && /^[a-z0-9]+$/i.test(part) && /^(db|pg|k8s|vm|ci|cd|ai|llm|mcp|cli|sdk|mq|s3|oss|cdn|vpn|vpc|lb|dns|url|sla|slo|api|svc|ios|org|dc|az|rfc|sop|im)$/i.test(part)
+      ? part.toUpperCase()
+      : (part.charAt(0).toUpperCase() + part.slice(1))))
+    .join(" ");
+}
+
 function objectKindLabel(rawKind) {
   const k = String(rawKind || "").trim().toLowerCase();
-  if (k === "person") return st("objKindPerson");
-  if (k === "project") return st("objKindProject");
-  if (k === "service") return st("objKindService");
-  if (k === "repo") return st("objKindRepo");
-  if (k === "env") return st("objKindEnv");
-  return rawKind ? String(rawKind) : st("tabObjects");
+  if (!k) return st("tabObjects");
+  const vocabKey = OBJECT_KIND_VOCAB_KEY[k];
+  if (vocabKey) return st(vocabKey);
+  return formatCustomKindLabel(rawKind);
 }
 
 function objectStateLabel(rawState) {
@@ -1206,7 +1561,7 @@ function isPassiveMemorySession(s) {
 function sessionDotClass(s) {
   if (isTurnEndedSession(s)) return "status-dot turn-ended";
   if (s?.online) {
-    const isWorkingAgent = s.state === "working" || (s.actorKind !== "human" && s.mode === "working");
+    const isWorkingAgent = s.actorKind !== "human" && (s.state === "working" || s.mode === "working");
     return isWorkingAgent ? "status-dot working" : "status-dot";
   }
   if (isPassiveMemorySession(s)) return "status-dot passive";
@@ -1220,7 +1575,7 @@ function sessionDotTitle(s) {
     return age ? (st("dotTurnEnded") + " · " + st("sessTurnEnded", age)) : st("dotTurnEnded");
   }
   if (s?.online) {
-    const isWorkingAgent = s.state === "working" || (s.actorKind !== "human" && s.mode === "working");
+    const isWorkingAgent = s.actorKind !== "human" && (s.state === "working" || s.mode === "working");
     return isWorkingAgent ? st("dotOnlineWorking") : st("dotOnline");
   }
   if (isPassiveMemorySession(s)) {
@@ -1232,7 +1587,7 @@ function sessionDotTitle(s) {
 
 function groupDotClass(g) {
   const sessions = Array.isArray(g?.sessions) ? g.sessions : [];
-  if (sessions.some((s) => s.online && (s.state === "working" || (s.actorKind !== "human" && s.mode === "working")))) {
+  if (sessions.some((s) => s.online && s.actorKind !== "human" && (s.state === "working" || s.mode === "working"))) {
     return "status-dot working";
   }
   if (g?.online || sessions.some((s) => s.online)) return "status-dot";
@@ -1244,7 +1599,7 @@ function groupDotClass(g) {
 
 function groupDotTitle(g) {
   const sessions = Array.isArray(g?.sessions) ? g.sessions : [];
-  if (sessions.some((s) => s.online && (s.state === "working" || (s.actorKind !== "human" && s.mode === "working")))) {
+  if (sessions.some((s) => s.online && s.actorKind !== "human" && (s.state === "working" || s.mode === "working"))) {
     return st("dotOnlineWorking");
   }
   if (g?.online || sessions.some((s) => s.online)) return st("dotOnline");
@@ -1487,6 +1842,7 @@ const state = {
   rulesBannerExpanded: false,
   realmObjects: [],
   objectFilter: "",
+  objectKindFilter: "all",
   showLedgerHistory: false,
   inboxEntries: [],
   triageTargets: new Map(), // entryId -> targetRealmPath
@@ -1544,7 +1900,7 @@ const state = {
   pumpGeneration: null,
   pumpCursorSeq: 0,
   lastSyncedAt: null,
-  modal: null, // null | "search" | "write" | "settings"
+  modal: null, // null | "search" | "write" | "settings" | "create-object"
   settingsTab: "appearance",
   searchQuery: "",
   searchResults: null,
@@ -1554,6 +1910,11 @@ const state = {
   writeBody: "",
   writeSubmitting: false,
   writeError: null, // null | { kind: "secret" | "error", text: string }
+  createObjectKind: "service",
+  createObjectName: "",
+  createObjectParent: "",
+  createObjectSubmitting: false,
+  createObjectError: null,
   popover: null,
 };
 
@@ -1738,7 +2099,7 @@ function getModalLayer() {
 
 function currentModalKey() {
   if (!state.modal || !state.whoami) return "";
-  return state.modal + "|" + state.lang + "|" + state.settingsTab;
+  return state.modal + "|" + state.lang + "|" + state.settingsTab + "|" + state.activeRealmPath;
 }
 
 function renderModalLayer(force = true) {
@@ -1894,7 +2255,34 @@ function normalizeTabParam(rawTab) {
   return null;
 }
 
-const OBJECT_KIND_ORDER = ["project", "service", "repo", "person", "env"];
+const OBJECT_KIND_ORDER = [
+  "project",
+  "service",
+  "repo",
+  "person",
+  "env",
+  "database",
+  "cluster",
+  "domain",
+  "vendor",
+  "account",
+  "team",
+  "channel",
+  "workflow",
+  "model",
+  "agent",
+  "incident",
+  "tool",
+  "doc",
+  "queue",
+  "storage",
+  "network",
+  "key",
+  "metric",
+  "app",
+  "feature",
+  "region",
+];
 const SAFE_OBJ_KIND_RE = /^[a-z][a-z0-9_-]*$/;
 
 function flattenObjectTreeNodes(nodes, out = []) {
@@ -2314,6 +2702,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
   }
   if (prevRealm !== realmPath) {
     state.objectFilter = "";
+    state.objectKindFilter = "all";
     state.entryKindFilter = "all";
     state.entrySearchFilter = "";
     state.rulesBannerExpanded = false;
@@ -3012,6 +3401,84 @@ function openWriteModal() {
   if (inp) inp.focus();
 }
 
+function buildCreateObjectCliCommand(realmPath, rawKind, rawName, rawParent) {
+  const r = realmPath || "/";
+  const k = String(rawKind || "").trim().toLowerCase() || "service";
+  const n = String(rawName || "").trim() || "my-object";
+  const p = String(rawParent || "").trim();
+  const quoteArg = (val) => (/^[a-zA-Z0-9._:/@-]+$/.test(val) ? val : JSON.stringify(val));
+  let cmd = "meru-mind object create --in " + quoteArg(r) + " --kind " + quoteArg(k) + " --name " + quoteArg(n);
+  if (p) cmd += " --parent " + quoteArg(p);
+  return cmd;
+}
+
+function openCreateObjectModal(prefillKind = "") {
+  closePopover();
+  const normalizedPrefill = String(prefillKind || "").trim().toLowerCase();
+  if (normalizedPrefill && normalizedPrefill !== "all" && SAFE_OBJ_KIND_RE.test(normalizedPrefill) && normalizedPrefill !== "file") {
+    state.createObjectKind = normalizedPrefill;
+  } else if (!state.createObjectKind) {
+    state.createObjectKind = "service";
+  }
+  state.createObjectError = null;
+  state.createObjectSubmitting = false;
+  state.modal = "create-object";
+  renderModalLayer();
+  requestAnimationFrame(() => {
+    const nameInp = document.getElementById("create-object-name-input");
+    const kindInp = document.getElementById("create-object-kind-input");
+    if (normalizedPrefill && nameInp) {
+      nameInp.focus();
+    } else if (kindInp) {
+      kindInp.focus();
+    }
+  });
+}
+
+async function submitCreateObject() {
+  if (state.createObjectSubmitting) return;
+  if (!isPulseRealmWritable(state.activeRealmPath)) return;
+  const kind = String(state.createObjectKind || "").trim().toLowerCase();
+  const name = String(state.createObjectName || "").trim();
+  const parentRef = String(state.createObjectParent || "").trim();
+  if (!kind || !SAFE_OBJ_KIND_RE.test(kind) || kind === "file") {
+    state.createObjectError = st("newObjectKindInvalid");
+    renderModalLayer(true);
+    return;
+  }
+  if (!name) {
+    state.createObjectError = st("newObjectNameRequired");
+    renderModalLayer(true);
+    return;
+  }
+  state.createObjectSubmitting = true;
+  state.createObjectError = null;
+  renderModalLayer(true);
+  try {
+    const res = await client.objects.create({
+      in: state.activeRealmPath,
+      kind,
+      name,
+      parentRef: parentRef || undefined,
+    });
+    const createdObj = res?.object || null;
+    const targetRef = createdObj?.id || (kind + ":" + name);
+    state.createObjectName = "";
+    state.createObjectParent = "";
+    state.createObjectSubmitting = false;
+    state.createObjectError = null;
+    closeModal();
+    showToast(st("newObjectCreatedToast", kind + ":" + name));
+    await refreshAll({ realmPath: state.activeRealmPath, tab: "objects", keepObject: false, skipUrlSync: true });
+    const resolvedRef = createdObj?.id ? (state.objectCanonicalRefById.get(createdObj.id) || (kind + ":" + name)) : targetRef;
+    await selectObjectByRef(resolvedRef, false);
+  } catch (err) {
+    state.createObjectSubmitting = false;
+    state.createObjectError = err?.message || st("newObjectCreateFailed");
+    renderModalLayer(true);
+  }
+}
+
 /* ==================== Clean Studio Entry Row Builder ==================== */
 
 function buildStudioEntryRow(item, opts = {}) {
@@ -3401,7 +3868,7 @@ function buildPresencePane() {
           const nm = document.createElement("span");
           nm.className = "member-name";
           nm.textContent = w.label;
-          const anyWorkingOnline = sortedParticipants.some((p) => p.online && (p.state === "working" || (p.actorKind !== "human" && p.mode === "working")));
+          const anyWorkingOnline = sortedParticipants.some((p) => p.online && p.actorKind !== "human" && (p.state === "working" || p.mode === "working"));
           const anyOnline = sortedParticipants.some((p) => p.online);
           const anyPassive = sortedParticipants.some((p) => isPassiveMemorySession(p));
           const anyTurnEnded = sortedParticipants.some((p) => isTurnEndedSession(p));
@@ -3934,11 +4401,22 @@ function buildSidebar() {
   // Collapsible Root-kind Object Forest (populated strictly from tree.objectTree; default collapsed, lazy-rendered)
   const objectKindGroups = groupObjectForestByKind();
   if (objectKindGroups.length > 0) {
+    const objLabelRow = document.createElement("div");
+    objLabelRow.className = "nav-group-label-row nav-group-label-objects";
     const objLabel = document.createElement("div");
-    objLabel.className = "nav-group-label nav-group-label-objects";
+    objLabel.className = "nav-group-label";
     objLabel.dataset.ui = "sidebar-object-forest-label";
     objLabel.textContent = st("objectsForest");
-    scroll.appendChild(objLabel);
+    objLabelRow.appendChild(objLabel);
+    const addObjBtn = makeIconBtn(
+      ICONS.plus(),
+      st("newObjectTooltip"),
+      () => openCreateObjectModal(),
+      "nav-group-add-btn",
+    );
+    addObjBtn.dataset.ui = "sidebar-new-object-btn";
+    objLabelRow.appendChild(addObjBtn);
+    scroll.appendChild(objLabelRow);
 
     const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
 
@@ -3987,10 +4465,14 @@ function buildSidebar() {
 
       const left = document.createElement("span");
       left.className = "realm-row-left";
+      const objIco = document.createElement("span");
+      objIco.className = "realm-icon obj-forest-icon";
+      objIco.appendChild(iconForObjectKind(obj.kind, 13));
       const nm = document.createElement("span");
       nm.className = "realm-label";
       nm.textContent = String(obj.name || canonicalRef);
       nm.title = canonicalRef;
+      left.appendChild(objIco);
       left.appendChild(nm);
       btn.appendChild(left);
 
@@ -4035,7 +4517,8 @@ function buildSidebar() {
       grpRow.dataset.ui = "sidebar-object-kind";
       grpRow.dataset.objectKind = grp.kind;
       grpRow.setAttribute("aria-expanded", String(isExpanded));
-      const grpTitle = (isExpanded ? st("collapseObjectKind") : st("expandObjectKind")) + ": " + objectKindLabel(grp.kind);
+      const grpLabel = objectKindLabel(grp.kind);
+      const grpTitle = (isExpanded ? st("collapseObjectKind") : st("expandObjectKind")) + ": " + grpLabel + (grpLabel.toLowerCase() !== grp.kind ? (" (" + grp.kind + ")") : "");
       grpRow.title = grpTitle;
 
       const chevSpan = document.createElement("span");
@@ -4044,11 +4527,11 @@ function buildSidebar() {
 
       const icoSpan = document.createElement("span");
       icoSpan.className = "realm-icon";
-      icoSpan.appendChild(ICONS.objects());
+      icoSpan.appendChild(iconForObjectKind(grp.kind, 14));
 
       const lblSpan = document.createElement("span");
       lblSpan.className = "obj-kind-label";
-      lblSpan.textContent = objectKindLabel(grp.kind);
+      lblSpan.textContent = grpLabel;
 
       const cntSpan = document.createElement("span");
       cntSpan.className = "realm-count-muted obj-kind-count";
@@ -4472,10 +4955,22 @@ function buildInboxTriageSection() {
   return sec;
 }
 
+function sortObjectKindGroups(groups) {
+  return groups.sort((a, b) => {
+    const ia = OBJECT_KIND_ORDER.indexOf(a.kind);
+    const ib = OBJECT_KIND_ORDER.indexOf(b.kind);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return a.kind.localeCompare(b.kind);
+  });
+}
+
 function buildObjectsSection() {
   const sec = document.createElement("section");
-  sec.className = "content-section";
+  sec.className = "content-section objects-directory";
   sec.dataset.section = "objects";
+  sec.dataset.ui = "objects-directory";
 
   if (state.realmObjects.length === 0) {
     const empty = document.createElement("div");
@@ -4492,6 +4987,13 @@ function buildObjectsSection() {
     desc.textContent = st("emptyObjectsDesc");
     empty.appendChild(desc);
 
+    const actions = document.createElement("div");
+    actions.className = "teaching-empty-actions";
+    const addBtn = makeIconBtn(ICONS.plus(), st("newObjectTooltip"), () => openCreateObjectModal(), "empty-add-obj-btn");
+    addBtn.dataset.ui = "new-object-btn";
+    actions.appendChild(addBtn);
+    empty.appendChild(actions);
+
     const hintCmd = st("emptyObjectsHint", state.activeRealmPath);
     const cmdRow = document.createElement("div");
     cmdRow.className = "cli-cmd-row teaching-empty-cli";
@@ -4507,70 +5009,316 @@ function buildObjectsSection() {
     return sec;
   }
 
-  const listWrap = document.createElement("div");
+  // Enrich realmObjects with cached scope & aliases for directory rendering
+  const enrichedRealmObjects = state.realmObjects.map((o) => ({
+    ...o,
+    normalizedKind: String(o.kind || "object").trim().toLowerCase() || "object",
+    resolvedScope: String(o.scope || state.objectScopeCache.get(o.id) || "").trim(),
+    resolvedAliases: Array.isArray(o.aliases) && o.aliases.length > 0
+      ? o.aliases.map(String)
+      : (state.objectAliasesCache.get(o.id) || []),
+  }));
 
-  function renderObjectsGrid() {
-    clearEl(listWrap);
-    const q = state.objectFilter.trim().toLowerCase();
-    const filtered = q
-      ? state.realmObjects.filter((o) =>
-          String(o.name || "").toLowerCase().includes(q) ||
-          String(o.ref || "").toLowerCase().includes(q) ||
-          String(o.kind || "").toLowerCase().includes(q))
-      : state.realmObjects;
-
-    if (filtered.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-state";
-      empty.textContent = st("emptyObjectsFiltered", state.objectFilter);
-      listWrap.appendChild(empty);
-      return;
-    }
-
-    const grid = document.createElement("div");
-    grid.className = "object-chip-grid";
-    for (const obj of filtered) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "object-row-btn" + (state.selectedObject?.ref === obj.ref ? " selected" : "");
-      btn.dataset.objectRef = obj.ref;
-
-      const main = document.createElement("span");
-      main.className = "object-row-main";
-      const nm = document.createElement("span");
-      nm.className = "object-row-name";
-      nm.textContent = obj.name || obj.ref;
-      const kd = document.createElement("span");
-      kd.className = "object-row-kind";
-      kd.textContent = objectKindLabel(obj.kind) + " · " + obj.realmPath;
-      main.appendChild(nm);
-      main.appendChild(kd);
-
-      btn.appendChild(main);
-      btn.appendChild(ICONS.arrowRight());
-      btn.addEventListener("click", () => { void selectObjectByRef(obj.ref, false); });
-      grid.appendChild(btn);
-    }
-    listWrap.appendChild(grid);
+  // Compute distinct kind counts for top category filter pills
+  const kindCountMap = new Map();
+  for (const obj of enrichedRealmObjects) {
+    kindCountMap.set(obj.normalizedKind, (kindCountMap.get(obj.normalizedKind) || 0) + 1);
+  }
+  const allKindStats = sortObjectKindGroups(
+    Array.from(kindCountMap.entries()).map(([kind, count]) => ({ kind, count })),
+  );
+  if (state.objectKindFilter !== "all" && !kindCountMap.has(state.objectKindFilter)) {
+    state.objectKindFilter = "all";
   }
 
-  if (state.realmObjects.length > 6) {
-    const bar = document.createElement("div");
-    bar.className = "filter-inline-bar";
+  // Single clean flex top toolbar (search input + category filter pills + right-aligned icon-only `+` button)
+  const toolbar = document.createElement("div");
+  toolbar.className = "objects-toolbar";
+  toolbar.dataset.ui = "objects-toolbar";
+
+  const toolbarLeft = document.createElement("div");
+  toolbarLeft.className = "objects-toolbar-left";
+
+  if (enrichedRealmObjects.length > 3 || state.objectFilter.trim()) {
     const inp = document.createElement("input");
-    inp.className = "filter-inline-input";
+    inp.className = "entries-search-input objects-search-input";
+    inp.dataset.ui = "objects-filter-input";
     inp.type = "search";
     inp.placeholder = st("filterObjectsPlaceholder");
     inp.value = state.objectFilter;
     inp.addEventListener("input", () => {
       state.objectFilter = inp.value;
-      renderObjectsGrid();
+      renderObjectsDirectory();
     });
-    bar.appendChild(inp);
-    sec.appendChild(bar);
+    toolbarLeft.appendChild(inp);
   }
 
-  renderObjectsGrid();
+  const pillsWrap = document.createElement("div");
+  pillsWrap.className = "kind-filter-group objects-kind-pills";
+  pillsWrap.dataset.ui = "objects-kind-pills";
+  pillsWrap.setAttribute("role", "tablist");
+
+  const buildFilterPill = (key, labelText, count, rawKindForIcon) => {
+    const isAct = state.objectKindFilter === key;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "tab";
+    btn.className = "kind-filter-btn objects-kind-pill" + (isAct ? " active" : "");
+    btn.dataset.ui = "objects-kind-pill";
+    btn.dataset.kindFilter = key;
+    btn.setAttribute("aria-selected", String(isAct));
+    if (rawKindForIcon) {
+      btn.title = rawKindForIcon;
+      btn.appendChild(iconForObjectKind(rawKindForIcon, 13));
+    }
+    const lbl = document.createElement("span");
+    lbl.textContent = labelText;
+    btn.appendChild(lbl);
+    const cnt = document.createElement("span");
+    cnt.className = "objects-pill-count";
+    cnt.textContent = fmtNum(count);
+    btn.appendChild(cnt);
+    btn.addEventListener("click", () => {
+      state.objectKindFilter = key;
+      for (const sibling of pillsWrap.querySelectorAll(".objects-kind-pill")) {
+        const active = sibling.dataset.kindFilter === key;
+        sibling.classList.toggle("active", active);
+        sibling.setAttribute("aria-selected", String(active));
+      }
+      renderObjectsDirectory();
+    });
+    return btn;
+  };
+
+  if (allKindStats.length >= 2) {
+    pillsWrap.appendChild(buildFilterPill("all", st("objectsFilterAll"), enrichedRealmObjects.length, null));
+    for (const ks of allKindStats) {
+      pillsWrap.appendChild(buildFilterPill(ks.kind, objectKindLabel(ks.kind), ks.count, ks.kind));
+    }
+    toolbarLeft.appendChild(pillsWrap);
+  }
+
+  const toolbarRight = document.createElement("div");
+  toolbarRight.className = "objects-toolbar-right";
+  const newObjBtn = makeIconBtn(
+    ICONS.plus(),
+    st("newObjectTooltip"),
+    () => openCreateObjectModal(state.objectKindFilter !== "all" ? state.objectKindFilter : ""),
+  );
+  newObjBtn.dataset.ui = "new-object-btn";
+  toolbarRight.appendChild(newObjBtn);
+
+  toolbar.appendChild(toolbarLeft);
+  toolbar.appendChild(toolbarRight);
+  sec.appendChild(toolbar);
+
+  const listWrap = document.createElement("div");
+  listWrap.className = "objects-directory-groups";
+  listWrap.dataset.ui = "objects-directory-groups";
+
+  function renderObjectsDirectory() {
+    clearEl(listWrap);
+    const q = state.objectFilter.trim().toLowerCase();
+    const filtered = enrichedRealmObjects.filter((o) => {
+      if (state.objectKindFilter !== "all" && o.normalizedKind !== state.objectKindFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        o.name,
+        o.ref,
+        o.normalizedKind,
+        objectKindLabel(o.normalizedKind),
+        o.resolvedScope,
+        ...(o.resolvedAliases || []),
+      ].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = st("emptyObjectsFiltered", state.objectFilter || state.objectKindFilter);
+      listWrap.appendChild(empty);
+      return;
+    }
+
+    const byKind = new Map();
+    for (const obj of filtered) {
+      let arr = byKind.get(obj.normalizedKind);
+      if (!arr) {
+        arr = [];
+        byKind.set(obj.normalizedKind, arr);
+      }
+      arr.push(obj);
+    }
+
+    const groups = sortObjectKindGroups(
+      Array.from(byKind.entries()).map(([kind, items]) => ({
+        kind,
+        items: items.slice().sort((a, b) =>
+          String(a.name || a.ref || "").localeCompare(String(b.name || b.ref || ""), undefined, { sensitivity: "base" }),
+        ),
+      })),
+    );
+
+    const showGroupHeaders = state.objectKindFilter === "all";
+
+    for (const grp of groups) {
+      const grpSec = document.createElement("div");
+      grpSec.className = "objects-group";
+      grpSec.dataset.ui = "objects-group";
+      grpSec.dataset.objectKind = grp.kind;
+
+      if (showGroupHeaders) {
+        const gHead = document.createElement("div");
+        gHead.className = "objects-group-head";
+        gHead.dataset.ui = "objects-group-head";
+        const gLabel = objectKindLabel(grp.kind);
+        gHead.title = gLabel.toLowerCase() !== grp.kind ? (gLabel + " (" + grp.kind + ")") : grp.kind;
+
+        const gIco = document.createElement("span");
+        gIco.className = "objects-group-icon";
+        gIco.appendChild(iconForObjectKind(grp.kind, 14));
+        gHead.appendChild(gIco);
+
+        const gTitle = document.createElement("span");
+        gTitle.className = "objects-group-title";
+        gTitle.textContent = gLabel;
+        gHead.appendChild(gTitle);
+
+        const gSep = document.createElement("span");
+        gSep.className = "objects-group-sep";
+        gSep.setAttribute("aria-hidden", "true");
+        gSep.textContent = "·";
+        gHead.appendChild(gSep);
+
+        const gCnt = document.createElement("span");
+        gCnt.className = "objects-group-count";
+        gCnt.textContent = fmtNum(grp.items.length);
+        gHead.appendChild(gCnt);
+
+        grpSec.appendChild(gHead);
+      }
+
+      const hasAnyScope = grp.items.some((o) => Boolean(o.resolvedScope));
+      const useCompactDirectory = !hasAnyScope && grp.items.length >= 6;
+
+      if (useCompactDirectory) {
+        const grid = document.createElement("div");
+        grid.className = "objects-compact-grid";
+        grid.dataset.ui = "objects-compact-grid";
+        grid.dataset.layout = "compact";
+
+        for (const obj of grp.items) {
+          const cell = document.createElement("button");
+          cell.type = "button";
+          cell.className = "object-dir-cell" + (state.selectedObject?.ref === obj.ref ? " selected" : "");
+          cell.dataset.ui = "object-dir-cell";
+          cell.dataset.objectRef = obj.ref;
+
+          const ico = document.createElement("span");
+          ico.className = "object-dir-icon";
+          ico.appendChild(iconForObjectKind(obj.normalizedKind, 14));
+          cell.appendChild(ico);
+
+          const nm = document.createElement("span");
+          nm.className = "object-dir-name";
+          nm.textContent = obj.name || obj.ref;
+          cell.appendChild(nm);
+
+          if (obj.state && obj.state !== "active") {
+            const stTag = document.createElement("span");
+            stTag.className = "object-dir-state-tag";
+            stTag.textContent = objectStateLabel(obj.state);
+            cell.appendChild(stTag);
+          }
+
+          if (obj.realmPath && obj.realmPath !== state.activeRealmPath) {
+            const rHint = document.createElement("span");
+            rHint.className = "object-dir-realm";
+            rHint.textContent = obj.realmPath;
+            cell.appendChild(rHint);
+          }
+
+          const chev = document.createElement("span");
+          chev.className = "object-dir-chev";
+          chev.appendChild(ICONS.chevronRight());
+          cell.appendChild(chev);
+
+          cell.title = [obj.ref, obj.resolvedAliases.length > 0 ? obj.resolvedAliases.join(", ") : "", obj.realmPath].filter(Boolean).join(" · ");
+          cell.addEventListener("click", () => { void selectObjectByRef(obj.ref, false); });
+          grid.appendChild(cell);
+        }
+        grpSec.appendChild(grid);
+      } else {
+        const list = document.createElement("div");
+        list.className = "objects-detail-list";
+        list.dataset.ui = "objects-detail-list";
+        list.dataset.layout = "detailed";
+
+        for (const obj of grp.items) {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "object-dir-row" + (state.selectedObject?.ref === obj.ref ? " selected" : "");
+          row.dataset.ui = "object-dir-row";
+          row.dataset.objectRef = obj.ref;
+
+          const ico = document.createElement("span");
+          ico.className = "object-dir-icon";
+          ico.appendChild(iconForObjectKind(obj.normalizedKind, 15));
+          row.appendChild(ico);
+
+          const ident = document.createElement("span");
+          ident.className = "object-dir-ident";
+          const nm = document.createElement("span");
+          nm.className = "object-dir-name";
+          nm.textContent = obj.name || obj.ref;
+          ident.appendChild(nm);
+
+          if (obj.state && obj.state !== "active") {
+            const stTag = document.createElement("span");
+            stTag.className = "object-dir-state-tag";
+            stTag.textContent = objectStateLabel(obj.state);
+            ident.appendChild(stTag);
+          }
+          row.appendChild(ident);
+
+          const secondaryText = obj.resolvedScope || (obj.resolvedAliases.length > 0 ? obj.resolvedAliases.join(", ") : "");
+          const scopeEl = document.createElement("span");
+          scopeEl.className = "object-dir-scope";
+          if (secondaryText) {
+            scopeEl.textContent = secondaryText;
+            scopeEl.title = secondaryText;
+          }
+          row.appendChild(scopeEl);
+
+          const right = document.createElement("span");
+          right.className = "object-dir-right";
+          if (obj.realmPath && obj.realmPath !== state.activeRealmPath) {
+            const rHint = document.createElement("span");
+            rHint.className = "object-dir-realm";
+            rHint.textContent = obj.realmPath;
+            right.appendChild(rHint);
+          }
+          const chev = document.createElement("span");
+          chev.className = "object-dir-chev";
+          chev.appendChild(ICONS.chevronRight());
+          right.appendChild(chev);
+          row.appendChild(right);
+
+          row.title = [obj.ref, secondaryText, obj.realmPath].filter(Boolean).join(" · ");
+          row.addEventListener("click", () => { void selectObjectByRef(obj.ref, false); });
+          list.appendChild(row);
+        }
+        grpSec.appendChild(list);
+      }
+
+      listWrap.appendChild(grpSec);
+    }
+  }
+
+  renderObjectsDirectory();
   sec.appendChild(listWrap);
   return sec;
 }
@@ -5173,6 +5921,7 @@ function buildObjectPage() {
   const kindCrumb = document.createElement("span");
   kindCrumb.className = "object-crumb-kind";
   kindCrumb.textContent = objectKindLabel(card.kind);
+  if (card.kind) kindCrumb.title = String(card.kind);
   crumbNav.appendChild(kindCrumb);
 
   const sep2 = document.createElement("span");
@@ -5204,6 +5953,13 @@ function buildObjectPage() {
 
   const titleRow = document.createElement("div");
   titleRow.className = "object-page-title-row";
+
+  const titleIcon = document.createElement("span");
+  titleIcon.className = "object-page-kind-icon";
+  titleIcon.dataset.ui = "object-page-kind-icon";
+  titleIcon.title = objectKindLabel(card.kind) + (card.kind ? (" (" + card.kind + ")") : "");
+  titleIcon.appendChild(iconForObjectKind(card.kind, 20));
+  titleRow.appendChild(titleIcon);
 
   const h1 = document.createElement("h1");
   h1.className = "object-page-title";
@@ -7898,7 +8654,7 @@ function renderModal() {
           top.className = "search-result-top";
           const leftTitle = document.createElement("span");
           leftTitle.className = "search-result-title-wrap";
-          leftTitle.appendChild(ICONS.objects());
+          leftTitle.appendChild(iconForObjectKind(m.obj.kind, 14));
           const tEl = document.createElement("span");
           tEl.className = "search-result-title";
           tEl.textContent = m.ref;
@@ -8232,6 +8988,259 @@ function renderModal() {
         void submitComposer();
       }
     });
+  } else if (state.modal === "create-object") {
+    panel.dataset.ui = "create-object-modal";
+    panel.classList.add("create-object-modal");
+
+    const canWriteRealm = isPulseRealmWritable(state.activeRealmPath);
+
+    const head = document.createElement("div");
+    head.className = "composer-header";
+    const ctx = document.createElement("span");
+    ctx.className = "composer-context";
+    ctx.textContent = st("newObjectTitle", state.activeRealmPath);
+    head.appendChild(ctx);
+    head.appendChild(makeIconBtn(ICONS.close(), st("composerClose"), () => {
+      closeModal();
+    }));
+    panel.appendChild(head);
+
+    const body = document.createElement("div");
+    body.className = "create-object-body";
+
+    // Category (kind) field with live icon preview + custom slug input + suggested chips
+    const kindField = document.createElement("div");
+    kindField.className = "create-object-field";
+    const kindLbl = document.createElement("label");
+    kindLbl.className = "create-object-label";
+    kindLbl.htmlFor = "create-object-kind-input";
+    kindLbl.textContent = st("newObjectKindLabel");
+    kindField.appendChild(kindLbl);
+
+    const kindRow = document.createElement("div");
+    kindRow.className = "create-object-kind-row";
+
+    const iconPreview = document.createElement("span");
+    iconPreview.className = "create-object-kind-preview";
+    iconPreview.dataset.ui = "create-object-kind-preview";
+
+    const kindInp = document.createElement("input");
+    kindInp.id = "create-object-kind-input";
+    kindInp.type = "text";
+    kindInp.className = "create-object-input";
+    kindInp.dataset.ui = "create-object-kind-input";
+    kindInp.placeholder = st("newObjectKindPlaceholder");
+    kindInp.value = state.createObjectKind;
+    kindInp.autocomplete = "off";
+    kindInp.spellcheck = false;
+
+    const kindPreviewBadge = document.createElement("span");
+    kindPreviewBadge.className = "create-object-kind-resolved";
+    kindPreviewBadge.dataset.ui = "create-object-kind-resolved";
+
+    kindRow.appendChild(iconPreview);
+    kindRow.appendChild(kindInp);
+    kindRow.appendChild(kindPreviewBadge);
+    kindField.appendChild(kindRow);
+
+    const existingKinds = Array.from(new Set(
+      (state.realmObjects || []).map((o) => String(o.kind || "").trim().toLowerCase()).filter(Boolean),
+    ));
+    const suggestedKinds = Array.from(new Set([
+      ...existingKinds,
+      "service",
+      "project",
+      "person",
+      "repo",
+      "database",
+      "cluster",
+      "vendor",
+      "workflow",
+      "agent",
+      "domain",
+      "channel",
+      "tool",
+    ])).slice(0, 12);
+
+    const chipBar = document.createElement("div");
+    chipBar.className = "create-object-chips";
+    chipBar.dataset.ui = "create-object-kind-chips";
+    const chipBtns = [];
+    for (const sk of suggestedKinds) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "create-object-chip" + (String(state.createObjectKind || "").trim().toLowerCase() === sk ? " active" : "");
+      chip.dataset.kindOption = sk;
+      chip.title = sk;
+      chip.appendChild(iconForObjectKind(sk, 13));
+      const cLbl = document.createElement("span");
+      cLbl.textContent = objectKindLabel(sk);
+      chip.appendChild(cLbl);
+      chip.addEventListener("click", () => {
+        state.createObjectKind = sk;
+        kindInp.value = sk;
+        updateKindPreviewAndCli();
+      });
+      chipBtns.push(chip);
+      chipBar.appendChild(chip);
+    }
+    kindField.appendChild(chipBar);
+    body.appendChild(kindField);
+
+    // Object Name field
+    const nameField = document.createElement("div");
+    nameField.className = "create-object-field";
+    const nameLbl = document.createElement("label");
+    nameLbl.className = "create-object-label";
+    nameLbl.htmlFor = "create-object-name-input";
+    nameLbl.textContent = st("newObjectNameLabel");
+    nameField.appendChild(nameLbl);
+
+    const nameInp = document.createElement("input");
+    nameInp.id = "create-object-name-input";
+    nameInp.type = "text";
+    nameInp.className = "create-object-input";
+    nameInp.dataset.ui = "create-object-name-input";
+    nameInp.placeholder = st("newObjectNamePlaceholder");
+    nameInp.value = state.createObjectName;
+    nameInp.autocomplete = "off";
+    nameField.appendChild(nameInp);
+    body.appendChild(nameField);
+
+    // Optional Parent field
+    const parentField = document.createElement("div");
+    parentField.className = "create-object-field";
+    const parentLbl = document.createElement("label");
+    parentLbl.className = "create-object-label";
+    parentLbl.htmlFor = "create-object-parent-input";
+    parentLbl.textContent = st("newObjectParentLabel");
+    parentField.appendChild(parentLbl);
+
+    const parentInp = document.createElement("input");
+    parentInp.id = "create-object-parent-input";
+    parentInp.type = "text";
+    parentInp.className = "create-object-input";
+    parentInp.dataset.ui = "create-object-parent-input";
+    parentInp.placeholder = st("newObjectParentPlaceholder");
+    parentInp.value = state.createObjectParent;
+    parentInp.autocomplete = "off";
+    parentField.appendChild(parentInp);
+    body.appendChild(parentField);
+
+    const inlineErr = document.createElement("div");
+    inlineErr.className = "composer-inline-alert create-object-error";
+    inlineErr.dataset.ui = "create-object-error";
+    inlineErr.setAttribute("role", "alert");
+    if (state.createObjectError) {
+      inlineErr.textContent = state.createObjectError;
+    } else {
+      inlineErr.style.display = "none";
+    }
+    body.appendChild(inlineErr);
+
+    let cliCodeEl = null;
+    let currentCliCmd = buildCreateObjectCliCommand(
+      state.activeRealmPath,
+      state.createObjectKind,
+      state.createObjectName,
+      state.createObjectParent,
+    );
+
+    if (!canWriteRealm) {
+      const roBox = document.createElement("div");
+      roBox.className = "create-object-readonly-box";
+      roBox.dataset.ui = "create-object-cli-fallback";
+
+      const roHint = document.createElement("div");
+      roHint.className = "create-object-readonly-hint";
+      roHint.textContent = st("newObjectReadOnlyHint");
+      roBox.appendChild(roHint);
+
+      const cmdRow = document.createElement("div");
+      cmdRow.className = "cli-cmd-row";
+      cliCodeEl = document.createElement("code");
+      cliCodeEl.className = "cli-cmd-text";
+      cliCodeEl.dataset.ui = "create-object-cli-text";
+      cliCodeEl.textContent = currentCliCmd;
+      cliCodeEl.title = currentCliCmd;
+      cmdRow.appendChild(cliCodeEl);
+      const copyBtn = makeIconBtn(ICONS.copy(), st("copyCmd"), () => copyText(currentCliCmd));
+      copyBtn.dataset.ui = "create-object-copy-cli";
+      cmdRow.appendChild(copyBtn);
+      roBox.appendChild(cmdRow);
+      body.appendChild(roBox);
+    }
+
+    panel.appendChild(body);
+
+    const foot = document.createElement("div");
+    foot.className = "composer-footer create-object-footer";
+    const realmHint = document.createElement("span");
+    realmHint.className = "create-object-realm-hint";
+    realmHint.textContent = state.activeRealmPath;
+    foot.appendChild(realmHint);
+
+    let submitBtn = null;
+    if (canWriteRealm) {
+      submitBtn = document.createElement("button");
+      submitBtn.type = "button";
+      submitBtn.className = "meru-btn primary";
+      submitBtn.dataset.ui = "create-object-submit";
+      submitBtn.disabled = state.createObjectSubmitting;
+      submitBtn.textContent = state.createObjectSubmitting ? st("newObjectSubmitting") : st("newObjectSubmit");
+      submitBtn.addEventListener("click", () => { void submitCreateObject(); });
+      foot.appendChild(submitBtn);
+    }
+    panel.appendChild(foot);
+
+    function updateKindPreviewAndCli() {
+      const k = String(state.createObjectKind || "").trim().toLowerCase();
+      clearEl(iconPreview);
+      iconPreview.appendChild(iconForObjectKind(k || "object", 16));
+      const isValidKind = Boolean(k) && SAFE_OBJ_KIND_RE.test(k) && k !== "file";
+      kindPreviewBadge.textContent = isValidKind ? objectKindLabel(k) : "—";
+      kindPreviewBadge.title = k || "";
+      kindInp.classList.toggle("is-invalid", Boolean(k) && !isValidKind);
+      for (const cb of chipBtns) {
+        cb.classList.toggle("active", cb.dataset.kindOption === k);
+      }
+      if (state.createObjectError) {
+        state.createObjectError = null;
+        inlineErr.textContent = "";
+        inlineErr.style.display = "none";
+      }
+      if (!canWriteRealm && cliCodeEl) {
+        currentCliCmd = buildCreateObjectCliCommand(
+          state.activeRealmPath,
+          k,
+          state.createObjectName,
+          state.createObjectParent,
+        );
+        cliCodeEl.textContent = currentCliCmd;
+        cliCodeEl.title = currentCliCmd;
+      }
+    }
+
+    kindInp.addEventListener("input", () => {
+      state.createObjectKind = kindInp.value;
+      updateKindPreviewAndCli();
+    });
+    nameInp.addEventListener("input", () => {
+      state.createObjectName = nameInp.value;
+      updateKindPreviewAndCli();
+    });
+    parentInp.addEventListener("input", () => {
+      state.createObjectParent = parentInp.value;
+      updateKindPreviewAndCli();
+    });
+    panel.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && canWriteRealm) {
+        ev.preventDefault();
+        void submitCreateObject();
+      }
+    });
+
+    updateKindPreviewAndCli();
   } else if (state.modal === "settings") {
     const head = document.createElement("div");
     head.className = "inspector-head";

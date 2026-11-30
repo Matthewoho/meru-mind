@@ -1651,6 +1651,18 @@ html[data-theme="dark"] .status-dot.turn-ended {
   gap: 10px;
 }
 
+.object-page-kind-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--meru-surface-control);
+  color: var(--meru-fg-secondary);
+  flex-shrink: 0;
+}
+
 .object-page-title {
   margin: 0;
   font-size: var(--meru-fs-lg);
@@ -2367,44 +2379,155 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   flex-wrap: wrap;
 }
 
-/* Objects Grid & List */
-.object-chip-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 8px;
+/* Objects Directory (Linear / GitHub Constrained Borderless Hairline Layout, max-width 960px) */
+.objects-directory {
+  max-width: 960px;
 }
 
-.object-row-btn {
+.objects-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--meru-radius-sm);
-  border: 1px solid var(--meru-rule);
-  background: var(--meru-surface);
+  margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+
+.objects-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.objects-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.objects-search-input {
+  min-width: 170px;
+  flex: 0 1 220px;
+}
+
+.objects-kind-pills {
+  gap: 4px;
+}
+
+.objects-kind-pill {
+  gap: 5px;
+}
+
+.objects-pill-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--meru-fg-muted);
+  opacity: 0.85;
+}
+
+.objects-directory-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.objects-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.objects-group-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 6px 8px;
+  border-bottom: 1px solid var(--meru-rule);
+  font-size: var(--meru-fs-xs);
+  font-weight: 600;
+  color: var(--meru-fg-secondary);
+}
+
+.objects-group-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--meru-fg-muted);
+  flex-shrink: 0;
+}
+
+.objects-group-sep {
+  color: var(--meru-fg-muted);
+  opacity: 0.55;
+}
+
+.objects-group-count {
+  font-family: var(--meru-mono);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--meru-fg-muted);
+}
+
+/* Mode A: Detailed 1-column borderless Linear-style rows */
+.objects-detail-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.object-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 8px;
+  border: none;
+  border-bottom: 1px solid var(--meru-rule);
+  border-radius: 0;
+  background: transparent;
   cursor: pointer;
   text-align: left;
   min-width: 0;
-  transition: border-color 110ms ease, background 110ms ease;
+  transition: background 110ms ease;
 }
-.object-row-btn:hover {
-  border-color: var(--meru-border-strong);
-  background: var(--meru-surface-subtle);
+.object-dir-row:hover {
+  background: var(--meru-surface-control);
 }
-.object-row-btn.selected {
-  border-color: var(--meru-data-hue);
+.object-dir-row.selected {
   background: var(--meru-data-tint);
 }
-
-.object-row-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+.object-dir-row:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -2px;
 }
 
-.object-row-name {
+.object-dir-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--meru-fg-muted);
+  flex-shrink: 0;
+  transition: color 110ms ease;
+}
+.object-dir-row:hover .object-dir-icon,
+.object-dir-cell:hover .object-dir-icon {
+  color: var(--meru-fg);
+}
+
+.object-dir-ident {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  min-width: 176px;
+  max-width: 42%;
+  min-height: 20px;
+}
+
+.object-dir-name {
   font-size: var(--meru-fs-sm);
   font-weight: 500;
   color: var(--meru-fg);
@@ -2413,8 +2536,244 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   white-space: nowrap;
 }
 
-.object-row-kind {
+.object-dir-state-tag {
   font-size: 11px;
+  font-weight: 500;
+  padding: 0 6px;
+  line-height: 17px;
+  border-radius: 999px;
+  background: var(--meru-chip-bg);
+  color: var(--meru-fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.object-dir-scope {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--meru-fs-xs);
+  color: var(--meru-fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.object-dir-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.object-dir-realm {
+  font-family: var(--meru-mono);
+  font-size: 11px;
+  color: var(--meru-fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.object-dir-chev {
+  display: inline-flex;
+  align-items: center;
+  color: var(--meru-fg-muted);
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+.object-dir-row:hover .object-dir-chev,
+.object-dir-row:focus-visible .object-dir-chev,
+.object-dir-cell:hover .object-dir-chev,
+.object-dir-cell:focus-visible .object-dir-chev {
+  opacity: 0.85;
+  transform: translateX(1px);
+}
+
+/* Mode B: Compact 3-column borderless hairline directory inside max-width 960px */
+.objects-compact-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  column-gap: 20px;
+  row-gap: 0;
+}
+
+.object-dir-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 6px;
+  border: none;
+  border-bottom: 1px solid var(--meru-rule);
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  transition: background 110ms ease;
+}
+.object-dir-cell:hover {
+  background: var(--meru-surface-control);
+}
+.object-dir-cell.selected {
+  background: var(--meru-data-tint);
+}
+.object-dir-cell:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -2px;
+}
+.object-dir-cell .object-dir-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@media (max-width: 860px) {
+  .objects-compact-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 14px;
+  }
+}
+@media (max-width: 560px) {
+  .objects-compact-grid {
+    grid-template-columns: 1fr;
+  }
+  .object-dir-ident {
+    min-width: 0;
+    max-width: 58%;
+  }
+}
+
+/* Create Object Modal (Custom Category + Live Icon Preview + Read-Only CLI Fallback) */
+.create-object-modal {
+  max-width: 500px;
+}
+
+.create-object-body {
+  padding: 14px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.create-object-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.create-object-label {
+  font-size: var(--meru-fs-xs);
+  font-weight: 500;
+  color: var(--meru-fg-secondary);
+}
+
+.create-object-kind-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.create-object-kind-preview {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--meru-radius-sm);
+  border: 1px solid var(--meru-border);
+  background: var(--meru-surface-subtle);
+  color: var(--meru-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.create-object-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--meru-radius-sm);
+  border: 1px solid var(--meru-border-strong);
+  background: var(--meru-surface);
+  color: var(--meru-fg);
+  font-size: var(--meru-fs-sm);
+  outline: none;
+  transition: border-color 110ms ease;
+}
+.create-object-input:focus {
+  border-color: var(--meru-data-hue);
+}
+.create-object-input.is-invalid {
+  border-color: var(--meru-status-err);
+}
+
+.create-object-kind-resolved {
+  font-size: var(--meru-fs-xs);
+  color: var(--meru-fg-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 0 8px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  background: var(--meru-surface-control);
+}
+
+.create-object-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.create-object-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--meru-border);
+  background: transparent;
+  color: var(--meru-fg-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.create-object-chip:hover {
+  background: var(--meru-surface-control);
+  color: var(--meru-fg);
+}
+.create-object-chip.active {
+  background: var(--meru-surface-hover);
+  border-color: var(--meru-border-strong);
+  color: var(--meru-fg);
+  font-weight: 500;
+}
+
+.create-object-readonly-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--meru-radius-sm);
+  border: 1px solid var(--meru-rule);
+  background: var(--meru-surface-subtle);
+}
+
+.create-object-readonly-hint {
+  font-size: var(--meru-fs-xs);
+  color: var(--meru-fg-secondary);
+  line-height: 1.45;
+}
+
+.create-object-footer {
+  justify-content: space-between;
+}
+
+.create-object-realm-hint {
+  font-family: var(--meru-mono);
+  font-size: 11.5px;
   color: var(--meru-fg-muted);
 }
 
@@ -3799,8 +4158,31 @@ mark.meru-hl {
 
 /* ==================== Slice 2 (v0.8.0): Object Forest, Unfiled Triage, Mentions & ⌘K Objects ==================== */
 
+.nav-group-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 4px;
+}
+.nav-group-label-row .nav-group-label {
+  padding-top: 0;
+  padding-bottom: 0;
+}
 .nav-group-label-objects {
   margin-top: 14px;
+  margin-bottom: 4px;
+}
+.nav-group-add-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--meru-fg-muted);
+}
+.nav-group-add-btn:hover {
+  color: var(--meru-fg);
+}
+.obj-forest-icon {
+  opacity: 0.78;
 }
 
 .sidebar-object-forest {

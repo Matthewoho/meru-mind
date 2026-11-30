@@ -381,6 +381,8 @@ export function createMindClient(options = {}) {
     write: (input) => apiRequest("POST", "/v1/write", { body: input }),
     move: (input) => apiRequest("POST", "/v1/move", { body: input }),
     objects: {
+      create: (input) =>
+        apiRequest("POST", "/v1/objects", { body: input }),
       link: (objectRef, entryId) =>
         apiRequest("POST", "/v1/objects/link", { body: { objectRef, entryId } }),
     },
