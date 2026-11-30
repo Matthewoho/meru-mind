@@ -102,8 +102,8 @@ const DEFAULT_BUSY_TIMEOUT_MS = 30000;
  * rejects bare Julian-day numbers (`'2099'`), calendar rollovers (`'2026-02-31'`), non-T/space
  * separators, and hour `'24'` so SQLite and JS never diverge on proposal recency windowing.
  */
-function strictIsoUnixEpochSql(col: string): string {
-  const t = `trim(${col}, ' ' || char(9, 10, 13))`;
+export function strictIsoUnixEpochSql(col: string): string {
+  const t = `trim(${col}, ' ' || char(9, 10, 11, 12, 13))`;
   return `CASE WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND date(substr(${t}, 1, 10)) = substr(${t}, 1, 10) AND (length(${t}) = 10 OR (substr(${t}, 11, 1) IN ('T', ' ') AND substr(${t}, 12, 2) GLOB '[0-2][0-9]' AND substr(${t}, 12, 2) < '24')) THEN unixepoch(${t}, 'subsec') ELSE NULL END`;
 }
 const OCCURRED_TS_SQL = strictIsoUnixEpochSql("p.occurred_at");

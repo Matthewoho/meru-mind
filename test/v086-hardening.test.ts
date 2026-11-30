@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
+import { strictIsoUnixEpochSql } from "../src/adapters/sqlite-db.js";
 import {
   buildSnippet,
   computeHighlightRanges,
@@ -164,6 +166,24 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
         /Invalid object name/,
       );
     }
+    // Control/bidi chars MUST be escaped as \uXXXX in error messages (zero raw ESC/bidi to terminal)
+    let escErrMsg = "";
+    try {
+      assertValidObjectRefParts("service", "bad\u001b[2J\u202ename");
+    } catch (err) {
+      escErrMsg = (err as Error).message;
+    }
+    expect(escErrMsg).toContain('Invalid object name "bad\\u001b[2J\\u202ename"');
+    expect(escErrMsg).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202e]/);
+
+    let printableErrMsg = "";
+    try {
+      assertValidObjectRefParts("service", "foo//bar");
+    } catch (err) {
+      printableErrMsg = (err as Error).message;
+    }
+    expect(printableErrMsg).toContain('Invalid object name "foo//bar"');
+
     // Legitimate Unicode/CJK/Persian ZWNJ/emoji names still pass
     expect(isRoundTrippableObjectRef("service", "billing-api")).toBe(true);
     expect(isRoundTrippableObjectRef("service", "支付网关")).toBe(true);
@@ -1293,5 +1313,121 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
     const flightRow = flightPane.querySelector('[data-work-key="ENG-42"]')!;
     expect(flightRow).not.toBeNull();
     assertNoDuplicateSegments(flightRow.title, "work-flight row");
+  });
+
+  it("7. Exhaustive JS-vs-SQLite ISO-8601 fuzz matrix: 0 mismatches and 0ms drift across lowercase z, tz whitespace, sub-ms rounding, rollovers & non-ISO inputs", () => {
+    const memDb = new DatabaseSync(":memory:");
+    try {
+      const stmt = memDb.prepare(
+        `WITH v(x) AS (SELECT ?) SELECT ${strictIsoUnixEpochSql("v.x")} AS ts FROM v`,
+      );
+
+      // Direct spot checks for the R2 60k-fuzz findings
+      const spotCases = [
+        "2026-10-16T20:02:02z",
+        "2026-10-16T20:02:02 Z",
+        "2026-10-16T20:02:02   +08:00",
+        "2026-10-16T20:02:02\t-05:30",
+        "2026-10-16T20:02:02.1234Z",
+        "2026-10-16T20:02:02.1235Z",
+        "2026-10-16T20:02:02.1239Z",
+        "2026-10-16T20:02:02.0035Z",
+        "2026-10-16T20:02:02.9999Z",
+        "2026-10-16T20:02:02\u000b",
+        "2026-10-16T20:02:02\f",
+        "2026-10-16t20:02:02Z",
+      ];
+      for (const c of spotCases) {
+        const sqlRow = stmt.get(c) as { ts: number | null };
+        const sqlMs = sqlRow.ts === null ? null : Math.round(sqlRow.ts * 1000);
+        const jsMs = parseStrictSqlCompatibleIsoMs(c);
+        expect(jsMs, `spot parity mismatch on ${JSON.stringify(c)}`).toBe(sqlMs);
+      }
+
+      // Cartesian fuzz matrix across dates × seps × times × tz-spaces × timezones × outer whitespace
+      const dates = [
+        "2026-10-16",
+        "2024-02-29",
+        "2026-02-29",
+        "2026-02-31",
+        "2026-04-31",
+        "2026-13-01",
+        "0050-01-01",
+        "2099-01-01",
+        "2026/09/01",
+        "Sep 1 2026",
+        "2099",
+        "now",
+      ];
+      const seps = ["", "T", "t", " ", "  ", "\t"];
+      const times = [
+        "",
+        "00:00",
+        "12:34",
+        "23:59:59",
+        "24:00:00",
+        "20:02:02.1",
+        "20:02:02.1234",
+        "20:02:02.1235",
+        "20:02:02.1239",
+        "20:02:02.0035",
+        "20:02:02.9999",
+        "20:02:02.",
+        "12:60:00",
+      ];
+      const tzSpaces = ["", " ", "\t", "\n", "\u000b"];
+      const tzs = [
+        "",
+        "Z",
+        "z",
+        "+00:00",
+        "-00:00",
+        "+08:00",
+        "-05:30",
+        "+14:59",
+        "+15:00",
+        "+0800",
+        "+08:60",
+        " garbage",
+      ];
+      const wraps: Array<[string, string]> = [
+        ["", ""],
+        [" ", " "],
+        ["\t", "\n"],
+        ["\u000b", "\f"],
+      ];
+
+      let checked = 0;
+      const mismatches: Array<{ s: string; sqlMs: number | null; jsMs: number | null }> = [];
+      for (const d of dates) {
+        for (const sep of seps) {
+          for (const tm of times) {
+            if (sep === "" && tm !== "") continue;
+            for (const tzSp of tzSpaces) {
+              if (tm === "" && tzSp !== "") continue;
+              for (const tz of tzs) {
+                if (tm === "" && tz !== "" && tz !== "Z" && tz !== "z" && tz !== "+08:00") {
+                  continue;
+                }
+                const [pre, post] = wraps[checked % wraps.length]!;
+                const candidate = `${pre}${d}${sep}${tm}${tzSp}${tz}${post}`;
+                checked += 1;
+                const sqlRow = stmt.get(candidate) as { ts: number | null };
+                const sqlMs = sqlRow.ts === null ? null : Math.round(sqlRow.ts * 1000);
+                const jsMs = parseStrictSqlCompatibleIsoMs(candidate);
+                if (sqlMs !== jsMs && mismatches.length < 10) {
+                  mismatches.push({ s: candidate, sqlMs, jsMs });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      expect(checked).toBeGreaterThan(5000);
+      expect(mismatches).toEqual([]);
+    } finally {
+      memDb.close();
+    }
   });
 });

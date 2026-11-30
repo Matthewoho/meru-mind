@@ -37,6 +37,15 @@ const SHELL_CTRL_STRIP_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
 const CONTROL_CHAR_RE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/;
+const CONTROL_CHAR_GLOBAL_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+
+function escapeControlCharsForError(value: string): string {
+  return value.replace(
+    CONTROL_CHAR_GLOBAL_RE,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
 
 /**
  * Strict allowlist for bare object references embedded in copy-and-run CLI hints.
@@ -129,18 +138,20 @@ export function isRoundTrippableObjectRef(kind: string, name: string): boolean {
 
 export function assertValidObjectRefParts(kind: string, name: string): void {
   if (!OBJECT_KIND_RE.test(kind) || kind === "file") {
+    const safeKind = escapeControlCharsForError(kind);
     throw new MindError(
       "INVALID_INPUT",
-      `Invalid object kind "${kind}". Kind must match /^[a-z][a-z0-9_-]*$/ and cannot be reserved "file".`,
+      `Invalid object kind "${safeKind}". Kind must match /^[a-z][a-z0-9_-]*$/ and cannot be reserved "file".`,
       {
         try: 'meru-mind object create --in /ops --kind service --name api-gateway',
       },
     );
   }
   if (!isRoundTrippableObjectRef(kind, name)) {
+    const safeName = escapeControlCharsForError(name);
     throw new MindError(
       "INVALID_INPUT",
-      `Invalid object name "${name}" for kind "${kind}". Names cannot contain whitespace, control characters, "//", trailing "/", or collide with reserved ref prefixes.`,
+      `Invalid object name "${safeName}" for kind "${kind}". Names cannot contain whitespace, control characters, "//", trailing "/", or collide with reserved ref prefixes.`,
       {
         try: `meru-mind object create --in /ops --kind ${kind} --name example-name`,
       },

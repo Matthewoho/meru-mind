@@ -9,22 +9,23 @@ export const RECENT_PROPOSAL_WINDOW_MS =
   RECENT_PROPOSAL_WINDOW_DAYS * 24 * 60 * 60 * 1000;
 
 const STRICT_SQL_ISO_RE =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-](\d{2}):(\d{2}))?)?$/;
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:[ \t\n\r\v\f]*([Zz]|[+-](\d{2}):(\d{2})))?)?$/;
 
 /**
  * Strict ISO-8601 UTC/offset timestamp parser matching guarded SQLite `unixepoch(..., 'subsec')`
- * semantics down to the millisecond:
- * - Accepts `YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM[:SS[.fff...]][Z|±HH:MM]` (after ASCII whitespace trim).
+ * semantics down to the exact millisecond:
+ * - Accepts `YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM[:SS[.fff...]][<ascii-ws>*(Z|z|±HH:MM)]`
+ *   (after trimming ASCII whitespace `[ \t\n\r\v\f]`).
  * - Rejects non-ISO dates (`Sep 1 2026`, `2026/09/01`), bare numbers (`2099`), colon-less offsets
  *   (`+0800`), invalid calendar dates (`2026-02-31`, `2026-02-29`), hour `24`, and offsets `> ±14:59`.
  * - Treats timezone-less timestamps strictly as UTC (never local timezone), matching SQLite.
- * - Truncates sub-millisecond fractional digits to ms precision, matching SQLite `unixepoch(..., 'subsec')`.
+ * - Matches SQLite `parseHhMmSs` + `computeJD` millisecond rounding (`min(sec*1000+999, floor((sec+frac)*1000+0.5))`).
  */
 export function parseStrictSqlCompatibleIsoMs(
   raw: string | null | undefined,
 ): number | null {
   if (typeof raw !== "string") return null;
-  const trimmed = raw.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  const trimmed = raw.replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, "");
   if (!trimmed) return null;
   const m = STRICT_SQL_ISO_RE.exec(trimmed);
   if (!m) return null;
@@ -46,9 +47,21 @@ export function parseStrictSqlCompatibleIsoMs(
     second = m[6] !== undefined ? Number(m[6]) : 0;
     if (hour > 23 || minute > 59 || second > 59) return null;
     if (m[7] !== undefined) {
-      ms = Number(m[7].slice(0, 3).padEnd(3, "0"));
+      // Match SQLite parseHhMmSs + computeJD bit-for-bit (cap frac digits to avoid Infinity)
+      const fracStr = m[7].slice(0, 15);
+      let r = 0;
+      let rScale = 1;
+      for (let i = 0; i < fracStr.length; i += 1) {
+        r = r * 10 + (fracStr.charCodeAt(i) - 48);
+        rScale *= 10;
+      }
+      const secMs = Math.min(
+        second * 1000 + 999,
+        Math.floor((second + r / rScale) * 1000 + 0.5),
+      );
+      ms = secMs - second * 1000;
     }
-    if (m[8] && m[8] !== "Z") {
+    if (m[8] && m[8] !== "Z" && m[8] !== "z") {
       const sign = m[8][0] === "-" ? -1 : 1;
       const tzHour = Number(m[9]);
       const tzMin = Number(m[10]);
