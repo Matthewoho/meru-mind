@@ -11,6 +11,7 @@ import {
   createMindEngine,
   CURRENT_SCHEMA_VERSION,
   MAX_TOTAL_SESSIONS,
+  MindError,
   MindPulseStore,
   PULSE_SNAPSHOT_VERSION,
   RemoteMindSurface,
@@ -515,6 +516,45 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
     expect(JSON.stringify(probePulseRes)).not.toContain("secret-worker");
     expect(JSON.stringify(probePulseRes)).not.toContain("secret-branch");
 
+    // 4. Direct unit verification of inner MindPulseStore defense-in-depth noPulse guards
+    const opsRealm = srv.engine.db.getRealmByPath(srv.orgId, "/ops")!;
+    const noPulsePrincipal: Principal = {
+      tokenId: probeTok.record.id,
+      orgId: srv.orgId,
+      actor: { id: "ops-probe", kind: "agent" },
+      boundRealmId: opsRealm.id,
+      boundSource: "token",
+      authKind: "bearer",
+      noPulse: true,
+    };
+    const directStore = new MindPulseStore();
+    directStore.observe({
+      db: srv.engine.db,
+      principal: noPulsePrincipal,
+      sessionTag: "direct-no-pulse-obs",
+      realmId: opsRealm.id,
+      actionKind: "write",
+      activity: 'wrote finding: "Should be ignored"',
+      mode: "working",
+    });
+    expect(directStore.size()).toBe(0);
+
+    let directErr: unknown = null;
+    try {
+      directStore.declare({
+        db: srv.engine.db,
+        principal: noPulsePrincipal,
+        sessionId: "direct-no-pulse-decl",
+        realmRef: "/ops",
+        note: "Should throw ACCESS_DENIED",
+      });
+    } catch (err) {
+      directErr = err;
+    }
+    expect(directErr).toBeInstanceOf(MindError);
+    expect((directErr as MindError).code).toBe("ACCESS_DENIED");
+    expect(directStore.size()).toBe(0);
+
     await probeSurf.close();
     await normalSurf.close();
     await secretSurf.close();
@@ -802,6 +842,97 @@ describe("v0.8.4 C2 — Remove 16-Session Cap, Priority Eviction & Eliminate Emp
       await notedNav.close();
       await admin.close();
     }
+  });
+
+  it("C2.4 Cross-principal noisy-neighbor fair eviction prevents one spamming principal from flushing another principal's working or turn_ended sessions", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v084-c2-fair-evict-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const rootRealm = srv.engine.db.listRealms()[0]!;
+    const principalA: Principal = {
+      tokenId: "tok_noisy_a",
+      orgId: srv.orgId,
+      actor: { id: "noisy-a", kind: "agent" },
+      boundRealmId: rootRealm.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+    const principalB: Principal = {
+      tokenId: "tok_quiet_b",
+      orgId: srv.orgId,
+      actor: { id: "quiet-b", kind: "agent" },
+      boundRealmId: rootRealm.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+
+    const store = new MindPulseStore({ maxTotalSessions: 8 });
+    const t0 = 1_760_000_000_000;
+
+    // Principal B holds 1 active working session + 1 turn_ended session (2 total)
+    store.declare({
+      db: srv.engine.db,
+      principal: principalB,
+      sessionId: "b-working",
+      mode: "working",
+      nowMs: t0,
+    });
+    store.declare({
+      db: srv.engine.db,
+      principal: principalB,
+      sessionId: "b-ended",
+      event: "turn_end",
+      mode: "working",
+      nowMs: t0 + 1_000,
+    });
+
+    // Principal A floods 8 working sessions -> once pool fills (A=6, B=2), A MUST evict ONLY A's own oldest!
+    for (let i = 0; i < 8; i += 1) {
+      store.declare({
+        db: srv.engine.db,
+        principal: principalA,
+        sessionId: `a-work-${i}`,
+        mode: "working",
+        nowMs: t0 + 10_000 + i * 1_000,
+      });
+    }
+
+    expect(store.size()).toBe(8);
+    const visible = store.listVisible({
+      db: srv.engine.db,
+      principal: principalB,
+      nowMs: t0 + 20_000,
+    });
+    const visibleTags = new Set(visible.map((p) => p.sessionTag));
+
+    // BOTH of Principal B's sessions (working AND turn_ended) MUST survive 100%
+    expect(visibleTags.has("b-working")).toBe(true);
+    expect(visibleTags.has("b-ended")).toBe(true);
+    // Principal A's 2 oldest sessions were evicted while its 6 newest survived
+    expect(visibleTags.has("a-work-0")).toBe(false);
+    expect(visibleTags.has("a-work-1")).toBe(false);
+    for (let i = 2; i < 8; i += 1) {
+      expect(visibleTags.has(`a-work-${i}`)).toBe(true);
+    }
+
+    // Solo principal still utilizes all 8 slots (zero artificial per-principal hard cap)
+    const soloStore = new MindPulseStore({ maxTotalSessions: 8 });
+    for (let i = 0; i < 8; i += 1) {
+      soloStore.declare({
+        db: srv.engine.db,
+        principal: principalA,
+        sessionId: `solo-${i}`,
+        mode: "working",
+        nowMs: t0 + i * 1_000,
+      });
+    }
+    expect(soloStore.size()).toBe(8);
   });
 });
 
@@ -1215,6 +1346,54 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
     expect(derivedRows[1]!.sessionId).toMatch(/^ps_[0-9a-f]{16}$/);
     expect(derivedRows[0]!.sessionId).not.toBe(derivedRows[1]!.sessionId);
 
+    // N3 snapshot hygiene: saveSnapshot() skips per-process HMAC `~derived:*` entries while keeping explicit sessions
+    const n3SnapPath = path.join(makeTempDir("meru-v084-c3-n3-snap-"), "pulse-v3.json");
+    srv.pulseStore.saveSnapshot(n3SnapPath);
+    const n3Snap = JSON.parse(fs.readFileSync(n3SnapPath, "utf8")) as {
+      version: number;
+      entries: Array<{ sessionTag: string }>;
+    };
+    expect(n3Snap.version).toBe(3);
+    expect(n3Snap.entries.some((e) => e.sessionTag.startsWith("~derived:"))).toBe(false);
+    expect(n3Snap.entries.some((e) => e.sessionTag === "n2-settle-sess")).toBe(true);
+
+    // N3 reserved prefix: client sessionId / X-Meru-Session-Id starting with `~` is rejected with 400 on POST/DELETE /v1/pulse
+    const spoofBodyRes = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${workerTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "~derived:spoofed",
+        realmRef: "/ops",
+      }),
+    });
+    expect(spoofBodyRes.status).toBe(400);
+    expect(((await spoofBodyRes.json()) as { error: string }).error).toBe("invalid_input");
+
+    const spoofHeaderRes = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${workerTok.token}`,
+        "Content-Type": "application/json",
+        "X-Meru-Session-Id": "~spoof-header",
+      },
+      body: JSON.stringify({ realmRef: "/ops" }),
+    });
+    expect(spoofHeaderRes.status).toBe(400);
+    expect(((await spoofHeaderRes.json()) as { error: string }).error).toBe("invalid_input");
+
+    const spoofDeleteRes = await fetch(`${srv.url}/v1/pulse`, {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${workerTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ sessionId: "~derived:spoofed" }),
+    });
+    expect(spoofDeleteRes.status).toBe(400);
+
     // N5: Bearer POST /v1/pulse focus strips bidi/zero-width and drops credential-like items
     const fakeSecretFocus = `service:${["glpat", "abcdef1234567890"].join("-")}`;
     const focusRes = await fetch(`${srv.url}/v1/pulse`, {
@@ -1266,12 +1445,18 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
     expect(JSON.stringify(n9Row)).not.toContain("password:");
     expect(JSON.stringify(n9Row)).not.toContain("rotation checklist");
 
-    // N9 invisible character expansion (\u034f, \u180e, \u2061-\u2064)
+    // N9 invisible character expansion (\p{Default_Ignorable_Code_Point}: variation selectors, bidi, fillers)
     expect(sanitizePulseNoteText(`pass\u034fword: s3cr3t`)).toBeNull();
     expect(sanitizePulseNoteText(`api\u180e_key=xyz`)).toBeNull();
     expect(sanitizePulseNoteText(`ghp_\u20611234567890abcdef`)).toBeNull();
+    expect(sanitizePulseNoteText(`ghp_\uFE0F1234567890abcdef`)).toBeNull();
+    expect(sanitizePulseNoteText(`pass\u206Aword: s3cr3t`)).toBeNull();
+    expect(sanitizePulseNoteText(`api\u3164_key=xyz`)).toBeNull();
     expect(sanitizePulseNoteText(`Check\u180e\u034f\u2062\u2064 status`)).toBe(
       "Check status",
+    );
+    expect(sanitizePulseNoteText("Check status 正常中文 (v0.8.4)!")).toBe(
+      "Check status 正常中文 (v0.8.4)!",
     );
 
     await settleSurf.close();

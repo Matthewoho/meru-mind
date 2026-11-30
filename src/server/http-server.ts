@@ -492,7 +492,9 @@ export async function startMindServer(
       );
       const rawParent = req.headers["x-meru-parent-session-id"];
       const parentSessionTag =
-        typeof rawParent === "string" && rawParent.trim()
+        typeof rawParent === "string" &&
+        rawParent.trim() &&
+        !rawParent.trim().startsWith("~")
           ? rawParent.trim()
           : null;
       const rawPulseNote = req.headers["x-meru-pulse-note"];
@@ -505,7 +507,9 @@ export async function startMindServer(
         req.headers["mcp-session-id"] ??
         fallbackSessionId;
       const headerSession =
-        typeof rawSession === "string" && rawSession.trim()
+        typeof rawSession === "string" &&
+        rawSession.trim() &&
+        !rawSession.trim().startsWith("~")
           ? rawSession.trim()
           : null;
       if (headerSession) {
@@ -1831,7 +1835,8 @@ export async function startMindServer(
                   : undefined;
               const headerSession =
                 typeof req.headers["x-meru-session-id"] === "string" &&
-                req.headers["x-meru-session-id"].trim()
+                req.headers["x-meru-session-id"].trim() &&
+                !req.headers["x-meru-session-id"].trim().startsWith("~")
                   ? req.headers["x-meru-session-id"].trim()
                   : undefined;
               const excludeSelf = sp.get("excludeSelf") === "true" || sp.get("excludeSelf") === "1";

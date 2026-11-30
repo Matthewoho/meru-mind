@@ -158,7 +158,7 @@ const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const UNICODE_CTRL_AND_BIDI_RE =
-  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+  /[\u0000-\u001f\u007f-\u009f\p{Default_Ignorable_Code_Point}]/gu;
 const CREDENTIAL_LIKE_RE =
   /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b[sr]k_live_[A-Za-z0-9]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bpassword\s*[:=]|\bapi[_-]?key\s*[:=]|https?:\/\/[^/\s:@]+:[^/\s@]+@|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
@@ -466,6 +466,12 @@ function normalizeSessionTagStrict(raw?: string | null): string {
       "Pulse sessionId must not contain control characters",
     );
   }
+  if (trimmed.startsWith("~")) {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Pulse sessionId must not start with reserved prefix "~"',
+    );
+  }
   return trimmed;
 }
 
@@ -486,6 +492,12 @@ function normalizeOptionalParentTag(raw?: string | null): string | null {
     throw new MindError(
       "INVALID_INPUT",
       `Pulse parentSessionId must be <= ${MAX_SESSION_TAG_CHARS} printable characters`,
+    );
+  }
+  if (trimmed.startsWith("~")) {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Pulse parentSessionId must not start with reserved prefix "~"',
     );
   }
   return trimmed;
@@ -883,16 +895,42 @@ export class MindPulseStore {
     return { tier: 2, primaryMs: entry.lastSeenMs, secondaryMs: entry.lastSeenMs };
   }
 
-  private enforceCapacity(incomingKey: string, nowMs: number): void {
+  private enforceCapacity(
+    incomingKey: string,
+    incomingNamespace: string,
+    nowMs: number,
+  ): void {
     if (this.entries.has(incomingKey)) return;
 
     this.prune(nowMs);
 
     while (this.entries.size >= this.maxTotalSessions) {
+      // Cross-principal noisy-neighbor fair eviction: restrict the candidate pool
+      // strictly to the principal namespace(s) holding the highest projected session
+      // count so one spamming token can never flush other principals' sessions.
+      const nsCounts = new Map<string, number>();
+      for (const entry of this.entries.values()) {
+        nsCounts.set(
+          entry.principalNamespace,
+          (nsCounts.get(entry.principalNamespace) ?? 0) + 1,
+        );
+      }
+      let maxEffectiveCount = 0;
+      for (const [ns, count] of nsCounts.entries()) {
+        const eff = count + (ns === incomingNamespace ? 1 : 0);
+        if (eff > maxEffectiveCount) {
+          maxEffectiveCount = eff;
+        }
+      }
+
       let victimKey: string | null = null;
       let victimRank: { tier: 0 | 1 | 2; primaryMs: number; secondaryMs: number } | null =
         null;
       for (const [k, entry] of this.entries.entries()) {
+        const eff =
+          (nsCounts.get(entry.principalNamespace) ?? 0) +
+          (entry.principalNamespace === incomingNamespace ? 1 : 0);
+        if (eff < maxEffectiveCount) continue;
         const rank = this.evictionRank(entry);
         if (
           victimRank === null ||
@@ -1492,7 +1530,7 @@ export class MindPulseStore {
       reqSource ??
       (reqEvent ? "hook" : existing?.source && existing.source !== "observed" ? existing.source : "declared");
 
-    this.enforceCapacity(compositeKey, nowMs);
+    this.enforceCapacity(compositeKey, principalNamespace, nowMs);
 
     const clientHint =
       params.clientHint !== undefined
@@ -1797,7 +1835,7 @@ export class MindPulseStore {
         ? normalizeSessionTagSafe(params.parentSessionTag)
         : (existing?.parentSessionTag ?? null);
 
-    this.enforceCapacity(compositeKey, nowMs);
+    this.enforceCapacity(compositeKey, principalNamespace, nowMs);
 
     const sanitizedHint = sanitizeClientHint(params.clientHint);
     const stored: StoredPulse = {
@@ -2129,12 +2167,13 @@ export class MindPulseStore {
   /**
    * Writes a disposable shutdown snapshot so `turn_ended` sessions survive clean server restarts
    * without adding SQLite tables or runtime DB writes. Deleting this file loses zero durable records.
+   * Skips per-process HMAC-derived (`~derived:*`) entries whose keys rotate on restart.
    */
   saveSnapshot(filePath: string, nowMs = Date.now()): void {
     this.prune(nowMs);
-    const entries = Array.from(this.entries.values()).map(
-      ({ externalSessionId: _omit, ...rest }) => rest,
-    );
+    const entries = Array.from(this.entries.values())
+      .filter((entry) => !entry.sessionTag.startsWith("~derived:"))
+      .map(({ externalSessionId: _omit, ...rest }) => rest);
     const payload: SnapshotPayload = {
       version: PULSE_SNAPSHOT_VERSION,
       savedAt: new Date(nowMs).toISOString(),
@@ -2151,7 +2190,7 @@ export class MindPulseStore {
   }
 
   /**
-   * Reloads non-expired sessions from a previous clean shutdown snapshot (v2 only).
+   * Reloads non-expired sessions from a previous clean shutdown snapshot (v3 only).
    * Silently discards missing, corrupt, or older-version snapshots (disposable telemetry only).
    */
   loadSnapshot(filePath: string, nowMs = Date.now()): number {
@@ -2176,6 +2215,11 @@ export class MindPulseStore {
         ) {
           continue;
         }
+        const restoredSessionTag =
+          typeof item.sessionTag === "string" ? item.sessionTag : "default";
+        if (restoredSessionTag.startsWith("~derived:")) {
+          continue;
+        }
         const trail: StoredTrailItem[] = [];
         if (Array.isArray(item.trail)) {
           for (const rawItem of item.trail) {
@@ -2192,7 +2236,7 @@ export class MindPulseStore {
         const restored: StoredPulse = {
           compositeKey: item.compositeKey,
           principalNamespace: item.principalNamespace,
-          sessionTag: typeof item.sessionTag === "string" ? item.sessionTag : "default",
+          sessionTag: restoredSessionTag,
           parentSessionTag:
             typeof item.parentSessionTag === "string" ? item.parentSessionTag : null,
           externalSessionId: this.toExternalSessionId(item.compositeKey),
@@ -2245,7 +2289,11 @@ export class MindPulseStore {
           lastSeenMs: item.lastSeenMs,
         };
         if (this.isExpired(restored, nowMs)) continue;
-        this.enforceCapacity(restored.compositeKey, nowMs);
+        this.enforceCapacity(
+          restored.compositeKey,
+          restored.principalNamespace,
+          nowMs,
+        );
         this.entries.set(restored.compositeKey, restored);
         loaded += 1;
       }

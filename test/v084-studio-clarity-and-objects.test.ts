@@ -130,11 +130,16 @@ afterEach(async () => {
 
 describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-Icon Pack, Custom Categories & Linear Objects Directory", () => {
   it("C5: Decoupled 10s pulse poll + 40s self-heartbeat, local freshness recompute, initial-only tab selection, honest dots, icon-text alignment & plain-language tooltips", () => {
-    // 1. Decoupled polling constants & intervals
+    // 1. Decoupled polling constants, monotonic pulseListSeq, popover guard & noPulse skip
     expect(DEFAULT_SHELL_JS).toContain("const PULSE_LIST_POLL_MS = 10_000;");
     expect(DEFAULT_SHELL_JS).toContain("const PULSE_SELF_HEARTBEAT_MS = 40_000;");
     expect(DEFAULT_SHELL_JS).toContain("async function studioPulseListPollTick()");
     expect(DEFAULT_SHELL_JS).toContain("async function studioPulseSelfHeartbeatTick()");
+    expect(DEFAULT_SHELL_JS).toContain("const reqSeq = ++state.pulseListSeq;");
+    expect(DEFAULT_SHELL_JS).toContain("if (reqSeq !== state.pulseListSeq) return;");
+    expect(DEFAULT_SHELL_JS).toContain("if (!state.presenceHovered && !state.popover)");
+    expect(DEFAULT_SHELL_JS).toContain("state.whoami.noPulse === true");
+    expect(DEFAULT_SHELL_JS).toContain("state.whoami?.noPulse !== true");
     expect(DEFAULT_SHELL_JS).toContain("}, PULSE_LIST_POLL_MS);");
     expect(DEFAULT_SHELL_JS).toContain("}, PULSE_SELF_HEARTBEAT_MS);");
 
@@ -177,23 +182,35 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
 
     // 5. Execute extracted helpers in VM to verify exact runtime behavior
     const bundle = [
+      extractBlock(DEFAULT_SHELL_JS, "const VOCAB = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function st("),
       "const PULSE_ONLINE_WINDOW_MS = 90_000;",
       "const PULSE_ACTIVE_WINDOW_MS = 15 * 60_000;",
+      "const PULSE_TURN_ENDED_WINDOW_MS = 24 * 60 * 60_000;",
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionActionTimestamp("),
+      extractBlock(DEFAULT_SHELL_JS, "function comparePulsesByActionTime("),
       extractBlock(DEFAULT_SHELL_JS, "function getSessionActionKind("),
       extractBlock(DEFAULT_SHELL_JS, "function isTurnEndedSession("),
       extractBlock(DEFAULT_SHELL_JS, "function isPassiveMemorySession("),
       extractBlock(DEFAULT_SHELL_JS, "function sessionDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function workGroupDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function workGroupDotTitle("),
       extractBlock(DEFAULT_SHELL_JS, "function recomputePulseFreshness("),
       extractBlock(DEFAULT_SHELL_JS, "function recomputeLocalPulseFreshness("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupPulsesByActor("),
       extractBlock(DEFAULT_SHELL_JS, "function applyPulsePayload("),
-      "({ getSessionActionKind, isTurnEndedSession, isPassiveMemorySession, sessionDotClass, recomputePulseFreshness, applyPulsePayload })",
+      "({ getSessionActionKind, isTurnEndedSession, isPassiveMemorySession, sessionDotClass, groupDotClass, groupDotTitle, workGroupDotClass, workGroupDotTitle, recomputePulseFreshness, groupPulsesByActor, applyPulsePayload })",
     ].join("\n\n");
 
     const state: Record<string, unknown> = {
+      lang: "zh-CN",
       pulses: [],
       inFlight: [],
       unkeyedCount: 0,
       presenceHovered: false,
+      popover: null,
       pendingPulsePatch: null,
       presenceMode: "people",
       presenceModeInitialized: false,
@@ -203,8 +220,13 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     const api = vm.runInNewContext(bundle, { state }) as {
       getSessionActionKind: (s: Record<string, unknown>) => string;
       sessionDotClass: (s: Record<string, unknown>) => string;
+      groupDotClass: (g: Record<string, unknown>) => string;
+      groupDotTitle: (g: Record<string, unknown>) => string;
+      workGroupDotClass: (w: Record<string, unknown>, p?: Array<Record<string, unknown>>) => string;
+      workGroupDotTitle: (w: Record<string, unknown>, p?: Array<Record<string, unknown>>) => string;
       isPassiveMemorySession: (s: Record<string, unknown>) => boolean;
       recomputePulseFreshness: (list: Array<Record<string, unknown>>, nowMs: number) => void;
+      groupPulsesByActor: (pulses: Array<Record<string, unknown>>) => Array<Record<string, unknown>>;
       applyPulsePayload: (res: Record<string, unknown>, deferIfHovered?: boolean) => void;
     };
 
@@ -237,12 +259,36 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     expect(api.sessionDotClass({ online: false, heartbeat: true, state: "turn_ended" })).toBe("status-dot turn-ended");
     expect(api.sessionDotClass({ online: false, heartbeat: true, state: "silent", active: false })).toBe("status-dot idle");
 
-    // Local relative-time & online/active recomputation
+    // Local relative-time & online/active recomputation (including fresh turn_ended <= 90s!)
     const t0 = Date.parse("2026-11-30T12:00:00.000Z");
     const samples: Array<Record<string, unknown>> = [
       { sessionId: "s1", lastSeenAt: "2026-11-30T11:59:30.000Z", heartbeat: true, online: true, active: true, ageSeconds: 0 },
       { sessionId: "s2", lastSeenAt: "2026-11-30T11:57:00.000Z", heartbeat: true, online: true, active: true, ageSeconds: 0 },
       { sessionId: "s3", lastSeenAt: "2026-11-30T11:58:00.000Z", heartbeat: false, online: false, active: true, ageSeconds: 0 },
+      {
+        sessionId: "s4-ended",
+        actorId: "worker-ended",
+        actorKind: "agent",
+        lastSeenAt: "2026-11-30T11:59:55.000Z",
+        heartbeat: true,
+        mode: "working",
+        state: "turn_ended",
+        online: false,
+        active: true,
+        ageSeconds: 0,
+      },
+      {
+        sessionId: "s5-ended-2h",
+        actorId: "worker-ended-old",
+        actorKind: "agent",
+        lastSeenAt: "2026-11-30T10:00:00.000Z",
+        heartbeat: true,
+        mode: "working",
+        state: "turn_ended",
+        online: false,
+        active: true,
+        ageSeconds: 0,
+      },
     ];
     api.recomputePulseFreshness(samples, t0);
     expect(samples[0]!.ageSeconds).toBe(30);
@@ -254,6 +300,30 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     expect(samples[2]!.online).toBe(false);
     expect(samples[2]!.active).toBe(true);
 
+    // T1 regression: fresh turn_ended (age=5s <= 90s, heartbeat=true, mode="working") MUST keep online=false
+    // and render hollow cyan turn-ended dot in BOTH People actor group header AND In-flight work row!
+    const freshTurnEnded = samples[3]!;
+    expect(freshTurnEnded.ageSeconds).toBe(5);
+    expect(freshTurnEnded.online).toBe(false);
+    expect(freshTurnEnded.active).toBe(true);
+    expect(samples[4]!.online).toBe(false);
+    expect(samples[4]!.active).toBe(true); // turn_ended stays active within 24h window
+
+    const [endedActorGroup] = api.groupPulsesByActor([freshTurnEnded]);
+    expect(endedActorGroup!.online).toBe(false);
+    expect(api.groupDotClass(endedActorGroup!)).toBe("status-dot turn-ended");
+    expect(api.groupDotTitle(endedActorGroup!)).toBe("本回合已结束");
+    const endedWorkGroup = { key: "work:linear:ENG-42", hasCollision: false, participants: [freshTurnEnded] };
+    expect(api.workGroupDotClass(endedWorkGroup, [freshTurnEnded])).toBe("status-dot turn-ended");
+    expect(api.workGroupDotTitle(endedWorkGroup, [freshTurnEnded])).toBe("本回合已结束");
+
+    // Defensive guard: even if a turn_ended session arrives with stale online=true, dot helpers NEVER show working
+    const staleTurnEnded = { ...freshTurnEnded, online: true };
+    expect(api.groupDotClass({ online: true, active: true, sessions: [staleTurnEnded] })).toBe("status-dot turn-ended");
+    expect(api.groupDotTitle({ online: true, active: true, sessions: [staleTurnEnded] })).toBe("本回合已结束");
+    expect(api.workGroupDotClass({ hasCollision: false, participants: [staleTurnEnded] }, [staleTurnEnded])).toBe("status-dot turn-ended");
+    expect(api.workGroupDotTitle({ hasCollision: false, participants: [staleTurnEnded] }, [staleTurnEnded])).toBe("本回合已结束");
+
     // Initial-only presence mode selection: background polls NEVER flip the tab
     api.applyPulsePayload({ pulses: [], inFlight: [], unkeyedCount: 0 }, false);
     expect(state.presenceMode).toBe("people");
@@ -262,6 +332,15 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     // Subsequent background poll arrives with an in-flight task -> MUST stay on "people"!
     api.applyPulsePayload({ pulses: [], inFlight: [{ key: "ENG-42", participants: [] }], unkeyedCount: 0 }, true);
     expect(state.presenceMode).toBe("people");
+
+    // Open popover protection: background poll defers payload while popover is open (even when not hovered)
+    state.popover = { kind: "member-card" };
+    state.presenceHovered = false;
+    const deferredPayload = { pulses: [freshTurnEnded], inFlight: [], unkeyedCount: 1 };
+    api.applyPulsePayload(deferredPayload, true);
+    expect(state.pendingPulsePatch).toBe(deferredPayload);
+    expect(state.pulses).toEqual([]);
+    state.popover = null;
   });
 
   it("C6: 26+ monochrome linear SVG icon pack, smart semantic matcher, custom category labels, Linear-style 960px Objects directory & zero-403 creation flow", async () => {
@@ -353,12 +432,24 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     expect(iconsApi.objectKindLabel("cluster")).toBe("Cluster");
     expect(iconsApi.objectKindLabel("database")).toBe("Database");
 
-    // Read-only CLI fallback command formatting
+    // Read-only CLI fallback command formatting (POSIX single-quoting + leading-dash flag safety)
     expect(iconsApi.buildCreateObjectCliCommand("/ops/infra", "pg-cluster", "primary-db", "")).toBe(
       "meru-mind object create --in /ops/infra --kind pg-cluster --name primary-db",
     );
     expect(iconsApi.buildCreateObjectCliCommand("/ops/infra", "service", "api", "project:core")).toBe(
       "meru-mind object create --in /ops/infra --kind service --name api --parent project:core",
+    );
+    expect(iconsApi.buildCreateObjectCliCommand("/ops", "service", "cost$5", "")).toBe(
+      "meru-mind object create --in /ops --kind service --name 'cost$5'",
+    );
+    expect(iconsApi.buildCreateObjectCliCommand("/ops", "service", "$(id)", "")).toBe(
+      "meru-mind object create --in /ops --kind service --name '$(id)'",
+    );
+    expect(iconsApi.buildCreateObjectCliCommand("/ops", "service", "`whoami`", "a'b")).toBe(
+      "meru-mind object create --in /ops --kind service --name '`whoami`' --parent 'a'\\''b'",
+    );
+    expect(iconsApi.buildCreateObjectCliCommand("/ops", "service", "-leading", "-parent")).toBe(
+      "meru-mind object create --in /ops --kind service --name='-leading' --parent='-parent'",
     );
 
     // Live HTTP test: Cookie POST /v1/objects creates a custom-kind object in a writable realm with 200 OK

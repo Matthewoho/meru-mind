@@ -1587,10 +1587,12 @@ function sessionDotTitle(s) {
 
 function groupDotClass(g) {
   const sessions = Array.isArray(g?.sessions) ? g.sessions : [];
-  if (sessions.some((s) => s.online && s.actorKind !== "human" && (s.state === "working" || s.mode === "working"))) {
+  if (sessions.some((s) => !isTurnEndedSession(s) && s.online && s.actorKind !== "human" && (s.state === "working" || s.mode === "working"))) {
     return "status-dot working";
   }
-  if (g?.online || sessions.some((s) => s.online)) return "status-dot";
+  if ((sessions.length === 0 && g?.online) || sessions.some((s) => !isTurnEndedSession(s) && s.online)) {
+    return "status-dot";
+  }
   if (sessions.some((s) => isPassiveMemorySession(s))) return "status-dot passive";
   if (sessions.some((s) => isTurnEndedSession(s))) return "status-dot turn-ended";
   if (g?.active) return "status-dot passive";
@@ -1599,17 +1601,48 @@ function groupDotClass(g) {
 
 function groupDotTitle(g) {
   const sessions = Array.isArray(g?.sessions) ? g.sessions : [];
-  if (sessions.some((s) => s.online && s.actorKind !== "human" && (s.state === "working" || s.mode === "working"))) {
+  if (sessions.some((s) => !isTurnEndedSession(s) && s.online && s.actorKind !== "human" && (s.state === "working" || s.mode === "working"))) {
     return st("dotOnlineWorking");
   }
-  if (g?.online || sessions.some((s) => s.online)) return st("dotOnline");
+  if ((sessions.length === 0 && g?.online) || sessions.some((s) => !isTurnEndedSession(s) && s.online)) {
+    return st("dotOnline");
+  }
   if (sessions.some((s) => isPassiveMemorySession(s))) return st("dotPassive");
   if (sessions.some((s) => isTurnEndedSession(s))) return st("dotTurnEnded");
   return st("dotIdle");
 }
 
+function workGroupDotClass(w, participants) {
+  if (w?.hasCollision) return "status-dot collision";
+  const list = Array.isArray(participants)
+    ? participants
+    : (Array.isArray(w?.participants) ? w.participants : []);
+  if (list.some((p) => !isTurnEndedSession(p) && p.online && p.actorKind !== "human" && (p.state === "working" || p.mode === "working"))) {
+    return "status-dot working";
+  }
+  if (list.some((p) => !isTurnEndedSession(p) && p.online)) return "status-dot";
+  if (list.some((p) => isPassiveMemorySession(p))) return "status-dot passive";
+  if (list.some((p) => isTurnEndedSession(p))) return "status-dot turn-ended";
+  return "status-dot idle";
+}
+
+function workGroupDotTitle(w, participants) {
+  if (w?.hasCollision) return st("dotCollision");
+  const list = Array.isArray(participants)
+    ? participants
+    : (Array.isArray(w?.participants) ? w.participants : []);
+  if (list.some((p) => !isTurnEndedSession(p) && p.online && p.actorKind !== "human" && (p.state === "working" || p.mode === "working"))) {
+    return st("dotOnlineWorking");
+  }
+  if (list.some((p) => !isTurnEndedSession(p) && p.online)) return st("dotOnline");
+  if (list.some((p) => isPassiveMemorySession(p))) return st("dotPassive");
+  if (list.some((p) => isTurnEndedSession(p))) return st("dotTurnEnded");
+  return st("dotIdle");
+}
+
 const PULSE_ONLINE_WINDOW_MS = 90_000;
 const PULSE_ACTIVE_WINDOW_MS = 15 * 60_000;
+const PULSE_TURN_ENDED_WINDOW_MS = 24 * 60 * 60_000;
 
 function recomputePulseFreshness(list, nowMs = Date.now()) {
   if (!Array.isArray(list)) return;
@@ -1619,6 +1652,12 @@ function recomputePulseFreshness(list, nowMs = Date.now()) {
     if (!Number.isFinite(seenMs)) continue;
     const diffMs = Math.max(0, nowMs - seenMs);
     p.ageSeconds = Math.floor(diffMs / 1000);
+    const turnEnded = isTurnEndedSession(p);
+    if (turnEnded) {
+      p.online = false;
+      p.active = diffMs <= PULSE_TURN_ENDED_WINDOW_MS;
+      continue;
+    }
     if (typeof p.heartbeat === "boolean") {
       p.online = p.heartbeat && diffMs <= PULSE_ONLINE_WINDOW_MS;
     } else if (p.online && diffMs > PULSE_ONLINE_WINDOW_MS) {
@@ -1651,7 +1690,7 @@ function groupPulsesByActor(pulses) {
       byActor.set(key, group);
     }
     group.sessions.push(p);
-    if (p.online) group.online = true;
+    if (p.online && !isTurnEndedSession(p)) group.online = true;
     if (p.active) group.active = true;
   }
   const groups = Array.from(byActor.values());
@@ -1849,6 +1888,7 @@ const state = {
   pulses: [],
   inFlight: [],
   unkeyedCount: 0,
+  pulseListSeq: 0,
   selfPulseSessionId: null,
   presenceCollapsed: false,
   presenceMode: "people", // "in-flight" | "people"
@@ -2085,6 +2125,11 @@ function closePopover() {
   state.popover = null;
   renderedPopoverRef = null;
   renderPopoverLayer(true);
+  if (state.pendingPulsePatch && !state.presenceHovered) {
+    const pending = state.pendingPulsePatch;
+    applyPulsePayload(pending, false);
+    updatePresencePanel();
+  }
 }
 
 function getModalLayer() {
@@ -2573,7 +2618,7 @@ function getVisibleListEntries() {
 
 function applyPulsePayload(pulseRes, deferIfHovered = false) {
   if (!pulseRes || !Array.isArray(pulseRes.pulses)) return;
-  if (deferIfHovered && state.presenceHovered) {
+  if (deferIfHovered && (state.presenceHovered || Boolean(state.popover))) {
     state.pendingPulsePatch = pulseRes;
     return;
   }
@@ -2806,14 +2851,17 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
   }
   state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-  const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(realmPath);
-  const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
-  if (mySeq !== state.selectRealmSeq) return;
-  if (selfPulse?.sessionId) state.selfPulseSessionId = selfPulse.sessionId;
+  if (state.whoami?.noPulse !== true) {
+    const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(realmPath);
+    const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
+    if (mySeq !== state.selectRealmSeq) return;
+    if (selfPulse?.sessionId) state.selfPulseSessionId = selfPulse.sessionId;
+  }
+  const pulseReqSeq = ++state.pulseListSeq;
   const pulseRes = await client.pulse.list().catch(() => null);
   if (mySeq !== state.selectRealmSeq) return;
-  if (pulseRes?.pulses) {
-    applyPulsePayload(pulseRes, false);
+  if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+    applyPulsePayload(pulseRes, isBg);
   }
   if (!opts.skipUrlSync) {
     syncUrlFromState(Boolean(opts.replaceUrl));
@@ -3348,16 +3396,19 @@ async function selectEntryById(entryId, _openInspector = true, fromObject = fals
 async function refreshAll(opts = {}) {
   const startSeq = state.selectRealmSeq;
   ensureCollapsedRealmsLoaded();
+  const pulseReqSeq = ++state.pulseListSeq;
   const [treeRes, pulseRes] = await Promise.all([
     client.tree({ ref: "/", depth: "all", objects: true }),
-    client.pulse.list().catch(() => ({ pulses: [] })),
+    client.pulse.list().catch(() => null),
   ]);
   if (opts.background && state.selectRealmSeq !== startSeq) return;
   state.realms = treeRes.realms || [];
   state.realmTree = Array.isArray(treeRes.realmTree) ? treeRes.realmTree : [];
   state.realmCounts = flattenRealmTreeCounts(state.realmTree);
   rebuildVisibleObjectIndexes(treeRes.objectTree, treeRes.objects);
-  applyPulsePayload(pulseRes, false);
+  if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+    applyPulsePayload(pulseRes, Boolean(opts.background));
+  }
   state.hasInboxRealm = state.realms.some((r) => r.path === "/inbox");
   if (state.hasInboxRealm) {
     const lsInbox = await client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }));
@@ -3402,13 +3453,28 @@ function openWriteModal() {
 }
 
 function buildCreateObjectCliCommand(realmPath, rawKind, rawName, rawParent) {
-  const r = realmPath || "/";
+  const r = String(realmPath || "/").trim() || "/";
   const k = String(rawKind || "").trim().toLowerCase() || "service";
   const n = String(rawName || "").trim() || "my-object";
   const p = String(rawParent || "").trim();
-  const quoteArg = (val) => (/^[a-zA-Z0-9._:/@-]+$/.test(val) ? val : JSON.stringify(val));
-  let cmd = "meru-mind object create --in " + quoteArg(r) + " --kind " + quoteArg(k) + " --name " + quoteArg(n);
-  if (p) cmd += " --parent " + quoteArg(p);
+  const quoteArg = (val) => {
+    const singleLine = String(val).replace(/[\r\n\0]+/g, " ");
+    if (/^[A-Za-z0-9._:/@-]+$/.test(singleLine) && !singleLine.startsWith("-")) {
+      return singleLine;
+    }
+    return "'" + singleLine.replaceAll("'", "'\\''") + "'";
+  };
+  const fmtFlag = (flag, val) => {
+    const singleLine = String(val).replace(/[\r\n\0]+/g, " ");
+    const quoted = quoteArg(singleLine);
+    return singleLine.startsWith("-") ? (flag + "=" + quoted) : (flag + " " + quoted);
+  };
+  let cmd =
+    "meru-mind object create " +
+    fmtFlag("--in", r) + " " +
+    fmtFlag("--kind", k) + " " +
+    fmtFlag("--name", n);
+  if (p) cmd += " " + fmtFlag("--parent", p);
   return cmd;
 }
 
@@ -3695,7 +3761,7 @@ function buildPresencePane() {
   });
   presencePane.addEventListener("mouseleave", () => {
     state.presenceHovered = false;
-    if (state.pendingPulsePatch) {
+    if (state.pendingPulsePatch && !state.popover) {
       const pending = state.pendingPulsePatch;
       applyPulsePayload(pending, false);
       updatePresencePanel();
@@ -3737,7 +3803,7 @@ function buildPresencePane() {
     return {
       actorId: s.actorId || "unknown",
       actorKind: s.actorKind || "agent",
-      online: Boolean(s.online),
+      online: Boolean(s.online && !isTurnEndedSession(s)),
       active: Boolean(s.active),
       sessions: [s],
     };
@@ -3868,29 +3934,9 @@ function buildPresencePane() {
           const nm = document.createElement("span");
           nm.className = "member-name";
           nm.textContent = w.label;
-          const anyWorkingOnline = sortedParticipants.some((p) => p.online && p.actorKind !== "human" && (p.state === "working" || p.mode === "working"));
-          const anyOnline = sortedParticipants.some((p) => p.online);
-          const anyPassive = sortedParticipants.some((p) => isPassiveMemorySession(p));
-          const anyTurnEnded = sortedParticipants.some((p) => isTurnEndedSession(p));
           const dot = document.createElement("span");
-          dot.className = w.hasCollision
-            ? "status-dot collision"
-            : (anyWorkingOnline
-                ? "status-dot working"
-                : (anyOnline
-                    ? "status-dot"
-                    : (anyPassive
-                        ? "status-dot passive"
-                        : (anyTurnEnded ? "status-dot turn-ended" : "status-dot idle"))));
-          const dotLabel = w.hasCollision
-            ? st("dotCollision")
-            : (anyWorkingOnline
-                ? st("dotOnlineWorking")
-                : (anyOnline
-                    ? st("dotOnline")
-                    : (anyPassive
-                        ? st("dotPassive")
-                        : (anyTurnEnded ? st("dotTurnEnded") : st("dotIdle")))));
+          dot.className = workGroupDotClass(w, sortedParticipants);
+          const dotLabel = workGroupDotTitle(w, sortedParticipants);
           const tip = [
             w.key,
             w.hasCollision ? (w.workingRoots + " " + st("collisionNote")) : (sortedParticipants.length + " " + (sortedParticipants.length === 1 ? st("sessionSingle") : st("sessionsPlural"))),
@@ -4192,8 +4238,10 @@ function buildPresencePane() {
         state.presenceModeUserSet = true;
         state.presenceScrollTop = 0;
         closePopover();
-        populatePresenceScroll(true);
-        if (pScroll) pScroll.scrollTop = 0;
+        if (presencePane.isConnected) {
+          populatePresenceScroll(true);
+          if (pScroll) pScroll.scrollTop = 0;
+        }
       },
     });
     presenceHeader.appendChild(seg);
@@ -4219,7 +4267,7 @@ function updatePresencePanel() {
   const next = buildPresencePane();
   existing.replaceWith(next);
   const nextScroll = next.querySelector(".presence-scroll");
-  if (nextScroll) nextScroll.scrollTop = prevScroll;
+  if (nextScroll && prevScroll > 0) nextScroll.scrollTop = prevScroll;
 }
 
 function replaceSidebarInPlace() {
@@ -9640,14 +9688,16 @@ const PULSE_SELF_HEARTBEAT_MS = 40_000;
 
 async function studioPulseListPollTick() {
   if (!state.whoami || document.visibilityState !== "visible") return;
+  const reqSeq = ++state.pulseListSeq;
   try {
     const pulseRes = await client.pulse.list().catch(() => null);
+    if (reqSeq !== state.pulseListSeq) return;
     if (pulseRes?.pulses) {
       applyPulsePayload(pulseRes, true);
     } else {
       recomputeLocalPulseFreshness(Date.now());
     }
-    if (!state.presenceHovered) {
+    if (!state.presenceHovered && !state.popover) {
       updatePresencePanel();
     }
   } catch {
@@ -9656,7 +9706,7 @@ async function studioPulseListPollTick() {
 }
 
 async function studioPulseSelfHeartbeatTick() {
-  if (!state.whoami || document.visibilityState !== "visible") return;
+  if (!state.whoami || state.whoami.noPulse === true || document.visibilityState !== "visible") return;
   try {
     const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(state.activeRealmPath);
     const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
