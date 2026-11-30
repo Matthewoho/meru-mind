@@ -1,3 +1,4 @@
+import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
@@ -479,16 +480,28 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
     );
   }
 
-  // L1 Section 3: Pending Human Proposals / Questions
-  lines.push(
-    "",
-    `## Pending Proposals (${brief.upperLedger.pendingQuestions.items.length}/${brief.upperLedger.pendingQuestions.totalCount}, omitted: ${brief.upperLedger.pendingQuestions.omittedCount})`,
-  );
-  if (brief.upperLedger.pendingQuestions.items.length === 0) {
-    lines.push("- _(none)_");
-  } else {
-    for (const q of brief.upperLedger.pendingQuestions.items) {
+  // L1 Section 3: Recent Proposals (unified 30-day window; omit entirely when both recent & older are 0)
+  const propSec =
+    brief.upperLedger.recentProposals ?? brief.upperLedger.pendingQuestions;
+  const propOlderCount = propSec.olderCount ?? 0;
+  const propWindowDays = propSec.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
+  if (propSec.totalCount > 0 || propOlderCount > 0) {
+    lines.push(
+      "",
+      `## Recent Proposals (${propSec.items.length}/${propSec.totalCount}, omitted: ${propSec.omittedCount})`,
+    );
+    for (const q of propSec.items) {
       lines.push(`- [conclusion/proposal] \`${q.id}\` ${q.title}`);
+    }
+    if (propSec.omittedCount > 0) {
+      lines.push(
+        `... (+${propSec.omittedCount} more; inspect: \`meru-mind ls ${brief.realm.path} --kind proposal\`)`,
+      );
+    }
+    if (propOlderCount > 0) {
+      lines.push(
+        `- _(${propOlderCount} older proposal(s) >${propWindowDays}d not shown; run \`meru-mind ls ${brief.realm.path} --kind proposal\`)_`,
+      );
     }
   }
 
@@ -1139,20 +1152,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       emitRuleGroup("--with", withRules);
     }
 
-    // Section 3: Pending Decisions (omit if 0 — V5)
-    if (c.pendingDecisions.totalCount > 0) {
-      lines.push(
-        "",
-        `## 待拍板 (${c.pendingDecisions.items.length}/${c.pendingDecisions.totalCount})`,
-      );
-      for (const p of c.pendingDecisions.items) {
-        lines.push(
-          `- [proposal] \`${p.id}\` **${p.title}** (${p.realmPath} @ ${formatDateLabel(p.occurredAt)})`,
-        );
-      }
-    }
-
-    // Section 4: Active Decisions (omit if 0 — V5)
+    // Section 3: Active Decisions (omit if 0 — V5)
     if (c.activeDecisions.totalCount > 0) {
       lines.push(
         "",
@@ -1167,6 +1167,35 @@ export function formatShowMarkdown(res: ShowResult): string {
         const extra = c.activeDecisions.totalCount - c.activeDecisions.items.length;
         lines.push(
           `... (+${extra} more; inspect: \`meru-mind ls ${formatShellSafeObjectRef(c.ref, c.object?.id)} --kind decision\`)`,
+        );
+      }
+    }
+
+    // Section 4: Recent Proposals (unified 30-day window; placed AFTER Active Decisions; omit if both recent & older are 0)
+    const objPropSec = c.recentProposals ?? c.pendingDecisions;
+    const objPropOlderCount = objPropSec.olderCount ?? 0;
+    const objPropWindowDays =
+      objPropSec.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
+    if (objPropSec.totalCount > 0 || objPropOlderCount > 0) {
+      const safePropRef = formatShellSafeObjectRef(c.ref, c.object?.id);
+      lines.push(
+        "",
+        `## 近期提议 (${objPropSec.items.length}/${objPropSec.totalCount})`,
+      );
+      for (const p of objPropSec.items) {
+        lines.push(
+          `- [proposal] \`${p.id}\` **${p.title}** (${p.realmPath} @ ${formatDateLabel(p.occurredAt)})`,
+        );
+      }
+      if (objPropSec.totalCount > objPropSec.items.length) {
+        const extra = objPropSec.totalCount - objPropSec.items.length;
+        lines.push(
+          `... (+${extra} more; inspect: \`meru-mind ls ${safePropRef} --kind proposal\`)`,
+        );
+      }
+      if (objPropOlderCount > 0) {
+        lines.push(
+          `另有 ${objPropOlderCount} 条 ${objPropWindowDays} 天前的提议未被取代 · \`meru-mind ls ${safePropRef} --kind proposal\``,
         );
       }
     }

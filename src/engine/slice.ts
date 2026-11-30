@@ -13,6 +13,7 @@ import {
   type SliceVerificationResult,
 } from "../types.js";
 import type { LedgerEngine } from "./ledger.js";
+import { RECENT_PROPOSAL_WINDOW_DAYS } from "./proposals.js";
 import type { SeaEngine } from "./sea.js";
 
 const SQLITE_HEADER = "SQLite format 3";
@@ -136,15 +137,22 @@ function renderBriefMarkdown(brief: BriefOutput): string {
     }
   }
 
-  lines.push(
-    ``,
-    `## Pending Questions (${brief.upperLedger.pendingQuestions.items.length}/${brief.upperLedger.pendingQuestions.totalCount}, omitted: ${brief.upperLedger.pendingQuestions.omittedCount})`,
-  );
-  if (brief.upperLedger.pendingQuestions.items.length === 0) {
-    lines.push(`- (none)`);
-  } else {
-    for (const q of brief.upperLedger.pendingQuestions.items) {
+  const propSec =
+    brief.upperLedger.recentProposals ?? brief.upperLedger.pendingQuestions;
+  const propOlderCount = propSec.olderCount ?? 0;
+  const propWindowDays = propSec.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
+  if (propSec.totalCount > 0 || propOlderCount > 0) {
+    lines.push(
+      ``,
+      `## Recent Proposals (${propSec.items.length}/${propSec.totalCount}, omitted: ${propSec.omittedCount})`,
+    );
+    for (const q of propSec.items) {
       lines.push(`- [${q.id}] ${q.title}`);
+    }
+    if (propOlderCount > 0) {
+      lines.push(
+        `- _(${propOlderCount} older proposal(s) >${propWindowDays}d not shown; run \`meru-mind ls ${brief.realm.path} --kind proposal\`)_`,
+      );
     }
   }
 

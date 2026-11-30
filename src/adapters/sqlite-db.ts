@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import * as sqliteVec from "sqlite-vec";
 import { normalizeAlias } from "../format/inactive-badges.js";
+import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
 import { buildRecordFtsBody } from "../format/snippet.js";
 import {
   buildDateLiteralFtsExpr,
@@ -2807,17 +2808,27 @@ export class SqliteDb implements DbPort {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];
     limit?: number;
-  }): { items: LedgerRecord[]; total: number } {
+    nowMs?: number;
+    windowDays?: number;
+  }): {
+    items: LedgerRecord[];
+    total: number;
+    olderCount: number;
+    windowDays: number;
+  } {
+    const windowDays = filter.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
     if (filter.realmIds.length === 0) {
-      return { items: [], total: 0 };
+      return { items: [], total: 0, olderCount: 0, windowDays };
     }
     const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    const nowMs = filter.nowMs ?? Date.now();
+    const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
     const where: string[] = [
       `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
       `p.kind = 'proposal'`,
       `p.status = 'active'`,
+      `p.superseded_by_id IS NULL`,
       `p.redacted_at IS NULL`,
-      `json_extract(p.payload_json, '$.requiresHuman') = 1`,
     ];
     const params: SQLInputValue[] = [...filter.realmIds];
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
@@ -2826,6 +2837,7 @@ export class SqliteDb implements DbPort {
       WHERE v.realm_id = p.realm_id
         AND v.kind = 'verdict'
         AND v.status = 'active'
+        AND v.redacted_at IS NULL
         AND v.sensitivity != 'secret'
         AND (
           json_extract(v.payload_json, '$.proposalId') = p.id
@@ -2834,18 +2846,33 @@ export class SqliteDb implements DbPort {
     )`);
 
     const whereSql = where.join(" AND ");
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS c FROM records p WHERE ${whereSql}`)
-      .get(...params) as { c: number };
+    const tsExpr = `COALESCE(unixepoch(p.occurred_at, 'subsec'), unixepoch(p.created_at, 'subsec'))`;
+    const countsRow = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN ${tsExpr} >= ? THEN 1 ELSE 0 END), 0) AS recent_c,
+           COALESCE(SUM(CASE WHEN ${tsExpr} IS NULL OR ${tsExpr} < ? THEN 1 ELSE 0 END), 0) AS older_c
+         FROM records p
+         WHERE ${whereSql}`,
+      )
+      .get(cutoffSec, cutoffSec, ...params) as {
+      recent_c: number;
+      older_c: number;
+    };
     const limit = filter.limit ?? 50;
     const rows = this.db
       .prepare(
-        `SELECT p.* FROM records p WHERE ${whereSql} ORDER BY p.created_at DESC, p.rowid DESC LIMIT ?`,
+        `SELECT p.* FROM records p
+         WHERE ${whereSql} AND ${tsExpr} >= ?
+         ORDER BY ${tsExpr} DESC, p.created_at DESC, p.id DESC
+         LIMIT ?`,
       )
-      .all(...params, limit) as Array<Record<string, unknown>>;
+      .all(...params, cutoffSec, limit) as Array<Record<string, unknown>>;
     return {
       items: rows.map((r) => this.mapRecord(r)),
-      total: Number(totalRow.c),
+      total: Number(countsRow.recent_c),
+      olderCount: Number(countsRow.older_c),
+      windowDays,
     };
   }
 
@@ -2944,24 +2971,32 @@ export class SqliteDb implements DbPort {
   countPendingQuestionsByRealm(filter: {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];
+    nowMs?: number;
+    windowDays?: number;
   }): Map<string, number> {
     const out = new Map<string, number>();
     if (filter.realmIds.length === 0) return out;
     const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    const windowDays = filter.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
+    const nowMs = filter.nowMs ?? Date.now();
+    const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
+    const tsExpr = `COALESCE(unixepoch(p.occurred_at, 'subsec'), unixepoch(p.created_at, 'subsec'))`;
     const where: string[] = [
       `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
       `p.kind = 'proposal'`,
       `p.status = 'active'`,
+      `p.superseded_by_id IS NULL`,
       `p.redacted_at IS NULL`,
-      `json_extract(p.payload_json, '$.requiresHuman') = 1`,
+      `${tsExpr} >= ?`,
     ];
-    const params: SQLInputValue[] = [...filter.realmIds];
+    const params: SQLInputValue[] = [...filter.realmIds, cutoffSec];
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
     where.push(`NOT EXISTS (
       SELECT 1 FROM records v
       WHERE v.realm_id = p.realm_id
         AND v.kind = 'verdict'
         AND v.status = 'active'
+        AND v.redacted_at IS NULL
         AND v.sensitivity != 'secret'
         AND (
           json_extract(v.payload_json, '$.proposalId') = p.id

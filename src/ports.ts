@@ -317,7 +317,14 @@ export interface DbPort {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];
     limit?: number;
-  }): { items: LedgerRecord[]; total: number };
+    nowMs?: number;
+    windowDays?: number;
+  }): {
+    items: LedgerRecord[];
+    total: number;
+    olderCount: number;
+    windowDays: number;
+  };
   countRecordsByKind(filter: {
     realmIds: string[];
     includeSuperseded?: boolean;
@@ -334,6 +341,8 @@ export interface DbPort {
   countPendingQuestionsByRealm(filter: {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];
+    nowMs?: number;
+    windowDays?: number;
   }): Map<string, number>;
   countObjectsByRealm(filter: {
     orgId: string;

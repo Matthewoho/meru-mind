@@ -499,6 +499,12 @@ export {
   type SnippetWithMeta,
   type WindowTextResult,
 } from "./format/snippet.js";
+export {
+  isProposalWithinRecentWindow,
+  RECENT_PROPOSAL_WINDOW_DAYS,
+  RECENT_PROPOSAL_WINDOW_MS,
+  resolveProposalTimestampMs,
+} from "./engine/proposals.js";
 export { SeaEngine } from "./engine/sea.js";
 export {
   SliceExporter,

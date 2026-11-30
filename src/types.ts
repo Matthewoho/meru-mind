@@ -412,6 +412,11 @@ export interface BriefSection<T> {
   omittedCount: number;
 }
 
+export interface RecentProposalsBriefSection<T> extends BriefSection<T> {
+  olderCount: number;
+  windowDays: number;
+}
+
 export interface ChildRealmSummary {
   realmId: string;
   realmPath: string;
@@ -462,7 +467,10 @@ export interface BriefOutput {
     recentMessages: BriefSection<SeabedEntry>;
   };
   upperLedger: {
-    pendingQuestions: BriefSection<LedgerRecord>;
+    /** Recent unresolved proposals within `windowDays` (30d); canonical field (v0.8.5+). */
+    recentProposals: RecentProposalsBriefSection<LedgerRecord>;
+    /** Backward-compatible mirror of `recentProposals` (includes `olderCount` and `windowDays`). */
+    pendingQuestions: RecentProposalsBriefSection<LedgerRecord>;
     activeThings: BriefSection<LedgerRecord>;
     activeDecisions: BriefSection<LedgerRecord>;
     /** Count of active decisions in visible ancestor realms (folded out of default L1; only rules bind downward) */
@@ -1059,6 +1067,11 @@ export interface ObjectBriefSection<T> {
   totalCount: number;
 }
 
+export interface ObjectBriefProposalsSection<T> extends ObjectBriefSection<T> {
+  olderCount: number;
+  windowDays: number;
+}
+
 export interface ObjectBriefChild {
   id: string;
   ref: string;
@@ -1143,7 +1156,10 @@ export interface ObjectCard {
     viaThing: number;
   };
   rules: ObjectBriefRule[];
-  pendingDecisions: ObjectBriefSection<ObjectBriefEntrySummary>;
+  /** Recent unresolved proposals within `windowDays` (30d); canonical field (v0.8.5+). */
+  recentProposals: ObjectBriefProposalsSection<ObjectBriefEntrySummary>;
+  /** Backward-compatible mirror of `recentProposals` (includes `olderCount` and `windowDays`). */
+  pendingDecisions: ObjectBriefProposalsSection<ObjectBriefEntrySummary>;
   activeDecisions: ObjectBriefSection<ObjectBriefEntrySummary>;
   recentFindings: ObjectBriefSection<ObjectBriefEntrySummary>;
   children: ObjectBriefChild[];

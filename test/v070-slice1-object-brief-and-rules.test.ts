@@ -218,6 +218,10 @@ describe("v0.7.0 Commit 2: Slice 1 object brief, scoped rules, --with merge, I3 
     expect("scope" in (shown.card.object ?? {})).toBe(false);
 
     // Full Object Brief fields
+    expect(shown.card.recentProposals.items.map((x) => x.id)).toEqual([prop.id]);
+    expect(shown.card.recentProposals.totalCount).toBe(1);
+    expect(shown.card.recentProposals.olderCount).toBe(0);
+    expect(shown.card.recentProposals.windowDays).toBe(30);
     expect(shown.card.pendingDecisions.items.map((x) => x.id)).toEqual([prop.id]);
     expect(shown.card.activeDecisions.items.map((x) => x.id)).toEqual([dec.id]);
     expect(shown.card.recentFindings.items.map((x) => x.id)).toEqual([find.id]);
@@ -233,20 +237,21 @@ describe("v0.7.0 Commit 2: Slice 1 object brief, scoped rules, --with merge, I3 
     ]);
     expect(shown.card.latestSeq).toBeGreaterThan(0);
 
-    // Verify Spec 3.3 Markdown section order
+    // Verify Markdown section order (v0.8.5: 近期提议 placed AFTER 现行决定; never renders 待拍板)
     const md = formatShowMarkdown(shown);
     const idxHeader = md.indexOf("# service:api   /ops › service › api");
     const idxRules = md.indexOf("## 规矩 (");
-    const idxPending = md.indexOf("## 待拍板 (");
     const idxDecisions = md.indexOf("## 现行决定 (");
+    const idxProposals = md.indexOf("## 近期提议 (");
     const idxFindings = md.indexOf("## 近期发现 (");
     const idxChildren = md.indexOf("## 下级 (1) · 同现 (1)");
     const idxFooter = md.indexOf("\n---\n");
+    expect(md).not.toContain("待拍板");
     expect(idxHeader).toBe(0);
     expect(idxRules).toBeGreaterThan(idxHeader);
-    expect(idxPending).toBeGreaterThan(idxRules);
-    expect(idxDecisions).toBeGreaterThan(idxPending);
-    expect(idxFindings).toBeGreaterThan(idxDecisions);
+    expect(idxDecisions).toBeGreaterThan(idxRules);
+    expect(idxProposals).toBeGreaterThan(idxDecisions);
+    expect(idxFindings).toBeGreaterThan(idxProposals);
     expect(idxChildren).toBeGreaterThan(idxFindings);
     expect(idxFooter).toBeGreaterThan(idxChildren);
 
@@ -264,6 +269,7 @@ describe("v0.7.0 Commit 2: Slice 1 object brief, scoped rules, --with merge, I3 
     });
     const bareMd = formatShowMarkdown(bareShown);
     expect(bareMd).not.toContain("## 待拍板");
+    expect(bareMd).not.toContain("## 近期提议");
     expect(bareMd).not.toContain("## 现行决定");
     expect(bareMd).not.toContain("## 近期发现");
     expect(bareMd).not.toContain("## 下级");

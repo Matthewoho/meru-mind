@@ -60,6 +60,8 @@ import {
   type LsResult,
   type LsTargetType,
   type MindObject,
+  type ObjectBriefEntrySummary,
+  type ObjectBriefProposalsSection,
   type ObjectCard,
   type ObjectCardFreshness,
   type ObjectCardNarrative,
@@ -73,6 +75,7 @@ import {
   type RecallQuery,
   type RecallResult,
   type RebuildResult,
+  type RecentProposalsBriefSection,
   type RecordKind,
   type ReplayResult,
   type SeabedEntry,
@@ -121,6 +124,10 @@ import {
   sanitizeNarrativeForAgent,
 } from "./object-rules.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
+import {
+  isProposalWithinRecentWindow,
+  RECENT_PROPOSAL_WINDOW_DAYS,
+} from "./proposals.js";
 import {
   BRIEF_UNFILED_COUNT_CAP,
   findUnfiledMentionsForObject,
@@ -370,13 +377,21 @@ export class SeaEngine {
     const selfAndAncestors = [targetRealm.id, ...visibleAncestors].filter((id) =>
       scope.readableLedgerIds.includes(id),
     );
+    const nowMs = Date.now();
     const pendingQuestionsRes = canSeeSelfLedger
       ? this.db.listPendingHumanQuestions({
           realmIds: [targetRealm.id],
           excludeSensitivities,
           limit: maxQuestions,
+          nowMs,
+          windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
         })
-      : { items: [], total: 0 };
+      : {
+          items: [],
+          total: 0,
+          olderCount: 0,
+          windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
+        };
 
     const thingsRes = canSeeSelfLedger
       ? this.db.listRecords({
@@ -577,6 +592,8 @@ export class SeaEngine {
         ? this.db.countPendingQuestionsByRealm({
             realmIds: cappedDescendantIds,
             excludeSensitivities,
+            nowMs,
+            windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
           })
         : new Map();
     const childObjectCounts =
@@ -709,10 +726,24 @@ export class SeaEngine {
         })
       : { count: 0, capped: false };
 
+    const sanitizedRecentProposals = pendingQuestionsRes.items.map(
+      vis.sanitizeRecord,
+    );
+    const recentProposalsSection: RecentProposalsBriefSection<LedgerRecord> = {
+      items: sanitizedRecentProposals,
+      totalCount: pendingQuestionsRes.total,
+      omittedCount: Math.max(
+        0,
+        pendingQuestionsRes.total - sanitizedRecentProposals.length,
+      ),
+      olderCount: pendingQuestionsRes.olderCount,
+      windowDays: pendingQuestionsRes.windowDays,
+    };
+
     return {
       realm: sanitizedCenterRealm,
       ...(targetRealmArchived ? { realmArchived: true } : {}),
-      generatedAt: new Date().toISOString(),
+      generatedAt: new Date(nowMs).toISOString(),
       kindHistogram,
       buckets: {
         rules: rulesRes.total,
@@ -745,13 +776,10 @@ export class SeaEngine {
         },
       },
       upperLedger: {
+        recentProposals: recentProposalsSection,
         pendingQuestions: {
-          items: pendingQuestionsRes.items.map(vis.sanitizeRecord),
-          totalCount: pendingQuestionsRes.total,
-          omittedCount: Math.max(
-            0,
-            pendingQuestionsRes.total - pendingQuestionsRes.items.length,
-          ),
+          ...recentProposalsSection,
+          items: [...sanitizedRecentProposals],
         },
         activeThings: {
           items: thingsRes.items.map(vis.sanitizeRecord),
@@ -4877,6 +4905,28 @@ export class SeaEngine {
         );
       }
 
+      // Partition unresolved active proposals by unified 30-day recency window (occurredAt ?? createdAt)
+      const proposalNowMs = Date.now();
+      const recentUnresolvedProposals: LedgerRecord[] = [];
+      let olderProposalsCount = 0;
+      for (const p of unresolvedProposals) {
+        if (isProposalWithinRecentWindow(p, proposalNowMs)) {
+          recentUnresolvedProposals.push(p);
+        } else {
+          olderProposalsCount += 1;
+        }
+      }
+      const recentProposalSummaries = recentUnresolvedProposals
+        .slice(0, 5)
+        .map(toSummary);
+      const objectRecentProposals: ObjectBriefProposalsSection<ObjectBriefEntrySummary> =
+        {
+          items: recentProposalSummaries,
+          totalCount: recentUnresolvedProposals.length,
+          olderCount: olderProposalsCount,
+          windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
+        };
+
       // Active Decisions: shared authoritative collector (cap 20 + totalCount)
       const allActiveDecisions = collectActiveDecisionHeads({
         db: this.db,
@@ -5112,9 +5162,10 @@ export class SeaEngine {
           viaThing: resolved.countsBySource.viaThing,
         },
         rules: mergedRules,
+        recentProposals: objectRecentProposals,
         pendingDecisions: {
-          items: unresolvedProposals.slice(0, 5).map(toSummary),
-          totalCount: unresolvedProposals.length,
+          ...objectRecentProposals,
+          items: [...recentProposalSummaries],
         },
         activeDecisions: {
           items: allActiveDecisions.slice(0, 20).map(toSummary),
