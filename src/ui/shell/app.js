@@ -1023,6 +1023,11 @@ const ICONS = {
   actionNote: (size = 12) => makeSvg([
     "M3 12h4l2.5-6 5 12 2.5-6H21",
   ], size),
+  actionBrowser: (size = 12) => makeSvg([
+    { tag: "rect", attrs: { x: 2.5, y: 3.5, width: 19, height: 13, rx: 2 } },
+    "M8 20.5h8",
+    "M12 16.5v4",
+  ], size),
   actionIdle: (size = 12) => makeSvg([
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 7 } },
   ], size),
@@ -1458,6 +1463,12 @@ function countSessionClientBuckets(sessions) {
   return counts;
 }
 
+function formatActorLabel(s) {
+  const dn = typeof s?.actorDisplayName === "string" ? s.actorDisplayName.trim() : "";
+  if (dn) return dn;
+  return String(s?.actorId || "");
+}
+
 function formatSessionClientName(s) {
   if (isBrowserSession(s)) return st("browserClient");
   if (s?.clientHint && String(s.clientHint).trim()) return String(s.clientHint).trim();
@@ -1465,7 +1476,8 @@ function formatSessionClientName(s) {
 }
 
 function formatSessionDisplayLabel(s, bucketCounts, opts = {}) {
-  const whoPrefix = opts.showActor ? (String(s.actorId || "") + " · ") : "";
+  const actorLabel = formatActorLabel(s);
+  const whoPrefix = opts.showActor && actorLabel ? (actorLabel + " · ") : "";
   const baseName = formatSessionClientName(s);
   const dupCount = bucketCounts ? (bucketCounts.get(sessionClientBucketKey(s)) || 1) : 1;
   const suffix = dupCount > 1 ? (" " + shortSessionHandle(s.sessionId)) : "";
@@ -1498,6 +1510,8 @@ function pulseActionMeta(kind) {
       return { kind: "read", label: st("actionRead"), icon: ICONS.actionRead, isWrite: false };
     case "note":
       return { kind: "note", label: st("actionNote"), icon: ICONS.actionNote, isWrite: false };
+    case "browser":
+      return { kind: "browser", label: st("browserClient"), icon: ICONS.actionBrowser, isWrite: false };
     default:
       return { kind: "idle", label: st("actionIdle"), icon: ICONS.actionIdle, isWrite: false };
   }
@@ -1519,12 +1533,40 @@ function getSessionActionKind(s) {
   if (s?.activity) {
     return "read";
   }
+  const rawClient = String(s?.clientType || s?.clientHint || "").trim().toLowerCase();
+  if (rawClient === "browser") {
+    return "browser";
+  }
   return "idle";
+}
+
+function getSessionCardPrimaryTitle(s) {
+  const note = typeof s?.note === "string" ? s.note.trim() : "";
+  if (note) return note;
+  const firstKey = Array.isArray(s?.keys)
+    ? s.keys.find((k) => typeof k === "string" && k.trim())
+    : "";
+  if (firstKey) return firstKey.trim();
+  const latestTrail = Array.isArray(s?.trail) && s.trail.length > 0 ? s.trail[0] : null;
+  if (latestTrail?.summary && String(latestTrail.summary).trim()) {
+    return String(latestTrail.summary).trim();
+  }
+  if (s?.lastWrite?.summary && String(s.lastWrite.summary).trim()) {
+    return String(s.lastWrite.summary).trim();
+  }
+  if (typeof s?.activity === "string" && s.activity.trim()) {
+    return s.activity.trim();
+  }
+  return formatHumanRealmPath(s?.realmPath || "/");
 }
 
 function getSessionPrimaryText(s, opts = {}) {
   const note = typeof s?.note === "string" ? s.note.trim() : "";
   if (note) return note;
+  const firstKey = Array.isArray(s?.keys)
+    ? s.keys.find((k) => typeof k === "string" && k.trim())
+    : "";
+  if (firstKey) return firstKey.trim();
   const latestTrail = Array.isArray(s?.trail) && s.trail.length > 0 ? s.trail[0] : null;
   if (latestTrail?.summary) return latestTrail.summary;
   if (s?.lastWrite?.summary) return s.lastWrite.summary;
@@ -1534,7 +1576,7 @@ function getSessionPrimaryText(s, opts = {}) {
     const clientLbl = formatSessionClientName(s);
     return realmLabel ? (clientLbl + " · " + realmLabel) : clientLbl;
   }
-  const who = s?.actorId || formatSessionClientName(s);
+  const who = formatActorLabel(s) || formatSessionClientName(s);
   return realmLabel ? (who + " · " + realmLabel) : who;
 }
 
@@ -1699,16 +1741,20 @@ function groupPulsesByActor(pulses) {
   const byActor = new Map();
   for (const p of pulses || []) {
     const key = String(p.actorId || "unknown");
+    const rawDisplay = typeof p.actorDisplayName === "string" ? p.actorDisplayName.trim() : "";
     let group = byActor.get(key);
     if (!group) {
       group = {
         actorId: key,
+        actorDisplayName: rawDisplay || null,
         actorKind: p.actorKind || "agent",
         online: false,
         active: false,
         sessions: [],
       };
       byActor.set(key, group);
+    } else if (!group.actorDisplayName && rawDisplay) {
+      group.actorDisplayName = rawDisplay;
     }
     group.sessions.push(p);
     if (p.online && !isTurnEndedSession(p)) group.online = true;
@@ -3855,6 +3901,7 @@ function buildPresencePane() {
   function makeFallbackGroup(s) {
     return {
       actorId: s.actorId || "unknown",
+      actorDisplayName: (typeof s.actorDisplayName === "string" && s.actorDisplayName.trim()) ? s.actorDisplayName.trim() : null,
       actorKind: s.actorKind || "agent",
       online: Boolean(s.online && !isTurnEndedSession(s)),
       active: Boolean(s.active),
@@ -3864,7 +3911,8 @@ function buildPresencePane() {
 
   function buildUnifiedSessionRow(s, group, opts = {}) {
     const resolvedGroup = group || actorGroupById.get(s.actorId) || makeFallbackGroup(s);
-    const actionKind = getSessionActionKind(s);
+    const rawActionKind = getSessionActionKind(s);
+    const actionKind = rawActionKind === "idle" && isBrowserSession(s) ? "browser" : rawActionKind;
     const actionMeta = pulseActionMeta(actionKind);
     const primaryText = getSessionPrimaryText(s, { nested: Boolean(opts.nested) });
     const actionTs = getSessionActionTimestamp(s);
@@ -4009,6 +4057,7 @@ function buildPresencePane() {
             const cnt = document.createElement("span");
             cnt.className = "realm-count-muted";
             cnt.textContent = String(sortedParticipants.length);
+            cnt.title = sortedParticipants.length + " " + st("sessionsPlural");
             rightWrap.appendChild(cnt);
           } else if (workTime) {
             const tm = document.createElement("span");
@@ -4107,13 +4156,18 @@ function buildPresencePane() {
           const left = document.createElement("div");
           left.className = "member-left";
 
+          const actorLabel = formatActorLabel(g);
+          const actorTitleIdentity = actorLabel && actorLabel !== g.actorId
+            ? (actorLabel + " (@" + g.actorId + ")")
+            : g.actorId;
+
           const chev = document.createElement("button");
           chev.type = "button";
           chev.className = "realm-chevron-btn";
           chev.dataset.ui = "actor-chevron";
           chev.dataset.actorId = g.actorId;
           chev.setAttribute("aria-expanded", String(!isActorCollapsed));
-          chev.title = (isActorCollapsed ? st("expandActor") : st("collapseActor")) + " " + g.actorId;
+          chev.title = (isActorCollapsed ? st("expandActor") : st("collapseActor")) + " " + actorLabel;
           chev.setAttribute("aria-label", chev.title);
           chev.appendChild(isActorCollapsed ? ICONS.chevronRight() : ICONS.chevronDown());
           chev.addEventListener("click", (ev) => {
@@ -4132,13 +4186,13 @@ function buildPresencePane() {
           av.appendChild(ICONS.user());
           const nm = document.createElement("span");
           nm.className = "member-name";
-          nm.textContent = g.actorId;
+          nm.textContent = actorLabel;
           const dot = document.createElement("span");
           dot.className = groupDotClass(g);
           const countLabel = g.sessions.length + " " + (g.sessions.length === 1 ? st("sessionSingle") : st("sessionsPlural"));
           const actorKindLabel = g.actorKind === "human" ? st("actorHumanMember") : st("actorAgent");
           const tip = [
-            g.actorId,
+            actorTitleIdentity,
             actorKindLabel,
             countLabel,
             latestSession ? getSessionPrimaryText(latestSession) : "",
@@ -4155,15 +4209,17 @@ function buildPresencePane() {
           rightWrap.className = "member-right";
           if (g.sessions.length > 1) {
             const cnt = document.createElement("span");
-            cnt.className = "realm-count-muted";
-            cnt.textContent = String(g.sessions.length);
+            cnt.className = "presence-session-count";
+            cnt.dataset.ui = "actor-session-count";
+            cnt.textContent = countLabel;
+            cnt.title = countLabel;
             rightWrap.appendChild(cnt);
           }
           const dotsBtn = document.createElement("button");
           dotsBtn.type = "button";
           dotsBtn.className = "row-dots-btn";
           dotsBtn.title = st("memberActions");
-          dotsBtn.setAttribute("aria-label", st("memberActions") + " " + g.actorId);
+          dotsBtn.setAttribute("aria-label", st("memberActions") + " " + actorLabel);
           dotsBtn.appendChild(ICONS.dots());
           dotsBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -6346,7 +6402,11 @@ function buildObjectPage() {
       dot.title = sessionDotTitle(peer);
       const who = document.createElement("span");
       who.className = "peer-chip-who";
-      who.textContent = peer.clientHint ? (peer.actorId + " · " + peer.clientHint) : peer.actorId;
+      const peerLabel = formatActorLabel(peer);
+      who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+      if (peerLabel !== peer.actorId) {
+        who.title = peerLabel + " (@" + peer.actorId + ")";
+      }
       chip.appendChild(dot);
       chip.appendChild(who);
       const summary = peer.note || (peer.trail && peer.trail[0]?.summary) || peer.lastWrite?.summary || peer.activity || "";
@@ -6364,6 +6424,7 @@ function buildObjectPage() {
         ev.stopPropagation();
         const group = groupsByActor.get(peer.actorId) || {
           actorId: peer.actorId,
+          actorDisplayName: peer.actorDisplayName || null,
           actorKind: peer.actorKind,
           online: peer.online,
           active: peer.active,
@@ -7505,7 +7566,8 @@ function buildWorkspace() {
       dot.title = sessionDotTitle(peer);
       const who = document.createElement("span");
       who.className = "peer-chip-who";
-      who.textContent = peer.clientHint ? (peer.actorId + " · " + peer.clientHint) : peer.actorId;
+      const peerLabel = formatActorLabel(peer);
+      who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
       chip.appendChild(dot);
       chip.appendChild(who);
 
@@ -7522,8 +7584,9 @@ function buildWorkspace() {
       age.textContent = formatCompactActionTime(getSessionActionTimestamp(peer)) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
       chip.appendChild(age);
 
+      const peerIdentity = peerLabel !== peer.actorId ? (peerLabel + " (@" + peer.actorId + ")") : peer.actorId;
       chip.title = [
-        peer.actorId + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
+        peerIdentity + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
         peer.note ? ('"' + peer.note + '"') : "",
         (peer.trail && peer.trail[0]?.summary) || peer.activity || "",
       ].filter(Boolean).join(" · ");
@@ -7532,6 +7595,7 @@ function buildWorkspace() {
         ev.stopPropagation();
         const group = groupsByActor.get(peer.actorId) || {
           actorId: peer.actorId,
+          actorDisplayName: peer.actorDisplayName || null,
           actorKind: peer.actorKind,
           online: peer.online,
           active: peer.active,
@@ -7947,7 +8011,11 @@ function buildInspector() {
         dot.className = "status-dot realm-live-dot";
         const who = document.createElement("span");
         who.className = "rail-peer-who";
-        who.textContent = peer.clientHint ? (peer.actorId + " · " + peer.clientHint) : peer.actorId;
+        const peerLabel = formatActorLabel(peer);
+        who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+        if (peerLabel !== peer.actorId) {
+          who.title = peerLabel + " (@" + peer.actorId + ")";
+        }
         const act = document.createElement("span");
         act.className = "rail-peer-act";
         act.textContent = peer.activity || peer.note || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
@@ -8029,7 +8097,11 @@ function buildInspector() {
       dot.title = sessionDotTitle(peer);
       const who = document.createElement("span");
       who.className = "rail-peer-who";
-      who.textContent = peer.clientHint ? (peer.actorId + " · " + peer.clientHint) : peer.actorId;
+      const peerLabel = formatActorLabel(peer);
+      who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+      if (peerLabel !== peer.actorId) {
+        who.title = peerLabel + " (@" + peer.actorId + ")";
+      }
       const act = document.createElement("span");
       act.className = "rail-peer-act";
       act.textContent = peer.note || (peer.trail && peer.trail[0]?.summary) || peer.lastWrite?.summary || peer.activity || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
@@ -8153,22 +8225,25 @@ function buildPopoverSessionItem(s, opts = {}) {
   item.className = "popover-session-item" + (opts.isChild ? " is-child" : "");
   item.dataset.sessionId = s.sessionId || "";
 
+  const primaryTitle = getSessionCardPrimaryTitle(s);
+  const secondaryMetaText = formatSessionDisplayLabel(s, opts.bucketCounts || null, {
+    showActor: Boolean(opts.showActor),
+  });
+
   const topRow = document.createElement("div");
-  topRow.className = "popover-session-top";
-  const leftMeta = document.createElement("span");
-  leftMeta.className = "popover-session-client";
+  topRow.className = "popover-session-primary-row";
+  const primaryLeft = document.createElement("span");
+  primaryLeft.className = "popover-session-primary-left";
   const sDot = document.createElement("span");
   sDot.className = sessionDotClass(s);
   sDot.title = sessionDotTitle(s);
   sDot.setAttribute("aria-label", sDot.title);
-  const clientText = document.createElement("span");
-  clientText.textContent = formatSessionDisplayLabel(s, opts.bucketCounts || null, { showActor: Boolean(opts.showActor) });
-  if (s.sessionId) {
-    clientText.title = String(s.sessionId);
-    leftMeta.title = String(s.sessionId);
-  }
-  leftMeta.appendChild(sDot);
-  leftMeta.appendChild(clientText);
+  const primaryText = document.createElement("span");
+  primaryText.className = "popover-session-primary-text";
+  primaryText.dataset.ui = "popover-session-primary";
+  primaryText.textContent = primaryTitle;
+  primaryLeft.appendChild(sDot);
+  primaryLeft.appendChild(primaryText);
 
   const ageMeta = document.createElement("span");
   ageMeta.className = "popover-session-age";
@@ -8177,22 +8252,31 @@ function buildPopoverSessionItem(s, opts = {}) {
   if (actionTs) {
     ageMeta.title = formatStamp(actionTs);
   }
-  topRow.appendChild(leftMeta);
+  topRow.appendChild(primaryLeft);
   topRow.appendChild(ageMeta);
   item.appendChild(topRow);
 
-  if (s.note) {
-    const noteEl = document.createElement("div");
-    noteEl.className = "popover-session-note";
-    noteEl.dataset.ui = "popover-session-note";
-    noteEl.textContent = s.note;
-    item.appendChild(noteEl);
+  const metaLine = document.createElement("div");
+  metaLine.className = "popover-session-meta";
+  metaLine.dataset.ui = "popover-session-meta";
+  metaLine.textContent = secondaryMetaText;
+  const actorLabel = formatActorLabel(s);
+  const metaTipParts = [];
+  if (actorLabel && s.actorId && actorLabel !== s.actorId) {
+    metaTipParts.push(actorLabel + " (@" + s.actorId + ")");
+  } else if (s.actorId) {
+    metaTipParts.push("@" + s.actorId);
   }
+  if (s.sessionId) metaTipParts.push(String(s.sessionId));
+  if (metaTipParts.length > 0) {
+    metaLine.title = metaTipParts.join(" · ");
+  }
+  item.appendChild(metaLine);
 
   const trailEl = opts.showTrail === false ? null : buildPopoverTrailList(s);
   if (trailEl) {
     item.appendChild(trailEl);
-  } else if (s.activity) {
+  } else if (s.activity && String(s.activity).trim() !== primaryTitle) {
     const actEl = document.createElement("div");
     actEl.className = "popover-session-activity";
     actEl.textContent = s.activity;
@@ -8570,6 +8654,7 @@ function renderPopover() {
 
   const group = state.popover.group || (state.popover.pulse ? {
     actorId: state.popover.pulse.actorId,
+    actorDisplayName: state.popover.pulse.actorDisplayName || null,
     actorKind: state.popover.pulse.actorKind,
     online: state.popover.pulse.online,
     active: state.popover.pulse.active,
@@ -8583,14 +8668,22 @@ function renderPopover() {
 
     const head = document.createElement("div");
     head.className = "popover-head";
+    const groupActorLabel = formatActorLabel(group);
     const nm = document.createElement("div");
     nm.className = "popover-name";
-    nm.textContent = group.actorId;
+    nm.textContent = groupActorLabel;
+    if (groupActorLabel !== group.actorId) {
+      nm.title = "@" + group.actorId;
+    }
     const sub = document.createElement("div");
     sub.className = "popover-sub";
     const countLabel = sortedSessions.length + " " + (sortedSessions.length === 1 ? st("sessionSingle") : st("sessionsPlural"));
     const actorKindLabel = group.actorKind === "human" ? st("actorHumanMember") : st("actorAgent");
-    sub.textContent = actorKindLabel + " · " + countLabel;
+    sub.textContent = [
+      groupActorLabel !== group.actorId ? ("@" + group.actorId) : "",
+      actorKindLabel,
+      countLabel,
+    ].filter(Boolean).join(" · ");
     head.appendChild(nm);
     head.appendChild(sub);
     pop.appendChild(head);
@@ -8614,7 +8707,8 @@ function renderPopover() {
         sibHead.textContent = st("otherSessionsHeading") + " · " + others.length;
         list.appendChild(sibHead);
         for (const other of others.slice(0, 5)) {
-          const otherMeta = pulseActionMeta(getSessionActionKind(other));
+          const otherRawKind = getSessionActionKind(other);
+          const otherMeta = pulseActionMeta(otherRawKind === "idle" && isBrowserSession(other) ? "browser" : otherRawKind);
           const otherTs = getSessionActionTimestamp(other);
           const otherBtn = document.createElement("button");
           otherBtn.type = "button";

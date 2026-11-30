@@ -572,6 +572,14 @@ button, input, textarea {
   white-space: nowrap;
 }
 
+.presence-session-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--meru-fg-muted);
+  white-space: nowrap;
+}
+
 .presence-load-more-btn {
   align-self: flex-start;
   margin: 2px 0 4px 6px;
@@ -3510,11 +3518,38 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   border-top: none;
 }
 
+.popover-session-primary-row,
 .popover-session-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+}
+
+.popover-session-primary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.popover-session-primary-text {
+  font-size: var(--meru-fs-sm);
+  font-weight: 500;
+  line-height: 1.38;
+  color: var(--meru-fg);
+  word-break: break-word;
+}
+
+.popover-session-meta {
+  font-size: 11px;
+  color: var(--meru-fg-muted);
+  font-family: var(--meru-mono);
+  padding-left: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .popover-session-client {
