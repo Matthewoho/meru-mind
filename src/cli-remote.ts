@@ -291,6 +291,9 @@ export async function runRemoteCliCommand(
               })
               .join("\n")
           : "";
+      const proposalHintFooter = res.proposalHint
+        ? `\n\nTip: ${res.proposalHint}`
+        : "";
       output(
         {
           ...res.record,
@@ -300,6 +303,7 @@ export async function runRemoteCliCommand(
             ? { ignoredDefaultAbout: res.ignoredDefaultAbout }
             : {}),
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
+          ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
           ...(res.resolvedViaAlias
             ? { resolvedViaAlias: res.resolvedViaAlias }
@@ -317,7 +321,7 @@ export async function runRemoteCliCommand(
         `${formatGenericMarkdown(
           `Written [${res.record.kind}] (routed: ${res.routedBy})`,
           res,
-        )}${aliasFooter}`,
+        )}${aliasFooter}${proposalHintFooter}`,
       );
       return;
     }

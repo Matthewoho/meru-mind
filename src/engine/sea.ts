@@ -13,7 +13,6 @@ import {
   buildSnippet,
   buildSnippetWithMeta,
   DEFAULT_SHOW_LIMIT,
-  extractReadableText,
   MAX_SHOW_LIMIT,
   windowText,
 } from "../format/snippet.js";
@@ -2728,10 +2727,13 @@ export class SeaEngine {
           continue;
         }
         const clean = params.vis.sanitizeRecord(rec);
-        const bodyText = extractReadableText(clean.payload);
+        const bodySnippet = buildSnippet({
+          payload: clean.payload,
+          maxLen: 400,
+        });
         const snippet = buildSnippet({
           title: clean.title,
-          text: bodyText ? `${clean.title} — ${bodyText}` : clean.title,
+          text: bodySnippet ? `${clean.title} — ${bodySnippet}` : clean.title,
         });
         const inactive = inactiveResolver
           ? inactiveResolver.resolveForItem({
@@ -4848,17 +4850,15 @@ export class SeaEngine {
           : [];
 
       const toSummary = (r: LedgerRecord) => {
-        const bodyText =
-          typeof r.payload.body === "string"
-            ? r.payload.body
-            : typeof r.payload.summary === "string"
-              ? r.payload.summary
-              : JSON.stringify(r.payload);
         return {
           id: r.id,
           kind: r.kind,
           title: r.title,
-          snippet: buildSnippet({ text: bodyText, maxLen: 180 }),
+          snippet: buildSnippet({
+            payload: r.payload,
+            title: r.title,
+            maxLen: 180,
+          }),
           realmId: r.realmId,
           realmPath: vis.getSanitizedRealmPath(r.realmId),
           authorId: r.authorId,

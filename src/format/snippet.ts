@@ -67,6 +67,34 @@ function collapseWhitespace(text: string): string {
 }
 
 /**
+ * Strips raw Markdown presentation syntax for single-line preview snippets while preserving
+ * all readable prose and code text (leaving stored body & FTS5 index 100% untouched).
+ * Must run BEFORE `collapseWhitespace` and BEFORE snippet windowing / highlight calculation
+ * so line-anchored syntax (`#`, `>`, `-`, `1.`, ```) is cleaned and highlight offsets match.
+ */
+export function stripMarkdownForSnippet(text: string): string {
+  if (!text) return "";
+  let out = text;
+  // 1. HTML comments (may span multiple lines)
+  out = out.replace(/<!--[\s\S]*?-->/g, " ");
+  // 2. Fenced code block markers (```lang / ~~~lang -> space, keeping code lines intact)
+  out = out.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*$/gm, " ");
+  // 3. Markdown images & links: ![alt](url) -> alt, [label](url) -> label
+  out = out.replace(/!\[\s*([^\]]*)\s*\]\([^)\n]+\)/g, "$1");
+  out = out.replace(/\[([^\]]+)\]\([^)\n]+\)/g, "$1");
+  // 4. Line-start block syntax: blockquotes, ATX headings, unordered/ordered list prefixes
+  out = out.replace(/^[ \t]*(?:>[ \t]*)+/gm, "");
+  out = out.replace(/^[ \t]*#{1,6}[ \t]+/gm, "");
+  out = out.replace(/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/gm, "");
+  // 5. Inline emphasis & code delimiters (**, __, ~~, `) while preserving snake_case identifiers
+  out = out.replace(/\*\*/g, "");
+  out = out.replace(/(?<![A-Za-z0-9])__|__(?![A-Za-z0-9])/g, "");
+  out = out.replace(/~~/g, "");
+  out = out.replace(/`/g, "");
+  return out;
+}
+
+/**
  * Single shared pure record-payload FTS text builder reused across ledger writes,
  * recall JS concept coverage checks, rebuild(), and Migration v6 backfill.
  */
@@ -129,16 +157,12 @@ export function buildCanonicalEntryContent(
   return baseText.length > 0 ? `${baseText}\n\n${payloadBlock}` : payloadBlock;
 }
 
-/**
- * Extracts clean human-readable prose from a structured record payload without
- * dumping internal JSON metadata fields such as `contentSha256` or `frontmatter`.
- */
-export function extractReadableText(
+function extractReadableTextRaw(
   payload: Record<string, unknown> | null | undefined,
   fallbackTitle?: string,
 ): string {
   if (!payload || typeof payload !== "object") {
-    return collapseWhitespace(fallbackTitle ?? "");
+    return (fallbackTitle ?? "").trim();
   }
 
   const chunks: string[] = [];
@@ -171,9 +195,20 @@ export function extractReadableText(
     }
   }
 
-  const combined = collapseWhitespace(chunks.join(" "));
+  const combined = chunks.join("\n").trim();
   if (combined) return combined;
-  return collapseWhitespace(fallbackTitle ?? "");
+  return (fallbackTitle ?? "").trim();
+}
+
+/**
+ * Extracts clean human-readable prose from a structured record payload without
+ * dumping internal JSON metadata fields such as `contentSha256` or `frontmatter`.
+ */
+export function extractReadableText(
+  payload: Record<string, unknown> | null | undefined,
+  fallbackTitle?: string,
+): string {
+  return collapseWhitespace(extractReadableTextRaw(payload, fallbackTitle));
 }
 
 interface MatchSpan {
@@ -434,14 +469,16 @@ export function buildSnippetWithMeta(params: {
 }): SnippetWithMeta {
   const maxLen = Math.max(40, params.maxLen ?? 240);
 
-  let source = "";
+  let rawSource = "";
   if (typeof params.text === "string" && params.text.trim()) {
-    source = collapseWhitespace(params.text);
+    rawSource = params.text;
   } else if (params.payload) {
-    source = extractReadableText(params.payload, params.title);
+    rawSource = extractReadableTextRaw(params.payload, params.title);
   } else if (params.title) {
-    source = collapseWhitespace(params.title);
+    rawSource = params.title;
   }
+
+  const source = collapseWhitespace(stripMarkdownForSnippet(rawSource));
 
   if (!source) return { snippet: "", truncated: false };
   if (source.length <= maxLen) return { snippet: source, truncated: false };

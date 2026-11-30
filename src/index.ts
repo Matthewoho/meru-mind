@@ -494,6 +494,7 @@ export {
   DEFAULT_SHOW_LIMIT,
   extractReadableText,
   MAX_SHOW_LIMIT,
+  stripMarkdownForSnippet,
   windowText,
   type SnippetConceptLike,
   type SnippetWithMeta,

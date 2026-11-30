@@ -32,7 +32,7 @@ import {
   REDACTED_CONTENT_BLOCKED_MSG,
   REDACTED_CONTENT_TRY_HINT,
 } from "./content-hash.js";
-import type { LedgerEngine } from "./ledger.js";
+import { isAllowedSupersedeKind, type LedgerEngine } from "./ledger.js";
 import {
   resolveRealmByPath,
   resolveVisibleRealm,
@@ -104,6 +104,7 @@ export interface SuggestedObjectEcho {
 
 export interface WriteEchoResult {
   relatedActive?: RelatedActiveEcho[];
+  proposalHint?: string;
   boundRules?: BoundRuleEcho[];
   resolvedViaAlias?: AboutAliasResolutionItem[];
   unfiled?: boolean;
@@ -1350,6 +1351,19 @@ export async function buildWriteEcho(params: {
     };
   }
 
+  const relatedProposals =
+    isAllowedSupersedeKind(newRecord.kind, "proposal")
+      ? relatedActive.filter(
+          (r) => r.kind === "proposal" && !newRecord.supersedesIds.includes(r.id),
+        )
+      : [];
+  const proposalHint =
+    relatedProposals.length === 1
+      ? `Related active proposal: ${relatedProposals[0]!.id} ("${relatedProposals[0]!.title}") — if this settles it, pass --supersedes ${relatedProposals[0]!.id}`
+      : relatedProposals.length > 1
+        ? `Related active proposals: ${relatedProposals.map((p) => p.id).join(", ")} — if this settles one, pass --supersedes <id>`
+        : undefined;
+
   let unfiled = false;
   let suggestedObjects: SuggestedObjectEcho[] | undefined;
   let suggestionsSkipped = false;
@@ -1607,6 +1621,7 @@ export async function buildWriteEcho(params: {
 
   return {
     ...(relatedActive.length > 0 ? { relatedActive } : {}),
+    ...(proposalHint ? { proposalHint } : {}),
     ...(boundRules.length > 0 ? { boundRules } : {}),
     ...(resolvedViaAlias.length > 0 ? { resolvedViaAlias } : {}),
     ...(unfiled ? { unfiled: true } : {}),

@@ -186,7 +186,10 @@ export function isAllowedSupersedeKind(
   ) {
     return true;
   }
-  if (nextKind === "finding" && prevKind === "claim") {
+  if (
+    nextKind === "finding" &&
+    (prevKind === "claim" || prevKind === "proposal")
+  ) {
     return true;
   }
   return false;
@@ -1786,7 +1789,7 @@ export class LedgerEngine {
         if (!isAllowedSupersedeKind(params.kind, oldRec.kind)) {
           throw new MindError(
             "INVALID_INPUT",
-            `Superseding record kind "${params.kind}" cannot supersede record kind "${oldRec.kind}" (allowed: same kind; decision -> proposal/claim/finding; finding -> claim; rule <-> rule only)`,
+            `Superseding record kind "${params.kind}" cannot supersede record kind "${oldRec.kind}" (allowed: same kind; decision -> proposal/claim/finding; finding -> claim/proposal; rule <-> rule only)`,
           );
         }
         if (oldRec.status !== "active" || oldRec.supersededById !== null) {

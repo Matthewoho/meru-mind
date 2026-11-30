@@ -1824,6 +1824,7 @@ async function main(): Promise<void> {
           ? { ignoredDefaultAbout: aboutRes.ignoredDefaultAbout }
           : {}),
         ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
+        ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
         ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
         ...(echo.resolvedViaAlias
           ? { resolvedViaAlias: echo.resolvedViaAlias }
@@ -1880,6 +1881,9 @@ async function main(): Promise<void> {
       const createHintFooter = echo.createObjectHint
         ? `\n\nTip: no visible object matched that tag; create one with \`${echo.createObjectHint}\``
         : "";
+      const proposalHintFooter = echo.proposalHint
+        ? `\n\nTip: ${echo.proposalHint}`
+        : "";
       const echoFooter =
         relatedActive.length > 0
           ? "\n\nRelated active entries (context only; if this supersedes one, re-run with `--supersedes <id>`):\n" +
@@ -1892,7 +1896,7 @@ async function main(): Promise<void> {
           : "";
       output(
         payloadOut,
-        `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${echoFooter}`,
+        `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${proposalHintFooter}${echoFooter}`,
       );
       return;
     }

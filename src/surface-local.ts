@@ -666,6 +666,7 @@ export class LocalMindSurface implements MindSurface {
         ? { ignoredDefaultAbout: aboutRes.ignoredDefaultAbout }
         : {}),
       ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
+      ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
       ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
       ...(echo.resolvedViaAlias
         ? { resolvedViaAlias: echo.resolvedViaAlias }

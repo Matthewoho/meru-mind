@@ -141,6 +141,7 @@ export interface SurfaceWriteResult {
   aboutSource: WriteAboutSource;
   ignoredDefaultAbout?: IgnoredDefaultAboutEntry[];
   relatedActive?: RelatedActiveEcho[];
+  proposalHint?: string;
   boundRules?: BoundRuleEcho[];
   resolvedViaAlias?: AboutAliasResolutionItem[];
   /** Recent same-realm changes by other actors since the session's lastReadSeq (advisory, never blocks writes) */

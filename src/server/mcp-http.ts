@@ -246,6 +246,7 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
             ? { ignoredDefaultAbout: res.ignoredDefaultAbout }
             : {}),
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
+          ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
           ...(res.resolvedViaAlias
             ? { resolvedViaAlias: res.resolvedViaAlias }
