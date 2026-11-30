@@ -166,15 +166,15 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
     expect(skillLines).toBe(25);
   });
 
-  it("Gate 4: Version 0.8.2 parity across package.json, src/version.ts, Compose, CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
+  it("Gate 4: Version 0.8.3 parity across package.json, src/version.ts, Compose, CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.2");
-    expect(MERU_MIND_VERSION).toBe("0.8.2");
+    expect(pkg.version).toBe("0.8.3");
+    expect(MERU_MIND_VERSION).toBe("0.8.3");
 
     const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
-    expect(versionTs).toContain('return "0.8.2"');
+    expect(versionTs).toContain('return "0.8.3"');
 
     for (const rel of [
       "deploy/docker-compose.yml",
@@ -183,11 +183,12 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
       "docs/deployment-and-frontend.md",
     ]) {
       const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.2}");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.1");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.3}");
+      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.2");
     }
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
+    expect(changelog).toContain("## [0.8.3] - 2026-11-30");
     expect(changelog).toContain("## [0.8.2] - 2026-11-30");
     expect(changelog).toContain("MERU_MIND_PULSE_NOTE");
     expect(changelog).toContain("--strict-about");
@@ -200,14 +201,14 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
     expect(threatModel).toContain("pre-routing `--strict-about`");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.8.2`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.8.2`)");
+    expect(readme).toContain("Known Limitations (`v0.8.3`)");
+    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.8.3`)");
     expect(readme).toContain("MERU_MIND_PULSE_NOTE");
     expect(readme).toContain("MERU_MIND_STRICT_ABOUT");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.8.2`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.8.2`）");
+    expect(readmeZh).toContain("已知局限（`v0.8.3`）");
+    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.8.3`）");
     expect(readmeZh).toContain("MERU_MIND_PULSE_NOTE");
     expect(readmeZh).toContain("MERU_MIND_STRICT_ABOUT");
 

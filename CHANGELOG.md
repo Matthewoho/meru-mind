@@ -2,6 +2,10 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.3] - 2026-11-30
+
+- **Node 22 CI & GHCR Release Patch**: Passed `--no-warnings` in `v0.8.2` CLI child-process test helpers (`test/v082-track2-about-alias-and-strict.test.ts`, `test/v082-track3-root-human-org-admin.test.ts`) so Node 22's `ExperimentalWarning: SQLite` on `stderr` does not break remote CLI JSON-error assertions; publishes the complete multi-arch GHCR Docker image (`v0.8.3` / `latest`) carrying all `v0.8.2` MindPulse, `--about` alias/strict, and verified org-root human admin symmetry features with zero SQLite schema changes (Schema stays `v15`).
+
 ## [0.8.2] - 2026-11-30
 
 Zero SQLite schema migration release (Schema stays `v15`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays `25` lines).
