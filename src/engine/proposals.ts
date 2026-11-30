@@ -10,26 +10,33 @@ export const RECENT_PROPOSAL_WINDOW_MS =
 
 /**
  * Resolves the authoritative epoch timestamp (ms) of a proposal for recency windowing.
- * Prefers `occurredAt` so imported historical documents age by original occurrence date,
- * falling back to `createdAt` when `occurredAt` is null or unparseable.
+ * Uses monotonic `min(occurredAt, createdAt)` so `occurredAt` may backdate imported
+ * historical documents while future `occurredAt` values (or `"now"`) can never extend
+ * expiry or resurrect a proposal after the recency window.
+ * Returns `null` when `createdAt` is missing or unparseable (matching SQL `MIN(x, NULL)`).
  */
 export function resolveProposalTimestampMs(
   record: Pick<LedgerRecord, "occurredAt" | "createdAt">,
 ): number | null {
+  if (typeof record.createdAt !== "string" || !record.createdAt.trim()) {
+    return null;
+  }
+  const createdMs = Date.parse(record.createdAt);
+  if (!Number.isFinite(createdMs)) {
+    return null;
+  }
   if (typeof record.occurredAt === "string" && record.occurredAt.trim()) {
-    const ms = Date.parse(record.occurredAt);
-    if (Number.isFinite(ms)) return ms;
+    const occurredMs = Date.parse(record.occurredAt);
+    if (Number.isFinite(occurredMs)) {
+      return Math.min(occurredMs, createdMs);
+    }
   }
-  if (typeof record.createdAt === "string" && record.createdAt.trim()) {
-    const ms = Date.parse(record.createdAt);
-    if (Number.isFinite(ms)) return ms;
-  }
-  return null;
+  return createdMs;
 }
 
 /**
- * Returns true iff the proposal's authoritative timestamp (`occurredAt ?? createdAt`)
- * falls within the recent proposal window (`nowMs - windowMs`, inclusive).
+ * Returns true iff the proposal's authoritative monotonic timestamp
+ * (`min(occurredAt, createdAt)`) falls within the recent proposal window (`nowMs - windowMs`, inclusive).
  */
 export function isProposalWithinRecentWindow(
   record: Pick<LedgerRecord, "occurredAt" | "createdAt">,

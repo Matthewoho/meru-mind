@@ -126,6 +126,7 @@ import { assertNoAccidentalSecret } from "./secret-guard.js";
 import {
   isProposalWithinRecentWindow,
   RECENT_PROPOSAL_WINDOW_DAYS,
+  resolveProposalTimestampMs,
 } from "./proposals.js";
 import {
   BRIEF_UNFILED_COUNT_CAP,
@@ -4905,7 +4906,9 @@ export class SeaEngine {
         );
       }
 
-      // Partition unresolved active proposals by unified 30-day recency window (occurredAt ?? createdAt)
+      // Partition unresolved active proposals by unified 30-day monotonic recency window:
+      // min(occurredAt, createdAt), then sort descending by effective timestamp so Object Card
+      // ordering matches Realm Brief SQL ordering (a future-dated proposal cannot pin itself to #1).
       const proposalNowMs = Date.now();
       const recentUnresolvedProposals: LedgerRecord[] = [];
       let olderProposalsCount = 0;
@@ -4916,6 +4919,15 @@ export class SeaEngine {
           olderProposalsCount += 1;
         }
       }
+      recentUnresolvedProposals.sort((a, b) => {
+        const tsA = resolveProposalTimestampMs(a) ?? Number.NEGATIVE_INFINITY;
+        const tsB = resolveProposalTimestampMs(b) ?? Number.NEGATIVE_INFINITY;
+        if (tsA !== tsB) return tsB - tsA;
+        if (a.createdAt !== b.createdAt) {
+          return b.createdAt.localeCompare(a.createdAt);
+        }
+        return b.id.localeCompare(a.id);
+      });
       const recentProposalSummaries = recentUnresolvedProposals
         .slice(0, 5)
         .map(toSummary);

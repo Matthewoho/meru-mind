@@ -488,10 +488,14 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
   if (propSec.totalCount > 0 || propOlderCount > 0) {
     lines.push(
       "",
-      `## Recent Proposals (${propSec.items.length}/${propSec.totalCount}, omitted: ${propSec.omittedCount})`,
+      propSec.totalCount > 0
+        ? `## Recent Proposals (${propSec.items.length}/${propSec.totalCount}, omitted: ${propSec.omittedCount})`
+        : "## Recent Proposals",
     );
     for (const q of propSec.items) {
-      lines.push(`- [conclusion/proposal] \`${q.id}\` ${q.title}`);
+      lines.push(
+        `- [conclusion/proposal] \`${q.id}\` ${q.title} @ ${formatDateLabel(q.occurredAt)}`,
+      );
     }
     if (propSec.omittedCount > 0) {
       lines.push(
@@ -1180,7 +1184,9 @@ export function formatShowMarkdown(res: ShowResult): string {
       const safePropRef = formatShellSafeObjectRef(c.ref, c.object?.id);
       lines.push(
         "",
-        `## 近期提议 (${objPropSec.items.length}/${objPropSec.totalCount})`,
+        objPropSec.totalCount > 0
+          ? `## 近期提议 (${objPropSec.items.length}/${objPropSec.totalCount})`
+          : "## 近期提议",
       );
       for (const p of objPropSec.items) {
         lines.push(

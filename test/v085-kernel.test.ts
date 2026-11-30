@@ -309,7 +309,8 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
     expect(legacyShown.card.recentProposals.olderCount).toBe(1);
     const legacyMd = formatShowMarkdown(legacyShown);
     expect(legacyMd).not.toContain("待拍板");
-    expect(legacyMd).toContain("## 近期提议 (0/0)");
+    expect(legacyMd).toContain("\n## 近期提议\n");
+    expect(legacyMd).not.toContain("## 近期提议 (0/0)");
     expect(legacyMd).toContain(
       "另有 1 条 30 天前的提议未被取代 · `meru-mind ls service:legacy --kind proposal`",
     );

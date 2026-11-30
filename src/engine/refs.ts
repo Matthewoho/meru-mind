@@ -31,7 +31,12 @@ const OBJECT_ID_RE = /^obj_[A-Za-z0-9_-]+$/;
 const REALM_ID_RE = /^realm_[A-Za-z0-9_-]+$/;
 const OBJECT_TAG_RE = /^([a-z][a-z0-9_-]*):([^\s]+)$/i;
 const OBJECT_KIND_RE = /^[a-z][a-z0-9_-]*$/;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+// Explicit C0/C1 control, bidi override/isolate, and invisible separator classes
+// (intentionally preserves ZWJ U+200D, Persian ZWNJ U+200C, and VS16 U+FE0F).
+const SHELL_CTRL_STRIP_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
+const CONTROL_CHAR_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff]/;
 
 /**
  * Strict allowlist for bare object references embedded in copy-and-run CLI hints.
@@ -66,15 +71,17 @@ export function formatShellSafeObjectRef(
 
 /**
  * Formats a CLI argument for copy-and-run shell hints.
- * Safe bare tokens stay clean and unquoted; any shell metacharacter, whitespace,
- * or empty value is POSIX single-quoted with control newlines flattened.
+ * Flattens line/tab separators to spaces and strips C0/C1/bidi/invisible control chars
+ * (preserving ZWJ/ZWNJ/VS16) BEFORE testing `SAFE_SHELL_ARG_RE`, matching Studio `posixShellQuote`.
  */
 export function formatShellSafeArg(value: string): string {
-  if (SAFE_SHELL_ARG_RE.test(value)) {
-    return value;
+  const cleaned = value
+    .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+    .replace(SHELL_CTRL_STRIP_RE, "");
+  if (SAFE_SHELL_ARG_RE.test(cleaned)) {
+    return cleaned;
   }
-  const singleLine = value.replace(/[\r\n\0]+/g, " ");
-  return `'${singleLine.replace(/'/g, "'\\''")}'`;
+  return `'${cleaned.replace(/'/g, "'\\''")}'`;
 }
 
 /**

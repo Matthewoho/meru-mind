@@ -144,7 +144,9 @@ function renderBriefMarkdown(brief: BriefOutput): string {
   if (propSec.totalCount > 0 || propOlderCount > 0) {
     lines.push(
       ``,
-      `## Recent Proposals (${propSec.items.length}/${propSec.totalCount}, omitted: ${propSec.omittedCount})`,
+      propSec.totalCount > 0
+        ? `## Recent Proposals (${propSec.items.length}/${propSec.totalCount}, omitted: ${propSec.omittedCount})`
+        : `## Recent Proposals`,
     );
     for (const q of propSec.items) {
       lines.push(`- [${q.id}] ${q.title}`);

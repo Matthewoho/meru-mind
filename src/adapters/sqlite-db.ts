@@ -97,6 +97,9 @@ export const CURRENT_SCHEMA_VERSION = 16;
 
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
+/** Monotonic proposal window timestamp matching `resolveProposalTimestampMs`: min(occurred_at, created_at). */
+const PROPOSAL_TS_SQL =
+  "MIN(COALESCE(unixepoch(p.occurred_at, 'subsec'), unixepoch(p.created_at, 'subsec')), unixepoch(p.created_at, 'subsec'))";
 
 function appendSensitivityExclusion(
   where: string[],
@@ -2846,12 +2849,11 @@ export class SqliteDb implements DbPort {
     )`);
 
     const whereSql = where.join(" AND ");
-    const tsExpr = `COALESCE(unixepoch(p.occurred_at, 'subsec'), unixepoch(p.created_at, 'subsec'))`;
     const countsRow = this.db
       .prepare(
         `SELECT
-           COALESCE(SUM(CASE WHEN ${tsExpr} >= ? THEN 1 ELSE 0 END), 0) AS recent_c,
-           COALESCE(SUM(CASE WHEN ${tsExpr} IS NULL OR ${tsExpr} < ? THEN 1 ELSE 0 END), 0) AS older_c
+           COALESCE(SUM(CASE WHEN ${PROPOSAL_TS_SQL} >= ? THEN 1 ELSE 0 END), 0) AS recent_c,
+           COALESCE(SUM(CASE WHEN ${PROPOSAL_TS_SQL} IS NULL OR ${PROPOSAL_TS_SQL} < ? THEN 1 ELSE 0 END), 0) AS older_c
          FROM records p
          WHERE ${whereSql}`,
       )
@@ -2863,8 +2865,8 @@ export class SqliteDb implements DbPort {
     const rows = this.db
       .prepare(
         `SELECT p.* FROM records p
-         WHERE ${whereSql} AND ${tsExpr} >= ?
-         ORDER BY ${tsExpr} DESC, p.created_at DESC, p.id DESC
+         WHERE ${whereSql} AND ${PROPOSAL_TS_SQL} >= ?
+         ORDER BY ${PROPOSAL_TS_SQL} DESC, p.created_at DESC, p.id DESC
          LIMIT ?`,
       )
       .all(...params, cutoffSec, limit) as Array<Record<string, unknown>>;
@@ -2980,14 +2982,13 @@ export class SqliteDb implements DbPort {
     const windowDays = filter.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
     const nowMs = filter.nowMs ?? Date.now();
     const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
-    const tsExpr = `COALESCE(unixepoch(p.occurred_at, 'subsec'), unixepoch(p.created_at, 'subsec'))`;
     const where: string[] = [
       `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
       `p.kind = 'proposal'`,
       `p.status = 'active'`,
       `p.superseded_by_id IS NULL`,
       `p.redacted_at IS NULL`,
-      `${tsExpr} >= ?`,
+      `${PROPOSAL_TS_SQL} >= ?`,
     ];
     const params: SQLInputValue[] = [...filter.realmIds, cutoffSec];
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);

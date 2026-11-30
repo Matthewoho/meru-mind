@@ -66,32 +66,171 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+const ASCII_IDENT = "A-Za-z0-9_";
+const INLINE_MARKDOWN_RE = new RegExp(
+  [
+    // 1. Inline code spans (literal — strip outer backticks only, never recurse into code content)
+    "(?<!`)(`{1,6})(?!`)([^\\n]*?)(?<!`)\\1(?!`)",
+    // 2. Markdown images: ![alt](url) -> alt (bounded & linear-time)
+    "!\\[([^\\[\\]\\n]{0,300})\\]\\([^()\\n]{1,2000}(?:\\([^()\\n]{0,200}\\)[^()\\n]{0,500}){0,4}\\)",
+    // 3. Markdown links: [label](url) -> recurse on label (bounded & linear-time)
+    "\\[([^\\[\\]\\n]{1,300})\\]\\([^()\\n]{1,2000}(?:\\([^()\\n]{0,200}\\)[^()\\n]{0,500}){0,4}\\)",
+    // 4. Paired emphasis (**, __, ~~) with ASCII identifier boundaries so CJK strips cleanly
+    //    while code identifiers & operators (window.__xss=1, __init__.py, obj.__dict__, 2**10, **kwargs, src/**/*.ts) stay intact
+    `(?<![${ASCII_IDENT}/])\\*\\*(?=\\S)((?:(?!\\*\\*)[^\\n])*?\\S)\\*\\*(?![${ASCII_IDENT}/])`,
+    `(?<![${ASCII_IDENT}.])__(?=[^\\s_])((?:(?!__)[^\\n])*?[^\\s_])__(?![${ASCII_IDENT}(=]|\\.[${ASCII_IDENT}])`,
+    "~~(?=\\S)((?:(?!~~)[^\\n])*?\\S)~~",
+  ].join("|"),
+  "g",
+);
+
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * Strips closed `<!-- ... -->` HTML comments and any trailing unclosed `<!--` opener
+ * in strictly O(n) time without swallowing text after an unclosed comment opener.
+ */
+function stripHtmlCommentsLinear(text: string): string {
+  const firstOpen = text.indexOf("<!--");
+  if (firstOpen === -1) return text;
+  const parts: string[] = [];
+  let pos = 0;
+  let open = firstOpen;
+  while (open !== -1) {
+    const close = text.indexOf("-->", open + 4);
+    if (close === -1) {
+      // No closing "-->" exists anywhere in the remainder: strip remaining "<!--" tokens in one O(n) pass.
+      const before = text.slice(pos, open);
+      if (before) parts.push(before);
+      let remPos = open + 4;
+      while (remPos < text.length) {
+        const nextOpen = text.indexOf("<!--", remPos);
+        let seg = nextOpen === -1 ? text.slice(remPos) : text.slice(remPos, nextOpen);
+        const prev = parts.length > 0 ? parts[parts.length - 1]! : "";
+        if (prev.length === 0) {
+          seg = seg.replace(/^[ \t]+/, "");
+        } else if (prev.endsWith(" ") && seg.startsWith(" ")) {
+          seg = seg.slice(1);
+        } else if (!/[ \t\n\r]$/.test(prev) && seg.length > 0 && !/^[ \t\n\r]/.test(seg)) {
+          parts.push(" ");
+        }
+        if (seg) parts.push(seg);
+        if (nextOpen === -1) break;
+        remPos = nextOpen + 4;
+      }
+      return parts.join("");
+    }
+    const before = text.slice(pos, open);
+    if (before) parts.push(before);
+    let afterStart = close + 3;
+    const prev = parts.length > 0 ? parts[parts.length - 1]! : "";
+    if (prev.length === 0) {
+      while (
+        afterStart < text.length &&
+        (text[afterStart] === " " || text[afterStart] === "\t")
+      ) {
+        afterStart += 1;
+      }
+    } else if (
+      prev.endsWith(" ") &&
+      afterStart < text.length &&
+      text[afterStart] === " "
+    ) {
+      afterStart += 1;
+    } else if (
+      !/[ \t\n\r]$/.test(prev) &&
+      afterStart < text.length &&
+      !/[ \t\n\r]/.test(text[afterStart]!)
+    ) {
+      parts.push(" ");
+    }
+    pos = afterStart;
+    open = text.indexOf("<!--", pos);
+  }
+  if (pos < text.length) {
+    parts.push(text.slice(pos));
+  }
+  return parts.join("");
+}
+
+function stripInlineMarkdown(line: string, depth = 0): string {
+  if (!line || depth >= 4) return line;
+  return line.replace(
+    INLINE_MARKDOWN_RE,
+    (
+      _match,
+      _ticks: string | undefined,
+      code: string | undefined,
+      imgAlt: string | undefined,
+      linkLabel: string | undefined,
+      bold: string | undefined,
+      under: string | undefined,
+      strike: string | undefined,
+    ) => {
+      if (code !== undefined) return code;
+      if (imgAlt !== undefined) return imgAlt.trim();
+      const inner = linkLabel ?? bold ?? under ?? strike ?? "";
+      return stripInlineMarkdown(inner, depth + 1);
+    },
+  );
+}
+
 /**
  * Strips raw Markdown presentation syntax for single-line preview snippets while preserving
  * all readable prose and code text (leaving stored body & FTS5 index 100% untouched).
+ * - Strictly linear-time against malformed HTML comments, brackets, and backticks (ReDoS-safe).
+ * - Fenced code blocks (` ``` ` / `~~~`) strip only fence delimiter lines and preserve code verbatim.
+ * - Inline code strips only outer backticks; emphasis (`**`, `__`, `~~`) strips only paired spans
+ *   at ASCII identifier boundaries (known limitation: bare prose `__init__` strips as emphasis).
  * Must run BEFORE `collapseWhitespace` and BEFORE snippet windowing / highlight calculation
  * so line-anchored syntax (`#`, `>`, `-`, `1.`, ```) is cleaned and highlight offsets match.
  */
 export function stripMarkdownForSnippet(text: string): string {
   if (!text) return "";
-  let out = text;
-  // 1. HTML comments (may span multiple lines)
-  out = out.replace(/<!--[\s\S]*?-->/g, " ");
-  // 2. Fenced code block markers (```lang / ~~~lang -> space, keeping code lines intact)
-  out = out.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*$/gm, " ");
-  // 3. Markdown images & links: ![alt](url) -> alt, [label](url) -> label
-  out = out.replace(/!\[\s*([^\]]*)\s*\]\([^)\n]+\)/g, "$1");
-  out = out.replace(/\[([^\]]+)\]\([^)\n]+\)/g, "$1");
-  // 4. Line-start block syntax: blockquotes, ATX headings, unordered/ordered list prefixes
-  out = out.replace(/^[ \t]*(?:>[ \t]*)+/gm, "");
-  out = out.replace(/^[ \t]*#{1,6}[ \t]+/gm, "");
-  out = out.replace(/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/gm, "");
-  // 5. Inline emphasis & code delimiters (**, __, ~~, `) while preserving snake_case identifiers
-  out = out.replace(/\*\*/g, "");
-  out = out.replace(/(?<![A-Za-z0-9])__|__(?![A-Za-z0-9])/g, "");
-  out = out.replace(/~~/g, "");
-  out = out.replace(/`/g, "");
-  return out;
+  const withoutComments = stripHtmlCommentsLinear(text);
+  const lines = withoutComments.split("\n");
+  const outLines: string[] = [];
+  let inFence: { char: string; len: number } | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    if (inFence !== null) {
+      const closeMatch = FENCE_CLOSE_RE.exec(rawLine);
+      if (
+        closeMatch &&
+        closeMatch[1]![0] === inFence.char &&
+        closeMatch[1]!.length >= inFence.len
+      ) {
+        inFence = null;
+        continue;
+      }
+      // Preserve fenced code lines verbatim (zero heading/list/link/emphasis stripping)
+      outLines.push(rawLine);
+      continue;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(rawLine);
+    if (openMatch) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? "";
+      // CommonMark: backtick fence info strings cannot contain backticks (prevents ```code``` inline match)
+      if (marker[0] !== "`" || !info.includes("`")) {
+        inFence = { char: marker[0]!, len: marker.length };
+        continue;
+      }
+    }
+
+    // Prose line: strip line-start block syntax (>, #, list prefixes), then inline markdown
+    let line = rawLine;
+    line = line.replace(/^[ \t]*>[ \t>]*/, "");
+    line = line.replace(/^[ \t]*#{1,6}[ \t]+/, "");
+    line = line.replace(/^[ \t]*(?:[-*+]|\d+\.)[ \t]+/, "");
+    line = stripInlineMarkdown(line);
+    outLines.push(line);
+  }
+
+  return outLines.join("\n");
 }
 
 /**
