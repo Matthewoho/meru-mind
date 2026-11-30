@@ -343,8 +343,9 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     state.popover = null;
   });
 
-  it("C6: 26+ monochrome linear SVG icon pack, smart semantic matcher, custom category labels, Linear-style 960px Objects directory & zero-403 creation flow", async () => {
+  it("C6: 26+ monochrome linear SVG icon pack, smart semantic matcher, custom category labels, full-width container-math Objects directory & zero-403 creation flow", async () => {
     const { stdout } = await execFileAsync(process.execPath, [
+      "--no-warnings",
       path.resolve("scripts/generate-ui-assets.mjs"),
       "--check",
     ]);
@@ -358,11 +359,20 @@ describe("v0.8.4 C5 & C6 — MindPulse 10s Decoupled Poll, 5 Clarity Fixes, 26-I
     expect(DEFAULT_SHELL_JS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
     expect(() => new vm.Script(DEFAULT_SHELL_JS.replace(/^import\s+.*$/gm, ""))).not.toThrow();
 
-    // Old unbounded 11-column grid removed; constrained 960px adaptive Linear directory present
+    // Old unbounded 11-column grid removed; full-width container-math hairline directory present
     expect(DEFAULT_SHELL_JS).not.toContain("object-chip-grid");
     expect(DEFAULT_SHELL_CSS).not.toContain(".object-chip-grid");
-    expect(DEFAULT_SHELL_CSS).toContain(".objects-directory {\n  max-width: 960px;");
-    expect(DEFAULT_SHELL_CSS).toContain("grid-template-columns: repeat(3, minmax(0, 1fr))");
+    expect(DEFAULT_SHELL_CSS).not.toMatch(/\.objects-directory\s*\{[^}]*max-width/s);
+    const compactGridRule = /\.objects-compact-grid\s*\{([^}]*)\}/.exec(DEFAULT_SHELL_CSS);
+    expect(compactGridRule).not.toBeNull();
+    expect(compactGridRule![1]).toContain("auto-fill");
+    expect(compactGridRule![1]).toContain("360px");
+    expect(compactGridRule![1]).toContain("/ 4");
+    const mediaBlocks = DEFAULT_SHELL_CSS.match(/@media[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g) ?? [];
+    for (const block of mediaBlocks) {
+      expect(block).not.toContain(".objects-compact-grid");
+    }
+    expect(DEFAULT_SHELL_CSS).toMatch(/\.object-dir-ident\s*\{[^}]*max-width:\s*42%;/s);
     expect(DEFAULT_SHELL_JS).toContain("renderObjectsDirectory");
     expect(DEFAULT_SHELL_JS).toContain("objects-detail-list");
     expect(DEFAULT_SHELL_JS).toContain("objects-compact-grid");

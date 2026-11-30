@@ -536,7 +536,7 @@ describe("v0.8.5 C4 & C5 — Studio Recent Proposals, Resolve… Closure, Polish
       "project:core\u001f\u009f",
     );
     expect(ctrlCmd).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
-    expect(ctrlCmd).toContain("--name 'api[31mname'");
+    expect(ctrlCmd).toContain("--name 'api[31m name'");
     expect(ctrlCmd).toContain("--parent project:core");
     expect(api.buildCreateObjectCliCommand("/ops", "service", "\u0000-leading", "")).toBe(
       "meru-mind object create --in /ops --kind service --name='-leading'",
@@ -876,6 +876,7 @@ describe("v0.8.5 C4 & C5 — Studio Recent Proposals, Resolve… Closure, Polish
       extractBlock(DEFAULT_SHELL_JS, "function getSessionActionKind("),
       extractBlock(DEFAULT_SHELL_JS, "function getSessionCardPrimaryTitle("),
       extractBlock(DEFAULT_SHELL_JS, "function getSessionPrimaryText("),
+      extractBlock(DEFAULT_SHELL_JS, "function dedupTooltipParts("),
       extractBlock(DEFAULT_SHELL_JS, "function getSessionActionTimestamp("),
       extractBlock(DEFAULT_SHELL_JS, "function comparePulsesByActionTime("),
       extractBlock(DEFAULT_SHELL_JS, "function formatCompactActionTime("),

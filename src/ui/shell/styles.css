@@ -2423,10 +2423,7 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   flex-wrap: wrap;
 }
 
-/* Objects Directory (Linear / GitHub Constrained Borderless Hairline Layout, max-width 960px) */
-.objects-directory {
-  max-width: 960px;
-}
+/* Objects Directory (Full-Width Borderless Hairline Layout aligned with sibling realm tabs) */
 
 .objects-toolbar {
   display: flex;
@@ -2634,10 +2631,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   transform: translateX(1px);
 }
 
-/* Mode B: Compact 3-column borderless hairline directory inside max-width 960px */
+/* Mode B: Container-driven compact hairline directory (max 4 cols, >= 360px/col) */
 .objects-compact-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(360px, calc((100% - 60px) / 4))), 1fr));
   column-gap: 20px;
   row-gap: 0;
 }
@@ -2671,16 +2668,7 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   min-width: 0;
 }
 
-@media (max-width: 860px) {
-  .objects-compact-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 14px;
-  }
-}
 @media (max-width: 560px) {
-  .objects-compact-grid {
-    grid-template-columns: 1fr;
-  }
   .object-dir-ident {
     min-width: 0;
     max-width: 58%;

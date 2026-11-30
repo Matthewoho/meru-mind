@@ -1580,6 +1580,21 @@ function getSessionPrimaryText(s, opts = {}) {
   return realmLabel ? (who + " · " + realmLabel) : who;
 }
 
+function dedupTooltipParts(parts) {
+  const seen = new Set();
+  const out = [];
+  for (const part of parts) {
+    if (typeof part !== "string" || !part) continue;
+    for (const seg of part.split(" · ")) {
+      const trimmed = seg.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out.join(" · ");
+}
+
 function getSessionActionTimestamp(s) {
   return s?.lastActionAt || s?.lastSeenAt || "";
 }
@@ -3550,8 +3565,8 @@ function openWriteModal(opts = {}) {
 function buildCreateObjectCliCommand(realmPath, rawKind, rawName, rawParent) {
   const stripCtrl = (val) =>
     String(val)
-      .replace(/[\r\n\t]+/g, " ")
-      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, "");
+      .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "");
   const posixShellQuote = (val) => {
     const cleaned = stripCtrl(val);
     if (/^[A-Za-z0-9._:/@-]+$/.test(cleaned) && !cleaned.startsWith("-")) {
@@ -3965,14 +3980,14 @@ function buildPresencePane() {
       s?.lastWrite?.summary ||
       "";
     const trailTip = latestTrailSummary && latestTrailSummary !== primaryText ? latestTrailSummary : "";
-    row.title = [
+    row.title = dedupTooltipParts([
       sessionLbl,
       formatHumanRealmPath(s.realmPath || "/"),
       primaryText,
       trailTip,
       sessionDotTitle(s),
       actionTs ? formatRelativeTime(actionTs) : "",
-    ].filter(Boolean).join(" · ");
+    ]);
 
     row.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -4038,12 +4053,12 @@ function buildPresencePane() {
           const dot = document.createElement("span");
           dot.className = workGroupDotClass(w, sortedParticipants);
           const dotLabel = workGroupDotTitle(w, sortedParticipants);
-          const tip = [
+          const tip = dedupTooltipParts([
             w.key,
             w.hasCollision ? (w.workingRoots + " " + st("collisionNote")) : (sortedParticipants.length + " " + (sortedParticipants.length === 1 ? st("sessionSingle") : st("sessionsPlural"))),
             w.realms.join(", "),
             leadParticipant ? getSessionPrimaryText(leadParticipant) : "",
-          ].filter(Boolean).join(" · ");
+          ]);
           row.title = tip;
           dot.title = dotLabel;
           dot.setAttribute("aria-label", dotLabel);
@@ -4191,12 +4206,12 @@ function buildPresencePane() {
           dot.className = groupDotClass(g);
           const countLabel = g.sessions.length + " " + (g.sessions.length === 1 ? st("sessionSingle") : st("sessionsPlural"));
           const actorKindLabel = g.actorKind === "human" ? st("actorHumanMember") : st("actorAgent");
-          const tip = [
+          const tip = dedupTooltipParts([
             actorTitleIdentity,
             actorKindLabel,
             countLabel,
             latestSession ? getSessionPrimaryText(latestSession) : "",
-          ].filter(Boolean).join(" · ");
+          ]);
           dot.title = groupDotTitle(g);
           dot.setAttribute("aria-label", dot.title);
           row.title = tip;
@@ -7585,11 +7600,11 @@ function buildWorkspace() {
       chip.appendChild(age);
 
       const peerIdentity = peerLabel !== peer.actorId ? (peerLabel + " (@" + peer.actorId + ")") : peer.actorId;
-      chip.title = [
+      chip.title = dedupTooltipParts([
         peerIdentity + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
         peer.note ? ('"' + peer.note + '"') : "",
         (peer.trail && peer.trail[0]?.summary) || peer.activity || "",
-      ].filter(Boolean).join(" · ");
+      ]);
 
       chip.addEventListener("click", (ev) => {
         ev.stopPropagation();

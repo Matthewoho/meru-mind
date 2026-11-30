@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildSnippet,
   computeHighlightRanges,
   createMindEngine,
+  DEFAULT_SHELL_CSS,
+  DEFAULT_SHELL_JS,
   formatBriefMarkdown,
   formatShellSafeArg,
   formatShowMarkdown,
@@ -661,5 +664,500 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
     expect(activeSliceMd).not.toContain(
       `- [${recentProp.id}] Roll out connection pooling @`,
     );
+  });
+
+  it("5. Shared-vector parity between server formatShellSafeArg and Studio VM posixShellQuote + full-width container-math Objects grid CSS", () => {
+    function extractBlock(src: string, anchor: string): string {
+      const start = src.indexOf(anchor);
+      expect(start, `expected anchor ${anchor}`).toBeGreaterThanOrEqual(0);
+      let scanFrom = start;
+      if (anchor.startsWith("function ")) {
+        let parenDepth = 0;
+        let sawParen = false;
+        for (let i = start; i < src.length; i++) {
+          const ch = src[i]!;
+          if (ch === "(") {
+            parenDepth += 1;
+            sawParen = true;
+          } else if (ch === ")") {
+            parenDepth -= 1;
+            if (sawParen && parenDepth === 0) {
+              scanFrom = i + 1;
+              break;
+            }
+          }
+        }
+      }
+      let braceDepth = 0;
+      let started = false;
+      let inSingle = false;
+      let inDouble = false;
+      let escaped = false;
+      for (let i = scanFrom; i < src.length; i++) {
+        const ch = src[i]!;
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === "\\" && (inSingle || inDouble)) {
+          escaped = true;
+          continue;
+        }
+        if (!inDouble && ch === "'") {
+          inSingle = !inSingle;
+          continue;
+        }
+        if (!inSingle && ch === '"') {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (inSingle || inDouble) continue;
+        if (ch === "{") {
+          braceDepth += 1;
+          started = true;
+        } else if (ch === "}") {
+          braceDepth -= 1;
+          if (started && braceDepth === 0) {
+            return src.slice(start, i + 1);
+          }
+        }
+      }
+      throw new Error(`unterminated block for ${anchor}`);
+    }
+
+    const cliCmdBlock = extractBlock(
+      DEFAULT_SHELL_JS,
+      "function buildCreateObjectCliCommand(",
+    );
+    const api = vm.runInNewContext(
+      `${cliCmdBlock}\n({ buildCreateObjectCliCommand })`,
+      {},
+    ) as {
+      buildCreateObjectCliCommand: (
+        r: string,
+        k: string,
+        n: string,
+        p?: string,
+      ) => string;
+    };
+
+    const extractNameArg = (cmd: string): string => {
+      const idx = cmd.indexOf("--name ");
+      if (idx !== -1) return cmd.slice(idx + "--name ".length);
+      const eqIdx = cmd.indexOf("--name=");
+      if (eqIdx !== -1) return cmd.slice(eqIdx + "--name=".length);
+      throw new Error(`missing --name in: ${cmd}`);
+    };
+
+    // Shared vectors checked across BOTH server formatShellSafeArg AND browser VM posixShellQuote
+    const sharedVectors: Array<{ input: string; expected: string }> = [
+      { input: "api\u001b[2Jname", expected: "'api[2Jname'" },
+      { input: "bell\u0007here", expected: "bellhere" },
+      { input: "del\u007fchar", expected: "delchar" },
+      { input: "c1\u0085ctrl", expected: "c1ctrl" },
+      { input: "line\u2028sep", expected: "'line sep'" },
+      { input: "bidi\u202eoverride", expected: "bidioverride" },
+      { input: "iso\u2066isolate\u2069", expected: "isoisolate" },
+      { input: "a\nb", expected: "'a b'" },
+      { input: "👨‍👩‍👧", expected: "'👨‍👩‍👧'" },
+      { input: "⚠️", expected: "'⚠️'" },
+      { input: "می\u200cخواهم", expected: "'می\u200cخواهم'" },
+    ];
+
+    for (const vec of sharedVectors) {
+      const serverOut = formatShellSafeArg(vec.input);
+      const clientCmd = api.buildCreateObjectCliCommand(
+        "/ops",
+        "service",
+        vec.input,
+        "",
+      );
+      const clientOut = extractNameArg(clientCmd);
+      expect(serverOut, `server formatShellSafeArg(${JSON.stringify(vec.input)})`).toBe(
+        vec.expected,
+      );
+      expect(clientOut, `client posixShellQuote(${JSON.stringify(vec.input)})`).toBe(
+        vec.expected,
+      );
+      // Neither side may emit any forbidden control/bidi char
+      expect(serverOut).not.toMatch(
+        /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/,
+      );
+      expect(clientCmd).not.toMatch(
+        /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/,
+      );
+    }
+
+    // CSS invariants: full-width .objects-directory + container-math .objects-compact-grid + zero @media overrides
+    expect(DEFAULT_SHELL_CSS).not.toMatch(/\.objects-directory\s*\{[^}]*max-width/s);
+    const gridMatch = /\.objects-compact-grid\s*\{([^}]*)\}/.exec(DEFAULT_SHELL_CSS);
+    expect(gridMatch).not.toBeNull();
+    expect(gridMatch![1]).toContain(
+      "repeat(auto-fill, minmax(min(100%, max(360px, calc((100% - 60px) / 4))), 1fr))",
+    );
+    const mediaBlocks =
+      DEFAULT_SHELL_CSS.match(/@media[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g) ?? [];
+    for (const block of mediaBlocks) {
+      expect(block).not.toContain(".objects-compact-grid");
+    }
+    expect(DEFAULT_SHELL_CSS).toMatch(
+      /@media\s*\(max-width:\s*560px\)\s*\{[^}]*\.object-dir-ident/s,
+    );
+  });
+
+  it("6. MindPulse VM tooltip deduplication removes duplicate middot segments for nested AND non-nested idle browser sessions", () => {
+    interface MiniEl {
+      tagName: string;
+      className: string;
+      textContent: string;
+      title: string;
+      tabIndex: number;
+      type?: string;
+      dataset: Record<string, string>;
+      attrs: Record<string, string>;
+      children: MiniEl[];
+      classList: {
+        add: (...cls: string[]) => void;
+        remove: (...cls: string[]) => void;
+        contains: (cls: string) => boolean;
+      };
+      appendChild: (c: MiniEl) => MiniEl;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: () => void;
+      querySelectorAll: (sel: string) => MiniEl[];
+      querySelector: (sel: string) => MiniEl | null;
+      offsetWidth: number;
+    }
+
+    const makeEl = (tag: string): MiniEl => {
+      const el: MiniEl = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        textContent: "",
+        title: "",
+        tabIndex: -1,
+        dataset: {},
+        attrs: {},
+        children: [],
+        offsetWidth: 0,
+        classList: {
+          add(...cls) {
+            const set = new Set(el.className.split(/\s+/).filter(Boolean));
+            for (const c of cls) set.add(c);
+            el.className = Array.from(set).join(" ");
+          },
+          remove(...cls) {
+            const set = new Set(el.className.split(/\s+/).filter(Boolean));
+            for (const c of cls) set.delete(c);
+            el.className = Array.from(set).join(" ");
+          },
+          contains(cls) {
+            return el.className.split(/\s+/).includes(cls);
+          },
+        },
+        appendChild(c) {
+          el.children.push(c);
+          return c;
+        },
+        setAttribute(k, v) {
+          el.attrs[k] = v;
+        },
+        addEventListener() {},
+        querySelectorAll(sel) {
+          const out: MiniEl[] = [];
+          const attrMatch = /^\[([a-z-]+)="([^"]+)"\]$/.exec(sel);
+          const walk = (node: MiniEl) => {
+            for (const ch of node.children) {
+              if (attrMatch) {
+                const attrName = attrMatch[1]!;
+                const want = attrMatch[2]!;
+                if (attrName.startsWith("data-")) {
+                  const camel = attrName
+                    .slice(5)
+                    .replace(/-([a-z])/g, (_, x: string) => x.toUpperCase());
+                  if (ch.dataset[camel] === want) out.push(ch);
+                } else if (ch.attrs[attrName] === want) {
+                  out.push(ch);
+                }
+              } else if (sel.startsWith(".")) {
+                if (ch.classList.contains(sel.slice(1))) out.push(ch);
+              }
+              walk(ch);
+            }
+          };
+          walk(el);
+          return out;
+        },
+        querySelector(sel) {
+          return el.querySelectorAll(sel)[0] ?? null;
+        },
+      };
+      return el;
+    };
+
+    const extractBlock = (src: string, anchor: string): string => {
+      const start = src.indexOf(anchor);
+      expect(start, `expected anchor ${anchor}`).toBeGreaterThanOrEqual(0);
+      let scanFrom = start;
+      if (anchor.startsWith("function ")) {
+        let parenDepth = 0;
+        let sawParen = false;
+        for (let i = start; i < src.length; i++) {
+          const ch = src[i]!;
+          if (ch === "(") {
+            parenDepth += 1;
+            sawParen = true;
+          } else if (ch === ")") {
+            parenDepth -= 1;
+            if (sawParen && parenDepth === 0) {
+              scanFrom = i + 1;
+              break;
+            }
+          }
+        }
+      }
+      let braceDepth = 0;
+      let bracketDepth = 0;
+      let started = false;
+      let inSingle = false;
+      let inDouble = false;
+      let inLineComment = false;
+      let inBlockComment = false;
+      let escaped = false;
+      for (let i = scanFrom; i < src.length; i++) {
+        const ch = src[i]!;
+        const nextCh = src[i + 1] ?? "";
+        if (inLineComment) {
+          if (ch === "\n") inLineComment = false;
+          continue;
+        }
+        if (inBlockComment) {
+          if (ch === "*" && nextCh === "/") {
+            inBlockComment = false;
+            i += 1;
+          }
+          continue;
+        }
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === "\\" && (inSingle || inDouble)) {
+          escaped = true;
+          continue;
+        }
+        if (!inSingle && !inDouble) {
+          if (ch === "/" && nextCh === "/") {
+            inLineComment = true;
+            i += 1;
+            continue;
+          }
+          if (ch === "/" && nextCh === "*") {
+            inBlockComment = true;
+            i += 1;
+            continue;
+          }
+        }
+        if (!inDouble && ch === "'") {
+          inSingle = !inSingle;
+          continue;
+        }
+        if (!inSingle && ch === '"') {
+          inDouble = !inDouble;
+          continue;
+        }
+        if (inSingle || inDouble) continue;
+        if (ch === "{") {
+          braceDepth += 1;
+          started = true;
+        } else if (ch === "}") {
+          braceDepth -= 1;
+          if (started && braceDepth === 0 && bracketDepth === 0) {
+            const next = src[i + 1] === ";" ? i + 2 : i + 1;
+            return src.slice(start, next);
+          }
+        } else if (ch === "[") {
+          bracketDepth += 1;
+          started = true;
+        } else if (ch === "]") {
+          bracketDepth -= 1;
+          if (started && braceDepth === 0 && bracketDepth === 0) {
+            const next = src[i + 1] === ";" ? i + 2 : i + 1;
+            return src.slice(start, next);
+          }
+        }
+      }
+      throw new Error(`unterminated block for ${anchor}`);
+    };
+
+    const nowIso = new Date().toISOString();
+    const idleBrowserPulse = {
+      sessionId: "ps_idle_browser",
+      actorId: "matthew",
+      actorDisplayName: "Matthew",
+      actorKind: "human",
+      clientHint: "browser",
+      realmPath: "/",
+      online: true,
+      active: true,
+      heartbeat: true,
+      state: "observing",
+      turnPhase: "none",
+      note: null,
+      keys: [],
+      trail: [],
+      lastWrite: null,
+      activity: null,
+      lastActionAt: nowIso,
+      lastSeenAt: nowIso,
+      ageSeconds: 2,
+    };
+
+    const state: Record<string, unknown> = {
+      lang: "zh-CN",
+      whoami: {
+        org: { name: "Acme Root" },
+        actor: { id: "matthew", kind: "human", displayName: "Matthew" },
+      },
+      realms: [{ id: "r_root", path: "/", name: "Acme Root", parentId: null }],
+      pulses: [idleBrowserPulse],
+      inFlight: [
+        {
+          key: "ENG-42",
+          label: "ENG-42",
+          hasCollision: false,
+          workingRoots: 1,
+          realms: ["/ops"],
+          participants: [
+            {
+              sessionId: "ps_flight_1",
+              actorId: "bot",
+              actorDisplayName: "Bot",
+              actorKind: "agent",
+              clientHint: "codex",
+              realmPath: "/ops",
+              online: true,
+              active: true,
+              heartbeat: true,
+              state: "working",
+              keys: ["ENG-42"],
+              note: null,
+              trail: [],
+              lastWrite: null,
+              activity: null,
+              lastActionAt: nowIso,
+              lastSeenAt: nowIso,
+            },
+          ],
+        },
+      ],
+      presenceCollapsed: false,
+      presenceMode: "people",
+      collapsedActorIds: new Set<string>(),
+      actorVisibleCounts: new Map<string, number>(),
+      presenceScrollTop: 0,
+      selfPulseSessionId: "ps_idle_browser",
+      presenceHovered: false,
+      popover: null,
+      pendingPulsePatch: null,
+    };
+
+    const bundle = [
+      'const SVG_NS = "http://www.w3.org/2000/svg";',
+      "const ACTOR_SESSION_PAGE_SIZE = 5;",
+      "const PULSE_ONLINE_WINDOW_MS = 90_000;",
+      "const PULSE_ACTIVE_WINDOW_MS = 15 * 60_000;",
+      "const PULSE_TURN_ENDED_WINDOW_MS = 24 * 60 * 60_000;",
+      extractBlock(DEFAULT_SHELL_JS, "const VOCAB = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function st("),
+      extractBlock(DEFAULT_SHELL_JS, "function makeSvg("),
+      extractBlock(DEFAULT_SHELL_JS, "const ICONS = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function realmDisplayName("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatPulseAge("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatRelativeTime("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatStamp("),
+      extractBlock(DEFAULT_SHELL_JS, "function shortSessionHandle("),
+      extractBlock(DEFAULT_SHELL_JS, "function isBrowserSession("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionClientBucketKey("),
+      extractBlock(DEFAULT_SHELL_JS, "function countSessionClientBuckets("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatActorLabel("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatSessionClientName("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatSessionDisplayLabel("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatHumanRealmPath("),
+      extractBlock(DEFAULT_SHELL_JS, "function pulseActionMeta("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionActionKind("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionCardPrimaryTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionPrimaryText("),
+      extractBlock(DEFAULT_SHELL_JS, "function dedupTooltipParts("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionActionTimestamp("),
+      extractBlock(DEFAULT_SHELL_JS, "function comparePulsesByActionTime("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatCompactActionTime("),
+      extractBlock(DEFAULT_SHELL_JS, "function isTurnEndedSession("),
+      extractBlock(DEFAULT_SHELL_JS, "function isPassiveMemorySession("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function workGroupDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function workGroupDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function recomputePulseFreshness("),
+      extractBlock(DEFAULT_SHELL_JS, "function recomputeLocalPulseFreshness("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupPulsesByActor("),
+      extractBlock(DEFAULT_SHELL_JS, "function buildPresencePane("),
+      "({ dedupTooltipParts, buildPresencePane })",
+    ].join("\n\n");
+
+    const api = vm.runInNewContext(bundle, {
+      state,
+      document: {
+        createElement: (tag: string) => makeEl(tag),
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      },
+      rectOf: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      pointRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      createIconSwitch: () => makeEl("div"),
+      renderPopoverLayer: () => {},
+      flushPendingPulsePatch: () => {},
+      Date,
+    }) as {
+      dedupTooltipParts: (parts: Array<string | null | undefined>) => string;
+      buildPresencePane: () => MiniEl;
+    };
+
+    const assertNoDuplicateSegments = (title: string, label: string) => {
+      expect(title.length, `${label} title should be non-empty`).toBeGreaterThan(0);
+      const segments = title.split(" · ").map((s) => s.trim());
+      expect(new Set(segments).size, `${label} has duplicate tooltip segment in "${title}"`).toBe(
+        segments.length,
+      );
+    };
+
+    // 1. Nested idle browser session (in People mode, actor expanded)
+    state.presenceMode = "people";
+    const peoplePane = api.buildPresencePane();
+    const nestedBrowserRow = peoplePane.querySelector(
+      '[data-session-id="ps_idle_browser"]',
+    )!;
+    expect(nestedBrowserRow).not.toBeNull();
+    assertNoDuplicateSegments(nestedBrowserRow.title, "nested idle browser session");
+
+    // Actor group header row also has zero duplicate segments
+    const actorHeaderRow = peoplePane.querySelector('[data-actor-id="matthew"]')!;
+    expect(actorHeaderRow).not.toBeNull();
+    assertNoDuplicateSegments(actorHeaderRow.title, "actor group header");
+
+    // 2. Non-nested idle browser session (in Tasks / in-flight mode, unkeyed section)
+    state.presenceMode = "in-flight";
+    const flightPane = api.buildPresencePane();
+    const flatBrowserRow = flightPane.querySelector(
+      '[data-session-id="ps_idle_browser"]',
+    )!;
+    expect(flatBrowserRow).not.toBeNull();
+    assertNoDuplicateSegments(flatBrowserRow.title, "non-nested idle browser session");
+
+    // Work-flight row whose lead participant's primaryText equals w.key has zero duplicate ENG-42
+    const flightRow = flightPane.querySelector('[data-work-key="ENG-42"]')!;
+    expect(flightRow).not.toBeNull();
+    assertNoDuplicateSegments(flightRow.title, "work-flight row");
   });
 });
