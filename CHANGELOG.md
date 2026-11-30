@@ -2,6 +2,33 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.4] - 2026-11-30
+
+Minimal single-column SQLite migration release (Schema `v16`: `tokens.no_pulse`, preserving `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows, and automatic pre-migration `VACUUM INTO` backup; MCP strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` strictly `25` lines).
+
+### Kernel — MindPulse Reliability, Provenance Hardening & Hook Performance
+- **Schema `v16` & Admin-Minted `tokens.no_pulse` (`C1`)**: Added nullable/default-`0` `tokens.no_pulse` column (`meru-mind token create --no-pulse`, admin-minted at token creation time; zero client opt-out headers) so monitoring/parity probes execute with identical visibility scope while remaining invisible to MindPulse presence, trail, and `inFlight` feeds. Automatic pre-migration `VACUUM INTO` backup protects live upgrades.
+- **Unlimited Per-Principal Sessions & Priority Eviction (`C2`)**: Removed the `16`-session per-principal cap that caused multi-session agents sharing one token to evict each other, enforcing a global `MAX_TOTAL_SESSIONS = 4096` ceiling with deterministic priority eviction (`turn_ended` → `observing` → `working`, oldest first).
+- **Cold Navigation No-Create Empty Shell Guard (`C2`)**: Cold read-only navigation calls (`tree`, `ls`, `show <realm>`) refresh existing MindPulse entries without spawning empty navigation-only session shells.
+- **Unified Projection Provenance (`N1–N4`), `N5`/`N9` Hardening & Snapshot `v3` (`C3`)**:
+  - Tracked per-key `ownerRealmId` gated strictly by `readableLedgerIds` across session projection and `inFlight` aggregation (`N1`).
+  - Tagged drive-backed actions with `assetClass: "drive"` gated strictly by `readableDriveIds` (`N2`).
+  - Removed the `settle` raw fallback path so unresolved/hidden settle references never leak into pulse activity (`N3`).
+  - Replaced predictable derived workspace `sessionTag` exposure with per-process HMAC derivation returning `sessionTag: null` externally (`N4`), upgraded shutdown snapshots to `v3` (discarding older snapshots cleanly), and completed `N5`/`N9` pulse hardening.
+- **Hook Throttle Fast Path (`C4`)**: Reordered `examples/hooks/heartbeat.sh` to check the local throttle timestamp before spawning `git` subprocesses.
+
+### Studio UI — MindPulse Clarity, 26-Icon Pack, Custom Categories & Objects Directory
+- **10s Decoupled Pulse Polling & 5 Zero-Clutter Self-Explanation Fixes (`C5`)**:
+  - Decoupled visible-tab `GET /v1/pulse` list polling (`10s`) from `POST /v1/pulse` self-heartbeat (`40s`) with local relative-time and online/active freshness recomputation between polls.
+  - Made status dots honest with concise hover meanings: solid green (live human/self), solid blue (live working agent), hollow muted dot (passive recent CLI memory activity without live heartbeat), crisp hollow teal ring (`turn_ended`), and amber reserved exclusively for collision (`hasCollision`).
+  - Aligned unified session row SVG icons strictly to the primary displayed text (`note` → task/activity glyph with latest trail preserved in hover tooltip; `trail[0]`/`lastWrite` → matching action glyph).
+  - Removed the contradictory "No active tasks" banner above unkeyed sessions and limited default presence tab selection to initial load only (background polls never flip the user's tab).
+  - Added plain-language hover meanings for `未归位`/`Unfiled`, `待分拣`/`Inbox`, `提及`/`Mentions` (including 90-day scope when `+`), compact `1.5px` SVG `AI 摘要`/`AI Summary` + `有新记录`/`Newer entries` freshness pill, and plain-language rule group headers (`识界规矩`/`Realm rules`, `关联对象规矩`/`Related object rules`).
+- **Curated 26-Icon Linear SVG Pack, Custom Categories & Linear-Style Objects Directory (`C6`)**:
+  - Added 27 monochrome `1.5px` stroke (`16×16`) linear SVG icons (`26` curated categories + default `object` cube) with a smart semantic keyword matcher (`iconForObjectKind`) and bilingual/formatted labels so any agent-created custom `kind` (such as `pg-cluster`, `cloud-account`, `lark-channel`, `llm-model`) automatically gets a fitting icon across Sidebar Object Forest, Objects tab, Object Page header, and `⌘K` search.
+  - Added a `+` New Object modal supporting freeform custom categories (`kind`) with live icon preview: submits `POST /v1/objects` (`200 OK`) in writable realms and switches to a copyable `meru-mind object create` CLI command in read-only realms (zero `403`s).
+  - Replaced the unbounded multi-column `.object-chip-grid` with a constrained `max-width: 960px` Linear/GitHub-style borderless Objects Directory featuring search, category filter pills, grouped hairline sections, 1-column aligned `scope` rows for scoped/small categories, and a calm 3-column hairline directory for large bare-name lists (such as `person`).
+
 ## [0.8.3] - 2026-11-30
 
 - **Node 22 CI & GHCR Release Patch**: Passed `--no-warnings` in `v0.8.2` CLI child-process test helpers (`test/v082-track2-about-alias-and-strict.test.ts`, `test/v082-track3-root-human-org-admin.test.ts`) so Node 22's `ExperimentalWarning: SQLite` on `stderr` does not break remote CLI JSON-error assertions; publishes the complete multi-arch GHCR Docker image (`v0.8.3` / `latest`) carrying all `v0.8.2` MindPulse, `--about` alias/strict, and verified org-root human admin symmetry features with zero SQLite schema changes (Schema stays `v15`).
