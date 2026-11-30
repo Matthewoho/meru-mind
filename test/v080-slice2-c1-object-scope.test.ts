@@ -706,15 +706,15 @@ describe("v0.8.0 Slice 2 C1: Migration v15 objects.scope, setObjectScope & objec
     const eng2 = await createMindEngine({ homeDir, enableVector: false });
     openEngines.push(eng2);
 
-    // Verify pre-v15 backup created
+    // Verify pre-migration backup created when upgrading from v14
     const backupDir = path.join(homeDir, "backups");
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v15-from-v14-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v16-from-v14-") && f.endsWith(".sqlite"));
     expect(backups.length).toBe(1);
 
-    // Verify schema counts: 31 tables, 37 indexes, max migration === 15, objects.scope exists
+    // Verify schema counts: 31 tables, 37 indexes, max migration === 16, objects.scope exists
     const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
     const tables = verifyDb
       .prepare(
@@ -736,7 +736,7 @@ describe("v0.8.0 Slice 2 C1: Migration v15 objects.scope, setObjectScope & objec
 
     expect(tables.length).toBe(31);
     expect(indexes.length).toBe(37);
-    expect(maxV.v).toBe(15);
+    expect(maxV.v).toBe(16);
     expect(cols.map((c) => c.name)).toContain("scope");
 
     // Verify /-prefixed aliases were backfilled to leading-/ lowercase namespace and primary name row preserved!

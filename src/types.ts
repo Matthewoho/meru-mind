@@ -655,6 +655,7 @@ export interface AuthTokenRecord {
   actorFamily: string | null;
   boundRealmId: string | null;
   writeScope?: TokenWriteScope;
+  noPulse?: boolean;
   label: string | null;
   createdBy: string;
   createdAt: string;
@@ -671,6 +672,7 @@ export interface AuthTokenPublic {
   actorFamily: string | null;
   boundRealmId: string | null;
   writeScope: TokenWriteScope;
+  noPulse: boolean;
   label: string | null;
   createdBy: string;
   createdAt: string;
@@ -762,6 +764,7 @@ export interface Principal {
   boundSource: string;
   authKind: AuthKind;
   writeScope?: TokenWriteScope;
+  noPulse?: boolean;
 }
 
 export interface ConsumerCursor {
@@ -1015,6 +1018,7 @@ export interface WhoamiResult {
   latestSeq: number;
   version: string;
   schemaVersion: number;
+  noPulse?: boolean;
   inbox?: {
     realmId: string;
     path: string;

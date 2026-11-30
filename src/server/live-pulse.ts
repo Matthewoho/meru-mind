@@ -44,6 +44,7 @@ export function withLivePulse(
     targetRef?: string | null;
     mode?: PulseMode;
   }): void => {
+    if (ctx.principal.noPulse === true) return;
     try {
       ctx.pulseStore.observe({
         db: ctx.db,

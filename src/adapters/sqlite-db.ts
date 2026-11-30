@@ -92,6 +92,8 @@ export interface SqliteDbOptions {
   enableVector?: boolean;
 }
 
+export const CURRENT_SCHEMA_VERSION = 16;
+
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
 
@@ -369,7 +371,7 @@ export class SqliteDb implements DbPort {
 
   private initSchema(): void {
     this.assertMinSqliteVersion(3, 43);
-    this.maybeBackupBeforeMigration(15);
+    this.maybeBackupBeforeMigration(CURRENT_SCHEMA_VERSION);
     let reclaimedVecPendingText = false;
     this.transaction(() => {
       const now = new Date().toISOString();
@@ -1234,6 +1236,7 @@ export class SqliteDb implements DbPort {
             actor_kind TEXT NOT NULL CHECK (actor_kind IN ('human', 'agent')),
             actor_family TEXT,
             bound_realm_id TEXT REFERENCES realms(id),
+            no_pulse INTEGER NOT NULL DEFAULT 0,
             label TEXT,
             created_by TEXT NOT NULL,
             created_at TEXT NOT NULL,
@@ -1679,6 +1682,17 @@ export class SqliteDb implements DbPort {
             `INSERT INTO schema_migrations (version, name, applied_at) VALUES (15, 'v15_v080_object_scope_and_path_aliases', ?)`,
           )
           .run(nowV15);
+      }
+
+      // Migration v16: v0.8.4 admin-minted token no_pulse attribute (INTEGER NOT NULL DEFAULT 0)
+      if (!applied.has(16)) {
+        const nowV16 = new Date().toISOString();
+        this.ensureColumn("tokens", "no_pulse", "INTEGER NOT NULL DEFAULT 0");
+        this.db
+          .prepare(
+            `INSERT INTO schema_migrations (version, name, applied_at) VALUES (16, 'v16_v084_token_no_pulse', ?)`,
+          )
+          .run(nowV16);
       }
 
       if (this.vecEnabled && !this.tableExists("vec_items")) {
@@ -5604,15 +5618,16 @@ export class SqliteDb implements DbPort {
     });
   }
 
-  // ---- Auth Tokens (Migration v9 + v12 expires_at + v14 write_scope) ----
+  // ---- Auth Tokens (Migration v9 + v12 expires_at + v14 write_scope + v16 no_pulse) ----
 
   insertToken(token: AuthTokenRecord): void {
     const writeScope = token.writeScope === "subtree" ? "subtree" : "self";
+    const noPulse = token.noPulse ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO tokens
-         (id, org_id, token_hash, actor_id, actor_kind, actor_family, bound_realm_id, write_scope, label, created_by, created_at, expires_at, revoked_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, org_id, token_hash, actor_id, actor_kind, actor_family, bound_realm_id, write_scope, no_pulse, label, created_by, created_at, expires_at, revoked_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         token.id,
@@ -5623,6 +5638,7 @@ export class SqliteDb implements DbPort {
         token.actorFamily,
         token.boundRealmId,
         writeScope,
+        noPulse,
         token.label,
         token.createdBy,
         token.createdAt,
@@ -5642,6 +5658,7 @@ export class SqliteDb implements DbPort {
       actorFamily: row.actor_family ? String(row.actor_family) : null,
       boundRealmId: row.bound_realm_id ? String(row.bound_realm_id) : null,
       writeScope: row.write_scope === "subtree" ? "subtree" : "self",
+      noPulse: Boolean(Number(row.no_pulse ?? 0)),
       label: row.label ? String(row.label) : null,
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),

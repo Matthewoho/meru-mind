@@ -18,6 +18,7 @@ export * from "./types.js";
 export * from "./policy.js";
 export * from "./ports.js";
 export {
+  CURRENT_SCHEMA_VERSION,
   SqliteDb,
   normalizeForFts,
   parseSearchQuery,

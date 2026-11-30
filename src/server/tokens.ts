@@ -76,6 +76,7 @@ export function toPublicToken(rec: AuthTokenRecord): AuthTokenPublic {
     actorFamily: rec.actorFamily,
     boundRealmId: rec.boundRealmId,
     writeScope: rec.writeScope === "subtree" ? "subtree" : "self",
+    noPulse: Boolean(rec.noPulse),
     label: rec.label,
     createdBy: rec.createdBy,
     createdAt: rec.createdAt,
@@ -94,6 +95,7 @@ export interface CreateAuthTokenParams {
   actorRole?: ActorRole;
   boundRealmId?: string | null;
   writeScope?: TokenWriteScope;
+  noPulse?: boolean;
   label?: string | null;
   createdBy: string;
   expiresAt?: string | null;
@@ -142,6 +144,13 @@ export function createAuthToken(
       `Token writeScope must be "self" or "subtree", got "${String(writeScope)}"`,
     );
   }
+  if (params.noPulse !== undefined && typeof params.noPulse !== "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Token noPulse must be a boolean, got "${typeof params.noPulse}"`,
+    );
+  }
+  const noPulse = params.noPulse === true;
   const org = params.db.getOrg(params.orgId);
   if (!org) {
     throw new MindError("NOT_FOUND", `Organization not found: ${params.orgId}`);
@@ -204,6 +213,7 @@ export function createAuthToken(
     actorFamily: params.actorFamily?.trim() || null,
     boundRealmId,
     writeScope,
+    noPulse,
     label: params.label?.trim() || null,
     createdBy: params.createdBy,
     createdAt: now,
@@ -392,6 +402,7 @@ export function resolvePrincipalFromToken(params: {
     boundSource,
     authKind: resolvedAuthKind,
     writeScope: resolvedWriteScope,
+    ...(tokenRec.noPulse ? { noPulse: true } : {}),
   };
 }
 

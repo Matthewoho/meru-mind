@@ -199,6 +199,7 @@ export interface MindServerHandle {
     actorRole?: ActorRole;
     boundRealmId?: string | null;
     writeScope?: TokenWriteScope;
+    noPulse?: boolean;
     label?: string | null;
     createdBy?: string;
     ttlDays?: number | null;
@@ -1838,6 +1839,12 @@ export async function startMindServer(
             }
 
             if (method === "POST" && pathname === "/v1/pulse") {
+              if (principal.noPulse === true) {
+                throw new MindError(
+                  "ACCESS_DENIED",
+                  "Tokens minted with --no-pulse cannot declare MindPulse presence.",
+                );
+              }
               const body = (await readJsonBody(req)) as {
                 sessionId?: string;
                 parentSessionId?: string | null;
@@ -2091,6 +2098,7 @@ export async function startMindServer(
           actorRole: params.actorRole,
           boundRealmId: params.boundRealmId,
           writeScope: params.writeScope,
+          noPulse: params.noPulse,
           label: params.label,
           createdBy: params.createdBy ?? "serve-bootstrap",
           ttlDays: params.ttlDays,

@@ -1141,6 +1141,12 @@ export class MindPulseStore {
     event?: PulseEventKind | string;
     nowMs?: number;
   }): PulseDeclareResult {
+    if (params.principal.noPulse === true) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Tokens minted with --no-pulse cannot declare MindPulse presence.",
+      );
+    }
     const nowMs = params.nowMs ?? Date.now();
     this.prune(nowMs);
 
@@ -1474,6 +1480,7 @@ export class MindPulseStore {
     pulseNote?: string | null;
     nowMs?: number;
   }): void {
+    if (params.principal.noPulse === true) return;
     const nowMs = params.nowMs ?? Date.now();
     this.prune(nowMs);
 

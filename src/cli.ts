@@ -131,6 +131,7 @@ const BOOLEAN_FLAGS = new Set([
   "unfiled",
   "mentions",
   "strict-about",
+  "no-pulse",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -688,11 +689,14 @@ Examples:
   token: `Risk: high-risk-write (human-only)
 When to use: Issue, list, or revoke hashed authentication tokens for meru-mind serve.
 Usage:
-  meru-mind token create --actor-id <id> --kind human|agent [--role member|admin] [--in <realm>] [--write-scope self|subtree] [--family <model>] [--label <text>] [--as-human]
+  meru-mind token create --actor-id <id> --kind human|agent [--role member|admin] [--in <realm>] [--write-scope self|subtree] [--no-pulse] [--family <model>] [--label <text>] [--as-human]
   meru-mind token list [--all] [--as-human]
   meru-mind token revoke <tokenId> [--as-human]
+Flags:
+  --no-pulse   Suppress all MindPulse observation and reject POST /v1/pulse (for probes/monitors)
 Examples:
   meru-mind token create --actor-id claude-ci --kind agent --in /ops --write-scope subtree --as-human
+  meru-mind token create --actor-id parity-probe --kind agent --in /ops --no-pulse --as-human
   meru-mind token list --as-human
 `,
   login: `Risk: write (authenticates CLI/SSH machine via self-issued OIDC device-code flow; saves 0600 credentials)
@@ -2029,9 +2033,22 @@ async function main(): Promise<void> {
       if (sub === "create") {
         assertAllowedFlags(
           flags,
-          ["actor-id", "kind", "role", "in", "write-scope", "family", "label"],
+          ["actor-id", "kind", "role", "in", "write-scope", "no-pulse", "family", "label"],
           "token create",
         );
+        const rawNoPulse = flags["no-pulse"];
+        if (
+          rawNoPulse !== undefined &&
+          rawNoPulse !== true &&
+          rawNoPulse !== false &&
+          rawNoPulse !== "true" &&
+          rawNoPulse !== "false"
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Flag --no-pulse must be a boolean, got "${String(rawNoPulse)}"`,
+          );
+        }
         const targetActorId = requireFlag(flags, "actor-id", "token create");
         const targetKind = requireFlag(flags, "kind", "token create") as
           | "human"
@@ -2070,6 +2087,7 @@ async function main(): Promise<void> {
           actorRole: resolvedRole,
           boundRealmId: boundRealmInput,
           writeScope: flagStr(flags, "write-scope") as TokenWriteScope | undefined,
+          noPulse: flagBool(flags, "no-pulse"),
           label: flagStr(flags, "label"),
           createdBy: actor.id,
         });

@@ -37,7 +37,7 @@ afterEach(async () => {
 });
 
 describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => {
-  it("Gate 1: Zero SQLite schema migrations (Schema v15, 31 core tables, 37 core indexes, 0 sqlite_stat%)", async () => {
+  it("Gate 1: Schema v16 hard budget (31 core tables, 37 core indexes, 0 sqlite_stat%)", async () => {
     const homeDir = makeTempDir("meru-v082-gate-schema-");
     const srv = await startMindServer({
       homeDir,
@@ -71,7 +71,7 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
         )
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(15);
+      expect(schemaRow.v).toBe(16);
       expect(coreTables.length).toBe(31);
       expect(coreIndexes.length).toBe(37);
       expect(statTables.length).toBe(0);

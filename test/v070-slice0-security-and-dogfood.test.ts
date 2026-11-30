@@ -753,14 +753,14 @@ describe("v0.7.0 Commit 1: Slice 0 security fixes (L1/L2), remote rule --about, 
       policy: "open",
     });
 
-    // 1. Verify SQLite schema version === 15 (v0.8.0 Migration v15 adds only objects.scope TEXT)
+    // 1. Verify SQLite schema version === 16 (Migration v15 objects.scope + v16 tokens.no_pulse)
     const rawDb = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
       readOnly: true,
     });
     const maxV = rawDb
       .prepare("SELECT MAX(version) AS v FROM schema_migrations")
       .get() as { v: number };
-    expect(maxV.v).toBe(15);
+    expect(maxV.v).toBe(16);
     const tables = (
       rawDb
         .prepare(
@@ -775,7 +775,7 @@ describe("v0.7.0 Commit 1: Slice 0 security fixes (L1/L2), remote rule --about, 
       boundSource: "test",
       storePath: homeDir,
     });
-    expect(who.schemaVersion).toBe(15);
+    expect(who.schemaVersion).toBe(16);
     expect(tables).not.toContain("card_objects");
     expect(tables).toContain("distillations");
     expect(tables).toContain("objects");

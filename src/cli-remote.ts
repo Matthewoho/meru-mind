@@ -541,6 +541,19 @@ export async function runRemoteCliCommand(
 
     if (cmd === "token") {
       if (sub === "create") {
+        const rawNoPulse = flags["no-pulse"];
+        if (
+          rawNoPulse !== undefined &&
+          rawNoPulse !== true &&
+          rawNoPulse !== false &&
+          rawNoPulse !== "true" &&
+          rawNoPulse !== "false"
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Flag --no-pulse must be a boolean, got "${String(rawNoPulse)}"`,
+          );
+        }
         const res = await surface.createToken({
           actorId: reqStr(flags, "actor-id", "token create"),
           actorKind: reqStr(flags, "kind", "token create") as "human" | "agent",
@@ -548,6 +561,7 @@ export async function runRemoteCliCommand(
           actorRole: str(flags, "role") as ActorRole | undefined,
           boundRealmRef: str(flags, "in"),
           writeScope: str(flags, "write-scope") as TokenWriteScope | undefined,
+          noPulse: bool(flags, "no-pulse") ? true : undefined,
           label: str(flags, "label"),
         });
         output(

@@ -340,6 +340,7 @@ export class LocalMindSurface implements MindSurface {
           this.principal.actor.kind === "human" &&
           this.principal.authKind !== "cookie",
       },
+      ...(this.principal.noPulse ? { noPulse: true } : {}),
     };
   }
 
@@ -1183,7 +1184,7 @@ export class LocalMindSurface implements MindSurface {
   async createToken(
     params: SurfaceCreateTokenInput,
   ): Promise<SurfaceCreateTokenResult> {
-    const cliCmd = `meru-mind token create --actor-id ${params.actorId} --kind ${params.actorKind}${params.boundRealmRef ? ` --in ${params.boundRealmRef}` : ""}${params.writeScope ? ` --write-scope ${params.writeScope}` : ""}`;
+    const cliCmd = `meru-mind token create --actor-id ${params.actorId} --kind ${params.actorKind}${params.boundRealmRef ? ` --in ${params.boundRealmRef}` : ""}${params.writeScope ? ` --write-scope ${params.writeScope}` : ""}${params.noPulse ? " --no-pulse" : ""}`;
     this.assertOrgRootHuman("create authentication tokens", cliCmd);
     return createAuthToken({
       db: this.engine.db,
@@ -1194,6 +1195,7 @@ export class LocalMindSurface implements MindSurface {
       actorRole: params.actorRole,
       boundRealmId: params.boundRealmRef,
       writeScope: params.writeScope,
+      noPulse: params.noPulse,
       label: params.label,
       createdBy: this.principal.actor.id,
     });

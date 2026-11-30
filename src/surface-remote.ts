@@ -199,6 +199,7 @@ export class RemoteMindSurface implements MindSurface {
       boundSource: info.bound.source,
       authKind: "bearer",
       writeScope: info.write.scope ?? "self",
+      ...(info.noPulse ? { noPulse: true } : {}),
     };
     return surface;
   }

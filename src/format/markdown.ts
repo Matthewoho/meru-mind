@@ -908,6 +908,7 @@ export function formatWhoamiMarkdown(res: WhoamiResult): string {
     `- **Bound Realm**: \`${res.bound.realmPath}\` (\`${res.bound.realmId}\`, source: ${res.bound.source})`,
     `- **Read**: policy=\`${res.read.policy}\`, realms=${res.read.ledgerRealms}, drive=${res.read.driveRealms}, raw=${res.read.seabedRealms}`,
     `- **Write**: ${res.write.allowed}`,
+    ...(res.noPulse ? [`- **Pulse**: disabled (\`no_pulse\`)`] : []),
     `- **Corpus**: realms=${res.corpus.realms}, objects=${res.corpus.objects}, rules=${res.corpus.rules}, conclusions=${res.corpus.conclusions}, raw=${res.corpus.raw}, files=${res.corpus.files}`,
     ...(res.inbox
       ? [

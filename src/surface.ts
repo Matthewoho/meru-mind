@@ -224,6 +224,7 @@ export interface SurfaceCreateTokenInput {
   actorRole?: ActorRole;
   boundRealmRef?: string | null;
   writeScope?: TokenWriteScope;
+  noPulse?: boolean;
   label?: string | null;
 }
 
