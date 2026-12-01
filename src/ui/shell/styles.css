@@ -3926,6 +3926,17 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   line-height: 1.5;
 }
 
+.search-scope-banner {
+  margin: 0 0 8px 0;
+  font-size: var(--meru-fs-xs);
+  color: var(--meru-fg-muted);
+  line-height: 1.45;
+}
+
+.search-result-chips {
+  margin: 2px 0 5px 0;
+}
+
 mark.meru-hl {
   background: rgba(245, 158, 11, 0.28);
   color: inherit;

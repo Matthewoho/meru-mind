@@ -316,6 +316,9 @@ const VOCAB = {
     searchRealmsHeading: "Realms",
     searchEntriesHeading: "Entries",
     searchPathAliasTag: "Path alias",
+    searchUndated: "undated",
+    searchScopeMixed: (parts) =>
+      "Results span multiple scopes: " + parts + " — narrow with an object filter",
     searchFailed: "Search failed",
 
     // Settings Modal
@@ -785,6 +788,9 @@ const VOCAB = {
     searchRealmsHeading: "识界",
     searchEntriesHeading: "记录",
     searchPathAliasTag: "路径别名",
+    searchUndated: "未标日期",
+    searchScopeMixed: (parts) =>
+      "命中跨越多个适用范围：" + parts + " —— 无单一通用结论，请按对象进一步筛选",
     searchFailed: "搜索失败",
 
     // Settings Modal
@@ -1481,6 +1487,108 @@ function getEntryObjectChips(item) {
     }
   }
   return chips;
+}
+
+function formatSearchScopeSummary(summary) {
+  if (!summary) return "";
+  const objs = Array.isArray(summary.objects) ? summary.objects.slice(0, 5) : [];
+  const parts = objs
+    .filter((o) => o && o.ref)
+    .map((o) => String(o.ref) + "×" + String(o.count ?? 0));
+  if (typeof summary.unfiledCount === "number" && summary.unfiledCount > 0) {
+    const unfiledLabel = state.lang === "zh-CN" ? st("unfiledNav") : "unfiled";
+    parts.push(unfiledLabel + "×" + String(summary.unfiledCount));
+  }
+  if (parts.length === 0) return "";
+  return st("searchScopeMixed", parts.join(state.lang === "zh-CN" ? "、" : ", "));
+}
+
+function renderSearchEntryResults(body, searchResults, onSelectEntry) {
+  const items = searchResults?.items || [];
+  if (items.length === 0) return false;
+
+  const grpHead = document.createElement("div");
+  grpHead.className = "search-group-heading";
+  grpHead.textContent = st("searchEntriesHeading");
+  body.appendChild(grpHead);
+
+  const scopeText = formatSearchScopeSummary(searchResults?.scopeSummary);
+  if (scopeText) {
+    const scopeBanner = document.createElement("div");
+    scopeBanner.className = "search-scope-banner";
+    scopeBanner.dataset.ui = "search-scope-banner";
+    scopeBanner.textContent = scopeText;
+    body.appendChild(scopeBanner);
+  }
+
+  for (const item of items) {
+    const hl = searchResults.highlights?.[item.id] || null;
+    const km = kindMeta(item.extKind || item.kind);
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "search-result-row";
+
+    const top = document.createElement("div");
+    top.className = "search-result-top";
+    const leftTitle = document.createElement("span");
+    leftTitle.className = "search-result-title-wrap";
+    leftTitle.appendChild(km.icon(13));
+    const tEl = document.createElement("span");
+    tEl.className = "search-result-title";
+    if (hl?.titleRanges?.length) {
+      tEl.appendChild(applyHighlightRanges(item.title || st("kindEntry"), hl.titleRanges));
+    } else {
+      tEl.textContent = String(item.title || st("kindEntry"));
+    }
+    leftTitle.appendChild(tEl);
+
+    const dateText = item.occurredAt
+      ? String(item.occurredAt).slice(0, 10)
+      : st("searchUndated");
+    const tag = document.createElement("span");
+    tag.className = "origin-tag";
+    tag.dataset.ui = "search-result-meta";
+    tag.textContent = km.label + " · " + (item.realmPath || "/") + " · " + dateText;
+    if (item.occurredAt) {
+      tag.title = formatStamp(item.occurredAt);
+    }
+    top.appendChild(leftTitle);
+    top.appendChild(tag);
+    row.appendChild(top);
+
+    const objChips = getEntryObjectChips(item).slice(0, 2);
+    if (objChips.length > 0) {
+      const chipsWrap = document.createElement("div");
+      chipsWrap.className = "entry-object-chips search-result-chips";
+      for (const chip of objChips) {
+        const chipEl = document.createElement("span");
+        chipEl.className = "entry-object-chip";
+        chipEl.dataset.ui = "entry-object-chip";
+        chipEl.dataset.objectRef = chip.ref;
+        chipEl.textContent = chip.label;
+        chipEl.title = chip.ref;
+        chipsWrap.appendChild(chipEl);
+      }
+      row.appendChild(chipsWrap);
+    }
+
+    if (item.snippet) {
+      const sn = document.createElement("p");
+      sn.className = "search-result-snippet";
+      if (hl?.snippetRanges?.length) {
+        sn.appendChild(applyHighlightRanges(item.snippet, hl.snippetRanges));
+      } else {
+        sn.textContent = item.snippet;
+      }
+      row.appendChild(sn);
+    }
+
+    row.addEventListener("click", () => {
+      onSelectEntry(item.id);
+    });
+    body.appendChild(row);
+  }
+  return true;
 }
 
 function realtimeStatusLabel(status) {
@@ -9388,57 +9496,11 @@ function renderModal() {
 
       // 3. Full-text Record Search Results (populated on Enter)
       if (items.length > 0) {
-        renderedAny = true;
-        const grpHead = document.createElement("div");
-        grpHead.className = "search-group-heading";
-        grpHead.textContent = st("searchEntriesHeading");
-        body.appendChild(grpHead);
-
-        for (const item of items) {
-          const hl = state.searchResults.highlights?.[item.id] || null;
-          const km = kindMeta(item.extKind || item.kind);
-          const row = document.createElement("button");
-          row.type = "button";
-          row.className = "search-result-row";
-
-          const top = document.createElement("div");
-          top.className = "search-result-top";
-          const leftTitle = document.createElement("span");
-          leftTitle.className = "search-result-title-wrap";
-          leftTitle.appendChild(km.icon(13));
-          const tEl = document.createElement("span");
-          tEl.className = "search-result-title";
-          if (hl?.titleRanges?.length) {
-            tEl.appendChild(applyHighlightRanges(item.title || st("kindEntry"), hl.titleRanges));
-          } else {
-            tEl.textContent = String(item.title || st("kindEntry"));
-          }
-          leftTitle.appendChild(tEl);
-
-          const tag = document.createElement("span");
-          tag.className = "origin-tag";
-          tag.textContent = km.label + " · " + (item.realmPath || "/");
-          top.appendChild(leftTitle);
-          top.appendChild(tag);
-          row.appendChild(top);
-
-          if (item.snippet) {
-            const sn = document.createElement("p");
-            sn.className = "search-result-snippet";
-            if (hl?.snippetRanges?.length) {
-              sn.appendChild(applyHighlightRanges(item.snippet, hl.snippetRanges));
-            } else {
-              sn.textContent = item.snippet;
-            }
-            row.appendChild(sn);
-          }
-
-          row.addEventListener("click", () => {
+        renderedAny =
+          renderSearchEntryResults(body, state.searchResults, (entryId) => {
             closeModal();
-            void openEntryInCenter(item.id);
-          });
-          body.appendChild(row);
-        }
+            void openEntryInCenter(entryId);
+          }) || renderedAny;
       }
 
       if (!renderedAny) {
