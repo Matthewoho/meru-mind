@@ -139,7 +139,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.8.7`）
+### 已知局限（`v0.8.8`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -168,7 +168,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.8.7`）
+## 已交付能力演进（`v0.2.0` → `v0.8.8`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -194,6 +194,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.8.5`**：零迁移「近期提议」语义统一、提议收口流、纯净摘要与 MindPulse 可读性升级（保持 Schema `v16`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——对象卡片、识界简报与 Markdown 统一 30 天 `recentProposals` 窗口（超期折叠为 `olderCount`），支持 `finding -> proposal` 取代闭环与写入期关联提议中性提示、摘要生成自动去 Markdown 符号、MindPulse 全链路与快照 `v3` 安全透传 `actorDisplayName`；Studio 移除琥珀色「待拍板」改在「现行决定」下方以克制排版呈现「近期提议」并联动记录流筛选、阅读器为可写未取代提议提供一键「写结论…」收口流程、补齐深色模式原生控件 `color-scheme` / 单行置顶简报行 / CLI 回退控制字符清洗，以及 MindPulse 展示 `actorDisplayName`、多会话清晰计数标签、会话卡片主副信息翻转与浏览器线性显示器图标。
 - **`v0.8.6`**：零迁移安全加固、容器数学对象网格与 Markdown / Tooltip 抛光（保持 Schema `v16`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——移除 `.objects-directory` `960px` 限宽与视口媒体查询，改用纯容器宽度公式（最多 4 列、单列不小于 385px、不受 320px 检查器抽屉开关影响）；`stripMarkdownForSnippet` 升级为线性防 ReDoS 且代码感知（O(n) HTML 注释扫描、有界链接与反引号、围栏代码块原样保留、ASCII 词边界成对剥离强调）；服务端 `formatShellSafeArg` 与浏览器 `posixShellQuote` 统一 C0/C1/bidi/不可见字符清洗（保留 ZWJ/ZWNJ/VS16，前导 `-` 统一单引号包裹）并同步拓宽对象名 `CONTROL_CHAR_RE`；提议窗口与对象卡排序统一为单调 `min(occurredAt, createdAt)` 叠加严格 ISO-8601 UTC/偏移双端一致解析（`parseStrictSqlCompatibleIsoMs` + 守卫版 `PROPOSAL_TS_SQL`，彻底消除 JS 与 SQLite 解析漂移及未来日期延长过期/复活/置顶）；仅余超期提议时省略 `(0/0)` 并为识界简报提议行补齐日期；MindPulse Tooltip 按 ` · ` 拆平去重，并在 `THREAT_MODEL.md` 补齐 `v0.8.5` 与 `v0.8.6` 安全边界说明。
 - **`v0.8.7`**：零迁移结构化 MindPulse 动作内核、Studio 在线动态与摘要新鲜度全双语本地化及结构化防泄露报错（保持 Schema `v16`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——新增封闭 20 操作 `PulseActionDetail` 判别联合与单一原子净化入口 `settlePulseAction`（先去控制/双向/零宽字符再全量扫描凭据、安全截断不拆代理对、`live-pulse.ts` 编译期移除原始英文拼接并保持与 `v0.8.6` 英文 `summary` 逐字节一致、快照 `v3` 重载自动重算 `detail`/`summary` 并防御篡改）；Studio 按 EN/ZH-CN 完整本地化全部 20 类 MindPulse 动作（切换语言零额外请求即时重绘、本地化去重、兼容无 `detail` 旧轨迹）并直接基于结构化 `freshness.reasons` 本地化对象卡 `hard_stale`/`soft_stale` 提示（英文界面零 CJK）；`toSurfaceError`、`/_meru/client.js` 与 `parseSecretGuardError` 全链路透传结构化 `{ reason: "secret_detected", pattern }` 摆脱英文正则反解析。
+- **`v0.8.8`**：零迁移规范权威搜索排序、CJK 停用词接缝修复、权威候选补池与跨范围歧义提示（保持 Schema `v16`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 恰好 `25` 行）——在生成 CJK 双字前按停用词切分连续中文段（`extractCjkNonFillerTerms`，消除跨停用词接缝垃圾 bigram）、去除单概念查询的重复 Pass-2 FTS 查询、仅在 FTS 候选池被截断且未显式传 `--kind` 时追加一次有界 `rule`/`decision` 权威补池（未截断零额外查询）、引入一元 `authorityBand`/`authorityTier` 排序键（保持 `coverageTier === 4` 标题全覆盖层完全兼容与全 9 级严格单调 `computeDisplayScore`），并在 JSON、Markdown（`Scope:` 首行提示与逐条 `about`/`[unfiled]` 标注）及 Studio 搜索弹窗（对象 chip、日期/未标日期与双语 `[data-ui="search-scope-banner"]` 即时切换）中透明暴露仅限可见范围脱敏后的 `objectRefs` 与 `scopeSummary`，保持未截断搜索净 SQL 数不增且零隐藏对象泄露。
 
 ## 开源协议
 

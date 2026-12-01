@@ -1,0 +1,1306 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  createMindEngine,
+  DEFAULT_SHELL_CSS,
+  DEFAULT_SHELL_JS,
+  formatSearchMarkdown,
+  LocalMindSurface,
+  parseSearchQuery,
+  type Actor,
+  type MindEngine,
+  type Principal,
+} from "../src/index.js";
+
+const tempDirs: string[] = [];
+const openEngines: MindEngine[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const humanAlice: Actor = { id: "alice", kind: "human" };
+const agentWorker: Actor = { id: "worker-1", kind: "agent" };
+
+afterEach(async () => {
+  while (openEngines.length > 0) {
+    const eng = openEngines.pop()!;
+    await eng.close().catch(() => {});
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function extractBlock(source: string, anchor: string): string {
+  const start = source.indexOf(anchor);
+  if (start < 0) throw new Error(`Anchor not found: ${anchor}`);
+  const openBrace = source.indexOf("{", start);
+  if (openBrace < 0) throw new Error(`No opening brace for ${anchor}`);
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+  for (let i = openBrace; i < source.length; i += 1) {
+    const ch = source[i]!;
+    const next = source[i + 1] ?? "";
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle || inDouble || inTemplate) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === "`") inTemplate = false;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "`") {
+      inTemplate = true;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        let end = i + 1;
+        if (source[end] === ";") end += 1;
+        return source.slice(start, end);
+      }
+    }
+  }
+  throw new Error(`Unclosed block for ${anchor}`);
+}
+
+interface FakeEl {
+  tagName: string;
+  className: string;
+  dataset: Record<string, string>;
+  attrs: Record<string, string>;
+  children: FakeEl[];
+  parent: FakeEl | null;
+  listeners: Record<string, Array<(ev?: unknown) => unknown>>;
+  title: string;
+  type?: string;
+  _textContent: string;
+  textContent: string;
+  setAttribute: (k: string, v: string) => void;
+  getAttribute: (k: string) => string | null;
+  appendChild: (child: FakeEl) => FakeEl;
+  addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+  querySelector: (sel: string) => FakeEl | null;
+  querySelectorAll: (sel: string) => FakeEl[];
+}
+
+function createFakeDom(): {
+  createElement: (tag: string) => FakeEl;
+  createElementNS: (_ns: string, tag: string) => FakeEl;
+  createDocumentFragment: () => FakeEl;
+  createTextNode: (t: string) => FakeEl;
+} {
+  const matchesSel = (el: FakeEl, sel: string): boolean => {
+    const attrMatch = /^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/.exec(sel);
+    if (attrMatch) {
+      const attr = attrMatch[1]!;
+      const val = attrMatch[2]!;
+      if (attr.startsWith("data-")) {
+        const camel = attr
+          .slice(5)
+          .replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+        return el.dataset[camel] === val || el.attrs[attr] === val;
+      }
+      return el.attrs[attr] === val;
+    }
+    if (sel.startsWith(".")) {
+      return el.className.split(/\s+/).includes(sel.slice(1));
+    }
+    return el.tagName.toLowerCase() === sel.toLowerCase();
+  };
+
+  const makeEl = (tag: string): FakeEl => {
+    const el: FakeEl = {
+      tagName: tag.toLowerCase(),
+      className: "",
+      dataset: {},
+      attrs: {},
+      children: [],
+      parent: null,
+      listeners: {},
+      title: "",
+      _textContent: "",
+      get textContent(): string {
+        if (this.children.length === 0) return this._textContent;
+        return this._textContent + this.children.map((c) => c.textContent).join("");
+      },
+      set textContent(v: string) {
+        this._textContent = String(v ?? "");
+        this.children = [];
+      },
+      setAttribute(k: string, v: string) {
+        this.attrs[k] = String(v);
+        if (k.startsWith("data-")) {
+          const camel = k
+            .slice(5)
+            .replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+          this.dataset[camel] = String(v);
+        }
+      },
+      getAttribute(k: string) {
+        return this.attrs[k] ?? null;
+      },
+      appendChild(child: FakeEl) {
+        child.parent = this;
+        this.children.push(child);
+        return child;
+      },
+      addEventListener(ev: string, fn: (e?: unknown) => unknown) {
+        this.listeners[ev] = this.listeners[ev] ?? [];
+        this.listeners[ev]!.push(fn);
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const out: FakeEl[] = [];
+        const walk = (node: FakeEl) => {
+          for (const ch of node.children) {
+            if (matchesSel(ch, sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  };
+
+  return {
+    createElement: (tag: string) => makeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeEl(tag),
+    createDocumentFragment: () => makeEl("#fragment"),
+    createTextNode: (t: string) => {
+      const n = makeEl("#text");
+      n._textContent = t;
+      return n;
+    },
+  };
+}
+
+describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool & Scope Hints", () => {
+  it("1. Normative authority ranking: current rule (1 mention) > dated decision > dated finding > undated high-TF draft finding, with monotonic display score", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t1-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "AuthRankOrg",
+      policy: "open",
+    });
+    const devops = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "devops",
+      name: "DevOps",
+    });
+
+    // Undated high-TF imported draft finding (repeats terms heavily)
+    const undatedDraft = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "finding",
+      title: "历史草稿清单",
+      payload: {
+        body: "发生产 发生产 发生产 怎么发生产 发生 生产 发生产流程草稿 发生产步骤 发生产检查清单",
+      },
+      occurredAt: null,
+    });
+
+    // Older dated finding mentioning the same terms once
+    const datedFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "finding",
+      title: "一次故障排查笔记",
+      payload: { body: "某次排查中记录了发生产时的日志延迟情况。" },
+      occurredAt: "2026-08-15T10:00:00.000Z",
+    });
+
+    // Current dated decision mentioning the terms once
+    const currentDecision = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "decision",
+      title: "主干变更门禁拍板",
+      payload: { body: "发生产前必须完成测试环境冒烟与回读。" },
+      occurredAt: "2026-10-10T10:00:00.000Z",
+    });
+
+    // Current rule mentioning the terms once
+    const currentRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "rule",
+      title: "生产变更强制审批",
+      payload: { body: "任何发生产操作都必须经审批并保留回滚方案。" },
+      occurredAt: "2026-11-20T10:00:00.000Z",
+    });
+
+    // A) With rule + decision + dated finding + undated high-TF draft
+    const resAll = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "怎么发生产",
+      limit: 10,
+    });
+    expect(resAll.items.map((i) => i.id)).toEqual([
+      currentRule.id,
+      currentDecision.id,
+      datedFinding.id,
+      undatedDraft.id,
+    ]);
+    // Strictly monotonic scores & Math.floor(score / 1000) === coverageTier (3)
+    for (let i = 0; i < resAll.items.length; i += 1) {
+      expect(Math.floor(resAll.items[i]!.score / 1000)).toBe(3);
+      if (i > 0) {
+        expect(resAll.items[i - 1]!.score).toBeGreaterThan(resAll.items[i]!.score);
+      }
+    }
+
+    // B) Without rule (decision vs dated finding vs undated high-TF draft): dated decision is #1
+    const resNoRule = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "怎么发生产",
+      kind: "decision,finding",
+      limit: 10,
+    });
+    expect(resNoRule.items.map((i) => i.id)).toEqual([
+      currentDecision.id,
+      datedFinding.id,
+      undatedDraft.id,
+    ]);
+  });
+
+  it("2. Scope ambiguity: multi-object + unfiled page populates scopeSummary & Markdown Scope line; --about suppresses both; realm-wide rule is NOT unfiled", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t2-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "ScopeHintOrg",
+      policy: "open",
+    });
+    const devops = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "devops",
+      name: "DevOps",
+    });
+
+    const objDevops = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "project",
+      name: "release-ops",
+    });
+    const objBilling = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "service",
+      name: "billing-center",
+    });
+    const objExtra = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "service",
+      name: "notify-worker",
+    });
+
+    // Realm-wide rule with 0 objects (must NOT be counted as unfiled or marked [unfiled])
+    const realmRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "rule",
+      title: "发布冻结红线",
+      payload: { body: "所有服务在发布窗口内遵守灰度回滚规范。" },
+      occurredAt: "2026-11-29T08:00:00.000Z",
+    });
+
+    // 2 entries on project:release-ops (1 also linked to 3 objects to verify +N cap in Markdown)
+    const rDevops1 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "decision",
+      title: "常规发布流水线约定",
+      payload: { body: "灰度回滚规范与发布窗口统一收敛到 CI 流水线。" },
+      occurredAt: "2026-11-25T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objDevops.id,
+      entryId: rDevops1.id,
+    });
+    const rDevops2 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "finding",
+      title: "发布审批耗时基线",
+      payload: { body: "记录发布窗口和灰度回滚演练耗时。" },
+      occurredAt: "2026-11-20T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objDevops.id,
+      entryId: rDevops2.id,
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objBilling.id,
+      entryId: rDevops2.id,
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objExtra.id,
+      entryId: rDevops2.id,
+    });
+
+    // 1 unfiled non-rule finding
+    const unfiledDraft = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "finding",
+      title: "零散发布备忘",
+      payload: { body: "旧版灰度回滚脚本与发布窗口注意事项。" },
+      occurredAt: null,
+    });
+
+    // Without --about: scopeSummary populated, realmRule NOT counted as unfiled
+    const broad = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "灰度回滚",
+      limit: 10,
+    });
+    expect(broad.scopeSummary).toEqual({
+      objects: [
+        { ref: "project:release-ops", count: 2 },
+        { ref: "service:billing-center", count: 1 },
+        { ref: "service:notify-worker", count: 1 },
+      ],
+      unfiledCount: 1,
+    });
+
+    const ruleHit = broad.items.find((i) => i.id === realmRule.id)!;
+    expect(ruleHit.objectRefs).toBeUndefined();
+    const multiObjHit = broad.items.find((i) => i.id === rDevops2.id)!;
+    expect(multiObjHit.objectRefs?.length).toBe(3);
+    const unfiledHit = broad.items.find((i) => i.id === unfiledDraft.id)!;
+    expect(unfiledHit.objectRefs).toBeUndefined();
+
+    const md = formatSearchMarkdown(broad);
+    const lines = md.split("\n");
+    expect(lines[0]).toMatch(/^# Search "灰度回滚"/);
+    expect(lines[2]).toBe(
+      "Scope: hits span `project:release-ops`×2, `service:billing-center`×1, `service:notify-worker`×1, unfiled×1 — no single hit is universal; narrow with --about <ref>",
+    );
+    // Rule line has no [unfiled]
+    const ruleLine = lines.find((l) => l.includes(realmRule.id))!;
+    expect(ruleLine).not.toContain("[unfiled]");
+    expect(ruleLine).not.toContain(" about ");
+    // Multi-object hit formats first 2 refs + "+1"
+    const multiLine = lines.find((l) => l.includes(rDevops2.id))!;
+    expect(multiLine).toContain(" about ");
+    expect(multiLine).toContain(" +1 ");
+    // Unfiled non-rule finding shows [unfiled]
+    const unfiledLine = lines.find((l) => l.includes(unfiledDraft.id))!;
+    expect(unfiledLine).toContain("[unfiled]");
+
+    // With --about: scopeSummary AND Scope: line MUST NOT appear
+    const narrowed = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "灰度回滚",
+      about: "project:release-ops",
+      limit: 10,
+    });
+    expect(narrowed.scopeSummary).toBeUndefined();
+    expect(narrowed.items.length).toBe(2);
+    const narrowedMd = formatSearchMarkdown(narrowed);
+    expect(narrowedMd).not.toContain("Scope: hits span");
+
+    // Single-scope page (2 hits linked solely to 1 object, 0 unfiled) -> no scopeSummary
+    const rDevopsOnly = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "finding",
+      title: "CI 流水线提速结论",
+      payload: { body: "流水线构建缓存命中率提升至 92%。" },
+      occurredAt: "2026-11-26T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objDevops.id,
+      entryId: rDevopsOnly.id,
+    });
+    const singleScope = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "流水线",
+      limit: 10,
+    });
+    expect(singleScope.items.length).toBe(2);
+    expect(singleScope.scopeSummary).toBeUndefined();
+  });
+
+  it("3. Exact title search of undated old draft stays #1 with coverageTier === 4 and Tier 4 cross-kind score parity", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t3-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { rootRealm } = engine.ledger.createOrg({
+      name: "Tier4ParityOrg",
+      policy: "open",
+    });
+
+    const oldDraft = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "13 ENG-78 生产发布流水线重构草稿",
+      payload: { body: "旧草稿正文记录了发布流水线草案。" },
+      occurredAt: null,
+    });
+
+    const newerRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "rule",
+      title: "生产发布变更红线",
+      payload: {
+        body: "13 ENG-78 生产发布流水线重构草稿 仅供参考，正式发布以规则为准。",
+      },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+
+    const res = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "13 ENG-78 生产发布流水线重构草稿",
+      limit: 5,
+    });
+    expect(res.items[0]?.id).toBe(oldDraft.id);
+    expect(Math.floor(res.items[0]!.score / 1000)).toBe(4);
+    expect(Math.floor(res.items[1]!.score / 1000)).toBe(3);
+
+    // Tier 4 score parity across kinds: authorityBand === 0 and authorityTier === 0 when coverageTier === 4
+    const ruleExactTitle = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "rule",
+      title: "canary-tier4-parity-token",
+      payload: { body: "short" },
+      occurredAt: "2026-11-28T00:00:00.000Z",
+    });
+    const findingExactTitle = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "canary-tier4-parity-token",
+      payload: { body: "short" },
+      occurredAt: null,
+    });
+    const parityRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "canary-tier4-parity-token",
+      limit: 5,
+    });
+    expect(parityRes.items.length).toBe(2);
+    expect(parityRes.items[0]!.score).toBe(parityRes.items[1]!.score);
+    expect(new Set(parityRes.items.map((i) => i.id))).toEqual(
+      new Set([ruleExactTitle.id, findingExactTitle.id]),
+    );
+    expect(newerRule.id).toBeTruthy();
+  });
+
+  it("4. Technical identifier search (automaticTrafficControl): pure finding corpus ranks exact explanation #1, body-only decision wins same-tier, title match escapes to Tier 4", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t4-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { rootRealm } = engine.ledger.createOrg({
+      name: "IdentOrg",
+      policy: "open",
+    });
+
+    const deepFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "Cloud Run 流量控制机制说明",
+      payload: {
+        body: "automaticTrafficControl 控制部署后自动切流。automaticTrafficControl 开启时自动分配 100% 流量，automaticTrafficControl 关闭时需要手动切流。",
+      },
+      occurredAt: "2026-11-15T10:00:00.000Z",
+    });
+    const briefFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "发布排查记录",
+      payload: {
+        body:
+          "本次排查覆盖网关超时、容器探针、构建缓存、镜像拉取、环境变量注入、日志采集、指标上报、限流阈值、熔断恢复、灰度观测以及一次顺带提到的 automaticTrafficControl 参数配置检查，其余各项均保持默认设置。",
+      },
+      occurredAt: "2026-11-16T10:00:00.000Z",
+    });
+
+    // 4a. Pure finding corpus: high-TF detailed explanation ranks #1
+    const pureRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "automaticTrafficControl",
+      limit: 5,
+    });
+    expect(pureRes.items[0]?.id).toBe(deepFinding.id);
+    expect(pureRes.items[1]?.id).toBe(briefFinding.id);
+
+    // 4b. With an incidental dated decision mentioning automaticTrafficControl in body (same Tier 3):
+    //     explicitly assert the accepted normative trade-off (decision authorityBand=2 > finding authorityBand=1).
+    const incidentalDecision = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "decision",
+      title: "基础设施部署策略拍板",
+      payload: {
+        body: "统一使用标准 runner 部署服务；默认保留 automaticTrafficControl 字段检查以防意外切流。",
+      },
+      occurredAt: "2026-11-20T10:00:00.000Z",
+    });
+    const mixedRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "automaticTrafficControl",
+      limit: 5,
+    });
+    expect(mixedRes.items[0]?.id).toBe(incidentalDecision.id);
+    expect(mixedRes.items[1]?.id).toBe(deepFinding.id);
+
+    // 4c. Finding with automaticTrafficControl in title escapes to Tier 4 and beats body-only decision!
+    const titleFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "automaticTrafficControl 字段语义详解",
+      payload: { body: "详解 automaticTrafficControl 开关的切流影响。" },
+      occurredAt: "2026-11-10T10:00:00.000Z",
+    });
+    const titleRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "automaticTrafficControl",
+      limit: 5,
+    });
+    expect(titleRes.items[0]?.id).toBe(titleFinding.id);
+    expect(Math.floor(titleRes.items[0]!.score / 1000)).toBe(4);
+    expect(titleRes.items[1]?.id).toBe(incidentalDecision.id);
+  });
+
+  it("5. Weak-match rule (coverageTier === 1) NEVER outranks full-match finding (coverageTier === 3)", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t5-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { rootRealm } = engine.ledger.createOrg({
+      name: "CoverageBoundaryOrg",
+      policy: "open",
+    });
+
+    const weakRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "rule",
+      title: "通用运维准则",
+      payload: { body: "变更前确认 canary 指标稳定。" },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    const fullFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "专题复盘摘要",
+      payload: {
+        body: "canary rollout rollback telemetry 四个环节均需在压测集群验证完毕。",
+      },
+      occurredAt: null,
+    });
+
+    const res = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "canary rollout rollback telemetry",
+      limit: 5,
+    });
+    expect(res.items[0]?.id).toBe(fullFinding.id);
+    expect(Math.floor(res.items[0]!.score / 1000)).toBe(3);
+    const ruleItem = res.items.find((i) => i.id === weakRule.id)!;
+    expect(Math.floor(ruleItem.score / 1000)).toBe(1);
+    expect(res.items[0]!.score).toBeGreaterThan(ruleItem.score);
+  });
+
+  it("6. Capped candidate pool (120 high-TF findings + 1 low-TF rule, limit 4): authoritative supplement pool recovers the rule and ranks it #1", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t6-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { rootRealm } = engine.ledger.createOrg({
+      name: "CapSupplementOrg",
+      policy: "open",
+    });
+
+    // Create 120 high-TF findings so candidateLimit=100 is strictly exceeded by BM25
+    for (let i = 0; i < 120; i += 1) {
+      await engine.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: rootRealm.id,
+        kind: "finding",
+        title: `高频草稿记录 #${i}`,
+        payload: {
+          body: "发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查",
+        },
+        occurredAt: null,
+      });
+    }
+
+    // 1 long low-TF rule mentioning "发布检查" only once (raw BM25 ranks #121, outside top 100)
+    const filler = Array.from({ length: 120 }, (_, idx) => `背景说明段落${idx}`).join(" ");
+    const lowTfRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "rule",
+      title: "正式变更守则",
+      payload: {
+        body: `${filler} 所有上线任务必须完成一次发布检查后方可放行。`,
+      },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+
+    const res = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "发布检查",
+      limit: 4,
+    });
+    expect(res.totalMatched).toBe(121);
+    expect(res.items.length).toBe(4);
+    expect(res.items[0]?.id).toBe(lowTfRule.id);
+
+    // Explicit --kind finding MUST NOT leak the rule through the supplement pool
+    const findingsOnly = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "发布检查",
+      kind: "finding",
+      limit: 4,
+    });
+    expect(findingsOnly.items.every((i) => i.kind === "finding")).toBe(true);
+    expect(findingsOnly.items.some((i) => i.id === lowTfRule.id)).toBe(false);
+  });
+
+  it("7. CJK stopword seam bigram fix: 怎么发生产 -> [发生, 生产] with zero seam garbage, preserving fallback protection", () => {
+    const p1 = parseSearchQuery("怎么发生产");
+    expect(p1.concepts).toHaveLength(1);
+    expect(p1.concepts[0]!.terms).toEqual(["发生", "生产"]);
+    expect(p1.concepts[0]!.terms).not.toContain("么发");
+    expect(p1.concepts[0]!.terms).not.toContain("怎么");
+
+    // Overlapping stopword bigrams (为什 + 什么, 查一 + 一下) leave zero seam garbage
+    const p2 = parseSearchQuery("为什么发生产");
+    expect(p2.concepts).toHaveLength(1);
+    expect(p2.concepts[0]!.terms).toEqual(["发生", "生产"]);
+    expect(p2.concepts[0]!.terms).not.toContain("么发");
+
+    const p3 = parseSearchQuery("查一下发布");
+    expect(p3.concepts).toHaveLength(1);
+    expect(p3.concepts[0]!.terms).toEqual(["发布"]);
+    expect(p3.concepts[0]!.terms).not.toContain("下发");
+
+    const p4 = parseSearchQuery("现在上线东京生产了吗");
+    expect(p4.concepts).toHaveLength(1);
+    expect(p4.concepts[0]!.terms).toEqual(["上线", "线东", "东京", "京生", "生产"]);
+    expect(p4.concepts[0]!.terms).not.toContain("在上");
+    expect(p4.concepts[0]!.terms).not.toContain("产了");
+
+    // Pure-stopword query still falls back safely instead of returning null
+    const pAllStop = parseSearchQuery("为什么没有");
+    expect(pAllStop.concepts.length).toBeGreaterThan(0);
+    expect(pAllStop.ftsOrExpression).not.toBeNull();
+  });
+
+  it("8. Visibility & security (tree mode): hidden sibling objects NEVER leak into objectRefs or scopeSummary; cross-realm name collisions disambiguate only visible realms", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t8-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "TreeVisOrg",
+      policy: "tree",
+    });
+    const teamA = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "team-a",
+      name: "Team A",
+    });
+    const teamB = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "team-b",
+      name: "Team B",
+    });
+    const teamASub = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: teamA.id,
+      slug: "sub",
+      name: "Team A Sub",
+    });
+
+    // Visible object in /team-a, same-named visible object in /team-a/sub, and hidden object in /team-b
+    const visObjA = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: teamA.id,
+      kind: "service",
+      name: "gateway",
+    });
+    const visObjASub = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: teamASub.id,
+      kind: "service",
+      name: "gateway",
+    });
+    const hiddenObjB = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: teamB.id,
+      kind: "service",
+      name: "secret-payments",
+    });
+
+    // Entry in /team-a linked to visible object in /team-a
+    const recVisA = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: teamA.id,
+      kind: "decision",
+      title: "网关路由规则 A",
+      payload: { body: "canary-vis-token 在 team-a 网关启用。" },
+      occurredAt: "2026-11-28T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: teamA.id,
+      objectId: visObjA.id,
+      entryId: recVisA.id,
+    });
+
+    // Entry in /team-a/sub linked to visible same-named object in /team-a/sub
+    const recVisSub = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: teamASub.id,
+      kind: "decision",
+      title: "子域网关路由规则",
+      payload: { body: "canary-vis-token 在 sub 网关启用。" },
+      occurredAt: "2026-11-27T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: teamASub.id,
+      objectId: visObjASub.id,
+      entryId: recVisSub.id,
+    });
+
+    // Entry in ancestor / linked ONLY to hidden sibling object in /team-b (created & linked by root human)
+    const recHiddenLink = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "跨团队协作记录",
+      payload: { body: "canary-vis-token 关联了一个隐藏兄弟域对象。" },
+      occurredAt: "2026-11-26T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      entryId: recHiddenLink.id,
+      objectId: hiddenObjB.id,
+    });
+
+    // Viewer bound to /team-a sees /team-a & /team-a/sub, NEVER /team-b
+    const res = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: teamA.id,
+      query: "canary-vis-token",
+      limit: 10,
+    });
+    expect(JSON.stringify(res)).not.toContain("secret-payments");
+    expect(JSON.stringify(res)).not.toContain(hiddenObjB.id);
+
+    // Cross-realm visible collision disambiguates with sanitized realm path
+    const hitA = res.items.find((i) => i.id === recVisA.id)!;
+    const hitSub = res.items.find((i) => i.id === recVisSub.id)!;
+    expect(hitA.objectRefs?.map((o) => o.ref)).toEqual(["/team-a/service:gateway"]);
+    expect(hitSub.objectRefs?.map((o) => o.ref)).toEqual(["/team-a/sub/service:gateway"]);
+
+    // Entry linked only to hidden object has NO objectRefs and counts as unfiled (zero oracle)
+    const hitHidden = res.items.find((i) => i.id === recHiddenLink.id)!;
+    expect(hitHidden.objectRefs).toBeUndefined();
+    expect(res.scopeSummary).toEqual({
+      objects: [
+        { ref: "/team-a/service:gateway", count: 1 },
+        { ref: "/team-a/sub/service:gateway", count: 1 },
+      ],
+      unfiledCount: 1,
+    });
+    const md = formatSearchMarkdown(res);
+    expect(md).not.toContain("secret-payments");
+    expect(md.split("\n").find((l) => l.includes(recHiddenLink.id))).toContain("[unfiled]");
+  });
+
+  it("9. SQL statement count & Pass-2 deduplication: single-concept CJK runs 1 FTS query (not 2), uncapped search avoids duplicate object/inactive SQL", async () => {
+    const homeDir = makeTempDir("meru-v088-t9-");
+    const engine = await createMindEngine({ homeDir, enableVector: false });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "SqlCountOrg",
+      policy: "open",
+    });
+    const devops = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "devops",
+      name: "DevOps",
+    });
+    const svc = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "service",
+      name: "deploy-runner",
+    });
+    const rec = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "rule",
+      title: "生产部署规范",
+      payload: { body: "发生产前必须完成测试回读验证。" },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: svc.id,
+      entryId: rec.id,
+    });
+
+    const rawDb = (engine.db as unknown as { db: DatabaseSync }).db;
+    const sqlLog: string[] = [];
+    const origPrepare = rawDb.prepare.bind(rawDb);
+    rawDb.prepare = function patchedPrepare(sql: string) {
+      sqlLog.push(sql);
+      return origPrepare(sql);
+    };
+
+    try {
+      const surface = new LocalMindSurface({
+        engine,
+        principal: {
+          tokenId: null,
+          orgId: org.id,
+          actor: agentWorker,
+          boundRealmId: rootRealm.id,
+          boundSource: "test",
+          authKind: "local",
+        } satisfies Principal,
+        ownsEngine: false,
+      });
+
+      sqlLog.length = 0;
+      const res = await surface.search({ query: "怎么发生产", limit: 10 });
+      expect(res.items.length).toBe(1);
+      expect(res.items[0]?.objectRefs?.map((o) => o.ref)).toEqual([
+        "service:deploy-runner",
+      ]);
+
+      // 1) Single-concept multi-bigram CJK query executes ONLY 1 FTS query (Pass 2 deduplicated, uncapped -> 0 supplement)
+      const ftsQueries = sqlLog.filter((s) => s.includes("fts_index MATCH"));
+      expect(ftsQueries).toHaveLength(1);
+
+      // 2) entry_objects lookup executes at most ONCE (no duplicate listObjectIdsByEntryIds in annotateRecallPage)
+      const entryObjQueries = sqlLog.filter((s) =>
+        s.includes("FROM entry_objects"),
+      );
+      expect(entryObjQueries).toHaveLength(1);
+
+      // 3) listObjects already served preloadedInactiveObjects, so separate state != 'active' query is skipped (0 calls)
+      const inactiveObjQueries = sqlLog.filter((s) =>
+        s.includes("state != 'active'"),
+      );
+      expect(inactiveObjQueries).toHaveLength(0);
+
+      await surface.close();
+    } finally {
+      rawDb.prepare = origPrepare;
+    }
+  });
+
+  it("10. Realistic dogfood corpus replay: both current-workflow-present ranking AND scope-ambiguous multi-decision output", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t10-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "DogfoodReplayOrg",
+      policy: "open",
+    });
+    const devops = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "devops",
+      name: "DevOps",
+    });
+
+    const objDevops = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "project",
+      name: "release-platform",
+    });
+    const objBilling = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "service",
+      name: "billing-center",
+    });
+
+    // Undated imported high-TF draft finding (modeled on real dogfood failure mode)
+    const oldDraft = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "finding",
+      title: "13 ENG-78 发布平台生产部署方案草稿",
+      payload: {
+        body: "怎么发生产 怎么发布生产 发生故障如何处理 发生产流程 发生产审批 发生产镜像 发生产切流 发生产检查清单",
+      },
+      occurredAt: null,
+    });
+
+    // 2026-09-29 rollout kick-off decision on project:release-platform
+    const septDecision = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "decision",
+      title: "生产常规发布流程启动拍板",
+      payload: {
+        body: "2026-09-29 启动生产发布审批试点，所有发生产任务统一走手动触发器。",
+      },
+      occurredAt: "2026-09-29T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objDevops.id,
+      entryId: septDecision.id,
+    });
+
+    // 2026-10-18 billing-center specific production release decision
+    const billingDecision = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "decision",
+      title: "计费中心生产发布双人复核约定",
+      payload: {
+        body: "计费中心发生产必须经过财务告警核对与金丝雀观察。",
+      },
+      occurredAt: "2026-10-18T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objBilling.id,
+      entryId: billingDecision.id,
+    });
+
+    // 2026-11-29 release window rule on project:release-platform
+    const windowRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "rule",
+      title: "生产发布窗口",
+      payload: {
+        body: "工作日下午 17:00 后禁止常规发生产，紧急修复需走变更审批。",
+      },
+      occurredAt: "2026-11-29T09:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objDevops.id,
+      entryId: windowRule.id,
+    });
+
+    // Case A: Scope-ambiguous multi-decision corpus (no single end-to-end workflow rule yet)
+    const ambigRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "怎么发生产",
+      limit: 10,
+    });
+    // Rule #1, dated decisions #2/#3, undated high-TF draft pushed to the bottom (#4)
+    expect(ambigRes.items[0]?.id).toBe(windowRule.id);
+    expect(ambigRes.items[ambigRes.items.length - 1]?.id).toBe(oldDraft.id);
+    expect(ambigRes.scopeSummary).toEqual({
+      objects: [
+        { ref: "project:release-platform", count: 2 },
+        { ref: "service:billing-center", count: 1 },
+      ],
+      unfiledCount: 1,
+    });
+    const ambigMd = formatSearchMarkdown(ambigRes);
+    expect(ambigMd).toContain(
+      "Scope: hits span `project:release-platform`×2, `service:billing-center`×1, unfiled×1 — no single hit is universal; narrow with --about <ref>",
+    );
+    expect(ambigMd).toContain("about `project:release-platform`");
+    expect(ambigMd).toContain("about `service:billing-center`");
+    expect(ambigMd).toContain("[unfiled]");
+
+    // Case B: Add current end-to-end release workflow rule -> both active rules rank ahead of decisions & draft
+    const workflowRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      kind: "rule",
+      title: "生产常规发布标准流程",
+      payload: {
+        body: "发生产前确认镜像 tag、提交审批单、触发生产构建并在上线后回读流量与健康状态。",
+      },
+      occurredAt: "2026-12-01T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: devops.id,
+      objectId: objDevops.id,
+      entryId: workflowRule.id,
+    });
+
+    const withWorkflowRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: devops.id,
+      query: "怎么发生产",
+      limit: 10,
+    });
+    const top2Ids = new Set(withWorkflowRes.items.slice(0, 2).map((i) => i.id));
+    expect(top2Ids).toEqual(new Set([windowRule.id, workflowRule.id]));
+    expect(withWorkflowRes.items[withWorkflowRes.items.length - 1]?.id).toBe(
+      oldDraft.id,
+    );
+  });
+
+  it("11. Studio VM/DOM: renders search-scope-banner, up to 2 entry-object-chip badges, searchUndated, and instant ZH <-> EN switch with zero emojis & zero unsafe DOM sinks", () => {
+    const fakeDom = createFakeDom();
+    let fetchCalls = 0;
+
+    const bundle = [
+      'const SVG_NS = "http://www.w3.org/2000/svg";',
+      "const OBJECT_TAG_CHIP_RE = /^[a-z][a-z0-9_-]*:[^\\s]+$/i;",
+      extractBlock(DEFAULT_SHELL_JS, "const VOCAB = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function st("),
+      extractBlock(DEFAULT_SHELL_JS, "function makeSvg("),
+      extractBlock(DEFAULT_SHELL_JS, "const ICONS = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function kindMeta("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatStamp("),
+      extractBlock(DEFAULT_SHELL_JS, "function getEntryObjectChips("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatSearchScopeSummary("),
+      extractBlock(DEFAULT_SHELL_JS, "function renderSearchEntryResults("),
+      "({ formatSearchScopeSummary, renderSearchEntryResults, st })",
+    ].join("\n\n");
+
+    const state: Record<string, unknown> = { lang: "zh-CN" };
+    const api = vm.runInNewContext(bundle, {
+      state,
+      document: fakeDom,
+      fetch: () => {
+        fetchCalls += 1;
+        throw new Error("unexpected network fetch during language toggle");
+      },
+      applyHighlightRanges: (text: string) => fakeDom.createTextNode(text),
+    }) as {
+      formatSearchScopeSummary: (s: unknown) => string;
+      renderSearchEntryResults: (
+        body: FakeEl,
+        searchResults: unknown,
+        onSelectEntry: (id: string) => void,
+      ) => boolean;
+      st: (key: string, ...args: unknown[]) => string;
+    };
+
+    const sampleSearchResults = {
+      query: "怎么发生产",
+      scopeSummary: {
+        objects: [
+          { ref: "project:release-ops", count: 2 },
+          { ref: "service:billing-center", count: 1 },
+        ],
+        unfiledCount: 1,
+      },
+      items: [
+        {
+          id: "rec_rule_1",
+          kind: "rule",
+          title: "生产发布窗口",
+          realmPath: "/ops/devops",
+          occurredAt: "2026-11-29T09:00:00.000Z",
+          snippet: "工作日下午 17:00 后禁止常规发生产。",
+          objectRefs: [
+            { id: "obj_1", ref: "project:release-ops", kind: "project", name: "release-ops", realmPath: "/ops/devops" },
+            { id: "obj_2", ref: "service:billing-center", kind: "service", name: "billing-center", realmPath: "/ops/devops" },
+            { id: "obj_3", ref: "service:extra-hidden-third", kind: "service", name: "extra-hidden-third", realmPath: "/ops/devops" },
+          ],
+        },
+        {
+          id: "rec_draft_2",
+          kind: "finding",
+          title: "13 ENG-78 草稿",
+          realmPath: "/ops/devops",
+          occurredAt: null,
+          snippet: "未标日期的历史草稿。",
+        },
+      ],
+    };
+
+    // ZH-CN render
+    const zhBody = fakeDom.createElement("div");
+    const clicked: string[] = [];
+    const renderedZh = api.renderSearchEntryResults(zhBody, sampleSearchResults, (id) =>
+      clicked.push(id),
+    );
+    expect(renderedZh).toBe(true);
+
+    const zhBanner = zhBody.querySelector('[data-ui="search-scope-banner"]');
+    expect(zhBanner).not.toBeNull();
+    expect(zhBanner!.textContent).toContain("命中跨越多个适用范围：");
+    expect(zhBanner!.textContent).toContain("project:release-ops×2");
+    expect(zhBanner!.textContent).toContain("service:billing-center×1");
+    expect(zhBanner!.textContent).toContain("未归位×1");
+
+    // First hit has 3 objectRefs -> capped at 2 entry-object-chip elements
+    const zhRows = zhBody.querySelectorAll(".search-result-row");
+    expect(zhRows).toHaveLength(2);
+    const zhChips0 = zhRows[0]!.querySelectorAll('[data-ui="entry-object-chip"]');
+    expect(zhChips0).toHaveLength(2);
+    expect(zhChips0.map((c) => c.textContent)).toEqual([
+      "project:release-ops",
+      "service:billing-center",
+    ]);
+    expect(zhRows[0]!.querySelector('[data-ui="search-result-meta"]')!.textContent).toContain(
+      "2026-11-29",
+    );
+    expect(zhRows[1]!.querySelector('[data-ui="search-result-meta"]')!.textContent).toContain(
+      "未标日期",
+    );
+    expect(zhRows[1]!.querySelectorAll('[data-ui="entry-object-chip"]')).toHaveLength(0);
+
+    // Instant ZH -> EN toggle without refetching
+    state.lang = "en";
+    const enBody = fakeDom.createElement("div");
+    api.renderSearchEntryResults(enBody, sampleSearchResults, (id) => clicked.push(id));
+    expect(fetchCalls).toBe(0);
+
+    const enBanner = enBody.querySelector('[data-ui="search-scope-banner"]');
+    expect(enBanner).not.toBeNull();
+    expect(enBanner!.textContent).toBe(
+      "Results span multiple scopes: project:release-ops×2, service:billing-center×1, unfiled×1 — narrow with an object filter",
+    );
+    expect(enBanner!.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+
+    const enRows = enBody.querySelectorAll(".search-result-row");
+    expect(enRows[1]!.querySelector('[data-ui="search-result-meta"]')!.textContent).toContain(
+      "undated",
+    );
+    expect(enRows[1]!.querySelector('[data-ui="search-result-meta"]')!.textContent).not.toMatch(
+      /[\u4e00-\u9fff]/,
+    );
+
+    // No scopeSummary -> banner omitted
+    const singleBody = fakeDom.createElement("div");
+    api.renderSearchEntryResults(
+      singleBody,
+      { query: "x", items: [sampleSearchResults.items[0]] },
+      () => {},
+    );
+    expect(singleBody.querySelector('[data-ui="search-scope-banner"]')).toBeNull();
+
+    // Zero emojis and zero unsafe DOM sinks in Studio shell assets
+    const forbiddenSinks = /\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML\s*\(|document\.write\s*\(/;
+    expect(DEFAULT_SHELL_JS).not.toMatch(forbiddenSinks);
+    expect(DEFAULT_SHELL_JS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+    expect(DEFAULT_SHELL_CSS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+  });
+});
