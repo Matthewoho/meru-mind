@@ -26,7 +26,7 @@ flowchart LR
 
     subgraph SURFACE["Compact Agent Surface"]
         CLI["7 Everyday CLI Verbs<br/>whoami · tree · ls · show · search · changes · write"]
-        MCP["7-Tool MCP Server + 23-line Skill<br/>Claude Code · Codex · Cursor · Antigravity"]
+        MCP["7-Tool MCP Server + 25-line Skill<br/>Claude Code · Codex · Cursor · Antigravity"]
     end
 
     REALM --> SEA --> SURFACE
@@ -39,7 +39,7 @@ flowchart LR
 - **Tree-scoped visibility (`open | tree`)**: Every read, search, vector KNN query, and slice export passes through one pure policy engine (`src/policy.ts`). In `tree` mode, sibling branches are excluded **before Top-K**; ancestor rules inherit downward; cross-branch reads require explicit `@mount`.
 - **Single truth store, layered into Evidence (`Seabed`) and Conclusions (`Ledger`)**: Inside one canonical SQLite store, immutable raw evidence (`seabed_entries` + `0o444` content-addressed `blobs/`) stays layered beneath structured conclusions (`records` with atomic `supersedes` chains and compliance-grade `redact`). All derived indexes (FTS5, optional `sqlite-vec`) can be destroyed and reconstructed via `admin rebuild`.
 - **Zero-Docker engine, optional cloud stacks**: Built directly on Node.js 22+ built-in `node:sqlite` (WAL + FTS5 + local-passage windowed coverage) with optional `sqlite-vec` embeddings — no Docker or external DB required to run locally or bare-metal, plus optional Docker Compose stacks (Caddy HTTPS + Pocket ID / Dex SSO) for one-command cloud deployment.
-- **Minimal 7-tool MCP + 23-line Skill**: Agents follow a deterministic `whoami -> tree -> show <realm> -> search` rhythm without burning context budget.
+- **Minimal 7-tool MCP + 25-line Skill**: Agents follow a deterministic `whoami -> tree -> show <realm> -> search` rhythm without burning context budget.
 
 ---
 
@@ -122,7 +122,7 @@ See [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md) for o
 }
 ```
 
-Pair it with the official 23-line everyday skill at [`skills/meru-mind/SKILL.md`](./skills/meru-mind/SKILL.md) for Claude Code, Codex, Cursor, or Antigravity. For bootstrapping realm trees, migrating legacy vaults, or periodic `admin doctor` hygiene, see [`docs/REALM_METHOD.md`](./docs/REALM_METHOD.md) and the on-demand curator skill at [`skills/meru-mind-curator/SKILL.md`](./skills/meru-mind-curator/SKILL.md).
+Pair it with the official 25-line everyday skill at [`skills/meru-mind/SKILL.md`](./skills/meru-mind/SKILL.md) for Claude Code, Codex, Cursor, or Antigravity. For bootstrapping realm trees, migrating legacy vaults, or periodic `admin doctor` hygiene, see [`docs/REALM_METHOD.md`](./docs/REALM_METHOD.md) and the on-demand curator skill at [`skills/meru-mind-curator/SKILL.md`](./skills/meru-mind-curator/SKILL.md).
 
 ### Optional Semantic Vector Search (`sqlite-vec`)
 

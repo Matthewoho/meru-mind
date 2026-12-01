@@ -1869,4 +1869,124 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     const rawLine = md.split("\n").find((l) => l.includes(rootRaw.id))!;
     expect(rawLine).toContain("[unfiled]");
   });
+
+  it("17. End-to-end NFKC search alignment: fullwidth Latin/spaces match ASCII in both directions across FTS indexing, query parsing, JS scoring & Tier 4 exact title", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t17-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "NfkcSearchOrg",
+      policy: "open",
+    });
+    const realmFw = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "fw-title",
+      name: "Fullwidth Title Realm",
+    });
+    const realmAscii = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "ascii-title",
+      name: "ASCII Title Realm",
+    });
+    const realmBody = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "fw-body",
+      name: "Fullwidth Body Realm",
+    });
+
+    // 17a. Fullwidth title + multiple spaces searched with ASCII query -> Tier 4 #1
+    const fwRecord = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realmFw.id,
+      kind: "finding",
+      title: "ＡＵＤＩＴ   ＴＩＴＬＥ",
+      payload: { body: "Normalization record." },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    const resAsciiQuery = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realmFw.id,
+      in: "/fw-title",
+      query: "audit title",
+      limit: 5,
+    });
+    expect(resAsciiQuery.items[0]?.id).toBe(fwRecord.id);
+    expect(resAsciiQuery.items[0]?.title).toBe("ＡＵＤＩＴ   ＴＩＴＬＥ");
+    expect(Math.floor(resAsciiQuery.items[0]!.score / 1000)).toBe(4);
+
+    // 17b. Reverse direction: ASCII title searched with fullwidth Latin + multiple spaces -> Tier 4 #1
+    const asciiRecord = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realmAscii.id,
+      kind: "finding",
+      title: "Audit Title",
+      payload: { body: "ASCII record." },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    const resFwQuery = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realmAscii.id,
+      in: "/ascii-title",
+      query: "ＡＵＤＩＴ   ＴＩＴＬＥ",
+      limit: 5,
+    });
+    expect(resFwQuery.items[0]?.id).toBe(asciiRecord.id);
+    expect(resFwQuery.items[0]?.title).toBe("Audit Title");
+    expect(Math.floor(resFwQuery.items[0]!.score / 1000)).toBe(4);
+
+    // 17c. Fullwidth body term (including long body > 2000 chars with ligature) searched with ASCII & vice versa -> Tier 3
+    const longPrefix = "ﬁ ".repeat(1100); // > 2000 chars, NFKC expands 'ﬁ' (1 char) -> 'fi' (2 chars)
+    const fwBodyRecord = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realmBody.id,
+      kind: "finding",
+      title: "Circuit threshold note",
+      payload: { body: `${longPrefix}Configured ＢＲＥＡＫＥＲ threshold at 50 percent.` },
+      occurredAt: "2026-11-28T10:00:00.000Z",
+    });
+    const asciiBodyRecord = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realmBody.id,
+      kind: "finding",
+      title: "Fallback note",
+      payload: { body: "Configured breaker limit on edge node." },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+
+    const bodyAsciiRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realmBody.id,
+      in: "/fw-body",
+      query: "breaker",
+      limit: 5,
+    });
+    expect(new Set(bodyAsciiRes.items.map((i) => i.id))).toEqual(
+      new Set([fwBodyRecord.id, asciiBodyRecord.id]),
+    );
+    for (const it of bodyAsciiRes.items) {
+      expect(Math.floor(it.score / 1000)).toBe(3);
+    }
+
+    const bodyFwRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realmBody.id,
+      in: "/fw-body",
+      query: "ＢＲＥＡＫＥＲ",
+      limit: 5,
+    });
+    expect(new Set(bodyFwRes.items.map((i) => i.id))).toEqual(
+      new Set([fwBodyRecord.id, asciiBodyRecord.id]),
+    );
+    for (const it of bodyFwRes.items) {
+      expect(Math.floor(it.score / 1000)).toBe(3);
+    }
+  });
 });

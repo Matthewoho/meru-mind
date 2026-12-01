@@ -604,7 +604,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
 
     // Unit-check normalizeForFts & parseSearchQuery directly
     expect(normalizeForFts("发布平台")).toBe("发布 布平 平台 台");
-    expect(normalizeForFts("开发，布局")).toBe("开发 发 ， 布局 局");
+    expect(normalizeForFts("开发，布局")).toBe("开发 发 , 布局 局");
     expect(normalizeForFts("API网关v2")).toBe("API 网关 关 v2");
     expect(normalizeForFts("배포서버")).toBe("배포 포서 서버 버");
     expect(parseSearchQuery("锁").ftsAndExpression).toBe('"锁"*');

@@ -25,6 +25,7 @@ export const PASSAGE_SEAM_WORD_RE = /[A-Za-z0-9_:/-]/;
  */
 export function normalizeForFts(text: string): string {
   return text
+    .normalize("NFKC")
     .replace(CJK_RUN_RE, (run) => {
       const chars = Array.from(run);
       if (chars.length === 1) {
@@ -605,11 +606,12 @@ export function parseSearchQuery(
   rawQuery: string,
   options?: { extractDates?: boolean },
 ): ParsedSearchQuery {
+  const normalizedRaw = rawQuery.normalize("NFKC");
   const wantDates = options?.extractDates === true;
-  let queryForSegments = rawQuery;
+  let queryForSegments = normalizedRaw;
   let dateConcepts: DateConcept[] = [];
   if (wantDates) {
-    const extracted = extractDateConceptsFromQuery(rawQuery);
+    const extracted = extractDateConceptsFromQuery(normalizedRaw);
     queryForSegments = extracted.strippedQuery;
     dateConcepts = extracted.dateConcepts;
   }

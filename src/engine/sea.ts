@@ -1961,16 +1961,19 @@ export class SeaEngine {
       const hasFts = Boolean(p1 || p2);
       const hasVector = Boolean(vec);
 
-      // Pre-compute lowercased title & body ONCE per candidate
-      const titleLower = params.titleText.toLowerCase();
-      const bodyLower = params.bodyText.toLowerCase();
+      // Pre-compute NFKC-normalized & lowercased title & body ONCE per candidate so fullwidth
+      // Latin/digits/spaces align end-to-end with normalizeForFts, parseSearchQuery, and normalizeExactTitle.
+      const titleForScore = params.titleText.normalize("NFKC");
+      const bodyForScore = params.bodyText.normalize("NFKC");
+      const titleLower = titleForScore.toLowerCase();
+      const bodyLower = bodyForScore.toLowerCase();
 
       // Title coverage & occurredAt date matches apply globally across all passages
       const titleScores: number[] = [];
       let textTitleAllCovered = concepts.length > 0;
       for (const c of concepts) {
         const threshold = c.isCjk ? CJK_COVERAGE_THRESHOLD : 1.0;
-        const ts = c.scoreText(params.titleText, titleLower);
+        const ts = c.scoreText(titleForScore, titleLower);
         titleScores.push(ts);
         if (ts < threshold) {
           textTitleAllCovered = false;
@@ -1982,7 +1985,7 @@ export class SeaEngine {
       if (hasDates) {
         for (const dc of dateConcepts) {
           const occHit = dc.matchOccurredAt(params.occurredAt);
-          const titleHit = occHit || dc.matchLiteralText(params.titleText);
+          const titleHit = occHit || dc.matchLiteralText(titleForScore);
           dateTitleHits.push(titleHit);
           if (!titleHit) {
             dateTitleAllSatisfied = false;
@@ -1999,9 +2002,9 @@ export class SeaEngine {
         | undefined;
       const matchedConceptFlags = new Uint8Array(concepts.length);
 
-      const bodyLen = params.bodyText.length;
+      const bodyLen = bodyForScore.length;
       if (bodyLen <= PASSAGE_WINDOW_CHARS) {
-        const fullText = `${params.titleText}\n${params.bodyText}`;
+        const fullText = `${titleForScore}\n${bodyForScore}`;
         const fullLower = `${titleLower}\n${bodyLower}`;
         for (let i = 0; i < concepts.length; i += 1) {
           const c = concepts[i]!;
@@ -2018,7 +2021,7 @@ export class SeaEngine {
           for (let j = 0; j < dateConcepts.length; j += 1) {
             const dc = dateConcepts[j]!;
             const fullHit =
-              dateTitleHits[j]! || dc.matchLiteralText(params.bodyText);
+              dateTitleHits[j]! || dc.matchLiteralText(bodyForScore);
             if (fullHit) {
               dateSatisfiedCount += 1;
             } else {
@@ -2052,7 +2055,7 @@ export class SeaEngine {
           }
           // When activeBodyDates is empty, the branch-and-bound indexOf pass below
           // already discovers absent concepts in a single pass without scanning bodyLower twice.
-          if (hasDates && c.scoreText(params.bodyText, bodyLower) === 0) {
+          if (hasDates && c.scoreText(bodyForScore, bodyLower) === 0) {
             baseTitleScoreSum += ts;
             if (ts >= threshold) {
               baseTitleCoveredCount += 1;
@@ -2078,7 +2081,7 @@ export class SeaEngine {
           for (let j = 0; j < dateConcepts.length; j += 1) {
             if (dateTitleHits[j]!) {
               baseDateCount += 1;
-            } else if (dateConcepts[j]!.matchLiteralText(params.bodyText)) {
+            } else if (dateConcepts[j]!.matchLiteralText(bodyForScore)) {
               activeBodyDates.push(dateConcepts[j]!);
             } else {
               baseDateAll = false;
@@ -2093,7 +2096,7 @@ export class SeaEngine {
           dateAllSatisfied = baseDateAll;
         } else {
           const needTitleUnion = activeBodyConcepts.some((a) => a.needsTitleUnion);
-          const titlePrefix = needTitleUnion ? `${params.titleText}\n` : "";
+          const titlePrefix = needTitleUnion ? `${titleForScore}\n` : "";
           const titleLowerPrefix = needTitleUnion ? `${titleLower}\n` : "";
           const numWindows = Math.max(
             1,
@@ -2110,7 +2113,7 @@ export class SeaEngine {
           const evaluateWindow = (w: number): void => {
             const start = w * PASSAGE_STRIDE_CHARS;
             const end = Math.min(bodyLen, start + PASSAGE_WINDOW_CHARS);
-            const slice = params.bodyText.slice(start, end);
+            const slice = bodyForScore.slice(start, end);
             const sliceLower = bodyLower.slice(start, end);
             // P2-1 + R2-4: pad 1 word-character on left/right ONLY when both sides of the
             // cut are word characters (e.g. "config|uration") so we never fabricate either a
@@ -2119,15 +2122,15 @@ export class SeaEngine {
               start > 0 &&
               slice.length > 0 &&
               PASSAGE_SEAM_WORD_RE.test(slice[0]!) &&
-              PASSAGE_SEAM_WORD_RE.test(params.bodyText[start - 1]!)
-                ? params.bodyText[start - 1]!
+              PASSAGE_SEAM_WORD_RE.test(bodyForScore[start - 1]!)
+                ? bodyForScore[start - 1]!
                 : "";
             const rightWordPad =
               end < bodyLen &&
               slice.length > 0 &&
               PASSAGE_SEAM_WORD_RE.test(slice[slice.length - 1]!) &&
-              PASSAGE_SEAM_WORD_RE.test(params.bodyText[end]!)
-                ? params.bodyText[end]!
+              PASSAGE_SEAM_WORD_RE.test(bodyForScore[end]!)
+                ? bodyForScore[end]!
                 : "";
             const boundarySlice =
               leftWordPad || rightWordPad
@@ -2167,7 +2170,7 @@ export class SeaEngine {
               // 20|25年, 2|025年, plus ISO cuts), without dragging a separate earlier date into `slice`.
               let dateSlice = slice;
               if (start > 0 && PASSAGE_DATE_LEFT_PAD > 0) {
-                const lookBack = params.bodyText.slice(
+                const lookBack = bodyForScore.slice(
                   Math.max(0, start - PASSAGE_DATE_LEFT_PAD),
                   start,
                 );
@@ -2308,11 +2311,15 @@ export class SeaEngine {
           }
 
           if (bestTotalScore > 0) {
+            const passageSource =
+              bodyForScore.length === params.bodyText.length
+                ? params.bodyText
+                : bodyForScore;
             bestPassage = {
-              text: params.bodyText.slice(bestStart, bestEnd),
+              text: passageSource.slice(bestStart, bestEnd),
               start: bestStart,
               end: bestEnd,
-              totalLen: bodyLen,
+              totalLen: passageSource.length,
             };
           }
         }
