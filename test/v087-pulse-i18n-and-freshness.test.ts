@@ -2494,14 +2494,22 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       }),
     });
     expect(pulseDeclareRes.status).toBe(200);
+    // Also create a record whose title EXACTLY equals the object name `网关` (testing title-collision preservation!)
+    const writtenOverlap = await botA.write({
+      in: "/cases",
+      kind: "finding",
+      title: "网关",
+      body: "Record whose title equals the object name.",
+    });
     await botC.write({
       in: "/cases",
       kind: "finding",
-      title: "UnrelatedBenchWork",
-      body: "Independent non-redacted work.",
+      title: "Review 网关 capacity",
+      body: "Independent non-redacted work mentioning 网关.",
     });
+    await botC.show({ ref: "service:网关" });
 
-    // Verify BEFORE redaction: both search trails + note carry truncated title fragments and Agent C has its write
+    // Verify BEFORE redaction: both search trails + note carry truncated title fragments and Agent C has its write + inspect
     const beforeRes = await fetch(`${srv.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
@@ -2517,11 +2525,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!.note,
     ).toContain("NoteBoundaryMarker");
     expect(
-      beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!.trail[0]?.summary,
-    ).toContain("UnrelatedBenchWork");
+      beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!.lastWrite?.summary,
+    ).toContain("Review 网关 capacity");
 
-    // Human calls POST /v1/redact on both entries
-    for (const entryId of [written.record.id, written2.record.id]) {
+    // Human calls POST /v1/redact on all three entries (including the title-overlapping `网关` entry!)
+    for (const entryId of [written.record.id, written2.record.id, writtenOverlap.record.id]) {
       const redactRes = await fetch(`${srv.url}/v1/redact`, {
         method: "POST",
         headers: {
@@ -2530,13 +2538,13 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
         },
         body: JSON.stringify({
           entryId,
-          reason: "prefixed and shifted truncated title/note purge",
+          reason: "prefixed/shifted truncated title, note, and overlap collision test",
         }),
       });
       expect(redactRes.status).toBe(200);
     }
 
-    // Live GET /v1/pulse: ZERO redacted title/note fragments, Agent C non-search write & realm focus preserved!
+    // Live GET /v1/pulse: ZERO redacted title/note fragments, Agent C unrelated write/inspect/object-focus preserved even when redacted title == `网关`!
     const afterRes = await fetch(`${srv.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
@@ -2546,7 +2554,8 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(afterRaw).not.toContain("NoteBoundaryMarker");
     expect(afterRaw).not.toContain(written.record.id);
     expect(afterRaw).not.toContain(written2.record.id);
-    expect(afterRaw).toContain("UnrelatedBenchWork");
+    expect(afterRaw).not.toContain(writtenOverlap.record.id);
+    expect(afterRaw).toContain("Review 网关 capacity");
 
     const afterPulse = JSON.parse(afterRaw) as PulseListResult;
     expect(afterPulse.pulses.find((p) => p.actorId === "c6-searcher")!.trail).toEqual([]);
@@ -2556,10 +2565,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     const bystanderAfter = afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!;
     expect(bystanderAfter.note).toBeNull();
     expect(bystanderAfter.focus).toEqual(["/cases", "service:网关"]);
-    expect(bystanderAfter.trail.length).toBe(1);
-    expect(bystanderAfter.lastWrite?.summary).toContain("UnrelatedBenchWork");
+    expect(bystanderAfter.trail.some((t) => t.detail?.op === "inspect_object")).toBe(true);
+    expect(bystanderAfter.trail.some((t) => t.summary.includes("Review 网关 capacity"))).toBe(true);
+    expect(bystanderAfter.lastWrite?.summary).toContain("Review 网关 capacity");
 
-    // Shutdown snapshot: ZERO redacted marker/fragment/ID, unrelated non-search work preserved!
+    // Shutdown snapshot: ZERO redacted marker/fragment/ID, unrelated non-search work & object focus preserved!
     await botA.close();
     await botB.close();
     await botB2.close();
@@ -2573,7 +2583,9 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(snapRaw).not.toContain("NoteBoundaryMarker");
     expect(snapRaw).not.toContain(written.record.id);
     expect(snapRaw).not.toContain(written2.record.id);
-    expect(snapRaw).toContain("UnrelatedBenchWork");
+    expect(snapRaw).not.toContain(writtenOverlap.record.id);
+    expect(snapRaw).toContain("Review 网关 capacity");
+    expect(snapRaw).toContain("service:网关");
   });
 
   it("14. C6/C7 hardening — unknown future op raw detail carrying flat or nested file: markers clamps snapshot row to drive even when targetRef/keys/summary omit file:", async () => {

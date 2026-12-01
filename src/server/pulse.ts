@@ -2316,46 +2316,71 @@ export class MindPulseStore {
     if (!target) return 0;
     const targetLower = target.toLowerCase();
 
-    const needleSet = new Set<string>([targetLower]);
+    const titleNeedleSet = new Set<string>();
     if (opts?.redactedTitles) {
       for (const rawTitle of opts.redactedTitles) {
         if (typeof rawTitle !== "string") continue;
         const cleaned = cleanSingleLineText(rawTitle);
         if (!cleaned) continue;
-        needleSet.add(cleaned.toLowerCase());
+        titleNeedleSet.add(cleaned.toLowerCase());
         const truncated = truncateSurrogateSafe(cleaned, MAX_ACTIVITY_CHARS, true);
         if (truncated) {
-          needleSet.add(truncated.toLowerCase());
+          titleNeedleSet.add(truncated.toLowerCase());
         }
       }
     }
-    const needles = Array.from(needleSet);
+    const titleNeedles = Array.from(titleNeedleSet);
     const purgeSearch = opts?.purgeSearchTrails === true;
 
     const matchesRef = (candidate?: string | null): boolean =>
       typeof candidate === "string" &&
       (candidate === target || candidate.toLowerCase() === targetLower);
-    const containsRedactedNeedle = (text?: string | null): boolean => {
-      if (typeof text !== "string" || !text) return false;
+    const containsTargetId = (text?: string | null): boolean =>
+      typeof text === "string" &&
+      text.length > 0 &&
+      text.toLowerCase().includes(targetLower);
+    const containsRedactedTitle = (text?: string | null): boolean => {
+      if (typeof text !== "string" || !text || titleNeedles.length === 0) {
+        return false;
+      }
       const lower = text.toLowerCase();
-      return needles.some((n) => lower.includes(n));
+      return titleNeedles.some((n) => lower.includes(n));
     };
-    const detailMatchesRedacted = (detail?: PulseActionDetail): boolean => {
+    const detailMatches = (
+      detail: PulseActionDetail | undefined,
+      pred: (s?: string | null) => boolean,
+    ): boolean => {
       if (!detail) return false;
-      if ("title" in detail && containsRedactedNeedle(detail.title)) return true;
-      if ("query" in detail && containsRedactedNeedle(detail.query)) return true;
-      if ("target" in detail && containsRedactedNeedle(detail.target)) return true;
-      if ("periodKey" in detail && containsRedactedNeedle(detail.periodKey)) {
+      if ("title" in detail && pred(detail.title)) return true;
+      if ("query" in detail && pred(detail.query)) return true;
+      if ("target" in detail && pred(detail.target)) return true;
+      if ("periodKey" in detail && pred(detail.periodKey)) return true;
+      return false;
+    };
+    const matchesTrail = (item: StoredTrailItem): boolean => {
+      if (purgeSearch && item.kind === "search") return true;
+      if (
+        matchesRef(item.targetRef) ||
+        item.keys.some((k) => matchesRef(k.key))
+      ) {
+        return true;
+      }
+      if (
+        containsTargetId(item.summary) ||
+        detailMatches(item.detail, containsTargetId)
+      ) {
+        return true;
+      }
+      // Only fall back to title substring matching when the item has no targetRef identifying another entity
+      if (
+        !item.targetRef &&
+        (containsRedactedTitle(item.summary) ||
+          detailMatches(item.detail, containsRedactedTitle))
+      ) {
         return true;
       }
       return false;
     };
-    const matchesTrail = (item: StoredTrailItem): boolean =>
-      (purgeSearch && item.kind === "search") ||
-      matchesRef(item.targetRef) ||
-      item.keys.some((k) => matchesRef(k.key)) ||
-      containsRedactedNeedle(item.summary) ||
-      detailMatchesRedacted(item.detail);
 
     let purgedCount = 0;
     const knownRefs = opts?.knownStructuredRefs;
@@ -2384,7 +2409,12 @@ export class MindPulseStore {
       }
 
       let nextNote = entry.note;
-      if (nextNote && (purgeSearch || containsRedactedNeedle(nextNote))) {
+      if (
+        nextNote &&
+        (purgeSearch ||
+          containsTargetId(nextNote) ||
+          containsRedactedTitle(nextNote))
+      ) {
         nextNote = null;
         purgedCount += 1;
         changed = true;
@@ -2393,8 +2423,9 @@ export class MindPulseStore {
       const nextFocus = entry.focus.filter(
         (f) =>
           !matchesRef(f) &&
-          !containsRedactedNeedle(f) &&
-          isPreservedDeclaredRef(f),
+          !containsTargetId(f) &&
+          isPreservedDeclaredRef(f) &&
+          (knownRefs ? true : !containsRedactedTitle(f)),
       );
       if (nextFocus.length !== entry.focus.length) {
         purgedCount += entry.focus.length - nextFocus.length;
@@ -2404,8 +2435,9 @@ export class MindPulseStore {
       const nextDeclaredKeys = entry.declaredKeys.filter(
         (k) =>
           !matchesRef(k.key) &&
-          !containsRedactedNeedle(k.key) &&
-          isPreservedDeclaredRef(k.key),
+          !containsTargetId(k.key) &&
+          isPreservedDeclaredRef(k.key) &&
+          (knownRefs ? true : !containsRedactedTitle(k.key)),
       );
       if (nextDeclaredKeys.length !== entry.declaredKeys.length) {
         purgedCount += entry.declaredKeys.length - nextDeclaredKeys.length;
