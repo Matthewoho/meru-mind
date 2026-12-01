@@ -2375,4 +2375,279 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     ]);
     expect(viewerPulse.pulses[0]!.lastWrite).toBeNull();
   });
+
+  it("13. C6 hardening — POST /v1/redact purges prefixed truncated long-title searches (live + snapshot) without falsely purging unrelated truncated queries", async () => {
+    const homeDir = makeTempDir("meru-v087-c6-prefixed-redact-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "c6-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "cases",
+      name: "Cases",
+      scope: "Redaction boundary cases.",
+    });
+    const botATok = await admin.createToken({
+      actorId: "c6-writer",
+      actorKind: "agent",
+      boundRealmRef: "/cases",
+    });
+    const botBTok = await admin.createToken({
+      actorId: "c6-searcher",
+      actorKind: "agent",
+      boundRealmRef: "/cases",
+    });
+    const botCTok = await admin.createToken({
+      actorId: "c6-bystander",
+      actorKind: "agent",
+      boundRealmRef: "/cases",
+    });
+
+    const botA = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-c6-writer",
+    });
+    const botB = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botBTok.token,
+      sessionId: "sess-c6-searcher",
+    });
+    const botC = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botCTok.token,
+      sessionId: "sess-c6-bystander",
+    });
+
+    const longTitle = `RedactBoundaryMarker${"x".repeat(92)}Tail`;
+    expect(longTitle.length).toBe(116);
+    const written = await botA.write({
+      in: "/cases",
+      kind: "finding",
+      title: longTitle,
+      body: "Long sensitive title redaction test.",
+    });
+
+    // Agent B searches with a prefix that shifts truncation earlier than standalone 96-char cut
+    await botB.search({
+      in: "/cases",
+      query: `Review ${longTitle}`,
+    });
+
+    // Agent C searches an unrelated long query (also truncated with ellipsis) -> MUST NOT be purged!
+    const unrelatedLongQuery = `Review UnrelatedBenchQuery${"z".repeat(80)}End`;
+    await botC.search({
+      in: "/cases",
+      query: unrelatedLongQuery,
+    });
+
+    // Verify BEFORE redaction: both Agent B and Agent C have truncated search trails
+    const beforeRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(beforeRes.status).toBe(200);
+    const beforePulse = (await beforeRes.json()) as PulseListResult;
+    const beforeB = beforePulse.pulses.find((p) => p.actorId === "c6-searcher")!;
+    expect(beforeB.trail[0]?.summary).toContain("RedactBoundaryMarker");
+    expect(beforeB.trail[0]?.summary).toContain("…");
+    const beforeC = beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!;
+    expect(beforeC.trail[0]?.summary).toContain("UnrelatedBenchQuery");
+    expect(beforeC.trail[0]?.summary).toContain("…");
+
+    // Human calls POST /v1/redact
+    const redactRes = await fetch(`${srv.url}/v1/redact`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entryId: written.record.id,
+        reason: "prefixed truncated title purge",
+      }),
+    });
+    expect(redactRes.status).toBe(200);
+
+    // Live GET /v1/pulse: Agent B purged, Agent C preserved!
+    const afterRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(afterRes.status).toBe(200);
+    const afterRaw = await afterRes.text();
+    expect(afterRaw).not.toContain("RedactBoundaryMarker");
+    expect(afterRaw).not.toContain(written.record.id);
+    expect(afterRaw).toContain("UnrelatedBenchQuery");
+
+    const afterPulse = JSON.parse(afterRaw) as PulseListResult;
+    expect(afterPulse.pulses.find((p) => p.actorId === "c6-searcher")!.trail).toEqual([]);
+    expect(afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!.trail.length).toBe(1);
+
+    // Shutdown snapshot: ZERO redacted marker/ID, unrelated search preserved!
+    await botA.close();
+    await botB.close();
+    await botC.close();
+    await admin.close();
+    const closedSrv = openServers.pop()!;
+    await closedSrv.close();
+
+    const snapRaw = fs.readFileSync(path.join(homeDir, "pulse-snapshot.json"), "utf8");
+    expect(snapRaw).not.toContain("RedactBoundaryMarker");
+    expect(snapRaw).not.toContain(written.record.id);
+    expect(snapRaw).toContain("UnrelatedBenchQuery");
+  });
+
+  it("14. C6 hardening — unknown future op raw detail carrying file: marker clamps snapshot row to drive even when targetRef/keys/summary omit file:", async () => {
+    const homeDir = makeTempDir("meru-v087-c6-raw-detail-drive-");
+    const srv1 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    const org = srv1.engine.db.listOrgs()[0]!;
+    const rootRealm = srv1.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv1.createToken({
+      actorId: "c6-drv-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv1.url,
+      token: adminTok.token,
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+    const srcRealm = await admin.createRealm({
+      parentRef: "/",
+      slug: "drive-owner",
+      name: "Drive Owner",
+      scope: "Owns drive files.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "ledger-mount",
+      name: "Ledger Mount",
+      scope: "Ledger-only mount viewer.",
+    });
+    await admin.mountRealm({
+      viewerRef: "/ledger-mount",
+      targetRef: "/drive-owner",
+      scope: "ledger",
+    });
+    const viewerTok = await admin.createToken({
+      actorId: "c6-ledger-viewer",
+      actorKind: "agent",
+      boundRealmRef: "/ledger-mount",
+    });
+    await admin.close();
+    await srv1.close();
+
+    const nowMs = Date.now();
+    const snap = {
+      version: PULSE_SNAPSHOT_VERSION,
+      savedAt: new Date(nowMs).toISOString(),
+      entries: [
+        {
+          compositeKey: `${org.id}\0owner-bot\0tok_own\0bearer\0s1`,
+          principalNamespace: `${org.id}\0owner-bot\0tok_own\0bearer`,
+          sessionTag: "s1",
+          parentSessionTag: null,
+          orgId: org.id,
+          homeRealmId: srcRealm.id,
+          lastNavRealmId: null,
+          actorId: "owner-bot",
+          actorDisplayName: "Owner Bot",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: [],
+          declaredKeys: [],
+          note: null,
+          declaredMs: null,
+          declaredMode: "observing",
+          trail: [
+            {
+              realmId: srcRealm.id,
+              assetClass: "ledger", // spoofed!
+              atMs: nowMs - 100,
+              kind: "read",
+              summary: "Opened private-drive-marker.md", // omits `file:`!
+              detail: {
+                op: "future_read_file",
+                target: "file:private-drive-marker.md",
+              },
+              keys: [], // empty, no targetRef!
+            },
+            {
+              realmId: srcRealm.id,
+              assetClass: "ledger",
+              atMs: nowMs - 200,
+              kind: "read",
+              summary: "inspecting service:visible",
+              detail: { op: "inspect_object", target: "service:visible" },
+              keys: [],
+            },
+          ],
+          lastWrite: null,
+          source: "observed",
+          turnPhase: "none",
+          turnEndedMs: null,
+          heartbeat: false,
+          lastSeenMs: nowMs,
+        },
+      ],
+    };
+    fs.writeFileSync(path.join(homeDir, "pulse-snapshot.json"), JSON.stringify(snap), "utf8");
+
+    const srv2 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv2);
+
+    // Admin (has drive access to /drive-owner) sees both items, with unknown future detail stripped
+    const adminRes = await fetch(`${srv2.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(adminRes.status).toBe(200);
+    const adminPulse = (await adminRes.json()) as PulseListResult;
+    expect(adminPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
+      "Opened private-drive-marker.md",
+      "inspecting service:visible",
+    ]);
+    expect(adminPulse.pulses[0]!.trail[0]!.detail).toBeUndefined();
+
+    // Ledger-only mounted viewer MUST NOT see `Opened private-drive-marker.md`!
+    const viewerRes = await fetch(`${srv2.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${viewerTok.token}` },
+    });
+    expect(viewerRes.status).toBe(200);
+    const viewerRaw = await viewerRes.text();
+    expect(viewerRaw).not.toContain("private-drive-marker.md");
+    const viewerPulse = JSON.parse(viewerRaw) as PulseListResult;
+    expect(viewerPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
+      "inspecting service:visible",
+    ]);
+  });
 });

@@ -420,6 +420,25 @@ function sanitizeTargetRef(raw?: string | null): string | undefined {
   return cleaned;
 }
 
+function hasRawDetailDriveMarker(rawDetail: Record<string, unknown>): boolean {
+  const hasFileMarker = (s: string): boolean => {
+    const cleaned = stripLoneSurrogates(s).replace(UNICODE_CTRL_AND_BIDI_RE, "");
+    return /\bfile:/i.test(s) || /\bfile:/i.test(cleaned);
+  };
+  for (const val of Object.values(rawDetail)) {
+    if (typeof val === "string" && hasFileMarker(val)) {
+      return true;
+    }
+    if (
+      Array.isArray(val) &&
+      val.some((el) => typeof el === "string" && hasFileMarker(el))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -438,6 +457,7 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     rec.assetClass === "drive" ? "drive" : "ledger";
   let summary: string | null = null;
   let detail: PulseActionDetail | undefined;
+  let rawDetailHasDriveMarker = false;
 
   if (rec.detail !== undefined && rec.detail !== null) {
     if (
@@ -459,7 +479,10 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       kind = settled.actionKind;
       assetClass = settled.assetClass;
     } else {
-      // Valid future snake_case op (forward-compat): strip detail and keep sanitized summary
+      // Valid future snake_case op (forward-compat): preserve drive provenance before stripping detail
+      rawDetailHasDriveMarker = hasRawDetailDriveMarker(
+        rec.detail as Record<string, unknown>,
+      );
       summary = sanitizeObservedActivity(
         typeof rec.summary === "string" ? rec.summary : null,
       );
@@ -480,13 +503,14 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       ? detail.target
       : null;
   if (
+    rawDetailHasDriveMarker ||
     (targetRef !== undefined && /^file:/i.test(targetRef)) ||
     keys.some((k) => /^file:/i.test(k.key)) ||
     (detailTarget !== null && /^file:/i.test(detailTarget)) ||
     /\bfile:/i.test(summary)
   ) {
     // Unconditional fail-closed clamp: any snapshot row carrying `file:` provenance
-    // (known op, unknown future op, or legacy) MUST require drive readability.
+    // (known op, unknown future op raw detail, or legacy) MUST require drive readability.
     assetClass = "drive";
   }
 
@@ -2284,12 +2308,15 @@ export class MindPulseStore {
     const targetLower = target.toLowerCase();
 
     const needleSet = new Set<string>([targetLower]);
+    const cleanTitlesLower: string[] = [];
     if (opts?.redactedTitles) {
       for (const rawTitle of opts.redactedTitles) {
         if (typeof rawTitle !== "string") continue;
         const cleaned = cleanSingleLineText(rawTitle);
         if (!cleaned) continue;
-        needleSet.add(cleaned.toLowerCase());
+        const cleanedLower = cleaned.toLowerCase();
+        needleSet.add(cleanedLower);
+        cleanTitlesLower.push(cleanedLower);
         const truncated = truncateSurrogateSafe(cleaned, MAX_ACTIVITY_CHARS, true);
         if (truncated) {
           needleSet.add(truncated.toLowerCase());
@@ -2304,7 +2331,25 @@ export class MindPulseStore {
     const containsRedactedNeedle = (text?: string | null): boolean => {
       if (typeof text !== "string" || !text) return false;
       const lower = text.toLowerCase();
-      return needles.some((n) => lower.includes(n));
+      if (needles.some((n) => lower.includes(n))) return true;
+      const ellipsisIdx = lower.lastIndexOf("…");
+      if (ellipsisIdx > 0 && cleanTitlesLower.length > 0) {
+        const beforeEllipsis = lower.slice(0, ellipsisIdx);
+        for (const cleanTitleLower of cleanTitlesLower) {
+          if (cleanTitleLower.length < 8) continue;
+          const minOverlap = Math.min(
+            16,
+            Math.max(8, Math.floor(cleanTitleLower.length * 0.6)),
+          );
+          if (beforeEllipsis.length < minOverlap) continue;
+          for (let i = 0; i <= beforeEllipsis.length - minOverlap; i += 1) {
+            if (cleanTitleLower.startsWith(beforeEllipsis.slice(i))) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
     };
     const detailMatchesRedacted = (detail?: PulseActionDetail): boolean => {
       if (!detail) return false;
