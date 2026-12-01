@@ -238,6 +238,7 @@ export {
   getPulseActionMeta,
   formatPulseActionSummaryEn,
   settlePulseAction,
+  stripLoneSurrogates,
   truncateSurrogateSafe,
   type PulseActionOpMeta,
   type SettledPulseAction,

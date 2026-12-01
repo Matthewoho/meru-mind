@@ -20,21 +20,41 @@ export const UNICODE_CTRL_AND_BIDI_RE =
 export const CREDENTIAL_LIKE_RE =
   /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b[sr]k_live_[A-Za-z0-9]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bpassword\s*[:=]|\bapi[_-]?key\s*[:=]|https?:\/\/[^/\s:@]+:[^/\s@]+@|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
+export function stripLoneSurrogates(text: string): string {
+  return text.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    "",
+  );
+}
+
 export function isCredentialLikeText(text: string): boolean {
-  return CREDENTIAL_LIKE_RE.test(text) || detectPlaintextSecret(text) !== null;
+  if (CREDENTIAL_LIKE_RE.test(text) || detectPlaintextSecret(text) !== null) {
+    return true;
+  }
+  // Also scan after stripping control/bidi/default-ignorable chars (including \r, \n, \t)
+  // and lone surrogates so secrets split across newlines/tabs/zero-width chars cannot bypass.
+  const stripped = stripLoneSurrogates(text).replace(UNICODE_CTRL_AND_BIDI_RE, "");
+  if (stripped !== text) {
+    return (
+      CREDENTIAL_LIKE_RE.test(stripped) ||
+      detectPlaintextSecret(stripped) !== null
+    );
+  }
+  return false;
 }
 
 /**
- * Truncates cleaned text to `maxChars` UTF-16 code units without ever splitting a surrogate pair.
+ * Truncates cleaned text to `maxChars` UTF-16 code units without ever emitting lone surrogates.
  */
 export function truncateSurrogateSafe(
   cleaned: string,
   maxChars: number,
   withEllipsis = true,
 ): string {
-  if (cleaned.length <= maxChars) return cleaned;
+  const wellFormed = stripLoneSurrogates(cleaned);
+  if (wellFormed.length <= maxChars) return wellFormed;
   const budget = withEllipsis ? Math.max(1, maxChars - 1) : maxChars;
-  let cut = cleaned.slice(0, budget);
+  let cut = wellFormed.slice(0, budget);
   if (cut.length > 0) {
     const lastCode = cut.charCodeAt(cut.length - 1);
     if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
@@ -47,7 +67,7 @@ export function truncateSurrogateSafe(
 }
 
 function cleanSingleLineText(raw: string): string {
-  return raw
+  return stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")

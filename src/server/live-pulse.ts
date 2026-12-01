@@ -553,7 +553,18 @@ export function withLivePulse(
       return out;
     },
 
-    redact: (params) => inner.redact(params),
+    async redact(params) {
+      const out = await inner.redact(params);
+      try {
+        ctx.pulseStore.purgeTargetRef(out.orgId, out.entryId);
+        for (const distId of out.retractedDistillationIds ?? []) {
+          ctx.pulseStore.purgeTargetRef(out.orgId, distId);
+        }
+      } catch {
+        // Never allow telemetry purge failures to disrupt committed redactions
+      }
+      return out;
+    },
     createRealm: (params) => inner.createRealm(params),
     updateRealm: (params) => inner.updateRealm(params),
     mountRealm: (params) => inner.mountRealm(params),

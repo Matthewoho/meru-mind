@@ -39,6 +39,7 @@ import {
   MAX_TARGET_REF_CHARS,
   sanitizeObservedActivity,
   settlePulseAction,
+  stripLoneSurrogates,
   truncateSurrogateSafe,
   UNICODE_CTRL_AND_BIDI_RE,
 } from "./pulse-action.js";
@@ -170,9 +171,20 @@ export const STALE_EVICT_MS = 45 * 60_000;
 export const TURN_ENDED_EVICT_MS = 24 * 60 * 60_000;
 
 const MAX_ENCODED_PULSE_NOTE_HEADER_CHARS = 8_192;
+const MAX_SAFE_EPOCH_MS = 8_640_000_000_000_000;
 const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+const VALID_FUTURE_OP_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
+
+function isValidEpochMs(v: unknown): v is number {
+  return (
+    typeof v === "number" &&
+    Number.isFinite(v) &&
+    v >= 0 &&
+    v <= MAX_SAFE_EPOCH_MS
+  );
+}
 
 const VALID_ACTION_KINDS = new Set<PulseActionKind>([
   "read",
@@ -268,22 +280,16 @@ interface SnapshotPayload {
 
 export function sanitizeActorDisplayName(raw?: string | null): string | null {
   if (typeof raw !== "string") return null;
-  const cleaned = raw
+  const cleaned = stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
-  if (isCredentialLikeText(cleaned)) return null;
-  if (cleaned.length <= MAX_ACTOR_DISPLAY_NAME_CHARS) return cleaned;
-  let cut = cleaned.slice(0, MAX_ACTOR_DISPLAY_NAME_CHARS);
-  if (cut.length > 0) {
-    const lastCode = cut.charCodeAt(cut.length - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-      cut = cut.slice(0, -1);
-    }
-  }
-  return cut.trimEnd() || null;
+  if (isCredentialLikeText(raw) || isCredentialLikeText(cleaned)) return null;
+  return (
+    truncateSurrogateSafe(cleaned, MAX_ACTOR_DISPLAY_NAME_CHARS, false) || null
+  );
 }
 
 export function sanitizeClientHint(raw?: string | null): string | null {
@@ -295,28 +301,20 @@ export function sanitizeClientHint(raw?: string | null): string | null {
 
 /**
  * Sanitizes decoded pulse note text (from `X-Meru-Pulse-Note` or direct calls):
- * - Converts `\r`, `\n`, `\t` to spaces, strips C0/C1/Bidi controls, collapses whitespace
- * - Drops credential/secret-looking notes silently (checked BEFORE truncation)
+ * - Strips pre-existing lone UTF-16 surrogates, converts `\r`, `\n`, `\t` to spaces, strips C0/C1/Bidi controls, collapses whitespace
+ * - Drops credential/secret-looking notes silently (checked BEFORE truncation, including newline/tab/zero-width splits)
  * - Truncates safely to `MAX_NOTE_CHARS` without splitting UTF-16 surrogate pairs
  */
 export function sanitizePulseNoteText(raw?: string | null): string | null {
   if (typeof raw !== "string") return null;
-  const cleaned = raw
+  const cleaned = stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
-  if (isCredentialLikeText(cleaned)) return null;
-  if (cleaned.length <= MAX_NOTE_CHARS) return cleaned;
-  let cut = cleaned.slice(0, MAX_NOTE_CHARS - 1);
-  if (cut.length > 0) {
-    const lastCode = cut.charCodeAt(cut.length - 1);
-    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-      cut = cut.slice(0, -1);
-    }
-  }
-  return `${cut.trimEnd()}…`;
+  if (isCredentialLikeText(raw) || isCredentialLikeText(cleaned)) return null;
+  return truncateSurrogateSafe(cleaned, MAX_NOTE_CHARS, true);
 }
 
 /**
@@ -341,13 +339,13 @@ export function sanitizePulseHeaderNote(raw?: string | null): string | null {
 
 function sanitizeFocusItem(raw?: string | null): string | null {
   if (typeof raw !== "string") return null;
-  const cleaned = raw
+  const cleaned = stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return null;
-  if (isCredentialLikeText(cleaned)) return null;
+  if (isCredentialLikeText(raw) || isCredentialLikeText(cleaned)) return null;
   return truncateSurrogateSafe(cleaned, MAX_FOCUS_ITEM_CHARS, false) || null;
 }
 
@@ -364,8 +362,12 @@ function normalizeProvenancedKeys(
           ? item.ownerRealmId.trim()
           : null;
     if (typeof rawKey !== "string") continue;
-    const stripped = rawKey.replace(UNICODE_CTRL_AND_BIDI_RE, "").trim();
-    if (!stripped || isCredentialLikeText(stripped)) continue;
+    const stripped = stripLoneSurrogates(rawKey)
+      .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+      .trim();
+    if (!stripped || isCredentialLikeText(rawKey) || isCredentialLikeText(stripped)) {
+      continue;
+    }
     const normalizedList = normalizeTargetKeys([stripped]);
     for (let i = 0; i < normalizedList.length; i += 1) {
       const norm = normalizedList[i]!;
@@ -404,13 +406,16 @@ function sanitizeStoredKeysFromSnapshot(raw: unknown): StoredPulseKey[] {
 
 function sanitizeTargetRef(raw?: string | null): string | undefined {
   if (!raw) return undefined;
-  const cleaned = String(raw)
+  const rawStr = String(raw);
+  const cleaned = stripLoneSurrogates(rawStr)
     .replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned || cleaned.length > MAX_TARGET_REF_CHARS) return undefined;
-  if (isCredentialLikeText(cleaned)) return undefined;
+  if (isCredentialLikeText(rawStr) || isCredentialLikeText(cleaned)) {
+    return undefined;
+  }
   return cleaned;
 }
 
@@ -420,8 +425,7 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
   if (
     typeof rec.realmId !== "string" ||
     !rec.realmId ||
-    typeof rec.atMs !== "number" ||
-    !Number.isFinite(rec.atMs) ||
+    !isValidEpochMs(rec.atMs) ||
     typeof rec.kind !== "string" ||
     !VALID_ACTION_KINDS.has(rec.kind as PulseActionKind)
   ) {
@@ -433,8 +437,20 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     rec.assetClass === "drive" ? "drive" : "ledger";
   let summary: string | null = null;
   let detail: PulseActionDetail | undefined;
+  let usedKnownOp = false;
 
   if (rec.detail !== undefined && rec.detail !== null) {
+    if (
+      typeof rec.detail !== "object" ||
+      Array.isArray(rec.detail) ||
+      typeof (rec.detail as Record<string, unknown>).op !== "string" ||
+      !VALID_FUTURE_OP_NAME_RE.test(
+        (rec.detail as Record<string, unknown>).op as string,
+      )
+    ) {
+      // Malformed / tampered detail payload: drop the entire item rather than trusting summary
+      return null;
+    }
     if (isKnownPulseActionOp(rec.detail)) {
       const settled = settlePulseAction(rec.detail);
       if (!settled) return null;
@@ -442,8 +458,9 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       summary = settled.summary;
       kind = settled.actionKind;
       assetClass = settled.assetClass;
+      usedKnownOp = true;
     } else {
-      // Unknown future op (forward-compat): strip detail and keep sanitized summary
+      // Valid future snake_case op (forward-compat): strip detail and keep sanitized summary
       summary = sanitizeObservedActivity(
         typeof rec.summary === "string" ? rec.summary : null,
       );
@@ -459,6 +476,16 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
   const targetRef = sanitizeTargetRef(
     typeof rec.targetRef === "string" ? rec.targetRef : null,
   );
+  if (
+    !usedKnownOp &&
+    ((targetRef !== undefined && targetRef.toLowerCase().startsWith("file:")) ||
+      keys.some((k) => k.key.toLowerCase().startsWith("file:")) ||
+      /\bfile:/i.test(summary))
+  ) {
+    // Fail-closed: prevent legacy or unknown-future-op items from spoofing drive visibility as ledger
+    assetClass = "drive";
+  }
+
   return {
     realmId: rec.realmId,
     assetClass,
@@ -2238,6 +2265,67 @@ export class MindPulseStore {
   }
 
   /**
+   * Immediately purges a redacted entry or retracted distillation reference across all active
+   * sessions in `orgId` (removing matching trail items, `lastWrite`, `focus`, and `declaredKeys`)
+   * so redacted titles and IDs never linger in live `/v1/pulse` responses or shutdown snapshots.
+   */
+  purgeTargetRef(orgId: string, ref: string): number {
+    const target = ref.trim();
+    if (!target) return 0;
+    const targetLower = target.toLowerCase();
+    const matchesRef = (candidate?: string | null): boolean =>
+      typeof candidate === "string" &&
+      (candidate === target || candidate.toLowerCase() === targetLower);
+    const matchesTrail = (item: StoredTrailItem): boolean =>
+      matchesRef(item.targetRef) ||
+      item.keys.some((k) => matchesRef(k.key));
+
+    let purgedCount = 0;
+    for (const [compositeKey, entry] of this.entries.entries()) {
+      if (entry.orgId !== orgId) continue;
+      let changed = false;
+
+      const nextTrail = entry.trail.filter((item) => !matchesTrail(item));
+      if (nextTrail.length !== entry.trail.length) {
+        purgedCount += entry.trail.length - nextTrail.length;
+        changed = true;
+      }
+
+      let nextLastWrite = entry.lastWrite;
+      if (nextLastWrite && matchesTrail(nextLastWrite)) {
+        nextLastWrite = null;
+        purgedCount += 1;
+        changed = true;
+      }
+
+      const nextFocus = entry.focus.filter((f) => !matchesRef(f));
+      if (nextFocus.length !== entry.focus.length) {
+        purgedCount += entry.focus.length - nextFocus.length;
+        changed = true;
+      }
+
+      const nextDeclaredKeys = entry.declaredKeys.filter(
+        (k) => !matchesRef(k.key),
+      );
+      if (nextDeclaredKeys.length !== entry.declaredKeys.length) {
+        purgedCount += entry.declaredKeys.length - nextDeclaredKeys.length;
+        changed = true;
+      }
+
+      if (changed) {
+        this.entries.set(compositeKey, {
+          ...entry,
+          trail: nextTrail,
+          lastWrite: nextLastWrite,
+          focus: nextFocus,
+          declaredKeys: nextDeclaredKeys,
+        });
+      }
+    }
+    return purgedCount;
+  }
+
+  /**
    * Writes a disposable shutdown snapshot so `turn_ended` sessions survive clean server restarts
    * without adding SQLite tables or runtime DB writes. Deleting this file loses zero durable records.
    * Skips per-process HMAC-derived (`~derived:*`) entries whose keys rotate on restart.
@@ -2283,8 +2371,7 @@ export class MindPulseStore {
           typeof item.orgId !== "string" ||
           typeof item.homeRealmId !== "string" ||
           !item.homeRealmId ||
-          typeof item.lastSeenMs !== "number" ||
-          !Number.isFinite(item.lastSeenMs)
+          !isValidEpochMs(item.lastSeenMs)
         ) {
           continue;
         }
@@ -2301,7 +2388,11 @@ export class MindPulseStore {
             if (parsedItem) trail.push(parsedItem);
           }
         }
-        const lastWrite = sanitizeTrailItemFromSnapshot(item.lastWrite);
+        const rawLastWrite = sanitizeTrailItemFromSnapshot(item.lastWrite);
+        const lastWrite =
+          rawLastWrite && isWriteActionKind(rawLastWrite.kind)
+            ? rawLastWrite
+            : null;
         const safeNote =
           typeof item.note === "string"
             ? sanitizePulseNoteText(item.note)
@@ -2341,10 +2432,7 @@ export class MindPulseStore {
             : [],
           declaredKeys: sanitizeStoredKeysFromSnapshot(item.declaredKeys),
           note: safeNote,
-          declaredMs:
-            typeof item.declaredMs === "number" && Number.isFinite(item.declaredMs)
-              ? item.declaredMs
-              : null,
+          declaredMs: isValidEpochMs(item.declaredMs) ? item.declaredMs : null,
           declaredMode: item.declaredMode === "working" ? "working" : "observing",
           trail,
           lastWrite,
@@ -2359,10 +2447,7 @@ export class MindPulseStore {
             item.turnPhase === "in_turn" || item.turnPhase === "turn_ended"
               ? item.turnPhase
               : "none",
-          turnEndedMs:
-            typeof item.turnEndedMs === "number" && Number.isFinite(item.turnEndedMs)
-              ? item.turnEndedMs
-              : null,
+          turnEndedMs: isValidEpochMs(item.turnEndedMs) ? item.turnEndedMs : null,
           heartbeat: Boolean(item.heartbeat),
           lastSeenMs: item.lastSeenMs,
         };

@@ -11,9 +11,13 @@ import {
   RemoteMindSurface,
   VALID_PULSE_ACTION_OPS,
   formatPulseActionSummaryEn,
+  sanitizeActorDisplayName,
   sanitizeObservedActivity,
+  sanitizePulseNoteText,
   settlePulseAction,
   startMindServer,
+  stripLoneSurrogates,
+  truncateSurrogateSafe,
   type MindServerHandle,
   type PulseActionDetail,
   type PulseActionOp,
@@ -1518,5 +1522,411 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(clientErr.code).toBe("invalid_input");
     expect(clientErr.details).toEqual(errPayload.details);
     expect(api.parseSecretGuardError(clientErr)).toContain("OpenAI/Anthropic API key");
+  });
+
+  it("7. C4 hardening — newline/tab split secret blocking & pre-existing lone UTF-16 surrogate stripping across all sanitizers", () => {
+    // 7a. Credentials split with \n, \r, \t (and lone surrogates) MUST be blocked in search, write, note, and displayName
+    const splitGhNewline = ["gh\np", "1234567890abcdefghij123456"].join("_");
+    const splitGhTab = ["gh\tp", "1234567890abcdefghij123456"].join("_");
+    const splitSkCrLf = ["sk-\r\nproj", "SplitSecretValue1234567890"].join("-");
+    const splitMeruTab = ["mm_li\tve", "supersecret1234567890abcdef"].join("_");
+    const splitLoneSurrogate = ["gh\ud800p", "1234567890abcdefghij123456"].join("_");
+
+    for (const secret of [
+      splitGhNewline,
+      splitGhTab,
+      splitSkCrLf,
+      splitMeruTab,
+      splitLoneSurrogate,
+    ]) {
+      expect(settlePulseAction({ op: "search", query: secret })).toBeNull();
+      const w = settlePulseAction({
+        op: "write_entry",
+        recordKind: "finding",
+        title: `Audit ${secret}`,
+      });
+      expect(w).not.toBeNull();
+      expect(w!.detail).toEqual({ op: "write_entry", recordKind: "finding" });
+      expect(w!.summary).toBe("wrote finding");
+      expect(sanitizeObservedActivity(secret)).toBeNull();
+      expect(sanitizePulseNoteText(`working on ${secret}`)).toBeNull();
+      expect(sanitizeActorDisplayName(`bot ${secret}`)).toBeNull();
+    }
+
+    // 7b. Pre-existing lone UTF-16 surrogates in short AND long strings are unconditionally stripped
+    const loneHigh = "slice \ud800 probe";
+    const loneLow = "slice \udc00 probe";
+    const mixedWithValidPair = "ok \ud83d\ude80 \ud800 mid \udfff end";
+
+    expect(stripLoneSurrogates(loneHigh)).toBe("slice  probe");
+    expect(stripLoneSurrogates(loneLow)).toBe("slice  probe");
+    expect(stripLoneSurrogates(mixedWithValidPair)).toBe("ok \ud83d\ude80  mid  end");
+
+    for (const raw of [loneHigh, loneLow, mixedWithValidPair]) {
+      const obs = sanitizeObservedActivity(raw)!;
+      expect(obs).toBeTruthy();
+      expect(obs.isWellFormed()).toBe(true);
+      expect(hasLoneSurrogate(obs)).toBe(false);
+
+      const note = sanitizePulseNoteText(raw)!;
+      expect(note).toBeTruthy();
+      expect(note.isWellFormed()).toBe(true);
+
+      const display = sanitizeActorDisplayName(raw)!;
+      expect(display).toBeTruthy();
+      expect(display.isWellFormed()).toBe(true);
+
+      const trunc = truncateSurrogateSafe(raw, 50, true);
+      expect(trunc.isWellFormed()).toBe(true);
+
+      const settled = settlePulseAction({
+        op: "write_entry",
+        recordKind: "decision",
+        title: raw,
+      })!;
+      expect(settled.summary.isWellFormed()).toBe(true);
+      if (settled.detail.op === "write_entry" && settled.detail.title) {
+        expect(settled.detail.title.isWellFormed()).toBe(true);
+      }
+    }
+  });
+
+  it("8. C4 hardening — tampered snapshot timestamps (DoS), malformed detail.op, unknown-op drive spoofing, and non-write lastWrite forgery", async () => {
+    const homeDir = makeTempDir("meru-v087-c4-snap-");
+    const srv1 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    const org = srv1.engine.db.listOrgs()[0]!;
+    const rootRealm = srv1.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv1.createToken({
+      actorId: "admin-snap",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv1.url,
+      token: adminTok.token,
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+    const teamA = await admin.createRealm({
+      parentRef: "/",
+      slug: "alpha",
+      name: "Alpha",
+      scope: "Alpha team.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "beta",
+      name: "Beta",
+      scope: "Beta team.",
+    });
+    await admin.mountRealm({
+      viewerRef: "/beta",
+      targetRef: "/alpha",
+      scope: "ledger",
+    });
+    const betaTok = await admin.createToken({
+      actorId: "beta-reader",
+      actorKind: "agent",
+      boundRealmRef: "/beta",
+    });
+    await admin.close();
+    await srv1.close();
+
+    // Write a heavily tampered pulse-snapshot.json directly on disk before starting srv2:
+    //  - Entry 1: out-of-range lastSeenMs (8640000000000001) -> MUST be rejected (zero HTTP 500!)
+    //  - Entry 2: valid lastSeenMs, out-of-range declaredMs & turnEndedMs (clamped to null),
+    //             plus 5 tampered trail items & forged non-write lastWrite:
+    //      * trail[0]: out-of-range atMs (8640000000000001) -> dropped
+    //      * trail[1]: negative atMs (-10) -> dropped
+    //      * trail[2]: malformed detail { op: 4 } with forged summary -> dropped
+    //      * trail[3]: malformed detail [] / non-snake op -> dropped
+    //      * trail[4]: unknown future op `future_file_read` spoofing assetClass="ledger" with file:runbook.md -> forced to "drive" (hidden from ledger-only /beta!)
+    //      * trail[5]: clean valid op so session still has visible ledger activity
+    //      * lastWrite: detail { op: "search", query: "not a write" } with forged kind="write" -> dropped to null!
+    const nowMs = Date.now();
+    const snapPath = path.join(homeDir, "pulse-snapshot.json");
+    const tamperedSnapshot = {
+      version: PULSE_SNAPSHOT_VERSION,
+      savedAt: new Date(nowMs).toISOString(),
+      entries: [
+        {
+          compositeKey: `${org.id}\0dos-bot\0tok_bad\0bearer\0s1`,
+          principalNamespace: `${org.id}\0dos-bot\0tok_bad\0bearer`,
+          sessionTag: "s1",
+          parentSessionTag: null,
+          orgId: org.id,
+          homeRealmId: teamA.id,
+          lastNavRealmId: null,
+          actorId: "dos-bot",
+          actorDisplayName: "DoS Bot",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: [],
+          declaredKeys: [],
+          note: null,
+          declaredMs: nowMs,
+          declaredMode: "observing",
+          trail: [],
+          lastWrite: null,
+          source: "observed",
+          turnPhase: "none",
+          turnEndedMs: null,
+          heartbeat: false,
+          lastSeenMs: 8_640_000_000_000_001, // Date.prototype.toISOString RangeError DoS probe!
+        },
+        {
+          compositeKey: `${org.id}\0alpha-bot\0tok_ok\0bearer\0s2`,
+          principalNamespace: `${org.id}\0alpha-bot\0tok_ok\0bearer`,
+          sessionTag: "s2",
+          parentSessionTag: null,
+          orgId: org.id,
+          homeRealmId: teamA.id,
+          lastNavRealmId: null,
+          actorId: "alpha-bot",
+          actorDisplayName: "Alpha Bot",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: ["focus \ud800 probe"],
+          declaredKeys: [],
+          note: "note \ud800 probe",
+          declaredMs: 8_640_000_000_000_001, // must clamp to null
+          declaredMode: "observing",
+          trail: [
+            {
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: 8_640_000_000_000_001,
+              kind: "read",
+              summary: "out of range trail timestamp",
+              keys: [],
+            },
+            {
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: -10,
+              kind: "read",
+              summary: "negative trail timestamp",
+              keys: [],
+            },
+            {
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 500,
+              kind: "write",
+              summary: "forged action from malformed op",
+              detail: { op: 4 },
+              keys: [],
+            },
+            {
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 600,
+              kind: "write",
+              summary: "forged action from array detail",
+              detail: ["not-an-object"],
+              keys: [],
+            },
+            {
+              realmId: teamA.id,
+              assetClass: "ledger", // spoofed! must be clamped to "drive"
+              atMs: nowMs - 700,
+              kind: "read",
+              summary: "reading file:runbook.md",
+              detail: { op: "future_file_read", target: "runbook.md" },
+              targetRef: "file:runbook.md",
+              keys: [{ key: "file:runbook.md", ownerRealmId: null }],
+            },
+            {
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 800,
+              kind: "read",
+              summary: "inspecting service:alpha",
+              detail: { op: "inspect_object", target: "service:alpha" },
+              keys: [],
+            },
+          ],
+          lastWrite: {
+            realmId: teamA.id,
+            assetClass: "ledger",
+            atMs: nowMs - 400,
+            kind: "write", // forged! settlePulseAction yields kind="search" -> MUST drop lastWrite!
+            summary: "forged lastWrite",
+            detail: { op: "search", query: "not a write" },
+            keys: [],
+          },
+          source: "observed",
+          turnPhase: "none",
+          turnEndedMs: 8_640_000_000_000_001, // must clamp to null
+          heartbeat: false,
+          lastSeenMs: nowMs,
+        },
+      ],
+    };
+    fs.writeFileSync(snapPath, JSON.stringify(tamperedSnapshot), "utf8");
+
+    // Start live server loading the tampered snapshot -> GET /v1/pulse MUST return 200 (never 500)!
+    const srv2 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv2);
+
+    const adminRes = await fetch(`${srv2.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(adminRes.status).toBe(200);
+    const adminPulse = (await adminRes.json()) as PulseListResult;
+    // Entry 1 (bad lastSeenMs) was dropped; Entry 2 loaded cleanly
+    expect(adminPulse.pulses.length).toBe(1);
+    const alphaEntry = adminPulse.pulses[0]!;
+    expect(alphaEntry.actorId).toBe("alpha-bot");
+    expect(alphaEntry.lastWrite).toBeNull();
+    expect(alphaEntry.turnEndedAt).toBeNull();
+    expect(alphaEntry.note).toBe("note probe");
+    expect(alphaEntry.note!.isWellFormed()).toBe(true);
+    expect(alphaEntry.focus).toEqual(["focus probe"]);
+    // Only the future_file_read (drive) and inspect_object (ledger) survived; bad timestamps & malformed details dropped
+    expect(alphaEntry.trail.length).toBe(2);
+    expect(alphaEntry.trail[0]!.summary).toBe("reading file:runbook.md");
+    expect(alphaEntry.trail[0]!.detail).toBeUndefined();
+    expect(alphaEntry.trail[1]!.summary).toBe("inspecting service:alpha");
+    const adminRaw = JSON.stringify(adminPulse);
+    expect(adminRaw).not.toContain("forged action");
+    expect(adminRaw).not.toContain("not a write");
+    expect(adminRaw).not.toContain("dos-bot");
+
+    // Ledger-only mounted /beta viewer MUST NOT see the drive-spoofed `file:runbook.md` item!
+    const betaRes = await fetch(`${srv2.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${betaTok.token}` },
+    });
+    expect(betaRes.status).toBe(200);
+    const betaPulse = (await betaRes.json()) as PulseListResult;
+    expect(betaPulse.pulses.length).toBe(1);
+    const alphaInBeta = betaPulse.pulses[0]!;
+    expect(alphaInBeta.trail.map((t) => t.summary)).toEqual(["inspecting service:alpha"]);
+    expect(JSON.stringify(betaPulse)).not.toContain("runbook.md");
+  });
+
+  it("9. C4 hardening — POST /v1/redact purges redacted entry title, ID, and retracted distillation from BOTH live /v1/pulse and shutdown snapshot", async () => {
+    const homeDir = makeTempDir("meru-v087-c4-redact-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "redact-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const botTok = srv.createToken({
+      actorId: "redact-bot",
+      actorKind: "agent",
+      boundRealmId: rootRealm.id,
+    });
+
+    const botWrite = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botTok.token,
+      sessionId: "sess-writer",
+    });
+    const secretTitle = "REDACTED_CUSTOMER_LEGAL_MATTER_991";
+    const written = await botWrite.write({
+      in: "/",
+      kind: "finding",
+      title: secretTitle,
+      body: "Sensitive legal detail to be redacted.",
+    });
+    // Also read it, focus it, and settle + read a distillation citing it
+    await botWrite.show({ ref: written.record.id });
+    const dist = await botWrite.settle({
+      in: "/",
+      layer: "slice_day",
+      periodKey: "2026-12-01",
+      narrativeMd: `Summary citing [${written.record.id}].`,
+      sourceIds: [written.record.id],
+    });
+    await botWrite.show({ ref: dist.id });
+    await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "sess-writer",
+        realmRef: "/",
+        focus: [written.record.id],
+      }),
+    });
+
+    // Confirm title & IDs are visible in live /v1/pulse BEFORE redaction
+    const beforeRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(beforeRes.status).toBe(200);
+    const beforeRaw = await beforeRes.text();
+    expect(beforeRaw).toContain(secretTitle);
+    expect(beforeRaw).toContain(written.record.id);
+    expect(beforeRaw).toContain(dist.id);
+
+    // Redact via live HTTP POST /v1/redact
+    const redactRes = await fetch(`${srv.url}/v1/redact`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entryId: written.record.id,
+        reason: "compliance test",
+      }),
+    });
+    expect(redactRes.status).toBe(200);
+    const redactBody = (await redactRes.json()) as {
+      entryId: string;
+      retractedDistillationIds: string[];
+    };
+    expect(redactBody.entryId).toBe(written.record.id);
+    expect(redactBody.retractedDistillationIds).toContain(dist.id);
+
+    // Live GET /v1/pulse MUST immediately contain ZERO trace of the redacted title, entry ID, or retracted distillation ID
+    const afterRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(afterRes.status).toBe(200);
+    const afterRaw = await afterRes.text();
+    expect(afterRaw).not.toContain(secretTitle);
+    expect(afterRaw).not.toContain(written.record.id);
+    expect(afterRaw).not.toContain(dist.id);
+
+    // Close server cleanly so it writes pulse-snapshot.json, then verify snapshot ALSO contains ZERO redacted residual!
+    await botWrite.close();
+    const closedSrv = openServers.pop()!;
+    await closedSrv.close();
+
+    const snapPath = path.join(homeDir, "pulse-snapshot.json");
+    expect(fs.existsSync(snapPath)).toBe(true);
+    const snapRaw = fs.readFileSync(snapPath, "utf8");
+    expect(snapRaw).not.toContain(secretTitle);
+    expect(snapRaw).not.toContain(written.record.id);
+    expect(snapRaw).not.toContain(dist.id);
   });
 });
