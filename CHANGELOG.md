@@ -2,6 +2,19 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.7] - 2026-12-01
+
+Zero SQLite schema migration release (Schema stays `v16`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; `PULSE_SNAPSHOT_VERSION` stays `3`; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays strictly `25` lines).
+
+### Kernel — Structured MindPulse Action Kernel & Dual-Layer Sanitization
+- **Discriminated `PulseActionDetail` Union & Single Chokepoint `settlePulseAction` (`src/types.ts`, `src/server/pulse-action.ts`, `src/server/pulse.ts`, `src/server/live-pulse.ts`)**: Added a closed 20-operation `PulseActionDetail` discriminated union and optional `detail?: PulseActionDetail` on `PulseTrailItem` (propagated across `visibleTrail`, `visibleLastWrite`, `ActivePeerSummary`, and backward-compatible Snapshot `v3`). Migrated all 20 passive observation sites in `live-pulse.ts` to emit typed `action` payloads (removing raw `activity`/`fallbackActivity` options from `safeObserve` for compile-time safety) while preserving byte-for-byte `v0.8.6` English `summary` parity (`sanitizeObservedActivity(formatPulseActionSummaryEn(detail)) === summary`).
+- **Dual-Layer Credential & Surrogate-Safe Truncation Hardening (`src/server/pulse-action.ts`, `src/server/pulse.ts`)**: Every field is stripped of C0/C1/bidi/default-ignorable characters and checked for credentials BEFORE truncation (defeating zero-width obfuscation and secrets appearing after char 96), truncated safely via `truncateSurrogateSafe` (also fixing `sanitizeObservedActivity` so CJK/emoji strings never split mid-surrogate), and verified again on the assembled summary. Identifier failures and secret-bearing `search` queries drop without degrading; `read_entry`/`write_entry`/`add_rule` degrade cleanly by omitting `title`. Snapshot `v3` reload re-runs `settlePulseAction` on known `op`s (overwriting tampered `summary`/`kind`/`assetClass` and dropping invalid items) and strips unknown future `op` `detail` payloads cleanly.
+- **Structured Secret-Guard Error Payload (`src/types.ts`, `src/format/errors.ts`, `src/surface-remote.ts`, `src/server/ui-assets.ts`)**: Forwarded safe `{ reason: "secret_detected", pattern }` `details` through `toSurfaceError`, `RemoteMindSurface`, and `MeruClientError` (`/_meru/client.js`).
+
+### Studio UI — Full MindPulse & `cardFreshness` Localization + Structured Secret-Guard Parsing
+- **Studio MindPulse Action Localization (`src/ui/shell/app.js`)**: Added EN + ZH-CN formatters for all 20 `PulseActionDetail` operations in `VOCAB` with shared `formatPulseActionDetail`, `pulseItemText`, and `sessionActivityText` helpers across presence rows, tooltips, object/realm peer bars, inspector rails, and popover trails. Deduplication compares localized strings on both sides (zero ZH+EN duplicates), `isSameTrailItem` stays language-independent on raw `summary`, legacy items without `detail` fall back cleanly to `summary`, and toggling EN ↔ ZH-CN re-renders immediately from `state.pulses` with zero extra HTTP fetches.
+- **Studio `cardFreshness` Localization & Structured `parseSecretGuardError` (`src/ui/shell/app.js`)**: Added `formatFreshnessSummary(freshness)` formatting `hard_stale` and `soft_stale` directly from structured `freshness.reasons` in EN / ZH-CN (zero CJK in English `hard_stale` banners; unknown future reason kinds fall back to `summaryLine`; zero backend changes to `object-rules.ts` or `markdown.ts`). Updated `parseSecretGuardError(err)` to consume structured `err.details.reason === "secret_detected"` + `err.details.pattern` first without English regex parsing.
+
 ## [0.8.6] - 2026-12-01
 
 Zero SQLite schema migration release (Schema stays `v16`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` stays strictly `25` lines).

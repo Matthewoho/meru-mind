@@ -1,0 +1,1522 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  CLIENT_JS_SOURCE,
+  DEFAULT_SHELL_JS,
+  MindPulseStore,
+  PULSE_SNAPSHOT_VERSION,
+  RemoteMindSurface,
+  VALID_PULSE_ACTION_OPS,
+  formatPulseActionSummaryEn,
+  sanitizeObservedActivity,
+  settlePulseAction,
+  startMindServer,
+  type MindServerHandle,
+  type PulseActionDetail,
+  type PulseActionOp,
+  type PulseEntry,
+  type PulseListResult,
+} from "../src/index.js";
+
+const tempDirs: string[] = [];
+const openServers: MindServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (openServers.length > 0) {
+    await openServers.pop()!.close().catch(() => {});
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function hasLoneSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractBlock(src: string, anchor: string): string {
+  const start = src.indexOf(anchor);
+  expect(start, `expected anchor ${anchor}`).toBeGreaterThanOrEqual(0);
+  let scanFrom = start;
+  if (anchor.startsWith("function ")) {
+    let parenDepth = 0;
+    let sawParen = false;
+    for (let i = start; i < src.length; i++) {
+      const ch = src[i]!;
+      if (ch === "(") {
+        parenDepth += 1;
+        sawParen = true;
+      } else if (ch === ")") {
+        parenDepth -= 1;
+        if (sawParen && parenDepth === 0) {
+          scanFrom = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let started = false;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+  for (let i = scanFrom; i < src.length; i++) {
+    const ch = src[i]!;
+    const nextCh = src[i + 1] ?? "";
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && nextCh === "/") {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && (inSingle || inDouble)) {
+      escaped = true;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "/" && nextCh === "/") {
+        inLineComment = true;
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && nextCh === "*") {
+        inBlockComment = true;
+        i += 1;
+        continue;
+      }
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === "{") {
+      braceDepth += 1;
+      started = true;
+    } else if (ch === "}") {
+      braceDepth -= 1;
+      if (started && braceDepth === 0 && bracketDepth === 0) {
+        const next = src[i + 1] === ";" ? i + 2 : i + 1;
+        return src.slice(start, next);
+      }
+    } else if (ch === "[") {
+      bracketDepth += 1;
+      started = true;
+    } else if (ch === "]") {
+      bracketDepth -= 1;
+      if (started && braceDepth === 0 && bracketDepth === 0) {
+        const next = src[i + 1] === ";" ? i + 2 : i + 1;
+        return src.slice(start, next);
+      }
+    }
+  }
+  throw new Error(`Unclosed block for ${anchor}`);
+}
+
+interface FakeEl {
+  tagName: string;
+  className: string;
+  dataset: Record<string, string>;
+  attrs: Record<string, string>;
+  children: FakeEl[];
+  parent: FakeEl | null;
+  listeners: Record<string, Array<(ev?: unknown) => unknown>>;
+  title: string;
+  type?: string;
+  disabled?: boolean;
+  _textContent: string;
+  textContent: string;
+  firstChild: FakeEl | null;
+  classList: {
+    add: (...cls: string[]) => void;
+    remove: (...cls: string[]) => void;
+    toggle: (cls: string, force?: boolean) => boolean;
+    contains: (cls: string) => boolean;
+  };
+  setAttribute: (k: string, v: string) => void;
+  getAttribute: (k: string) => string | null;
+  appendChild: (child: FakeEl) => FakeEl;
+  addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void;
+  querySelector: (sel: string) => FakeEl | null;
+  querySelectorAll: (sel: string) => FakeEl[];
+}
+
+function createFakeDom(): {
+  createElement: (tag: string) => FakeEl;
+  createElementNS: (_ns: string, tag: string) => FakeEl;
+  documentElement: FakeEl;
+} {
+  const matchesSel = (el: FakeEl, sel: string): boolean => {
+    const attrMatch = /^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/.exec(sel);
+    if (attrMatch) {
+      const attr = attrMatch[1]!;
+      const val = attrMatch[2]!;
+      if (attr.startsWith("data-")) {
+        const camel = attr
+          .slice(5)
+          .replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+        return el.dataset[camel] === val || el.attrs[attr] === val;
+      }
+      return el.attrs[attr] === val;
+    }
+    if (sel.startsWith(".")) {
+      return el.className.split(/\s+/).includes(sel.slice(1));
+    }
+    return el.tagName.toLowerCase() === sel.toLowerCase();
+  };
+
+  const makeEl = (tag: string): FakeEl => {
+    const el: FakeEl = {
+      tagName: tag.toLowerCase(),
+      className: "",
+      dataset: {},
+      attrs: {},
+      children: [],
+      parent: null,
+      listeners: {},
+      title: "",
+      _textContent: "",
+      get textContent(): string {
+        if (this.children.length === 0) return this._textContent;
+        return this._textContent + this.children.map((c) => c.textContent).join("");
+      },
+      set textContent(v: string) {
+        this._textContent = String(v ?? "");
+        this.children = [];
+      },
+      get firstChild(): FakeEl | null {
+        return this.children[0] ?? null;
+      },
+      classList: {
+        add(...cls: string[]) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          el.className = Array.from(set).join(" ");
+        },
+        remove(...cls: string[]) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          el.className = Array.from(set).join(" ");
+        },
+        toggle(cls: string, force?: boolean) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean));
+          const shouldAdd = force === undefined ? !set.has(cls) : Boolean(force);
+          if (shouldAdd) set.add(cls);
+          else set.delete(cls);
+          el.className = Array.from(set).join(" ");
+          return shouldAdd;
+        },
+        contains(cls: string) {
+          return el.className.split(/\s+/).includes(cls);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        el.attrs[k] = String(v);
+      },
+      getAttribute(k: string) {
+        return el.attrs[k] ?? null;
+      },
+      appendChild(child: FakeEl) {
+        child.parent = el;
+        el.children.push(child);
+        return child;
+      },
+      addEventListener(ev: string, fn: (e?: unknown) => unknown) {
+        (el.listeners[ev] ??= []).push(fn);
+      },
+      querySelector(sel: string): FakeEl | null {
+        for (const ch of el.children) {
+          if (matchesSel(ch, sel)) return ch;
+          const nested = ch.querySelector(sel);
+          if (nested) return nested;
+        }
+        return null;
+      },
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        for (const ch of el.children) {
+          if (matchesSel(ch, sel)) out.push(ch);
+          out.push(...ch.querySelectorAll(sel));
+        }
+        return out;
+      },
+    };
+    return el;
+  };
+
+  const documentElement = makeEl("html");
+  documentElement.dataset.theme = "light";
+  return {
+    documentElement,
+    createElement: (tag: string) => makeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeEl(tag),
+  };
+}
+
+describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Studio Localization", () => {
+  it("1. English golden parity table: all 20 ops & variants match v0.8.6 byte-for-byte and settlePulseAction is idempotent", () => {
+    expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
+
+    const goldenCases: Array<{
+      detail: PulseActionDetail;
+      expectedEn: string;
+      expectedKind: string;
+      expectedAssetClass: "ledger" | "drive";
+      expectedMode?: "working";
+    }> = [
+      {
+        detail: { op: "inspect_object", target: "service:auth" },
+        expectedEn: "inspecting service:auth",
+        expectedKind: "read",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "read_entry", title: "Pin TLS 1.3" },
+        expectedEn: 'reading "Pin TLS 1.3"',
+        expectedKind: "read",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "read_entry" },
+        expectedEn: "reading entry",
+        expectedKind: "read",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "read_raw", rawKind: "evidence" },
+        expectedEn: "reading raw (evidence)",
+        expectedKind: "read",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "read_raw" },
+        expectedEn: "reading raw entry",
+        expectedKind: "read",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "read_distillation", periodKey: "2026-12-01" },
+        expectedEn: "reading distillation (2026-12-01)",
+        expectedKind: "read",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "read_file", target: "runbook.md" },
+        expectedEn: "reading file:runbook.md",
+        expectedKind: "read",
+        expectedAssetClass: "drive",
+      },
+      {
+        detail: { op: "search", query: "billing retry policy" },
+        expectedEn: 'searching "billing retry policy"',
+        expectedKind: "search",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "search" },
+        expectedEn: "searching",
+        expectedKind: "search",
+        expectedAssetClass: "ledger",
+      },
+      {
+        detail: { op: "write_entry", recordKind: "decision", title: "Use WAL mode" },
+        expectedEn: 'wrote decision: "Use WAL mode"',
+        expectedKind: "write",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "write_entry", recordKind: "finding" },
+        expectedEn: "wrote finding",
+        expectedKind: "write",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "write_entry" },
+        expectedEn: "wrote entry",
+        expectedKind: "write",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "add_raw", rawKind: "signal" },
+        expectedEn: "added raw (signal)",
+        expectedKind: "raw",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "add_raw" },
+        expectedEn: "added raw entry",
+        expectedKind: "raw",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "settle", layer: "card_object", target: "service:auth" },
+        expectedEn: "settled card_object for service:auth",
+        expectedKind: "settle",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "settle", layer: "slice_day", periodKey: "2026-12-01" },
+        expectedEn: "settled slice_day (2026-12-01)",
+        expectedKind: "settle",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "move_entries", count: 1 },
+        expectedEn: "moved 1 entry",
+        expectedKind: "move",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "move_entries", count: 3 },
+        expectedEn: "moved 3 entries",
+        expectedKind: "move",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "add_rule", title: "Never push to main" },
+        expectedEn: 'added rule: "Never push to main"',
+        expectedKind: "write",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "add_rule" },
+        expectedEn: "added rule",
+        expectedKind: "write",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "create_object", target: "service:billing" },
+        expectedEn: "created service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "ensure_object", target: "service:billing" },
+        expectedEn: "ensured service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "move_object", target: "service:billing" },
+        expectedEn: "moved service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "delete_object", target: "service:billing" },
+        expectedEn: "deleted service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "link_object", target: "service:billing" },
+        expectedEn: "linked service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "link_object" },
+        expectedEn: "linked object",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "unlink_object", target: "service:billing" },
+        expectedEn: "unlinked service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "unlink_object" },
+        expectedEn: "unlinked object",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "set_object_state", target: "service:billing", state: "inactive" },
+        expectedEn: "set service:billing state=inactive",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "update_object_scope", target: "service:billing" },
+        expectedEn: "updated scope for service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+      {
+        detail: { op: "update_object_aliases", target: "service:billing" },
+        expectedEn: "updated aliases for service:billing",
+        expectedKind: "object",
+        expectedAssetClass: "ledger",
+        expectedMode: "working",
+      },
+    ];
+
+    const coveredOps = new Set<PulseActionOp>();
+    for (const tc of goldenCases) {
+      coveredOps.add(tc.detail.op);
+      const settled = settlePulseAction(tc.detail);
+      expect(settled, `op=${tc.detail.op}`).not.toBeNull();
+      expect(settled!.summary).toBe(tc.expectedEn);
+      expect(settled!.actionKind).toBe(tc.expectedKind);
+      expect(settled!.assetClass).toBe(tc.expectedAssetClass);
+      expect(settled!.mode).toBe(tc.expectedMode);
+      expect(formatPulseActionSummaryEn(settled!.detail)).toBe(tc.expectedEn);
+      // Idempotence: re-settling settled.detail yields identical output
+      expect(settlePulseAction(settled!.detail)).toEqual(settled);
+    }
+    expect(coveredOps).toEqual(VALID_PULSE_ACTION_OPS);
+  });
+
+  it("2. Live end-to-end equivalence invariant across ALL 20 surface operations", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v087-live-20ops-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "admin-human",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+      sessionId: "sess-setup",
+    });
+
+    const eng = await admin.createRealm({
+      parentRef: "/",
+      slug: "eng",
+      name: "Engineering",
+      scope: "Engineering systems.",
+    });
+    const sub = await admin.createRealm({
+      parentRef: "/eng",
+      slug: "sub",
+      name: "Sub",
+      scope: "Sub realm.",
+    });
+
+    // Write a drive file into /eng so `show file:/eng/runbook.md` exercises read_file
+    await srv.engine.ledger.writeDriveFile({
+      actor: { id: "admin-human", kind: "human" },
+      viewerRealmId: eng.id,
+      relPath: "runbook.md",
+      content: "# Runbook\nRestart cleanly.\n",
+    });
+
+    const botTok = await admin.createToken({
+      actorId: "worker-bot",
+      actorKind: "agent",
+      boundRealmRef: "/eng",
+      writeScope: "subtree",
+    });
+
+    const connectBot = (sid: string) =>
+      RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: botTok.token,
+        sessionId: sid,
+      });
+    const connectHuman = (sid: string) =>
+      RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token: adminTok.token,
+        sessionId: sid,
+      });
+
+    // Trigger all 20 ops using distinct sessions so none get evicted by MAX_TRAIL_ITEMS=5
+    const sCreate = await connectBot("op-01-create");
+    const createdObj = await sCreate.createObject({
+      in: "/eng",
+      kind: "service",
+      name: "payments",
+    });
+    await sCreate.close();
+
+    const sEnsure = await connectBot("op-02-ensure");
+    await sEnsure.createObject({
+      in: "/eng",
+      kind: "service",
+      name: "payments",
+      ifNotExists: true,
+    });
+    await sEnsure.close();
+
+    const sInspect = await connectBot("op-03-inspect");
+    await sInspect.show({ ref: "service:payments" });
+    await sInspect.close();
+
+    const sWrite = await connectBot("op-04-write");
+    const rec = await sWrite.write({
+      in: "/eng",
+      kind: "finding",
+      title: "Latency spike on checkout",
+      body: "Observed p99 latency above 800ms.",
+    });
+    await sWrite.close();
+
+    const sReadEntry = await connectBot("op-05-read-entry");
+    await sReadEntry.show({ ref: rec.record.id });
+    await sReadEntry.close();
+
+    const sAddRaw = await connectBot("op-06-add-raw");
+    const raw = await sAddRaw.rawAdd({
+      in: "/eng",
+      kind: "evidence",
+      text: "Raw profiler trace excerpt.",
+    });
+    await sAddRaw.close();
+
+    const sReadRaw = await connectBot("op-07-read-raw");
+    await sReadRaw.show({ ref: raw.id });
+    await sReadRaw.close();
+
+    const sLink = await connectBot("op-08-link");
+    await sLink.linkObject({ objectRef: "service:payments", entryId: rec.record.id });
+    await sLink.close();
+
+    const sSettleObj = await connectBot("op-09-settle-obj");
+    const dist = await sSettleObj.settle({
+      in: "/eng",
+      layer: "card_object",
+      about: "service:payments",
+      narrativeMd: `Payments summary citing [${rec.record.id}].`,
+    });
+    await sSettleObj.close();
+
+    const sSettleDay = await connectBot("op-09b-settle-day");
+    await sSettleDay.settle({
+      in: "/eng",
+      layer: "slice_day",
+      periodKey: "2026-12-01",
+      narrativeMd: `Daily summary citing [${rec.record.id}].`,
+      sourceIds: [rec.record.id],
+    });
+    await sSettleDay.close();
+
+    const sReadDist = await connectBot("op-10-read-dist");
+    await sReadDist.show({ ref: dist.id });
+    await sReadDist.close();
+
+    const sReadFile = await connectBot("op-11-read-file");
+    await sReadFile.show({ ref: "file:/eng/runbook.md" });
+    await sReadFile.close();
+
+    const sSearch = await connectBot("op-12-search");
+    await sSearch.search({ in: "/eng", query: "checkout latency" });
+    await sSearch.close();
+
+    const sUnlink = await connectBot("op-13-unlink");
+    await sUnlink.unlinkObject({ objectRef: "service:payments", entryId: rec.record.id });
+    await sUnlink.close();
+
+    const sMoveEntries = await connectHuman("op-14-move-entries");
+    await sMoveEntries.move({ entryIds: [rec.record.id], targetRealmRef: sub.path });
+    await sMoveEntries.close();
+
+    const sAddRule = await connectHuman("op-15-add-rule");
+    await sAddRule.addRule({
+      in: "/eng",
+      title: "Always verify idempotency keys",
+      body: "All payment writes must carry idempotency keys.",
+    });
+    await sAddRule.close();
+
+    const sState = await connectHuman("op-16-set-state");
+    await sState.setObjectState({
+      ref: "service:payments",
+      state: "inactive",
+      label: "retired",
+    });
+    await sState.close();
+
+    const sScope = await connectHuman("op-17-scope");
+    await sScope.setObjectScope({
+      ref: "service:payments",
+      scope: "Checkout payment gateway.",
+    });
+    await sScope.close();
+
+    const sAliases = await connectHuman("op-18-aliases");
+    await sAliases.updateObjectAliases({
+      ref: "service:payments",
+      add: ["checkout-pay"],
+    });
+    await sAliases.close();
+
+    const parentObj = await admin.createObject({
+      in: "/eng",
+      kind: "project",
+      name: "platform",
+    });
+
+    const sMoveObj = await connectHuman("op-19-move-obj");
+    await sMoveObj.moveObject({ ref: createdObj.object.id, parentRef: parentObj.object.id });
+    await sMoveObj.close();
+
+    const sDelObj = await connectHuman("op-20-delete-obj");
+    await sDelObj.deleteObject({ ref: createdObj.object.id });
+    await sDelObj.close();
+
+    const pulseResp = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(pulseResp.status).toBe(200);
+    const pulseList = (await pulseResp.json()) as PulseListResult;
+
+    const seenOps = new Set<PulseActionOp>();
+    for (const entry of pulseList.pulses) {
+      for (const item of entry.trail) {
+        expect(item.detail, `missing detail on trail item "${item.summary}"`).toBeDefined();
+        seenOps.add(item.detail!.op);
+        const recomputed = sanitizeObservedActivity(formatPulseActionSummaryEn(item.detail!));
+        expect(recomputed).toBe(item.summary);
+      }
+      if (entry.lastWrite) {
+        expect(entry.lastWrite.detail).toBeDefined();
+        const recomputedLw = sanitizeObservedActivity(
+          formatPulseActionSummaryEn(entry.lastWrite.detail!),
+        );
+        expect(recomputedLw).toBe(entry.lastWrite.summary);
+      }
+    }
+
+    expect(seenOps).toEqual(VALID_PULSE_ACTION_OPS);
+    await admin.close();
+  });
+
+  it("3. N9 property tests: secret corpus (including zero-width obfuscated & post-char-96) never leaks; search drops, write/read/rule degrade; surrogate-safe truncation", () => {
+    const fakeOpenAi = ["sk", "proj", "AlphaBetaGammaDelta1234567890"].join("-");
+    const fakeGitHub = ["ghp", "1234567890abcdefghij123456"].join("_");
+    const fakeMeru = ["mm", "live", "supersecret1234567890abcdef"].join("_");
+    const fakeAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const fakeSlack = ["xoxb", "123456789012", "1234567890123", "abcdefghij"].join("-");
+    const fakeLinear = ["lin", "api", "abcdef1234567890abcdef123456"].join("_");
+    const fakePem = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+    const zwObfuscatedOpenAi = ["sk", "\u200bproj", "AlphaBetaGammaDelta1234567890"].join("-");
+    const zwObfuscatedMeru = `mm_li\u2060ve_supersecret\ufeff1234567890`;
+    const postChar96Secret = `${"a".repeat(110)} ${fakeOpenAi}`;
+
+    const secrets = [
+      { value: fakeOpenAi, needle: "AlphaBetaGammaDelta" },
+      { value: fakeGitHub, needle: "1234567890abcdefghij" },
+      { value: fakeMeru, needle: "supersecret123456" },
+      { value: fakeAws, needle: "IOSFODNN7EXAMPLE" },
+      { value: fakeSlack, needle: "1234567890123" },
+      { value: fakeLinear, needle: "abcdef1234567890" },
+      { value: fakePem, needle: "PRIVATE KEY" },
+      { value: "Bearer supersecrettokenvalue12345", needle: "supersecrettokenvalue" },
+      { value: "password=MyTopSecretValue99", needle: "MyTopSecretValue99" },
+      { value: zwObfuscatedOpenAi, needle: "AlphaBetaGammaDelta" },
+      { value: zwObfuscatedMeru, needle: "supersecret" },
+      { value: postChar96Secret, needle: "AlphaBetaGammaDelta" },
+    ];
+
+    for (const sec of secrets) {
+      // search with secret MUST drop (never degrade to bare "searching")
+      expect(settlePulseAction({ op: "search", query: sec.value })).toBeNull();
+
+      // write_entry with secret title degrades cleanly to wrote finding + no title
+      const w = settlePulseAction({
+        op: "write_entry",
+        recordKind: "finding",
+        title: `Investigate ${sec.value}`,
+      });
+      expect(w).not.toBeNull();
+      expect(w!.detail).toEqual({ op: "write_entry", recordKind: "finding" });
+      expect(w!.summary).toBe("wrote finding");
+      expect(JSON.stringify(w)).not.toContain(sec.needle);
+
+      // read_entry with secret title degrades cleanly to reading entry + no title
+      const r = settlePulseAction({ op: "read_entry", title: `Note ${sec.value}` });
+      expect(r).not.toBeNull();
+      expect(r!.detail).toEqual({ op: "read_entry" });
+      expect(r!.summary).toBe("reading entry");
+      expect(JSON.stringify(r)).not.toContain(sec.needle);
+
+      // add_rule with secret title degrades cleanly to added rule + no title
+      const rule = settlePulseAction({ op: "add_rule", title: `Guard ${sec.value}` });
+      expect(rule).not.toBeNull();
+      expect(rule!.detail).toEqual({ op: "add_rule" });
+      expect(rule!.summary).toBe("added rule");
+      expect(JSON.stringify(rule)).not.toContain(sec.needle);
+
+      // Identifier ops drop completely when target / periodKey has a secret
+      expect(settlePulseAction({ op: "inspect_object", target: `service:${sec.value}` })).toBeNull();
+      expect(settlePulseAction({ op: "read_file", target: `${sec.value}.txt` })).toBeNull();
+      expect(settlePulseAction({ op: "read_distillation", periodKey: sec.value })).toBeNull();
+      expect(settlePulseAction({ op: "link_object", target: `service:${sec.value}` })).toBeNull();
+      expect(
+        settlePulseAction({
+          op: "settle",
+          layer: "card_object",
+          target: "service:api",
+          periodKey: sec.value,
+        }),
+      ).toBeNull();
+    }
+
+    // Surrogate-pair-safe truncation across boundary offsets (emoji = 2 UTF-16 code units + CJK)
+    const rocket = "\uD83D\uDE80";
+    for (let pad = 60; pad <= 96; pad += 1) {
+      const text = `${"中".repeat(pad)}${rocket.repeat(30)}`;
+      const act = sanitizeObservedActivity(text);
+      expect(act).not.toBeNull();
+      expect(act!.length).toBeLessThanOrEqual(96);
+      expect(hasLoneSurrogate(act!)).toBe(false);
+
+      const settled = settlePulseAction({
+        op: "write_entry",
+        recordKind: "finding",
+        title: text,
+      });
+      expect(settled).not.toBeNull();
+      expect(hasLoneSurrogate(settled!.summary)).toBe(false);
+      if (settled!.detail.op === "write_entry" && settled!.detail.title) {
+        expect(hasLoneSurrogate(settled!.detail.title)).toBe(false);
+      }
+      expect(sanitizeObservedActivity(formatPulseActionSummaryEn(settled!.detail))).toBe(
+        settled!.summary,
+      );
+    }
+  });
+
+  it("4. Snapshot v3 compatibility, round-trip, tamper overwrite, unknown op strip, and invalid known op drop", async () => {
+    expect(PULSE_SNAPSHOT_VERSION).toBe(3);
+
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v087-snapshot-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const tok = srv.createToken({
+      actorId: "snap-bot",
+      actorKind: "agent",
+      boundRealmId: rootRealm.id,
+    });
+    const principal = {
+      tokenId: tok.record.id,
+      orgId: org.id,
+      actor: { id: "snap-bot", kind: "agent" as const },
+      boundRealmId: rootRealm.id,
+      boundSource: "test",
+      authKind: "bearer" as const,
+    };
+
+    const t0 = Date.now();
+    const snapDir = makeTempDir("meru-v087-snapfile-");
+    const snapPath = path.join(snapDir, "pulse.json");
+
+    // 4a. Round-trip preserves `detail`
+    const store1 = new MindPulseStore();
+    store1.observe({
+      db: srv.engine.db,
+      principal,
+      sessionTag: "s-roundtrip",
+      realmId: rootRealm.id,
+      action: { op: "write_entry", recordKind: "decision", title: "Pin snapshot v3" },
+      nowMs: t0,
+    });
+    store1.observe({
+      db: srv.engine.db,
+      principal,
+      sessionTag: "s-roundtrip",
+      realmId: rootRealm.id,
+      action: { op: "search", query: "snapshot audit" },
+      nowMs: t0 + 1000,
+    });
+    store1.saveSnapshot(snapPath, t0 + 2000);
+
+    const rawSnap = JSON.parse(fs.readFileSync(snapPath, "utf8")) as {
+      version: number;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(rawSnap.version).toBe(3);
+
+    const store2 = new MindPulseStore();
+    expect(store2.loadSnapshot(snapPath, t0 + 3000)).toBe(1);
+    const restored = store2.listVisible({ db: srv.engine.db, principal, nowMs: t0 + 3000 })[0]!;
+    expect(restored.trail.length).toBe(2);
+    expect(restored.trail[0]!.detail).toEqual({ op: "search", query: "snapshot audit" });
+    expect(restored.trail[0]!.summary).toBe('searching "snapshot audit"');
+    expect(restored.trail[1]!.detail).toEqual({
+      op: "write_entry",
+      recordKind: "decision",
+      title: "Pin snapshot v3",
+    });
+    expect(restored.lastWrite?.detail).toEqual({
+      op: "write_entry",
+      recordKind: "decision",
+      title: "Pin snapshot v3",
+    });
+
+    // 4b. Mutate snapshot JSON to test all 4 reload edge cases in one shot:
+    //  - item 0: legacy v3 item WITHOUT `detail` -> keeps sanitized `summary`
+    //  - item 1: valid known `detail` with TAMPERED `summary`, `kind`, and `assetClass` -> overwritten from `detail`!
+    //  - item 2: UNKNOWN future `op` -> strips `detail`, keeps sanitized `summary`
+    //  - item 3: KNOWN `op` failing sanitization (secret query / invalid enum) -> DROPPED completely!
+    const fakeSecret = ["sk", "proj", "TamperedSnapshotSecret999999"].join("-");
+    const entry = rawSnap.entries[0]!;
+    entry.trail = [
+      {
+        realmId: rootRealm.id,
+        assetClass: "ledger",
+        atMs: t0 + 5000,
+        kind: "read",
+        summary: "legacy v0.8.6 summary",
+        keys: [],
+      },
+      {
+        realmId: rootRealm.id,
+        assetClass: "ledger", // tampered (read_file MUST force drive!)
+        atMs: t0 + 4000,
+        kind: "write", // tampered (read_file MUST force read!)
+        summary: "SPOOFED TAMPERED SUMMARY",
+        detail: { op: "read_file", target: "spec.md" },
+        keys: [],
+      },
+      {
+        realmId: rootRealm.id,
+        assetClass: "ledger",
+        atMs: t0 + 3000,
+        kind: "object",
+        summary: "future v0.9 action summary",
+        detail: { op: "future_v09_magic", target: "service:x" },
+        keys: [],
+      },
+      {
+        realmId: rootRealm.id,
+        assetClass: "ledger",
+        atMs: t0 + 2000,
+        kind: "search",
+        summary: "innocent looking summary",
+        detail: { op: "search", query: fakeSecret },
+        keys: [],
+      },
+      {
+        realmId: rootRealm.id,
+        assetClass: "ledger",
+        atMs: t0 + 1000,
+        kind: "object",
+        summary: "bad state summary",
+        detail: { op: "set_object_state", target: "service:api", state: "corrupted" },
+        keys: [],
+      },
+    ];
+    entry.lastWrite = {
+      realmId: rootRealm.id,
+      assetClass: "ledger",
+      atMs: t0 + 2000,
+      kind: "object",
+      summary: "tampered lw",
+      detail: { op: "inspect_object", target: `service:${fakeSecret}` },
+      keys: [],
+    };
+    fs.writeFileSync(snapPath, JSON.stringify(rawSnap), "utf8");
+
+    const store3 = new MindPulseStore();
+    expect(store3.loadSnapshot(snapPath, t0 + 6000)).toBe(1);
+    const reloaded = store3.listVisible({ db: srv.engine.db, principal, nowMs: t0 + 6000 })[0]!;
+    expect(reloaded.trail.length).toBe(3);
+    // Item 0: legacy without detail
+    expect(reloaded.trail[0]!.summary).toBe("legacy v0.8.6 summary");
+    expect(reloaded.trail[0]!.detail).toBeUndefined();
+    // Item 1: tampered summary/kind overwritten by re-derived values from detail
+    expect(reloaded.trail[1]!.summary).toBe("reading file:spec.md");
+    expect(reloaded.trail[1]!.kind).toBe("read");
+    expect(reloaded.trail[1]!.detail).toEqual({ op: "read_file", target: "spec.md" });
+    // Item 2: unknown future op stripped detail, kept summary
+    expect(reloaded.trail[2]!.summary).toBe("future v0.9 action summary");
+    expect(reloaded.trail[2]!.detail).toBeUndefined();
+    // Dropped invalid lastWrite
+    expect(reloaded.lastWrite).toBeNull();
+    expect(JSON.stringify(reloaded)).not.toContain("SPOOFED TAMPERED");
+    expect(JSON.stringify(reloaded)).not.toContain("TamperedSnapshotSecret");
+  });
+
+  it("5. Visibility boundaries: confidential entries omit kind/title in detail; drive read_file hides detail+summary from ledger-only viewers", async () => {
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v087-vis-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "owner",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    const teamA = await admin.createRealm({
+      parentRef: "/",
+      slug: "team-a",
+      name: "Team A",
+      scope: "Team A work.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "team-b",
+      name: "Team B",
+      scope: "Team B work.",
+    });
+    // Ledger-only mount from team-b -> team-a (can read ledger, CANNOT read drive!)
+    await admin.mountRealm({
+      viewerRef: "/team-b",
+      targetRef: "/team-a",
+      scope: "ledger",
+    });
+
+    await srv.engine.ledger.writeDriveFile({
+      actor: { id: "owner", kind: "human" },
+      viewerRealmId: teamA.id,
+      relPath: "private-budget.md",
+      content: "Secret drive numbers.",
+    });
+
+    const aTok = await admin.createToken({
+      actorId: "bot-a",
+      actorKind: "agent",
+      boundRealmRef: "/team-a",
+    });
+    const bTok = await admin.createToken({
+      actorId: "bot-b",
+      actorKind: "agent",
+      boundRealmRef: "/team-b",
+    });
+
+    const botA = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: aTok.token,
+      sessionId: "sess-a",
+    });
+    const confWrite = await botA.write({
+      in: "/team-a",
+      kind: "finding",
+      title: "CONFIDENTIAL_MERGER_DETAILS",
+      body: "Restricted.",
+      sensitivity: "confidential",
+    });
+    await botA.show({ ref: confWrite.record.id });
+    await botA.show({ ref: "file:/team-a/private-budget.md" });
+
+    // Owner on / sees team-a ledger + drive: confidential detail has NO recordKind/title, drive file IS visible
+    const ownerRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    const ownerPulses = ((await ownerRes.json()) as PulseListResult).pulses;
+    const ownerBotA = ownerPulses.find((p) => p.actorId === "bot-a")!;
+    expect(ownerBotA).toBeDefined();
+    expect(ownerBotA.trail.map((t) => t.detail)).toEqual([
+      { op: "read_file", target: "private-budget.md" },
+      { op: "read_entry" },
+      { op: "write_entry" },
+    ]);
+    expect(JSON.stringify(ownerBotA)).not.toContain("CONFIDENTIAL_MERGER_DETAILS");
+
+    // Team B (ledger-only mount of team-a) MUST NOT see drive `read_file` summary OR detail!
+    const bRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${bTok.token}` },
+    });
+    const bPulses = ((await bRes.json()) as PulseListResult).pulses;
+    const bBotA = bPulses.find((p) => p.actorId === "bot-a")!;
+    expect(bBotA).toBeDefined();
+    expect(bBotA.trail.map((t) => t.detail)).toEqual([
+      { op: "read_entry" },
+      { op: "write_entry" },
+    ]);
+    expect(JSON.stringify(bBotA)).not.toContain("private-budget.md");
+    expect(JSON.stringify(bBotA)).not.toContain("read_file");
+    expect(JSON.stringify(bBotA)).not.toContain("CONFIDENTIAL_MERGER_DETAILS");
+
+    await botA.close();
+    await admin.close();
+  });
+
+  it("6. Studio VM & DOM: ZH/EN localization for all 20 ops, zero-fetch lang switch, legacy fallback, lastWrite dedup, EN zero-CJK freshness & structured parseSecretGuardError", async () => {
+    const fakeDom = createFakeDom();
+    let fetchCalls = 0;
+
+    const bundle = [
+      'const SVG_NS = "http://www.w3.org/2000/svg";',
+      "const PULSE_ONLINE_WINDOW_MS = 90_000;",
+      "const PULSE_ACTIVE_WINDOW_MS = 15 * 60_000;",
+      "const PULSE_TURN_ENDED_WINDOW_MS = 24 * 60 * 60_000;",
+      "const ACTOR_SESSION_PAGE_SIZE = 5;",
+      extractBlock(DEFAULT_SHELL_JS, "const VOCAB = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function st("),
+      extractBlock(DEFAULT_SHELL_JS, "function makeSvg("),
+      extractBlock(DEFAULT_SHELL_JS, "const ICONS = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function realmDisplayName("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatPulseAge("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatRelativeTime("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatStamp("),
+      extractBlock(DEFAULT_SHELL_JS, "function shortSessionHandle("),
+      extractBlock(DEFAULT_SHELL_JS, "function isBrowserSession("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionClientBucketKey("),
+      extractBlock(DEFAULT_SHELL_JS, "function countSessionClientBuckets("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatActorLabel("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatSessionClientName("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatSessionDisplayLabel("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatHumanRealmPath("),
+      extractBlock(DEFAULT_SHELL_JS, "function pulseActionMeta("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionActionKind("),
+      extractBlock(DEFAULT_SHELL_JS, "function pulseRecordKindLabel("),
+      extractBlock(DEFAULT_SHELL_JS, "function pulseRawKindLabel("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatPulseActionDetail("),
+      extractBlock(DEFAULT_SHELL_JS, "function pulseItemText("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionActivityText("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatFreshnessSummary("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionCardPrimaryTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionPrimaryText("),
+      extractBlock(DEFAULT_SHELL_JS, "function dedupTooltipParts("),
+      extractBlock(DEFAULT_SHELL_JS, "function getSessionActionTimestamp("),
+      extractBlock(DEFAULT_SHELL_JS, "function comparePulsesByActionTime("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatCompactActionTime("),
+      extractBlock(DEFAULT_SHELL_JS, "function isTurnEndedSession("),
+      extractBlock(DEFAULT_SHELL_JS, "function isPassiveMemorySession("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function sessionDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function workGroupDotClass("),
+      extractBlock(DEFAULT_SHELL_JS, "function workGroupDotTitle("),
+      extractBlock(DEFAULT_SHELL_JS, "function recomputePulseFreshness("),
+      extractBlock(DEFAULT_SHELL_JS, "function recomputeLocalPulseFreshness("),
+      extractBlock(DEFAULT_SHELL_JS, "function groupPulsesByActor("),
+      extractBlock(DEFAULT_SHELL_JS, "function formatSessionStateBadge("),
+      extractBlock(DEFAULT_SHELL_JS, "function isSameTrailItem("),
+      extractBlock(DEFAULT_SHELL_JS, "function buildPopoverTrailList("),
+      extractBlock(DEFAULT_SHELL_JS, "function buildPopoverSessionItem("),
+      extractBlock(DEFAULT_SHELL_JS, "function buildPresencePane("),
+      extractBlock(DEFAULT_SHELL_JS, "function parseSecretGuardError("),
+      "({ formatPulseActionDetail, pulseItemText, sessionActivityText, formatFreshnessSummary, buildPopoverTrailList, buildPopoverSessionItem, buildPresencePane, parseSecretGuardError })",
+    ].join("\n\n");
+
+    const nowIso = new Date().toISOString();
+    const sharedWriteItem = {
+      realmId: "r_eng",
+      realmPath: "/eng",
+      at: nowIso,
+      kind: "write",
+      summary: 'wrote finding: "Auth cache hit rate"',
+      detail: { op: "write_entry", recordKind: "finding", title: "Auth cache hit rate" },
+      keys: [],
+      targetRef: "rec_1",
+    };
+    const searchItem = {
+      realmId: "r_eng",
+      realmPath: "/eng",
+      at: nowIso,
+      kind: "search",
+      summary: 'searching "retry backoff"',
+      detail: { op: "search", query: "retry backoff" },
+      keys: [],
+    };
+    const inspectItem = {
+      realmId: "r_eng",
+      realmPath: "/eng",
+      at: nowIso,
+      kind: "read",
+      summary: "inspecting service:auth",
+      detail: { op: "inspect_object", target: "service:auth" },
+      keys: [],
+      targetRef: "service:auth",
+    };
+
+    const state: Record<string, unknown> = {
+      lang: "zh-CN",
+      realms: [
+        { id: "r_root", path: "/", name: "Root" },
+        { id: "r_eng", path: "/eng", name: "Engineering" },
+      ],
+      activeRealmPath: "/eng",
+      presenceCollapsed: false,
+      presenceMode: "people",
+      collapsedActorIds: new Set<string>(),
+      actorVisibleCounts: new Map<string, number>(),
+      presenceHovered: false,
+      pendingPulsePatch: null,
+      presenceScrollTop: 0,
+      popover: null,
+      inFlight: [],
+      pulses: [
+        {
+          sessionId: "ps_1",
+          rootSessionId: "ps_1",
+          actorId: "bot-alpha",
+          actorDisplayName: "Alpha Bot",
+          actorKind: "agent",
+          clientHint: "codex",
+          realmPath: "/eng",
+          online: true,
+          active: true,
+          heartbeat: true,
+          mode: "working",
+          state: "working",
+          ageSeconds: 2,
+          lastSeenAt: nowIso,
+          lastActionAt: nowIso,
+          note: null,
+          keys: [],
+          activity: sharedWriteItem.summary,
+          trail: [sharedWriteItem],
+          lastWrite: sharedWriteItem,
+        },
+        {
+          sessionId: "ps_2",
+          rootSessionId: "ps_2",
+          actorId: "bot-beta",
+          actorDisplayName: "Beta Bot",
+          actorKind: "agent",
+          clientHint: "agy",
+          realmPath: "/eng",
+          online: true,
+          active: true,
+          heartbeat: true,
+          mode: "observing",
+          state: "active",
+          ageSeconds: 4,
+          lastSeenAt: nowIso,
+          lastActionAt: nowIso,
+          note: null,
+          keys: [],
+          activity: searchItem.summary,
+          trail: [searchItem, inspectItem],
+          lastWrite: null,
+        },
+      ],
+    };
+
+    const api = vm.runInNewContext(bundle, {
+      state,
+      document: fakeDom,
+      fetch: () => {
+        fetchCalls += 1;
+        throw new Error("unexpected network fetch during language switch");
+      },
+      makeMeruSubLogo: () => fakeDom.createElement("svg"),
+      createIconSwitch: () => fakeDom.createElement("div"),
+      closePopover: () => {},
+      updatePresencePanel: () => {},
+      applyPulsePayload: () => {},
+      renderPopoverLayer: () => {},
+      rectOf: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+      pointRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+      selectRealm: () => {},
+    }) as {
+      formatPulseActionDetail: (d: unknown) => string | null;
+      pulseItemText: (item: unknown) => string;
+      sessionActivityText: (s: unknown) => string;
+      formatFreshnessSummary: (f: unknown) => string;
+      buildPopoverTrailList: (s: Record<string, unknown>) => FakeEl | null;
+      buildPopoverSessionItem: (s: Record<string, unknown>, opts?: Record<string, unknown>) => FakeEl;
+      buildPresencePane: () => FakeEl;
+      parseSecretGuardError: (err: unknown) => string | null;
+    };
+
+    // 6a. All 20 ops format cleanly in ZH-CN (localized Chinese) AND match server English byte-for-byte in EN
+    const all20Details: PulseActionDetail[] = [
+      { op: "inspect_object", target: "service:auth" },
+      { op: "read_entry", title: "Pin TLS 1.3" },
+      { op: "read_raw", rawKind: "evidence" },
+      { op: "read_distillation", periodKey: "2026-12-01" },
+      { op: "read_file", target: "runbook.md" },
+      { op: "search", query: "retry backoff" },
+      { op: "write_entry", recordKind: "finding", title: "Auth cache hit rate" },
+      { op: "add_raw", rawKind: "signal" },
+      { op: "settle", layer: "card_object", target: "service:auth" },
+      { op: "move_entries", count: 2 },
+      { op: "add_rule", title: "Stay safe" },
+      { op: "create_object", target: "service:billing" },
+      { op: "ensure_object", target: "service:billing" },
+      { op: "move_object", target: "service:billing" },
+      { op: "delete_object", target: "service:billing" },
+      { op: "link_object", target: "service:billing" },
+      { op: "unlink_object", target: "service:billing" },
+      { op: "set_object_state", target: "service:billing", state: "inactive" },
+      { op: "update_object_scope", target: "service:billing" },
+      { op: "update_object_aliases", target: "service:billing" },
+    ];
+    expect(new Set(all20Details.map((d) => d.op))).toEqual(VALID_PULSE_ACTION_OPS);
+
+    state.lang = "zh-CN";
+    for (const d of all20Details) {
+      const zh = api.formatPulseActionDetail(d);
+      expect(zh, `ZH missing for ${d.op}`).toBeTruthy();
+      expect(zh!, `ZH expected CJK for ${d.op}: ${zh}`).toMatch(/[\u4e00-\u9fff]/);
+    }
+    expect(api.formatPulseActionDetail(sharedWriteItem.detail)).toBe(
+      "写入发现：「Auth cache hit rate」",
+    );
+    expect(api.formatPulseActionDetail(searchItem.detail)).toBe("正在搜索「retry backoff」");
+    expect(api.formatPulseActionDetail(inspectItem.detail)).toBe("查看对象 service:auth");
+    expect(api.formatPulseActionDetail({ op: "read_file", target: "runbook.md" })).toBe(
+      "阅读文件：runbook.md",
+    );
+    expect(api.formatPulseActionDetail({ op: "move_entries", count: 2 })).toBe("移动 2 条记录");
+    expect(api.formatPulseActionDetail({ op: "add_rule", title: "Stay safe" })).toBe(
+      "新增规矩：「Stay safe」",
+    );
+
+    state.lang = "en";
+    for (const d of all20Details) {
+      expect(api.formatPulseActionDetail(d), `EN parity for ${d.op}`).toBe(
+        formatPulseActionSummaryEn(d),
+      );
+    }
+    state.lang = "zh-CN";
+
+    // 6b. Presence pane in ZH-CN renders localized text + zero duplicate ZH+EN tooltip segments
+    const zhPane = api.buildPresencePane();
+    const zhPrimaries = zhPane
+      .querySelectorAll('[data-ui="presence-session-primary"]')
+      .map((el) => el.textContent);
+    expect(zhPrimaries).toContain("写入发现：「Auth cache hit rate」");
+    expect(zhPrimaries).toContain("正在搜索「retry backoff」");
+    // No duplicate segments in row tooltips
+    for (const row of zhPane.querySelectorAll('[data-ui="presence-session-row"]')) {
+      const segs = row.title.split(" · ").map((s) => s.trim());
+      expect(new Set(segs).size).toBe(segs.length);
+      expect(row.title).not.toContain('wrote finding: "Auth cache hit rate"');
+    }
+
+    // 6c. Popover trail deduplicates matching lastWrite into 1 row in BOTH ZH and EN
+    const botAlpha = (state.pulses as Array<Record<string, unknown>>)[0]!;
+    const zhTrail = api.buildPopoverTrailList(botAlpha)!;
+    expect(zhTrail.querySelectorAll('[data-ui="popover-trail-row"]').length).toBe(1);
+    expect(zhTrail.querySelector(".popover-trail-summary")?.textContent).toBe(
+      "写入发现：「Auth cache hit rate」",
+    );
+
+    // 6d. Language toggle ZH -> EN re-renders cleanly with 0 extra HTTP fetches!
+    state.lang = "en";
+    const enPane = api.buildPresencePane();
+    const enPrimaries = enPane
+      .querySelectorAll('[data-ui="presence-session-primary"]')
+      .map((el) => el.textContent);
+    expect(enPrimaries).toContain('wrote finding: "Auth cache hit rate"');
+    expect(enPrimaries).toContain('searching "retry backoff"');
+    const enTrail = api.buildPopoverTrailList(botAlpha)!;
+    expect(enTrail.querySelectorAll('[data-ui="popover-trail-row"]').length).toBe(1);
+    expect(enTrail.querySelector(".popover-trail-summary")?.textContent).toBe(
+      'wrote finding: "Auth cache hit rate"',
+    );
+    expect(fetchCalls).toBe(0);
+
+    // 6e. Legacy item without `detail` (or with unknown op) falls back cleanly to `summary`
+    expect(api.pulseItemText({ summary: 'wrote decision: "Legacy item"' })).toBe(
+      'wrote decision: "Legacy item"',
+    );
+    expect(
+      api.pulseItemText({
+        summary: "future op summary",
+        detail: { op: "unknown_future_op", foo: "bar" },
+      }),
+    ).toBe("future op summary");
+
+    // 6f. English hard_stale & soft_stale banners contain ZERO CJK characters across all 6 reason kinds
+    const cjkRe = /[\u4e00-\u9fff]/;
+    const freshnessCases = [
+      {
+        status: "hard_stale",
+        reasons: [{ kind: "missing_basis", message: "已过时：卡片缺少基线范围信息（需重新 settle）" }],
+        summaryLine: "已过时：卡片缺少基线范围信息（需重新 settle）",
+      },
+      {
+        status: "hard_stale",
+        reasons: [
+          { kind: "decision_superseded", entryId: "rec_1", replacedById: "rec_2", message: "rec_1 已被 rec_2 取代" },
+          { kind: "rule_added", entryId: "rec_3", message: "新增规矩 rec_3" },
+          { kind: "rule_removed", entryId: "rec_4", replacedById: null, message: "规矩 rec_4 已失效" },
+        ],
+        summaryLine: "已过时：rec_1 已被 rec_2 取代；新增规矩 rec_3 等 3 项变更（需重新 settle）",
+      },
+      {
+        status: "hard_stale",
+        reasons: [{ kind: "decision_removed", entryId: "rec_9", replacedById: null, message: "决定 rec_9 已失效" }],
+        summaryLine: "已过时：决定 rec_9 已失效（需重新 settle）",
+      },
+      {
+        status: "soft_stale",
+        reasons: [{ kind: "decision_added", count: 2, message: "其后新增：决定 +2" }],
+        summaryLine: "其后新增：决定 +2",
+      },
+    ];
+    state.lang = "en";
+    for (const f of freshnessCases) {
+      const enSummary = api.formatFreshnessSummary(f);
+      expect(enSummary.length).toBeGreaterThan(0);
+      expect(enSummary, `EN freshness leaked CJK: ${enSummary}`).not.toMatch(cjkRe);
+    }
+    state.lang = "zh-CN";
+    expect(api.formatFreshnessSummary(freshnessCases[0]!)).toContain("缺少基线范围信息");
+    expect(api.formatFreshnessSummary(freshnessCases[1]!)).toContain("等 3 项变更");
+    expect(api.formatFreshnessSummary(freshnessCases[3]!)).toBe("其后新增：决定 +2");
+
+    // Unknown future reason falls back to summaryLine
+    expect(
+      api.formatFreshnessSummary({
+        status: "hard_stale",
+        reasons: [{ kind: "brand_new_future_reason", message: "fallback" }],
+        summaryLine: "Future summary fallback",
+      }),
+    ).toBe("Future summary fallback");
+
+    // 6g. parseSecretGuardError reads structured err.details directly without English regex
+    state.lang = "zh-CN";
+    const structuredNotice = api.parseSecretGuardError({
+      message: "opaque-error-text-without-keywords",
+      details: { reason: "secret_detected", pattern: "OpenAI/Anthropic API key" },
+    });
+    expect(structuredNotice).toContain("OpenAI/Anthropic API key");
+    expect(structuredNotice).toContain("未保存");
+
+    state.lang = "en";
+    const enNotice = api.parseSecretGuardError({
+      message: "completely-different-message",
+      details: { reason: "secret_detected", pattern: "GitHub personal/app token" },
+    });
+    expect(enNotice).toContain("GitHub personal/app token");
+    expect(enNotice).toContain("wasn't saved");
+
+    // 6h. Live HTTP POST /v1/write with a secret returns structured `details` & MeruClientError preserves `details`
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v087-secret-err-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const tok = srv.createToken({
+      actorId: "writer",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const fakeKey = ["sk", "proj", "LiveHttpSecretGuardTest123456"].join("-");
+    const badRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        in: "/",
+        kind: "finding",
+        title: "Config snippet",
+        body: `API_KEY=${fakeKey}`,
+      }),
+    });
+    expect(badRes.status).toBe(400);
+    const errPayload = (await badRes.json()) as {
+      error: string;
+      message: string;
+      details?: { reason?: string; pattern?: string };
+    };
+    expect(errPayload.error).toBe("invalid_input");
+    expect(errPayload.details).toEqual({
+      reason: "secret_detected",
+      pattern: "OpenAI/Anthropic API key",
+    });
+
+    // Verify /_meru/client.js MeruClientError preserves `code` & `details`
+    const clientErrClass = vm.runInNewContext(
+      `${extractBlock(CLIENT_JS_SOURCE.replace(/\bexport\s+/g, ""), "class MeruClientError")}\nMeruClientError`,
+      {},
+    ) as new (status: number, payload: unknown) => Error & {
+      status: number;
+      code: string;
+      details: Record<string, unknown> | null;
+    };
+    const clientErr = new clientErrClass(badRes.status, errPayload);
+    expect(clientErr.code).toBe("invalid_input");
+    expect(clientErr.details).toEqual(errPayload.details);
+    expect(api.parseSecretGuardError(clientErr)).toContain("OpenAI/Anthropic API key");
+  });
+});
