@@ -2357,6 +2357,8 @@ export class MindPulseStore {
       detailMatchesRedacted(item.detail);
 
     let purgedCount = 0;
+    const isStructuredFocusRef = (f: string): boolean =>
+      /^(\/[a-z0-9._/-]*|[a-z][a-z0-9_-]*:[a-z0-9._:@/-]+)$/i.test(f);
     for (const [compositeKey, entry] of this.entries.entries()) {
       if (entry.orgId !== orgId) continue;
       let changed = false;
@@ -2375,14 +2377,17 @@ export class MindPulseStore {
       }
 
       let nextNote = entry.note;
-      if (nextNote && containsRedactedNeedle(nextNote)) {
+      if (nextNote && (purgeSearch || containsRedactedNeedle(nextNote))) {
         nextNote = null;
         purgedCount += 1;
         changed = true;
       }
 
       const nextFocus = entry.focus.filter(
-        (f) => !matchesRef(f) && !containsRedactedNeedle(f),
+        (f) =>
+          !matchesRef(f) &&
+          !containsRedactedNeedle(f) &&
+          !(purgeSearch && !isStructuredFocusRef(f)),
       );
       if (nextFocus.length !== entry.focus.length) {
         purgedCount += entry.focus.length - nextFocus.length;

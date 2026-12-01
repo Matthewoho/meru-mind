@@ -2466,7 +2466,28 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       query: `${"Shift ".repeat(12)}x ${longTitle}`,
     });
 
-    // Agent C performs unrelated non-search work -> MUST remain completely preserved!
+    // Agent C performs unrelated non-search work (plus a 140-char truncated note containing a second redacted title)
+    const longNoteTitle = `NoteBoundaryMarker${"z".repeat(132)}Tail`;
+    const written2 = await botA.write({
+      in: "/cases",
+      kind: "finding",
+      title: longNoteTitle,
+      body: "Long note boundary title redaction test.",
+    });
+    const pulseDeclareRes = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botCTok.token}`,
+        "X-Meru-Session-Id": "sess-c6-bystander",
+        "X-Meru-Pulse-Note": encodeURIComponent(`Review ${longNoteTitle}`),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        realmRef: "/cases",
+        focus: ["/cases", `Review ${longNoteTitle.slice(0, 100)}`],
+      }),
+    });
+    expect(pulseDeclareRes.status).toBe(200);
     await botC.write({
       in: "/cases",
       kind: "finding",
@@ -2474,7 +2495,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       body: "Independent non-redacted work.",
     });
 
-    // Verify BEFORE redaction: both search trails carry truncated title fragments and Agent C has its write
+    // Verify BEFORE redaction: both search trails + note carry truncated title fragments and Agent C has its write
     const beforeRes = await fetch(`${srv.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
@@ -2487,31 +2508,38 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       beforePulse.pulses.find((p) => p.actorId === "c6-shifted-searcher")!.trail[0]?.summary,
     ).toContain("RedactBou");
     expect(
+      beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!.note,
+    ).toContain("NoteBoundaryMarker");
+    expect(
       beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!.trail[0]?.summary,
     ).toContain("UnrelatedBenchWork");
 
-    // Human calls POST /v1/redact
-    const redactRes = await fetch(`${srv.url}/v1/redact`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${adminTok.token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        entryId: written.record.id,
-        reason: "prefixed and shifted truncated title purge",
-      }),
-    });
-    expect(redactRes.status).toBe(200);
+    // Human calls POST /v1/redact on both entries
+    for (const entryId of [written.record.id, written2.record.id]) {
+      const redactRes = await fetch(`${srv.url}/v1/redact`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminTok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          entryId,
+          reason: "prefixed and shifted truncated title/note purge",
+        }),
+      });
+      expect(redactRes.status).toBe(200);
+    }
 
-    // Live GET /v1/pulse: ZERO redacted title fragments (even 9-char shifted fragment), Agent C non-search write preserved!
+    // Live GET /v1/pulse: ZERO redacted title/note fragments, Agent C non-search write & realm focus preserved!
     const afterRes = await fetch(`${srv.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
     expect(afterRes.status).toBe(200);
     const afterRaw = await afterRes.text();
     expect(afterRaw).not.toContain("RedactBou");
+    expect(afterRaw).not.toContain("NoteBoundaryMarker");
     expect(afterRaw).not.toContain(written.record.id);
+    expect(afterRaw).not.toContain(written2.record.id);
     expect(afterRaw).toContain("UnrelatedBenchWork");
 
     const afterPulse = JSON.parse(afterRaw) as PulseListResult;
@@ -2519,10 +2547,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(
       afterPulse.pulses.find((p) => p.actorId === "c6-shifted-searcher")!.trail,
     ).toEqual([]);
-    expect(afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!.trail.length).toBe(1);
-    expect(
-      afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!.lastWrite?.summary,
-    ).toContain("UnrelatedBenchWork");
+    const bystanderAfter = afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!;
+    expect(bystanderAfter.note).toBeNull();
+    expect(bystanderAfter.focus).toEqual(["/cases"]);
+    expect(bystanderAfter.trail.length).toBe(1);
+    expect(bystanderAfter.lastWrite?.summary).toContain("UnrelatedBenchWork");
 
     // Shutdown snapshot: ZERO redacted marker/fragment/ID, unrelated non-search work preserved!
     await botA.close();
@@ -2535,7 +2564,9 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
 
     const snapRaw = fs.readFileSync(path.join(homeDir, "pulse-snapshot.json"), "utf8");
     expect(snapRaw).not.toContain("RedactBou");
+    expect(snapRaw).not.toContain("NoteBoundaryMarker");
     expect(snapRaw).not.toContain(written.record.id);
+    expect(snapRaw).not.toContain(written2.record.id);
     expect(snapRaw).toContain("UnrelatedBenchWork");
   });
 
