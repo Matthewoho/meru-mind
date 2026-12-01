@@ -232,6 +232,17 @@ export {
   type PulseTargetKind,
 } from "./server/pulse-keys.js";
 export {
+  PULSE_ACTION_OP_META,
+  VALID_PULSE_ACTION_OPS,
+  isKnownPulseActionOp,
+  getPulseActionMeta,
+  formatPulseActionSummaryEn,
+  settlePulseAction,
+  truncateSurrogateSafe,
+  type PulseActionOpMeta,
+  type SettledPulseAction,
+} from "./server/pulse-action.js";
+export {
   withLivePulse,
   type LivePulseSessionContext,
 } from "./server/live-pulse.js";

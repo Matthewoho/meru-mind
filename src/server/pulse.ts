@@ -7,7 +7,6 @@ import {
   resolveFileRef,
   type ParsedRef,
 } from "../engine/refs.js";
-import { detectPlaintextSecret } from "../engine/secret-guard.js";
 import { sanitizeRealmsForScope } from "../engine/visibility.js";
 import { normalizeAlias } from "../format/inactive-badges.js";
 import {
@@ -22,7 +21,9 @@ import {
   type ActivePeerSummary,
   type MindObject,
   type Principal,
+  type PulseActionDetail,
   type PulseActionKind,
+  type PulseAssetClass,
   type PulseEventKind,
   type PulseMode,
   type PulseSessionState,
@@ -31,12 +32,26 @@ import {
   type Realm,
 } from "../types.js";
 import {
+  getPulseActionMeta,
+  isCredentialLikeText,
+  isKnownPulseActionOp,
+  MAX_ACTIVITY_CHARS,
+  MAX_TARGET_REF_CHARS,
+  sanitizeObservedActivity,
+  settlePulseAction,
+  truncateSurrogateSafe,
+  UNICODE_CTRL_AND_BIDI_RE,
+} from "./pulse-action.js";
+import {
   describeTargetKey,
   extractDeterministicKeysFromText,
   MAX_TARGET_KEYS,
   normalizeTargetKeys,
   type PulseTargetKind,
 } from "./pulse-keys.js";
+
+export { MAX_ACTIVITY_CHARS, sanitizeObservedActivity };
+export type { PulseAssetClass };
 
 export interface PulseEntry {
   sessionId: string;
@@ -142,7 +157,6 @@ export interface PulseListResult {
 export const MAX_FOCUS_REFS = 3;
 export const MAX_FOCUS_ITEM_CHARS = 120;
 export const MAX_NOTE_CHARS = 140;
-export const MAX_ACTIVITY_CHARS = 96;
 export const MAX_TRAIL_ITEMS = 5;
 export const PULSE_SNAPSHOT_VERSION = 3;
 export const MAX_SESSION_TAG_CHARS = 64;
@@ -155,15 +169,10 @@ export const ACTIVE_PEER_WINDOW_MS = 15 * 60_000;
 export const STALE_EVICT_MS = 45 * 60_000;
 export const TURN_ENDED_EVICT_MS = 24 * 60 * 60_000;
 
-const MAX_TARGET_REF_CHARS = 120;
 const MAX_ENCODED_PULSE_NOTE_HEADER_CHARS = 8_192;
 const CLIENT_HINT_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const SAFE_EXPOSED_TAG_RE = /^[a-zA-Z0-9._:@/-]{1,64}$/;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-const UNICODE_CTRL_AND_BIDI_RE =
-  /[\u0000-\u001f\u007f-\u009f\p{Default_Ignorable_Code_Point}]/gu;
-const CREDENTIAL_LIKE_RE =
-  /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b[sr]k_live_[A-Za-z0-9]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bpassword\s*[:=]|\bapi[_-]?key\s*[:=]|https?:\/\/[^/\s:@]+:[^/\s@]+@|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
 const VALID_ACTION_KINDS = new Set<PulseActionKind>([
   "read",
@@ -185,12 +194,6 @@ function isWriteActionKind(kind: PulseActionKind): boolean {
   );
 }
 
-function isCredentialLikeText(text: string): boolean {
-  return CREDENTIAL_LIKE_RE.test(text) || detectPlaintextSecret(text) !== null;
-}
-
-export type PulseAssetClass = "ledger" | "drive";
-
 export interface PulseKeyInput {
   key: string;
   ownerRealmId?: string | null;
@@ -209,6 +212,7 @@ interface StoredTrailItem {
   atMs: number;
   kind: PulseActionKind;
   summary: string;
+  detail?: PulseActionDetail;
   keys: StoredPulseKey[];
   targetRef?: string;
 }
@@ -289,19 +293,6 @@ export function sanitizeClientHint(raw?: string | null): string | null {
   return CLIENT_HINT_RE.test(trimmed) ? trimmed.toLowerCase() : null;
 }
 
-export function sanitizeObservedActivity(raw?: string | null): string | null {
-  if (!raw) return null;
-  const cleaned = String(raw)
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return null;
-  if (isCredentialLikeText(cleaned)) return null;
-  if (cleaned.length <= MAX_ACTIVITY_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_ACTIVITY_CHARS - 1).trimEnd()}…`;
-}
-
 /**
  * Sanitizes decoded pulse note text (from `X-Meru-Pulse-Note` or direct calls):
  * - Converts `\r`, `\n`, `\t` to spaces, strips C0/C1/Bidi controls, collapses whitespace
@@ -357,9 +348,7 @@ function sanitizeFocusItem(raw?: string | null): string | null {
     .trim();
   if (!cleaned) return null;
   if (isCredentialLikeText(cleaned)) return null;
-  return cleaned.length <= MAX_FOCUS_ITEM_CHARS
-    ? cleaned
-    : cleaned.slice(0, MAX_FOCUS_ITEM_CHARS);
+  return truncateSurrogateSafe(cleaned, MAX_FOCUS_ITEM_CHARS, false) || null;
 }
 
 function normalizeProvenancedKeys(
@@ -438,12 +427,34 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
   ) {
     return null;
   }
-  const summary = sanitizeObservedActivity(
-    typeof rec.summary === "string" ? rec.summary : null,
-  );
-  if (!summary) return null;
-  const assetClass: PulseAssetClass =
+
+  let kind = rec.kind as PulseActionKind;
+  let assetClass: PulseAssetClass =
     rec.assetClass === "drive" ? "drive" : "ledger";
+  let summary: string | null = null;
+  let detail: PulseActionDetail | undefined;
+
+  if (rec.detail !== undefined && rec.detail !== null) {
+    if (isKnownPulseActionOp(rec.detail)) {
+      const settled = settlePulseAction(rec.detail);
+      if (!settled) return null;
+      detail = settled.detail;
+      summary = settled.summary;
+      kind = settled.actionKind;
+      assetClass = settled.assetClass;
+    } else {
+      // Unknown future op (forward-compat): strip detail and keep sanitized summary
+      summary = sanitizeObservedActivity(
+        typeof rec.summary === "string" ? rec.summary : null,
+      );
+    }
+  } else {
+    summary = sanitizeObservedActivity(
+      typeof rec.summary === "string" ? rec.summary : null,
+    );
+  }
+
+  if (!summary) return null;
   const keys = sanitizeStoredKeysFromSnapshot(rec.keys);
   const targetRef = sanitizeTargetRef(
     typeof rec.targetRef === "string" ? rec.targetRef : null,
@@ -452,8 +463,9 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     realmId: rec.realmId,
     assetClass,
     atMs: rec.atMs,
-    kind: rec.kind as PulseActionKind,
+    kind,
     summary,
+    ...(detail ? { detail } : {}),
     keys,
     ...(targetRef ? { targetRef } : {}),
   };
@@ -1036,6 +1048,7 @@ export class MindPulseStore {
         at: new Date(item.atMs).toISOString(),
         kind: item.kind,
         summary: item.summary,
+        ...(item.detail ? { detail: item.detail } : {}),
         keys: filterVisibleKeys(item.keys),
         ...(item.targetRef ? { targetRef: item.targetRef } : {}),
       });
@@ -1053,6 +1066,7 @@ export class MindPulseStore {
           at: new Date(stored.lastWrite.atMs).toISOString(),
           kind: stored.lastWrite.kind,
           summary: stored.lastWrite.summary,
+          ...(stored.lastWrite.detail ? { detail: stored.lastWrite.detail } : {}),
           keys: filterVisibleKeys(stored.lastWrite.keys),
           ...(stored.lastWrite.targetRef
             ? { targetRef: stored.lastWrite.targetRef }
@@ -1706,6 +1720,8 @@ export class MindPulseStore {
     clientHint?: string | null;
     realmId?: string | null;
     realmRef?: string | null;
+    /** Structured observed action (preferred single chokepoint via `settlePulseAction`) */
+    action?: PulseActionDetail | null;
     actionKind?: PulseActionKind;
     assetClass?: PulseAssetClass;
     activity?: string | null;
@@ -1736,7 +1752,18 @@ export class MindPulseStore {
     );
     const existing = this.entries.get(compositeKey);
     const safeHeaderNote = sanitizePulseNoteText(params.pulseNote);
+    const hasStructuredAction =
+      params.action !== undefined && params.action !== null;
+    const settledAction = hasStructuredAction
+      ? settlePulseAction(params.action)
+      : null;
+    const rawActionMeta = hasStructuredAction
+      ? getPulseActionMeta(params.action)
+      : null;
+
     const inferredActionKind: PulseActionKind | null =
+      settledAction?.actionKind ??
+      rawActionMeta?.actionKind ??
       params.actionKind ??
       (params.activity
         ? params.mode === "working"
@@ -1774,7 +1801,11 @@ export class MindPulseStore {
 
     const writeScope = effectiveWriteScope(params.principal);
     const itemAssetClass: PulseAssetClass =
-      params.assetClass === "drive" ? "drive" : "ledger";
+      settledAction?.assetClass ??
+      rawActionMeta?.assetClass ??
+      (params.assetClass === "drive" ? "drive" : "ledger");
+    const effectiveMode: PulseMode | undefined =
+      settledAction?.mode ?? params.mode;
     const isWritable = (
       candidateId: string | null | undefined,
       assetKind: PulseAssetClass = "ledger",
@@ -1824,9 +1855,10 @@ export class MindPulseStore {
       }
     } else if (writableTargetRealmId) {
       // Substantive action in a writable realm: record with explicit realm & assetClass provenance
-      const safeSummary =
-        sanitizeObservedActivity(params.activity) ??
-        sanitizeObservedActivity(params.fallbackActivity);
+      const safeSummary = hasStructuredAction
+        ? (settledAction?.summary ?? null)
+        : (sanitizeObservedActivity(params.activity) ??
+          sanitizeObservedActivity(params.fallbackActivity));
       if (safeSummary) {
         const itemKeys = params.keys?.length
           ? normalizeProvenancedKeys(params.keys)
@@ -1838,11 +1870,12 @@ export class MindPulseStore {
           atMs: nowMs,
           kind: inferredActionKind,
           summary: safeSummary,
+          ...(settledAction ? { detail: settledAction.detail } : {}),
           keys: itemKeys,
           ...(targetRef ? { targetRef } : {}),
         };
         nextTrail = [trailItem, ...nextTrail].slice(0, MAX_TRAIL_ITEMS);
-        if (isWriteActionKind(inferredActionKind) || params.mode === "working") {
+        if (isWriteActionKind(inferredActionKind) || effectiveMode === "working") {
           nextLastWrite = trailItem;
         }
       }

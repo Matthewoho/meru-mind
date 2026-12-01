@@ -1181,6 +1181,7 @@ export type PulseMode = "observing" | "working";
 export type PulseSource = "observed" | "hook" | "host" | "declared";
 export type PulseEventKind = "turn_start" | "heartbeat" | "turn_end" | "session_end";
 export type PulseSessionState = "working" | "turn_ended" | "silent" | "active" | "quiet";
+export type PulseAssetClass = "ledger" | "drive";
 export type PulseActionKind =
   | "read"
   | "search"
@@ -1190,12 +1191,38 @@ export type PulseActionKind =
   | "move"
   | "object";
 
+export type PulseActionDetail =
+  | {
+      op:
+        | "inspect_object"
+        | "read_file"
+        | "create_object"
+        | "ensure_object"
+        | "move_object"
+        | "delete_object"
+        | "update_object_scope"
+        | "update_object_aliases";
+      target: string;
+    }
+  | { op: "link_object" | "unlink_object"; target?: string }
+  | { op: "set_object_state"; target: string; state: ObjectState }
+  | { op: "read_entry" | "add_rule"; title?: string }
+  | { op: "write_entry"; recordKind?: RecordKind; title?: string }
+  | { op: "read_raw" | "add_raw"; rawKind?: SeabedKind }
+  | { op: "read_distillation"; periodKey: string }
+  | { op: "settle"; layer: DistillationLayer; target?: string; periodKey?: string }
+  | { op: "search"; query?: string }
+  | { op: "move_entries"; count: number };
+
+export type PulseActionOp = PulseActionDetail["op"];
+
 export interface PulseTrailItem {
   realmId: string;
   realmPath: string;
   at: string;
   kind: PulseActionKind;
   summary: string;
+  detail?: PulseActionDetail;
   keys: string[];
   targetRef?: string;
 }
