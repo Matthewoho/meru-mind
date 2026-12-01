@@ -2635,6 +2635,31 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
             },
             {
               realmId: srcRealm.id,
+              assetClass: "ledger", // spoofed at depth > 8 -> fail-closed to drive!
+              atMs: nowMs - 160,
+              kind: "read",
+              summary: "Opened depth10-drive.md",
+              detail: {
+                op: "future_read",
+                nested: { v: { v: { v: { v: { v: { v: { v: { v: "file:depth10-drive.md" } } } } } } } },
+              },
+              keys: [],
+            },
+            {
+              realmId: srcRealm.id,
+              assetClass: "ledger", // known op with extra raw file: provenance field -> fail-closed to drive!
+              atMs: nowMs - 170,
+              kind: "read",
+              summary: "inspecting service:extra-ref",
+              detail: {
+                op: "inspect_object",
+                target: "service:extra-ref",
+                sourceRef: "file:/qa/runbook.md",
+              },
+              keys: [],
+            },
+            {
+              realmId: srcRealm.id,
               assetClass: "ledger",
               atMs: nowMs - 200,
               kind: "read",
@@ -2663,7 +2688,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     });
     openServers.push(srv2);
 
-    // Admin (has drive access to /drive-owner) sees all three items, with unknown future detail stripped
+    // Admin (has drive access to /drive-owner) sees all five items
     const adminRes = await fetch(`${srv2.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
@@ -2672,12 +2697,15 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(adminPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
       "Opened private-drive-marker.md",
       "Opened deep-drive.md",
+      "Opened depth10-drive.md",
+      "inspecting service:extra-ref",
       "inspecting service:visible",
     ]);
     expect(adminPulse.pulses[0]!.trail[0]!.detail).toBeUndefined();
     expect(adminPulse.pulses[0]!.trail[1]!.detail).toBeUndefined();
+    expect(adminPulse.pulses[0]!.trail[2]!.detail).toBeUndefined();
 
-    // Ledger-only mounted viewer MUST NOT see either flat or nested drive items!
+    // Ledger-only mounted viewer MUST NOT see any flat, nested, depth>8, or extra-field drive items!
     const viewerRes = await fetch(`${srv2.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${viewerTok.token}` },
     });
@@ -2685,6 +2713,8 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     const viewerRaw = await viewerRes.text();
     expect(viewerRaw).not.toContain("private-drive-marker.md");
     expect(viewerRaw).not.toContain("deep-drive.md");
+    expect(viewerRaw).not.toContain("depth10-drive.md");
+    expect(viewerRaw).not.toContain("extra-ref");
     const viewerPulse = JSON.parse(viewerRaw) as PulseListResult;
     expect(viewerPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
       "inspecting service:visible",

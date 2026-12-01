@@ -421,7 +421,8 @@ function sanitizeTargetRef(raw?: string | null): string | undefined {
 }
 
 function hasRawDetailDriveMarker(val: unknown, depth = 0): boolean {
-  if (depth > 8 || val === null || val === undefined) return false;
+  if (val === null || val === undefined) return false;
+  if (depth > 8) return true; // fail-closed on abnormally deep snapshot detail payloads
   if (typeof val === "string") {
     const cleaned = stripLoneSurrogates(val)
       .replace(UNICODE_CTRL_AND_BIDI_RE, "")
@@ -432,8 +433,10 @@ function hasRawDetailDriveMarker(val: unknown, depth = 0): boolean {
     return val.some((el) => hasRawDetailDriveMarker(el, depth + 1));
   }
   if (typeof val === "object") {
-    return Object.values(val as Record<string, unknown>).some((el) =>
-      hasRawDetailDriveMarker(el, depth + 1),
+    return Object.entries(val as Record<string, unknown>).some(
+      ([k, el]) =>
+        hasRawDetailDriveMarker(k, depth + 1) ||
+        hasRawDetailDriveMarker(el, depth + 1),
     );
   }
   return false;
@@ -471,6 +474,9 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       // Malformed / tampered detail payload: drop the entire item rather than trusting summary
       return null;
     }
+    rawDetailHasDriveMarker = hasRawDetailDriveMarker(
+      rec.detail as Record<string, unknown>,
+    );
     if (isKnownPulseActionOp(rec.detail)) {
       const settled = settlePulseAction(rec.detail);
       if (!settled) return null;
@@ -480,9 +486,6 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       assetClass = settled.assetClass;
     } else {
       // Valid future snake_case op (forward-compat): preserve drive provenance before stripping detail
-      rawDetailHasDriveMarker = hasRawDetailDriveMarker(
-        rec.detail as Record<string, unknown>,
-      );
       summary = sanitizeObservedActivity(
         typeof rec.summary === "string" ? rec.summary : null,
       );
