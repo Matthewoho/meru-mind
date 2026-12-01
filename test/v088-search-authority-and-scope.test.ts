@@ -702,7 +702,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(res.items[0]!.score).toBeGreaterThan(ruleItem.score);
   });
 
-  it("6. Capped candidate pool (120 high-TF findings + 1 low-TF rule, limit 4): authoritative supplement pool recovers the rule and ranks it #1", async () => {
+  it("6. Capped candidate pool (520 high-TF findings + 1 low-TF rule, limit 4): authoritative supplement pool recovers the rule and ranks it #1", async () => {
     const engine = await createMindEngine({
       homeDir: makeTempDir("meru-v088-t6-"),
       enableVector: false,
@@ -713,8 +713,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       policy: "open",
     });
 
-    // Create 120 high-TF findings so candidateLimit=100 is strictly exceeded by BM25
-    for (let i = 0; i < 120; i += 1) {
+    // Create 520 high-TF findings so SEARCH_CANDIDATE_POOL_CAP=500 is strictly exceeded by BM25
+    for (let i = 0; i < 520; i += 1) {
       await engine.ledger.appendRecord({
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
@@ -727,7 +727,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       });
     }
 
-    // 1 long low-TF rule mentioning "发布检查" only once (raw BM25 ranks #121, outside top 100)
+    // 1 long low-TF rule mentioning "发布检查" only once (raw BM25 ranks #521, outside top 500)
     const filler = Array.from({ length: 120 }, (_, idx) => `背景说明段落${idx}`).join(" ");
     const lowTfRule = await engine.ledger.appendRecord({
       actor: humanAlice,
@@ -746,7 +746,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       query: "发布检查",
       limit: 4,
     });
-    expect(res.totalMatched).toBe(121);
+    expect(res.totalMatched).toBe(521);
     expect(res.items.length).toBe(4);
     expect(res.items[0]?.id).toBe(lowTfRule.id);
 
@@ -760,7 +760,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     });
     expect(findingsOnly.items.every((i) => i.kind === "finding")).toBe(true);
     expect(findingsOnly.items.some((i) => i.id === lowTfRule.id)).toBe(false);
-  });
+  }, 20_000);
 
   it("7. CJK stopword seam bigram fix: 怎么发生产 -> [发生, 生产] with zero seam garbage, preserving fallback protection", () => {
     const p1 = parseSearchQuery("怎么发生产");
@@ -1303,4 +1303,174 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(DEFAULT_SHELL_JS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
     expect(DEFAULT_SHELL_CSS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
   });
+
+  it("12. Cursor pagination stability: zero duplicates/skips across 121-item traversal vs single-shot AND clean termination at 501-item capped pool boundary (zero infinite loop)", async () => {
+    // Part A: 120 findings + 1 low-TF rule (121 hits) — paginated limit=4 MUST match single-shot limit=121 bit-for-bit
+    const engineA = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t12a-"),
+      enableVector: false,
+    });
+    openEngines.push(engineA);
+    const { rootRealm: rootA } = engineA.ledger.createOrg({
+      name: "PaginationExactOrg",
+      policy: "open",
+    });
+
+    for (let i = 0; i < 120; i += 1) {
+      await engineA.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: rootA.id,
+        kind: "finding",
+        title: `分页测试记录 #${i}`,
+        payload: {
+          body: "稳定分页 稳定分页 稳定分页 稳定分页 稳定分页 稳定分页",
+        },
+        occurredAt: i % 2 === 0 ? `2026-11-${String((i % 28) + 1).padStart(2, "0")}T10:00:00.000Z` : null,
+      });
+    }
+    const fillerA = Array.from({ length: 80 }, (_, idx) => `背景段落${idx}`).join(" ");
+    const lowTfRuleA = await engineA.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootA.id,
+      kind: "rule",
+      title: "稳定分页总则",
+      payload: { body: `${fillerA} 系统必须保证稳定分页无重复无漏项。` },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+
+    const singleShot = await engineA.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootA.id,
+      query: "稳定分页",
+      limit: 121,
+    });
+    const singleIds = singleShot.items.map((it) => it.id);
+    expect(singleIds).toHaveLength(121);
+    expect(new Set(singleIds).size).toBe(121);
+    expect(singleIds[0]).toBe(lowTfRuleA.id);
+    expect(singleShot.nextCursor).toBeNull();
+
+    const paginatedIds: string[] = [];
+    let cursor: string | undefined = undefined;
+    let pageCount = 0;
+    let lastNextCursor: string | null = null;
+    while (pageCount < 100) {
+      pageCount += 1;
+      const pageRes = await engineA.sea.search({
+        actor: agentWorker,
+        viewerRealmId: rootA.id,
+        query: "稳定分页",
+        limit: 4,
+        cursor,
+      });
+      paginatedIds.push(...pageRes.items.map((it) => it.id));
+      lastNextCursor = pageRes.nextCursor;
+      if (pageRes.nextCursor === null) break;
+      cursor = pageRes.nextCursor;
+    }
+
+    expect(pageCount).toBe(31); // ceil(121 / 4) === 31 pages
+    expect(lastNextCursor).toBeNull();
+    expect(paginatedIds).toHaveLength(121);
+    expect(new Set(paginatedIds).size).toBe(121);
+    expect(paginatedIds[0]).toBe(lowTfRuleA.id);
+    expect(paginatedIds).toEqual(singleIds);
+
+    // Part B: 520 findings + 1 low-TF rule (totalMatched=521, capped ranked pool=501) —
+    // paginating across the ranked pool boundary terminates cleanly with nextCursor === null & 0 duplicates
+    const engineB = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t12b-"),
+      enableVector: false,
+    });
+    openEngines.push(engineB);
+    const { rootRealm: rootB } = engineB.ledger.createOrg({
+      name: "PaginationCapOrg",
+      policy: "open",
+    });
+
+    for (let i = 0; i < 520; i += 1) {
+      await engineB.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: rootB.id,
+        kind: "finding",
+        title: `截断边界记录 #${i}`,
+        payload: {
+          body: "边界分页 边界分页 边界分页 边界分页 边界分页 边界分页 边界分页 边界分页",
+        },
+        occurredAt: null,
+      });
+    }
+    const fillerB = Array.from({ length: 120 }, (_, idx) => `冗余背景段${idx}`).join(" ");
+    const lowTfRuleB = await engineB.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootB.id,
+      kind: "rule",
+      title: "截断边界守则",
+      payload: { body: `${fillerB} 所有长列表必须遵守边界分页安全终止规范。` },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+
+    // Page 1 verifies totalMatched=521 and rule #1
+    const firstCapPage = await engineB.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootB.id,
+      query: "边界分页",
+      limit: 4,
+    });
+    expect(firstCapPage.totalMatched).toBe(521);
+    expect(firstCapPage.items[0]?.id).toBe(lowTfRuleB.id);
+    expect(firstCapPage.nextCursor).toBe("4");
+
+    // Walk across the ranked pool boundary starting at offset 476 (limit 10):
+    // 476..485 (next 486) -> 486..495 (next 496) -> 496..500 (5 items, next null!)
+    const boundaryIds: string[] = [];
+    let bCursor: string | undefined = "476";
+    let bSteps = 0;
+    let bLastCursor: string | null = "476";
+    while (bSteps < 10) {
+      bSteps += 1;
+      const p = await engineB.sea.search({
+        actor: agentWorker,
+        viewerRealmId: rootB.id,
+        query: "边界分页",
+        limit: 10,
+        cursor: bCursor,
+      });
+      expect(p.totalMatched).toBe(521);
+      boundaryIds.push(...p.items.map((it) => it.id));
+      bLastCursor = p.nextCursor;
+      if (p.nextCursor === null) break;
+      expect(Number(p.nextCursor)).toBeGreaterThan(Number(bCursor));
+      bCursor = p.nextCursor;
+    }
+
+    expect(bSteps).toBe(3);
+    expect(bLastCursor).toBeNull();
+    expect(boundaryIds).toHaveLength(25); // indices 476..500 inclusive = 25 items
+    expect(new Set(boundaryIds).size).toBe(25);
+
+    // Direct jump to cursor="496" with limit=10 returns exact final 5 items and nextCursor === null
+    const finalJump = await engineB.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootB.id,
+      query: "边界分页",
+      limit: 10,
+      cursor: "496",
+    });
+    expect(finalJump.totalMatched).toBe(521);
+    expect(finalJump.items).toHaveLength(5);
+    expect(finalJump.nextCursor).toBeNull();
+
+    // Direct jump past ranked pool cap (cursor="501") returns empty items & nextCursor === null (no infinite loop)
+    const pastCap = await engineB.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootB.id,
+      query: "边界分页",
+      limit: 10,
+      cursor: "501",
+    });
+    expect(pastCap.totalMatched).toBe(521);
+    expect(pastCap.items).toHaveLength(0);
+    expect(pastCap.nextCursor).toBeNull();
+  }, 25_000);
 });

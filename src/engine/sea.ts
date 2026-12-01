@@ -158,6 +158,7 @@ const VALID_DISTILLATION_LAYERS = new Set<string>([
 
 const MAX_SETTLE_NARRATIVE_CHARS = 32768;
 const MAX_CARD_OBJECT_SOURCES = 1000;
+const SEARCH_CANDIDATE_POOL_CAP = 500;
 
 const NON_RULE_RECORD_KINDS: RecordKind[] = [
   "thing",
@@ -835,6 +836,12 @@ export class SeaEngine {
   // ---- Recall (4-Stage Pipeline: ID -> Filter -> Staged FTS5 + Vector -> Strict Lexicographic Rank) ----
 
   async recall(query: RecallQuery): Promise<RecallResult> {
+    return (await this.recallInternal(query)).result;
+  }
+
+  private async recallInternal(
+    query: RecallQuery,
+  ): Promise<{ result: RecallResult; hasMore: boolean }> {
     const realms = this.db.listRealms();
     const mounts = this.db.listMounts();
     const includeSuperseded = Boolean(
@@ -1262,15 +1269,18 @@ export class SeaEngine {
       }
       annotateRecallPage(items);
       return {
-        viewerRealmId: query.viewerRealmId,
-        items,
-        totalMatched: items.length,
-        omittedCount: 0,
-        vectorUsed: false,
-        message:
-          items.length > 0
-            ? `Resolved exact entry ${query.id}.`
-            : "No matching entries found within your visible realm scope.",
+        result: {
+          viewerRealmId: query.viewerRealmId,
+          items,
+          totalMatched: items.length,
+          omittedCount: 0,
+          vectorUsed: false,
+          message:
+            items.length > 0
+              ? `Resolved exact entry ${query.id}.`
+              : "No matching entries found within your visible realm scope.",
+        },
+        hasMore: false,
       };
     }
 
@@ -1303,15 +1313,18 @@ export class SeaEngine {
         visible.map((r) => toRecordItem(r, ["id", "filter"], 1)),
       );
       return {
-        viewerRealmId: query.viewerRealmId,
-        items,
-        totalMatched: res.total,
-        omittedCount: Math.max(0, res.total - offset - items.length),
-        vectorUsed: false,
-        message:
-          items.length > 0
-            ? `Found ${res.total} ledger record(s) for thing ${query.thingId}.`
-            : "No matching entries found within your visible realm scope.",
+        result: {
+          viewerRealmId: query.viewerRealmId,
+          items,
+          totalMatched: res.total,
+          omittedCount: Math.max(0, res.total - offset - items.length),
+          vectorUsed: false,
+          message:
+            items.length > 0
+              ? `Found ${res.total} ledger record(s) for thing ${query.thingId}.`
+              : "No matching entries found within your visible realm scope.",
+        },
+        hasMore: items.length > 0 && offset + items.length < res.total,
       };
     }
 
@@ -1385,27 +1398,33 @@ export class SeaEngine {
       combined.sort(compareRecencyDesc);
       const page = annotateRecallPage(combined.slice(offset, offset + limit));
       return {
-        viewerRealmId: query.viewerRealmId,
-        items: page,
-        totalMatched,
-        omittedCount: Math.max(0, totalMatched - offset - page.length),
-        vectorUsed: false,
-        message:
-          page.length > 0
-            ? `Returned ${page.length} of ${totalMatched} filtered entries.`
-            : "No matching entries found within your visible realm scope.",
+        result: {
+          viewerRealmId: query.viewerRealmId,
+          items: page,
+          totalMatched,
+          omittedCount: Math.max(0, totalMatched - offset - page.length),
+          vectorUsed: false,
+          message:
+            page.length > 0
+              ? `Returned ${page.length} of ${totalMatched} filtered entries.`
+              : "No matching entries found within your visible realm scope.",
+        },
+        hasMore: page.length > 0 && offset + page.length < totalMatched,
       };
     }
 
     // Stages 3 & 4: Comparable Staged FTS5 (Pass 1 AND + Pass 2 OR via unified fts_docs) + Vector + Strict Total-Order Lexicographic Rank
     if (allowedEntrySet && allowedEntrySet.size === 0) {
       return {
-        viewerRealmId: query.viewerRealmId,
-        items: [],
-        totalMatched: 0,
-        omittedCount: 0,
-        vectorUsed: false,
-        message: "No matching entries found within your visible realm scope.",
+        result: {
+          viewerRealmId: query.viewerRealmId,
+          items: [],
+          totalMatched: 0,
+          omittedCount: 0,
+          vectorUsed: false,
+          message: "No matching entries found within your visible realm scope.",
+        },
+        hasMore: false,
       };
     }
 
@@ -1413,7 +1432,9 @@ export class SeaEngine {
     const dateConcepts = parsedQuery.dateConcepts ?? [];
     const hasDates = dateConcepts.length > 0;
     const isPureDateQuery = hasDates && parsedQuery.concepts.length === 0;
-    const candidateLimit = Math.max((offset + limit) * 5, 100);
+    // Fixed offset-independent candidate window so cursor pagination traverses one deterministic
+    // ranked snapshot with zero duplicates or skips between pages and single-shot queries.
+    const candidateLimit = Math.max(SEARCH_CANDIDATE_POOL_CAP, limit);
 
     const pass1Map = new Map<
       string,
@@ -2757,18 +2778,21 @@ export class SeaEngine {
     );
 
     return {
-      viewerRealmId: query.viewerRealmId,
-      items: page,
-      totalMatched,
-      omittedCount: Math.max(0, totalMatched - offset - page.length),
-      vectorUsed,
-      ...(hasDates
-        ? { interpretedDates: dateConcepts.map((d) => d.label) }
-        : {}),
-      message:
-        page.length > 0
-          ? `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
-          : "No matching entries found within your visible realm scope.",
+      result: {
+        viewerRealmId: query.viewerRealmId,
+        items: page,
+        totalMatched,
+        omittedCount: Math.max(0, totalMatched - offset - page.length),
+        vectorUsed,
+        ...(hasDates
+          ? { interpretedDates: dateConcepts.map((d) => d.label) }
+          : {}),
+        message:
+          page.length > 0
+            ? `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
+            : "No matching entries found within your visible realm scope.",
+      },
+      hasMore: page.length > 0 && offset + page.length < candidates.length,
     };
   }
 
@@ -5834,7 +5858,7 @@ export class SeaEngine {
     const limit = Math.max(1, Math.min(params.limit ?? 10, 200));
     const offset = parseNumericCursor(params.cursor);
 
-    const recallRes = await this.recall({
+    const { result: recallRes, hasMore } = await this.recallInternal({
       actor: params.actor,
       viewerRealmId: viewerRealm.id,
       scopeCeiling: effectiveScope,
@@ -5889,8 +5913,9 @@ export class SeaEngine {
       ...(inDisplay ? { in: inDisplay } : {}),
       ...(aboutDisplay ? { about: aboutDisplay } : {}),
       ...(scopeSummary ? { scopeSummary } : {}),
-      nextCursor:
-        recallRes.omittedCount > 0 ? String(offset + recallRes.items.length) : null,
+      nextCursor: hasMore
+        ? String(offset + recallRes.items.length)
+        : null,
     };
   }
 
