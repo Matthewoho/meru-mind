@@ -2309,6 +2309,7 @@ export class MindPulseStore {
     opts?: {
       redactedTitles?: ReadonlyArray<string>;
       purgeSearchTrails?: boolean;
+      knownStructuredRefs?: ReadonlySet<string>;
     },
   ): number {
     const target = ref.trim();
@@ -2357,8 +2358,14 @@ export class MindPulseStore {
       detailMatchesRedacted(item.detail);
 
     let purgedCount = 0;
-    const isStructuredFocusRef = (f: string): boolean =>
-      /^(\/[a-z0-9._/-]*|[a-z][a-z0-9_-]*:[a-z0-9._:@/-]+)$/i.test(f);
+    const knownRefs = opts?.knownStructuredRefs;
+    const isPreservedDeclaredRef = (val: string): boolean => {
+      if (!purgeSearch) return true;
+      if (knownRefs) {
+        return knownRefs.has(val.trim().toLowerCase());
+      }
+      return false;
+    };
     for (const [compositeKey, entry] of this.entries.entries()) {
       if (entry.orgId !== orgId) continue;
       let changed = false;
@@ -2387,7 +2394,7 @@ export class MindPulseStore {
         (f) =>
           !matchesRef(f) &&
           !containsRedactedNeedle(f) &&
-          !(purgeSearch && !isStructuredFocusRef(f)),
+          isPreservedDeclaredRef(f),
       );
       if (nextFocus.length !== entry.focus.length) {
         purgedCount += entry.focus.length - nextFocus.length;
@@ -2395,7 +2402,10 @@ export class MindPulseStore {
       }
 
       const nextDeclaredKeys = entry.declaredKeys.filter(
-        (k) => !matchesRef(k.key) && !containsRedactedNeedle(k.key),
+        (k) =>
+          !matchesRef(k.key) &&
+          !containsRedactedNeedle(k.key) &&
+          isPreservedDeclaredRef(k.key),
       );
       if (nextDeclaredKeys.length !== entry.declaredKeys.length) {
         purgedCount += entry.declaredKeys.length - nextDeclaredKeys.length;

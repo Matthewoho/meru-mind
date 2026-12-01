@@ -2466,7 +2466,12 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       query: `${"Shift ".repeat(12)}x ${longTitle}`,
     });
 
-    // Agent C performs unrelated non-search work (plus a 140-char truncated note containing a second redacted title)
+    // Agent C performs unrelated non-search work (plus a 140-char truncated note, a spoofed service: focus, AND a real Unicode object `service:网关` focus!)
+    await admin.createObject({
+      in: "/cases",
+      kind: "service",
+      name: "网关",
+    });
     const longNoteTitle = `NoteBoundaryMarker${"z".repeat(132)}Tail`;
     const written2 = await botA.write({
       in: "/cases",
@@ -2474,6 +2479,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       title: longNoteTitle,
       body: "Long note boundary title redaction test.",
     });
+    const spoofedFocus = `service:${"f".repeat(92)}${longNoteTitle}`.slice(0, 120);
     const pulseDeclareRes = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: {
@@ -2484,7 +2490,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       },
       body: JSON.stringify({
         realmRef: "/cases",
-        focus: ["/cases", `Review ${longNoteTitle.slice(0, 100)}`],
+        focus: ["/cases", "service:网关", spoofedFocus],
       }),
     });
     expect(pulseDeclareRes.status).toBe(200);
@@ -2549,7 +2555,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     ).toEqual([]);
     const bystanderAfter = afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!;
     expect(bystanderAfter.note).toBeNull();
-    expect(bystanderAfter.focus).toEqual(["/cases"]);
+    expect(bystanderAfter.focus).toEqual(["/cases", "service:网关"]);
     expect(bystanderAfter.trail.length).toBe(1);
     expect(bystanderAfter.lastWrite?.summary).toContain("UnrelatedBenchWork");
 

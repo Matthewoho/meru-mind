@@ -572,9 +572,45 @@ export function withLivePulse(
           priorRecord.title.trim()
             ? [priorRecord.title]
             : undefined;
+        const knownStructuredRefs = new Set<string>();
+        const realms = ctx.db.listRealms(out.orgId);
+        const realmPathById = new Map<string, string>();
+        for (const r of realms) {
+          realmPathById.set(r.id, r.path);
+          knownStructuredRefs.add(r.path.toLowerCase());
+          knownStructuredRefs.add(r.id.toLowerCase());
+        }
+        const objs = ctx.db.listObjects({ orgId: out.orgId });
+        const objById = new Map<string, (typeof objs)[number]>();
+        for (const obj of objs) {
+          objById.set(obj.id, obj);
+          const canonical = `${obj.kind}:${obj.name}`.toLowerCase();
+          knownStructuredRefs.add(canonical);
+          knownStructuredRefs.add(obj.id.toLowerCase());
+          const rPath = realmPathById.get(obj.realmId);
+          if (rPath) {
+            const prefix = rPath === "/" ? "" : rPath;
+            knownStructuredRefs.add(`${prefix}/${canonical}`.toLowerCase());
+          }
+        }
+        if (objs.length > 0) {
+          const aliases = ctx.db.listObjectAliases(objs.map((o) => o.id));
+          for (const al of aliases) {
+            const owner = objById.get(al.objectId);
+            if (!owner) continue;
+            const aliasRef = `${owner.kind}:${al.alias}`.toLowerCase();
+            knownStructuredRefs.add(aliasRef);
+            const rPath = realmPathById.get(owner.realmId);
+            if (rPath) {
+              const prefix = rPath === "/" ? "" : rPath;
+              knownStructuredRefs.add(`${prefix}/${aliasRef}`.toLowerCase());
+            }
+          }
+        }
         ctx.pulseStore.purgeTargetRef(out.orgId, out.entryId, {
           redactedTitles,
           purgeSearchTrails: true,
+          knownStructuredRefs,
         });
         for (const distId of out.retractedDistillationIds ?? []) {
           ctx.pulseStore.purgeTargetRef(out.orgId, distId);
