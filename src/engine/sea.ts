@@ -132,6 +132,7 @@ import {
 import {
   BRIEF_UNFILED_COUNT_CAP,
   findUnfiledMentionsForObject,
+  isUnfiledSearchHit,
   UNFILED_RECORD_KINDS_SET,
 } from "./unfiled.js";
 import {
@@ -159,6 +160,163 @@ const VALID_DISTILLATION_LAYERS = new Set<string>([
 const MAX_SETTLE_NARRATIVE_CHARS = 32768;
 const MAX_CARD_OBJECT_SOURCES = 1000;
 const SEARCH_CANDIDATE_POOL_CAP = 500;
+
+export interface SearchRankingKeys {
+  coverageTier: number;
+  coverageRatioBand: number;
+  lexicalMatchFlag: number;
+  statusPriority: number;
+  authorityBand: number;
+  titleAllCoveredFlag: number;
+  relevanceBand: number;
+  authorityTier: number;
+  isOlderSameObjectSibling: number;
+  focusFlag: number;
+}
+
+export interface SearchRankingDimension {
+  readonly key: keyof SearchRankingKeys;
+  readonly direction: "desc" | "asc";
+  readonly min: number;
+  readonly max: number;
+  readonly scoreTerm: (c: SearchRankingKeys) => number;
+  /** True for every dimension strictly preceding `isOlderSameObjectSibling`. */
+  readonly inSiblingBucket: boolean;
+}
+
+/**
+ * Single declarative source of truth driving search lexicographic sorting,
+ * display score computation, and `isOlderSameObjectSibling` bucket keys.
+ *
+ * Weight-margin invariant: every dimension step strictly exceeds the maximum
+ * possible sum of all lower dimensions (`0.005 < 0.02`, `0.025 < 0.05`,
+ * `0.275 < 0.3`, `0.875 < 0.9`, `1.775 < 2`, `7.775 < 10`, `37.775 < 40`,
+ * `77.775 < 80`, `877.775 < 1000`), guaranteeing `Math.floor(score / 1000) === coverageTier`
+ * and `Math.sign(compareRankedCandidatesNonRecency(a, b)) === Math.sign(score(b) - score(a))`.
+ */
+export const SEARCH_RANKING_SPEC: readonly SearchRankingDimension[] = [
+  {
+    key: "coverageTier",
+    direction: "desc",
+    min: 0,
+    max: 4,
+    scoreTerm: (c) => c.coverageTier * 1000,
+    inSiblingBucket: true,
+  },
+  {
+    key: "coverageRatioBand",
+    direction: "desc",
+    min: 0,
+    max: 10,
+    scoreTerm: (c) => c.coverageRatioBand * 80,
+    inSiblingBucket: true,
+  },
+  {
+    key: "lexicalMatchFlag",
+    direction: "desc",
+    min: 0,
+    max: 1,
+    scoreTerm: (c) => c.lexicalMatchFlag * 40,
+    inSiblingBucket: true,
+  },
+  {
+    key: "statusPriority",
+    direction: "desc",
+    min: 0,
+    max: 3,
+    scoreTerm: (c) => c.statusPriority * 10,
+    inSiblingBucket: true,
+  },
+  {
+    key: "authorityBand",
+    direction: "desc",
+    min: 0,
+    max: 3,
+    scoreTerm: (c) => c.authorityBand * 2,
+    inSiblingBucket: true,
+  },
+  {
+    key: "titleAllCoveredFlag",
+    direction: "desc",
+    min: 0,
+    max: 1,
+    scoreTerm: (c) => c.titleAllCoveredFlag * 0.9,
+    inSiblingBucket: true,
+  },
+  {
+    key: "relevanceBand",
+    direction: "desc",
+    min: 1,
+    max: 3,
+    scoreTerm: (c) => (c.relevanceBand - 1) * 0.3,
+    inSiblingBucket: true,
+  },
+  {
+    key: "authorityTier",
+    direction: "desc",
+    min: 0,
+    max: 5,
+    scoreTerm: (c) => c.authorityTier * 0.05,
+    inSiblingBucket: true,
+  },
+  {
+    key: "isOlderSameObjectSibling",
+    direction: "asc",
+    min: 0,
+    max: 1,
+    scoreTerm: (c) => (1 - c.isOlderSameObjectSibling) * 0.02,
+    inSiblingBucket: false,
+  },
+  {
+    key: "focusFlag",
+    direction: "desc",
+    min: 0,
+    max: 1,
+    scoreTerm: (c) => c.focusFlag * 0.005,
+    inSiblingBucket: false,
+  },
+] as const;
+
+const SIBLING_BUCKET_KEYS: readonly (keyof SearchRankingKeys)[] =
+  SEARCH_RANKING_SPEC.filter((d) => d.inSiblingBucket).map((d) => d.key);
+
+export function normalizeExactTitle(s: string): string {
+  return s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+export function buildSiblingBucketKey(c: SearchRankingKeys): string {
+  let key = "";
+  for (let i = 0; i < SIBLING_BUCKET_KEYS.length; i += 1) {
+    if (i > 0) key += ":";
+    key += String(c[SIBLING_BUCKET_KEYS[i]!]);
+  }
+  return key;
+}
+
+export function compareRankedCandidatesNonRecency(
+  a: SearchRankingKeys,
+  b: SearchRankingKeys,
+): number {
+  for (let i = 0; i < SEARCH_RANKING_SPEC.length; i += 1) {
+    const dim = SEARCH_RANKING_SPEC[i]!;
+    const av = a[dim.key];
+    const bv = b[dim.key];
+    if (av !== bv) {
+      return dim.direction === "desc" ? bv - av : av - bv;
+    }
+  }
+  return 0;
+}
+
+export function computeRankedCandidateDisplayScore(
+  c: SearchRankingKeys,
+): number {
+  let score = 0;
+  for (let i = 0; i < SEARCH_RANKING_SPEC.length; i += 1) {
+    score += SEARCH_RANKING_SPEC[i]!.scoreTerm(c);
+  }
+  return score;
+}
 
 const NON_RULE_RECORD_KINDS: RecordKind[] = [
   "thing",
@@ -1756,7 +1914,7 @@ export class SeaEngine {
     );
 
     type MatchSource = "pass1" | "pass2" | "vector" | "filter";
-    interface RankedCandidate {
+    interface RankedCandidate extends SearchRankingKeys {
       id: string;
       sourceType: "record" | "seabed" | "distillation";
       record?: LedgerRecord;
@@ -1766,17 +1924,8 @@ export class SeaEngine {
       occurredAt: string | null;
       createdAt: string;
       matchedBy: Array<"filter" | "fts" | "vector">;
-      coverageTier: number;
-      coverageRatioBand: number;
-      lexicalMatchFlag: number;
-      statusPriority: number;
-      authorityBand: number;
-      authorityTier: number;
       matchSource: MatchSource;
       rawRelevance: number;
-      relevanceBand: number;
-      isOlderSameObjectSibling: number;
-      focusFlag: number;
       objectIds: string[];
       bestPassage?: { text: string; start: number; end: number; totalLen: number };
     }
@@ -1787,6 +1936,7 @@ export class SeaEngine {
 
     const concepts = parsedQuery.concepts;
     const totalConceptCount = concepts.length + dateConcepts.length;
+    const normalizedRawQuery = normalizeExactTitle(query.query);
     const conceptDf = new Int32Array(concepts.length);
     let ftsRejectedByJsCount = 0;
     let vectorOnlyHydratedCount = 0;
@@ -2210,21 +2360,31 @@ export class SeaEngine {
         return null;
       }
 
-      // Compute coverageTier, coverageRatioBand, lexicalMatchFlag, and comparable matchSource/rawRelevance.
+      // Compute coverageTier, coverageRatioBand, lexicalMatchFlag, titleAllCoveredFlag, and comparable matchSource/rawRelevance.
       // SQLite bm25() returns NEGATIVE numbers (more negative = more relevant), so positive magnitude = -rank.
+      // Tier 4 is strictly reserved for active exact record title matches (normalized raw query === normalized record title);
+      // superseded records and synthetic seabed/distillation titles stay in Tier 3 so superseded history never outranks active entries or raw evidence.
+      const exactTitleMatch =
+        params.sourceType === "record" &&
+        params.status === "active" &&
+        normalizedRawQuery.length > 0 &&
+        normalizeExactTitle(params.titleText) === normalizedRawQuery;
+
       let coverageTier = 0;
       let coverageRatioBand = 0;
       let lexicalMatchFlag = 0;
+      let titleAllCoveredFlag = 0;
       let matchSource: MatchSource = "vector";
       let rawRelevance = vec ? vec.cosine : 0;
 
       const p1Magnitude = p1 ? Math.max(0, -p1.rank) : null;
       const p2Magnitude = p2 ? Math.max(0, -p2.rank) : null;
 
-      if (hasLexicalOrDate && titleAllCovered) {
+      if (hasLexicalOrDate && exactTitleMatch) {
         coverageTier = 4;
         coverageRatioBand = 10;
         lexicalMatchFlag = hasFts ? 1 : 0;
+        titleAllCoveredFlag = 0;
         if (p1Magnitude !== null) {
           matchSource = "pass1";
           rawRelevance = p1Magnitude;
@@ -2235,10 +2395,11 @@ export class SeaEngine {
           matchSource = "filter";
           rawRelevance = 0;
         }
-      } else if (hasLexicalOrDate && fullAllCovered) {
+      } else if (hasLexicalOrDate && (titleAllCovered || fullAllCovered)) {
         coverageTier = 3;
         coverageRatioBand = 10;
         lexicalMatchFlag = hasFts ? 1 : 0;
+        titleAllCoveredFlag = titleAllCovered ? 1 : 0;
         if (p1Magnitude !== null) {
           matchSource = "pass1";
           rawRelevance = p1Magnitude;
@@ -2358,6 +2519,7 @@ export class SeaEngine {
         lexicalMatchFlag,
         statusPriority,
         authorityBand,
+        titleAllCoveredFlag,
         authorityTier,
         matchSource,
         rawRelevance,
@@ -2592,11 +2754,11 @@ export class SeaEngine {
       }
     }
 
-    // Pre-compute unary isOlderSameObjectSibling within each exact
-    // (coverageTier, coverageRatioBand, lexicalMatchFlag, statusPriority, authorityBand, relevanceBand, authorityTier) bucket
+    // Pre-compute unary isOlderSameObjectSibling within each exact sibling bucket
+    // driven by SEARCH_RANKING_SPEC (all dimensions strictly preceding isOlderSameObjectSibling)
     const buckets = new Map<string, RankedCandidate[]>();
     for (const c of candidates) {
-      const bKey = `${c.coverageTier}:${c.coverageRatioBand}:${c.lexicalMatchFlag}:${c.statusPriority}:${c.authorityBand}:${c.relevanceBand}:${c.authorityTier}`;
+      const bKey = buildSiblingBucketKey(c);
       const list = buckets.get(bKey) ?? [];
       list.push(c);
       buckets.set(bKey, list);
@@ -2673,31 +2835,10 @@ export class SeaEngine {
       }
     }
 
-    // Step D: Strict total-order lexicographic sort (every key is unary; id breaks final ties)
+    // Step D: Strict total-order lexicographic sort driven by SEARCH_RANKING_SPEC (id breaks final ties)
     candidates.sort((a, b) => {
-      if (b.coverageTier !== a.coverageTier) return b.coverageTier - a.coverageTier;
-      if (b.coverageRatioBand !== a.coverageRatioBand) {
-        return b.coverageRatioBand - a.coverageRatioBand;
-      }
-      if (b.lexicalMatchFlag !== a.lexicalMatchFlag) {
-        return b.lexicalMatchFlag - a.lexicalMatchFlag;
-      }
-      if (b.statusPriority !== a.statusPriority) {
-        return b.statusPriority - a.statusPriority;
-      }
-      if (b.authorityBand !== a.authorityBand) {
-        return b.authorityBand - a.authorityBand;
-      }
-      if (b.relevanceBand !== a.relevanceBand) {
-        return b.relevanceBand - a.relevanceBand;
-      }
-      if (b.authorityTier !== a.authorityTier) {
-        return b.authorityTier - a.authorityTier;
-      }
-      if (a.isOlderSameObjectSibling !== b.isOlderSameObjectSibling) {
-        return a.isOlderSameObjectSibling - b.isOlderSameObjectSibling;
-      }
-      if (b.focusFlag !== a.focusFlag) return b.focusFlag - a.focusFlag;
+      const nonRecency = compareRankedCandidatesNonRecency(a, b);
+      if (nonRecency !== 0) return nonRecency;
       return compareRecencyDesc(a, b);
     });
 
@@ -2731,20 +2872,9 @@ export class SeaEngine {
     }
     vis.preloadRefs(pageRefs);
 
-    const computeDisplayScore = (c: RankedCandidate): number =>
-      c.coverageTier * 1000 +
-      c.coverageRatioBand * 80 +
-      c.lexicalMatchFlag * 40 +
-      c.statusPriority * 10 +
-      c.authorityBand * 2 +
-      (c.relevanceBand - 1) * 0.5 +
-      c.authorityTier * 0.05 +
-      (1 - c.isOlderSameObjectSibling) * 0.02 +
-      c.focusFlag * 0.005;
-
     const page: RecallItem[] = annotateRecallPage(
       pageCandidates.map((c) => {
-        const displayScore = computeDisplayScore(c);
+        const displayScore = computeRankedCandidateDisplayScore(c);
         if (c.record) {
           return toRecordItem(
             c.record,
@@ -5889,7 +6019,7 @@ export class SeaEngine {
             seenItemRefs.add(o.ref);
             objCounts.set(o.ref, (objCounts.get(o.ref) ?? 0) + 1);
           }
-        } else if (item.sourceType === "record" && item.kind !== "rule") {
+        } else if (isUnfiledSearchHit(item)) {
           unfiledCount += 1;
         }
       }

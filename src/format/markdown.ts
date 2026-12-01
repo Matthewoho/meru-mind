@@ -5,6 +5,7 @@ import {
   formatShellSafeArg,
   formatShellSafeObjectRef,
 } from "../engine/refs.js";
+import { isUnfiledSearchHit } from "../engine/unfiled.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
 import type {
@@ -1438,7 +1439,7 @@ export function formatSearchMarkdown(res: SearchResult): string {
         const extra =
           item.objectRefs.length > 2 ? ` +${item.objectRefs.length - 2}` : "";
         objectLabel = ` about ${shown}${extra}`;
-      } else if (item.sourceType === "record" && item.kind !== "rule") {
+      } else if (isUnfiledSearchHit(item)) {
         objectLabel = " [unfiled]";
       }
       const truncBadge = item.truncated

@@ -7,7 +7,12 @@ import {
 } from "../format/inactive-badges.js";
 import { extractReadableText } from "../format/snippet.js";
 import type { DbPort } from "../ports.js";
-import type { LedgerRecord, MindObject, RecordKind } from "../types.js";
+import type {
+  LedgerRecord,
+  MindObject,
+  RecallItem,
+  RecordKind,
+} from "../types.js";
 
 /**
  * Everyday record kinds eligible for `unfiled` / `mentions` / triage.
@@ -112,6 +117,22 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
   for (const tag of resourceTags) {
     if (visibleObjectKeySet.has(tag.trim().toLowerCase())) return false;
   }
+  return true;
+}
+
+/**
+ * Single shared predicate for whether a sanitized search hit counts as unfiled in
+ * `SearchResult.scopeSummary` and CLI Markdown (`[unfiled]`).
+ *
+ * Excludes distillations and realm-wide `rule` records (0-object rules are realm invariants,
+ * not unfiled). Covers both non-rule `record` hits and `seabed` (raw) hits with zero visible `objectRefs`.
+ */
+export function isUnfiledSearchHit(
+  item: Pick<RecallItem, "sourceType" | "kind" | "objectRefs">,
+): boolean {
+  if (item.objectRefs && item.objectRefs.length > 0) return false;
+  if (item.sourceType === "distillation") return false;
+  if (item.sourceType === "record" && item.kind === "rule") return false;
   return true;
 }
 

@@ -55,6 +55,7 @@ export {
   buildVisibleObjectLookup,
   findUnfiledMentionsForObject,
   isRecordUnfiledRelativeToVisibleObjects,
+  isUnfiledSearchHit,
   type UnfiledMentionsResult,
 } from "./engine/unfiled.js";
 export type {

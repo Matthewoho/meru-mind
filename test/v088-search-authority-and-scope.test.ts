@@ -9,12 +9,21 @@ import {
   DEFAULT_SHELL_CSS,
   DEFAULT_SHELL_JS,
   formatSearchMarkdown,
+  isUnfiledSearchHit,
   LocalMindSurface,
   parseSearchQuery,
   type Actor,
   type MindEngine,
   type Principal,
 } from "../src/index.js";
+import {
+  buildSiblingBucketKey,
+  compareRankedCandidatesNonRecency,
+  computeRankedCandidateDisplayScore,
+  normalizeExactTitle,
+  SEARCH_RANKING_SPEC,
+  type SearchRankingKeys,
+} from "../src/engine/sea.js";
 
 const tempDirs: string[] = [];
 const openEngines: MindEngine[] = [];
@@ -575,7 +584,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(newerRule.id).toBeTruthy();
   });
 
-  it("4. Technical identifier search (automaticTrafficControl): pure finding corpus ranks exact explanation #1, body-only decision wins same-tier, title match escapes to Tier 4", async () => {
+  it("4. Technical identifier search (automaticTrafficControl): pure finding corpus ranks exact explanation #1; authorityBand beats non-exact title match while title match beats body-only within same band", async () => {
     const engine = await createMindEngine({
       homeDir: makeTempDir("meru-v088-t4-"),
       enableVector: false,
@@ -639,7 +648,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(mixedRes.items[0]?.id).toBe(incidentalDecision.id);
     expect(mixedRes.items[1]?.id).toBe(deepFinding.id);
 
-    // 4c. Finding with automaticTrafficControl in title escapes to Tier 4 and beats body-only decision!
+    // 4c. Finding with non-exact title match stays in Tier 3 (titleAllCoveredFlag=1):
+    //     authorityBand beats non-exact title match (decision #1), while titleFinding (#2) beats body-only deepFinding (#3)
     const titleFinding = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
@@ -654,9 +664,12 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       query: "automaticTrafficControl",
       limit: 5,
     });
-    expect(titleRes.items[0]?.id).toBe(titleFinding.id);
-    expect(Math.floor(titleRes.items[0]!.score / 1000)).toBe(4);
-    expect(titleRes.items[1]?.id).toBe(incidentalDecision.id);
+    expect(titleRes.items.slice(0, 3).map((i) => i.id)).toEqual([
+      incidentalDecision.id,
+      titleFinding.id,
+      deepFinding.id,
+    ]);
+    expect(Math.floor(titleRes.items[1]!.score / 1000)).toBe(3);
   });
 
   it("5. Weak-match rule (coverageTier === 1) NEVER outranks full-match finding (coverageTier === 3)", async () => {
@@ -1473,4 +1486,387 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(pastCap.items).toHaveLength(0);
     expect(pastCap.nextCursor).toBeNull();
   }, 25_000);
+
+  it("13. P1 #1 regression — colloquial draft title (dated & undated) NEVER hijacks Tier 4 over official rule", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t13-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { rootRealm } = engine.ledger.createOrg({
+      name: "ColloquialDraftOrg",
+      policy: "open",
+    });
+
+    const repeatSpam = Array.from({ length: 24 }, () => "发生产 怎么发生产").join(" ");
+    const undatedColloquial = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "怎么发生产：试点手记",
+      payload: { body: repeatSpam },
+      occurredAt: null,
+    });
+    const datedColloquial = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "怎么发生产：试点手记",
+      payload: { body: `${repeatSpam} 补充复盘记录` },
+      occurredAt: "2026-11-28T10:00:00.000Z",
+    });
+    const officialRule = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "rule",
+      title: "生产部署审批规范",
+      payload: { body: "发生产前应完成审批和回滚计划。" },
+      occurredAt: "2026-11-20T10:00:00.000Z",
+    });
+
+    for (const q of ["怎么发生产", "为什么发生产"]) {
+      const res = await engine.sea.search({
+        actor: agentWorker,
+        viewerRealmId: rootRealm.id,
+        query: q,
+        limit: 10,
+      });
+      expect(res.items.map((i) => i.id), `query=${q}`).toEqual([
+        officialRule.id,
+        datedColloquial.id,
+        undatedColloquial.id,
+      ]);
+      // All three stay in Tier 3; authorityBand strictly separates rule (3) > dated finding (1) > undated finding (0)
+      expect(Math.floor(res.items[0]!.score / 1000)).toBe(3);
+      expect(Math.floor(res.items[1]!.score / 1000)).toBe(3);
+      expect(Math.floor(res.items[2]!.score / 1000)).toBe(3);
+    }
+  });
+
+  it("14. P1 #2 regression & strict exact-title boundaries: exact record title beats suffixed follow-up, 1-char mismatch stays Tier 3, undated title match loses to dated body match, seabed synthetic title never enters Tier 4", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t14-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { rootRealm } = engine.ledger.createOrg({
+      name: "ExactTitleBoundaryOrg",
+      policy: "open",
+    });
+
+    const repeatOrig = Array.from({ length: 24 }, () => "蓝绿切换演练草稿").join(" ");
+    const exactDraft = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "蓝绿切换演练草稿",
+      payload: { body: "初版演练草稿内容。" },
+      occurredAt: null,
+    });
+    const suffixedFollowup = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "蓝绿切换演练草稿：后续评审纪要",
+      payload: { body: repeatOrig },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+
+    // 14a. Exact title query: literal exact-title undated record enters Tier 4 and beats dated suffixed follow-up (Tier 3)
+    const exactRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "蓝绿切换演练草稿",
+      limit: 5,
+    });
+    expect(exactRes.items.map((i) => i.id)).toEqual([
+      exactDraft.id,
+      suffixedFollowup.id,
+    ]);
+    expect(Math.floor(exactRes.items[0]!.score / 1000)).toBe(4);
+    expect(Math.floor(exactRes.items[1]!.score / 1000)).toBe(3);
+
+    // 14b. 1-char mismatch ("蓝绿切换演练草") MUST NOT enter Tier 4
+    const mismatchRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "蓝绿切换演练草",
+      limit: 5,
+    });
+    for (const it of mismatchRes.items) {
+      expect(Math.floor(it.score / 1000)).toBeLessThan(4);
+    }
+    expect(Math.floor(mismatchRes.items[0]!.score / 1000)).toBe(3);
+
+    // 14c. Undated title-matched finding loses to dated body-matched finding (authorityBand 0 vs 1)
+    const undatedTitleFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "熔断降级阈值：历史备忘",
+      payload: { body: "熔断降级阈值 熔断降级阈值 熔断降级阈值" },
+      occurredAt: null,
+    });
+    const datedBodyFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "finding",
+      title: "线上稳定性复盘",
+      payload: { body: "复盘确认了核心接口的熔断降级阈值配置。" },
+      occurredAt: "2026-11-25T10:00:00.000Z",
+    });
+    const bandRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "熔断降级阈值",
+      limit: 5,
+    });
+    expect(bandRes.items.map((i) => i.id)).toEqual([
+      datedBodyFinding.id,
+      undatedTitleFinding.id,
+    ]);
+    expect(Math.floor(bandRes.items[0]!.score / 1000)).toBe(3);
+    expect(Math.floor(bandRes.items[1]!.score / 1000)).toBe(3);
+
+    // 14d. Seabed raw entry whose synthetic title ("evidence:canary-synth-topic") matches query verbatim NEVER enters Tier 4
+    const seabedExact = await engine.ledger.captureSeabed({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "evidence",
+      topicId: "canary-synth-topic",
+      text: "Raw log referencing evidence:canary-synth-topic directly.",
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    expect(normalizeExactTitle(`evidence:${seabedExact.topicId}`)).toBe(
+      normalizeExactTitle("evidence:canary-synth-topic"),
+    );
+    const seabedRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "evidence:canary-synth-topic",
+      limit: 5,
+    });
+    const seaHit = seabedRes.items.find((i) => i.id === seabedExact.id)!;
+    expect(seaHit).toBeDefined();
+    expect(Math.floor(seaHit.score / 1000)).toBeLessThan(4);
+
+    // 14e. Superseded record with exact title NEVER hijacks Tier 4 over its active successor under --history
+    const oldExact = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "decision",
+      title: "旧版发版方案",
+      payload: { body: "旧版方案正文" },
+      occurredAt: "2026-10-01T10:00:00.000Z",
+    });
+    const activeReplacement = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "decision",
+      title: "旧版发版方案（已被新版替代）",
+      payload: { body: "取代旧版发版方案后的现行流程" },
+      supersedesId: oldExact.id,
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    const histRes = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "旧版发版方案",
+      history: true,
+      limit: 5,
+    });
+    expect(histRes.items[0]?.id).toBe(activeReplacement.id);
+    const oldHit = histRes.items.find((i) => i.id === oldExact.id)!;
+    expect(Math.floor(oldHit.score / 1000)).toBeLessThan(4);
+  });
+
+  it("15. Declarative ranking table property test: comparator sign === display score sign & floor(score/1000) === coverageTier across all 10 non-recency dimensions", () => {
+    // 15a. Verify sibling bucket key includes every dimension strictly preceding isOlderSameObjectSibling
+    const siblingIdx = SEARCH_RANKING_SPEC.findIndex(
+      (d) => d.key === "isOlderSameObjectSibling",
+    );
+    expect(siblingIdx).toBe(8);
+    expect(SEARCH_RANKING_SPEC.map((d) => d.key)).toEqual([
+      "coverageTier",
+      "coverageRatioBand",
+      "lexicalMatchFlag",
+      "statusPriority",
+      "authorityBand",
+      "titleAllCoveredFlag",
+      "relevanceBand",
+      "authorityTier",
+      "isOlderSameObjectSibling",
+      "focusFlag",
+    ]);
+    for (let i = 0; i < SEARCH_RANKING_SPEC.length; i += 1) {
+      expect(SEARCH_RANKING_SPEC[i]!.inSiblingBucket).toBe(i < siblingIdx);
+    }
+
+    // 15b. Adversarial extremal boundary tests for EVERY dimension i (min-above vs max-below)
+    for (let i = 0; i < SEARCH_RANKING_SPEC.length; i += 1) {
+      const dim = SEARCH_RANKING_SPEC[i]!;
+      const higher: Record<string, number> = {};
+      const lower: Record<string, number> = {};
+      for (let j = 0; j < SEARCH_RANKING_SPEC.length; j += 1) {
+        const d = SEARCH_RANKING_SPEC[j]!;
+        if (j < i) {
+          higher[d.key] = d.min;
+          lower[d.key] = d.min;
+        } else if (j === i) {
+          // Smallest 1-step advantage on dimension i
+          if (d.direction === "desc") {
+            higher[d.key] = d.min + 1;
+            lower[d.key] = d.min;
+          } else {
+            higher[d.key] = d.min;
+            lower[d.key] = d.min + 1;
+          }
+        } else {
+          // Worst possible values on all lower dimensions for `higher`, best possible for `lower`
+          if (d.direction === "desc") {
+            higher[d.key] = d.min;
+            lower[d.key] = d.max;
+          } else {
+            higher[d.key] = d.max;
+            lower[d.key] = d.min;
+          }
+        }
+      }
+      const a = higher as unknown as SearchRankingKeys;
+      const b = lower as unknown as SearchRankingKeys;
+      const cmp = compareRankedCandidatesNonRecency(a, b);
+      const sa = computeRankedCandidateDisplayScore(a);
+      const sb = computeRankedCandidateDisplayScore(b);
+      expect(cmp, `dim=${dim.key}`).toBeLessThan(0);
+      expect(sa, `dim=${dim.key} score overflow`).toBeGreaterThan(sb);
+      expect(Math.sign(cmp)).toBe(Math.sign(sb - sa));
+      expect(Math.floor(sa / 1000)).toBe(a.coverageTier);
+      expect(Math.floor(sb / 1000)).toBe(b.coverageTier);
+      if (i < siblingIdx) {
+        expect(buildSiblingBucketKey(a)).not.toBe(buildSiblingBucketKey(b));
+      } else {
+        expect(buildSiblingBucketKey(a)).toBe(buildSiblingBucketKey(b));
+      }
+    }
+
+    // 15c. Deterministic PRNG sweep over 2,000 random candidate pairs across full domain
+    let seed = 0x5eed_0886;
+    const nextRand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x1_0000_0000;
+    };
+    const randomCandidate = (): SearchRankingKeys => {
+      const obj: Record<string, number> = {};
+      for (const d of SEARCH_RANKING_SPEC) {
+        const span = d.max - d.min + 1;
+        obj[d.key] = d.min + Math.floor(nextRand() * span);
+      }
+      return obj as unknown as SearchRankingKeys;
+    };
+
+    for (let t = 0; t < 2000; t += 1) {
+      const a = randomCandidate();
+      const b = randomCandidate();
+      const cmp = compareRankedCandidatesNonRecency(a, b);
+      const sa = computeRankedCandidateDisplayScore(a);
+      const sb = computeRankedCandidateDisplayScore(b);
+      expect(Math.floor(sa / 1000)).toBe(a.coverageTier);
+      expect(Math.floor(sb / 1000)).toBe(b.coverageTier);
+      expect(Math.sign(cmp)).toBe(Math.sign(sb - sa));
+    }
+  });
+
+  it("16. P2 #1 regression — raw/seabed hit linked only to hidden sibling object in tree mode shows [unfiled] and counts in scopeSummary/Scope line without leaking hidden object", async () => {
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t16-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "RawUnfiledTreeOrg",
+      policy: "tree",
+    });
+    const teamA = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "team-a",
+      name: "Team A",
+    });
+    const teamB = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "team-b",
+      name: "Team B",
+    });
+
+    const svcRelease = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: teamA.id,
+      kind: "service",
+      name: "release-control",
+    });
+    const hiddenObjB = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: teamB.id,
+      kind: "service",
+      name: "hidden-ledger-vault",
+    });
+
+    const teamAFinding = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: teamA.id,
+      kind: "finding",
+      title: "发布控制面观察记录",
+      payload: { body: "canary-raw-unfiled-token 在 release-control 已验证。" },
+      occurredAt: "2026-11-29T10:00:00.000Z",
+    });
+    engine.objects.linkEntryObject({
+      actor: humanAlice,
+      viewerRealmId: teamA.id,
+      entryId: teamAFinding.id,
+      objectId: svcRelease.id,
+    });
+
+    // Root raw evidence visible to /team-a (ancestor seabed), linked ONLY to hidden object under unmounted /team-b
+    const rootRaw = await engine.ledger.captureSeabed({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      kind: "evidence",
+      topicId: "ops-audit",
+      text: "canary-raw-unfiled-token 原始审计日志证据。",
+      objectIds: [hiddenObjB.id],
+      occurredAt: "2026-11-28T10:00:00.000Z",
+    });
+
+    const res = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: teamA.id,
+      query: "canary-raw-unfiled-token",
+      limit: 10,
+    });
+    expect(JSON.stringify(res)).not.toContain("hidden-ledger-vault");
+    expect(JSON.stringify(res)).not.toContain(hiddenObjB.id);
+    expect(res.items).toHaveLength(2);
+
+    const rawHit = res.items.find((i) => i.id === rootRaw.id)!;
+    expect(rawHit).toBeDefined();
+    expect(rawHit.sourceType).toBe("seabed");
+    expect(rawHit.objectRefs).toBeUndefined();
+    expect(isUnfiledSearchHit(rawHit)).toBe(true);
+
+    expect(res.scopeSummary).toEqual({
+      objects: [{ ref: "service:release-control", count: 1 }],
+      unfiledCount: 1,
+    });
+
+    const md = formatSearchMarkdown(res);
+    expect(md).not.toContain("hidden-ledger-vault");
+    expect(md).toContain(
+      "Scope: hits span `service:release-control`×1, unfiled×1 — no single hit is universal; narrow with --about <ref>",
+    );
+    const rawLine = md.split("\n").find((l) => l.includes(rootRaw.id))!;
+    expect(rawLine).toContain("[unfiled]");
+  });
 });
