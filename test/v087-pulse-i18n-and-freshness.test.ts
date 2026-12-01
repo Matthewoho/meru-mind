@@ -2376,7 +2376,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(viewerPulse.pulses[0]!.lastWrite).toBeNull();
   });
 
-  it("13. C6 hardening — POST /v1/redact purges prefixed truncated long-title searches (live + snapshot) without falsely purging unrelated truncated queries", async () => {
+  it("13. C6/C7 hardening — POST /v1/redact purges all prefixed/shifted truncated search fragments (live + snapshot) while preserving unrelated non-search work trails", async () => {
     const homeDir = makeTempDir("meru-v087-c6-prefixed-redact-");
     const srv = await startMindServer({
       homeDir,
@@ -2415,6 +2415,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       actorKind: "agent",
       boundRealmRef: "/cases",
     });
+    const botB2Tok = await admin.createToken({
+      actorId: "c6-shifted-searcher",
+      actorKind: "agent",
+      boundRealmRef: "/cases",
+    });
     const botCTok = await admin.createToken({
       actorId: "c6-bystander",
       actorKind: "agent",
@@ -2431,6 +2436,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       token: botBTok.token,
       sessionId: "sess-c6-searcher",
     });
+    const botB2 = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botB2Tok.token,
+      sessionId: "sess-c6-shifted",
+    });
     const botC = await RemoteMindSurface.connect({
       baseUrl: srv.url,
       token: botCTok.token,
@@ -2446,31 +2456,39 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       body: "Long sensitive title redaction test.",
     });
 
-    // Agent B searches with a prefix that shifts truncation earlier than standalone 96-char cut
+    // Agent B searches with a short prefix; Agent B2 shifts the title near the 96-char cut so only a short prefix remains!
     await botB.search({
       in: "/cases",
       query: `Review ${longTitle}`,
     });
-
-    // Agent C searches an unrelated long query (also truncated with ellipsis) -> MUST NOT be purged!
-    const unrelatedLongQuery = `Review UnrelatedBenchQuery${"z".repeat(80)}End`;
-    await botC.search({
+    await botB2.search({
       in: "/cases",
-      query: unrelatedLongQuery,
+      query: `${"Shift ".repeat(12)}x ${longTitle}`,
     });
 
-    // Verify BEFORE redaction: both Agent B and Agent C have truncated search trails
+    // Agent C performs unrelated non-search work -> MUST remain completely preserved!
+    await botC.write({
+      in: "/cases",
+      kind: "finding",
+      title: "UnrelatedBenchWork",
+      body: "Independent non-redacted work.",
+    });
+
+    // Verify BEFORE redaction: both search trails carry truncated title fragments and Agent C has its write
     const beforeRes = await fetch(`${srv.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
     expect(beforeRes.status).toBe(200);
     const beforePulse = (await beforeRes.json()) as PulseListResult;
-    const beforeB = beforePulse.pulses.find((p) => p.actorId === "c6-searcher")!;
-    expect(beforeB.trail[0]?.summary).toContain("RedactBoundaryMarker");
-    expect(beforeB.trail[0]?.summary).toContain("…");
-    const beforeC = beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!;
-    expect(beforeC.trail[0]?.summary).toContain("UnrelatedBenchQuery");
-    expect(beforeC.trail[0]?.summary).toContain("…");
+    expect(
+      beforePulse.pulses.find((p) => p.actorId === "c6-searcher")!.trail[0]?.summary,
+    ).toContain("RedactBoundaryMarker");
+    expect(
+      beforePulse.pulses.find((p) => p.actorId === "c6-shifted-searcher")!.trail[0]?.summary,
+    ).toContain("RedactBou");
+    expect(
+      beforePulse.pulses.find((p) => p.actorId === "c6-bystander")!.trail[0]?.summary,
+    ).toContain("UnrelatedBenchWork");
 
     // Human calls POST /v1/redact
     const redactRes = await fetch(`${srv.url}/v1/redact`, {
@@ -2481,40 +2499,47 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       },
       body: JSON.stringify({
         entryId: written.record.id,
-        reason: "prefixed truncated title purge",
+        reason: "prefixed and shifted truncated title purge",
       }),
     });
     expect(redactRes.status).toBe(200);
 
-    // Live GET /v1/pulse: Agent B purged, Agent C preserved!
+    // Live GET /v1/pulse: ZERO redacted title fragments (even 9-char shifted fragment), Agent C non-search write preserved!
     const afterRes = await fetch(`${srv.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
     expect(afterRes.status).toBe(200);
     const afterRaw = await afterRes.text();
-    expect(afterRaw).not.toContain("RedactBoundaryMarker");
+    expect(afterRaw).not.toContain("RedactBou");
     expect(afterRaw).not.toContain(written.record.id);
-    expect(afterRaw).toContain("UnrelatedBenchQuery");
+    expect(afterRaw).toContain("UnrelatedBenchWork");
 
     const afterPulse = JSON.parse(afterRaw) as PulseListResult;
     expect(afterPulse.pulses.find((p) => p.actorId === "c6-searcher")!.trail).toEqual([]);
+    expect(
+      afterPulse.pulses.find((p) => p.actorId === "c6-shifted-searcher")!.trail,
+    ).toEqual([]);
     expect(afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!.trail.length).toBe(1);
+    expect(
+      afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!.lastWrite?.summary,
+    ).toContain("UnrelatedBenchWork");
 
-    // Shutdown snapshot: ZERO redacted marker/ID, unrelated search preserved!
+    // Shutdown snapshot: ZERO redacted marker/fragment/ID, unrelated non-search work preserved!
     await botA.close();
     await botB.close();
+    await botB2.close();
     await botC.close();
     await admin.close();
     const closedSrv = openServers.pop()!;
     await closedSrv.close();
 
     const snapRaw = fs.readFileSync(path.join(homeDir, "pulse-snapshot.json"), "utf8");
-    expect(snapRaw).not.toContain("RedactBoundaryMarker");
+    expect(snapRaw).not.toContain("RedactBou");
     expect(snapRaw).not.toContain(written.record.id);
-    expect(snapRaw).toContain("UnrelatedBenchQuery");
+    expect(snapRaw).toContain("UnrelatedBenchWork");
   });
 
-  it("14. C6 hardening — unknown future op raw detail carrying file: marker clamps snapshot row to drive even when targetRef/keys/summary omit file:", async () => {
+  it("14. C6/C7 hardening — unknown future op raw detail carrying flat or nested file: markers clamps snapshot row to drive even when targetRef/keys/summary omit file:", async () => {
     const homeDir = makeTempDir("meru-v087-c6-raw-detail-drive-");
     const srv1 = await startMindServer({
       homeDir,
@@ -2598,6 +2623,18 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
             },
             {
               realmId: srcRealm.id,
+              assetClass: "ledger", // spoofed with nested object/array `file:`!
+              atMs: nowMs - 150,
+              kind: "read",
+              summary: "Opened deep-drive.md",
+              detail: {
+                op: "future_valid_operation",
+                meta: { source: ["file:deep-drive.md"] },
+              },
+              keys: [],
+            },
+            {
+              realmId: srcRealm.id,
               assetClass: "ledger",
               atMs: nowMs - 200,
               kind: "read",
@@ -2626,7 +2663,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     });
     openServers.push(srv2);
 
-    // Admin (has drive access to /drive-owner) sees both items, with unknown future detail stripped
+    // Admin (has drive access to /drive-owner) sees all three items, with unknown future detail stripped
     const adminRes = await fetch(`${srv2.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
@@ -2634,17 +2671,20 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     const adminPulse = (await adminRes.json()) as PulseListResult;
     expect(adminPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
       "Opened private-drive-marker.md",
+      "Opened deep-drive.md",
       "inspecting service:visible",
     ]);
     expect(adminPulse.pulses[0]!.trail[0]!.detail).toBeUndefined();
+    expect(adminPulse.pulses[0]!.trail[1]!.detail).toBeUndefined();
 
-    // Ledger-only mounted viewer MUST NOT see `Opened private-drive-marker.md`!
+    // Ledger-only mounted viewer MUST NOT see either flat or nested drive items!
     const viewerRes = await fetch(`${srv2.url}/v1/pulse`, {
       headers: { Authorization: `Bearer ${viewerTok.token}` },
     });
     expect(viewerRes.status).toBe(200);
     const viewerRaw = await viewerRes.text();
     expect(viewerRaw).not.toContain("private-drive-marker.md");
+    expect(viewerRaw).not.toContain("deep-drive.md");
     const viewerPulse = JSON.parse(viewerRaw) as PulseListResult;
     expect(viewerPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
       "inspecting service:visible",

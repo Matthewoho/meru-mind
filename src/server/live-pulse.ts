@@ -574,6 +574,7 @@ export function withLivePulse(
             : undefined;
         ctx.pulseStore.purgeTargetRef(out.orgId, out.entryId, {
           redactedTitles,
+          purgeSearchTrails: true,
         });
         for (const distId of out.retractedDistillationIds ?? []) {
           ctx.pulseStore.purgeTargetRef(out.orgId, distId);

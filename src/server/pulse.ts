@@ -420,21 +420,21 @@ function sanitizeTargetRef(raw?: string | null): string | undefined {
   return cleaned;
 }
 
-function hasRawDetailDriveMarker(rawDetail: Record<string, unknown>): boolean {
-  const hasFileMarker = (s: string): boolean => {
-    const cleaned = stripLoneSurrogates(s).replace(UNICODE_CTRL_AND_BIDI_RE, "");
-    return /\bfile:/i.test(s) || /\bfile:/i.test(cleaned);
-  };
-  for (const val of Object.values(rawDetail)) {
-    if (typeof val === "string" && hasFileMarker(val)) {
-      return true;
-    }
-    if (
-      Array.isArray(val) &&
-      val.some((el) => typeof el === "string" && hasFileMarker(el))
-    ) {
-      return true;
-    }
+function hasRawDetailDriveMarker(val: unknown, depth = 0): boolean {
+  if (depth > 8 || val === null || val === undefined) return false;
+  if (typeof val === "string") {
+    const cleaned = stripLoneSurrogates(val)
+      .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+      .replace(/\uFFFD/g, "");
+    return /\bfile:/i.test(val) || /\bfile:/i.test(cleaned);
+  }
+  if (Array.isArray(val)) {
+    return val.some((el) => hasRawDetailDriveMarker(el, depth + 1));
+  }
+  if (typeof val === "object") {
+    return Object.values(val as Record<string, unknown>).some((el) =>
+      hasRawDetailDriveMarker(el, depth + 1),
+    );
   }
   return false;
 }
@@ -2294,29 +2294,31 @@ export class MindPulseStore {
 
   /**
    * Immediately purges a redacted entry or retracted distillation reference (and any associated
-   * redacted titles) across all active sessions in `orgId` — removing matching trail items
-   * (including cross-session search queries), `lastWrite`, `note`, `focus`, and `declaredKeys` —
-   * so redacted titles and IDs never linger in live `/v1/pulse` responses or shutdown snapshots.
+   * redacted titles) across all active sessions in `orgId` — removing matching trail items,
+   * `lastWrite`, `note`, `focus`, and `declaredKeys`. When `purgeSearchTrails` is set (used by
+   * `redact`), also clears ephemeral `search` trail items in `orgId` so no truncated fragment of
+   * a redacted title can survive in free-text query history, while preserving unrelated non-search
+   * work trails (`write`, `read`, `object`, `lastWrite`, etc.).
    */
   purgeTargetRef(
     orgId: string,
     ref: string,
-    opts?: { redactedTitles?: ReadonlyArray<string> },
+    opts?: {
+      redactedTitles?: ReadonlyArray<string>;
+      purgeSearchTrails?: boolean;
+    },
   ): number {
     const target = ref.trim();
     if (!target) return 0;
     const targetLower = target.toLowerCase();
 
     const needleSet = new Set<string>([targetLower]);
-    const cleanTitlesLower: string[] = [];
     if (opts?.redactedTitles) {
       for (const rawTitle of opts.redactedTitles) {
         if (typeof rawTitle !== "string") continue;
         const cleaned = cleanSingleLineText(rawTitle);
         if (!cleaned) continue;
-        const cleanedLower = cleaned.toLowerCase();
-        needleSet.add(cleanedLower);
-        cleanTitlesLower.push(cleanedLower);
+        needleSet.add(cleaned.toLowerCase());
         const truncated = truncateSurrogateSafe(cleaned, MAX_ACTIVITY_CHARS, true);
         if (truncated) {
           needleSet.add(truncated.toLowerCase());
@@ -2324,6 +2326,7 @@ export class MindPulseStore {
       }
     }
     const needles = Array.from(needleSet);
+    const purgeSearch = opts?.purgeSearchTrails === true;
 
     const matchesRef = (candidate?: string | null): boolean =>
       typeof candidate === "string" &&
@@ -2331,25 +2334,7 @@ export class MindPulseStore {
     const containsRedactedNeedle = (text?: string | null): boolean => {
       if (typeof text !== "string" || !text) return false;
       const lower = text.toLowerCase();
-      if (needles.some((n) => lower.includes(n))) return true;
-      const ellipsisIdx = lower.lastIndexOf("…");
-      if (ellipsisIdx > 0 && cleanTitlesLower.length > 0) {
-        const beforeEllipsis = lower.slice(0, ellipsisIdx);
-        for (const cleanTitleLower of cleanTitlesLower) {
-          if (cleanTitleLower.length < 8) continue;
-          const minOverlap = Math.min(
-            16,
-            Math.max(8, Math.floor(cleanTitleLower.length * 0.6)),
-          );
-          if (beforeEllipsis.length < minOverlap) continue;
-          for (let i = 0; i <= beforeEllipsis.length - minOverlap; i += 1) {
-            if (cleanTitleLower.startsWith(beforeEllipsis.slice(i))) {
-              return true;
-            }
-          }
-        }
-      }
-      return false;
+      return needles.some((n) => lower.includes(n));
     };
     const detailMatchesRedacted = (detail?: PulseActionDetail): boolean => {
       if (!detail) return false;
@@ -2362,6 +2347,7 @@ export class MindPulseStore {
       return false;
     };
     const matchesTrail = (item: StoredTrailItem): boolean =>
+      (purgeSearch && item.kind === "search") ||
       matchesRef(item.targetRef) ||
       item.keys.some((k) => matchesRef(k.key)) ||
       containsRedactedNeedle(item.summary) ||
