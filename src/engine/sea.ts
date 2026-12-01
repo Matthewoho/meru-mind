@@ -1446,10 +1446,12 @@ export class SeaEngine {
         pass1Map.set(m.itemId, { sourceType: m.sourceType, rank: m.rank });
       }
 
-      // Pass 2: Broad partial OR (only run separately when distinct from Pass 1)
+      // Pass 2: Broad partial OR (only run separately when semantically distinct from Pass 1;
+      // single-concept multi-bigram CJK expressions differ only by outer parentheses).
       const hasDistinctPass2 =
         parsedQuery.ftsOrExpression !== null &&
-        parsedQuery.ftsOrExpression !== parsedQuery.ftsAndExpression;
+        parsedQuery.ftsOrExpression !== parsedQuery.ftsAndExpression &&
+        `(${parsedQuery.ftsOrExpression})` !== parsedQuery.ftsAndExpression;
       const pass2Res =
         hasDistinctPass2 && parsedQuery.ftsOrExpression
           ? this.db.searchFtsUnified({
@@ -1526,6 +1528,47 @@ export class SeaEngine {
       ftsCapped =
         pass2Res.total > pass2Res.rows.length ||
         pass1Res.total > pass1Res.rows.length;
+
+      // Authoritative supplement pool: when FTS was capped and caller did not pass an explicit
+      // kind filter, run one bounded rule/decision pass with the same FTS expression so low-TF
+      // normative rules/decisions are not truncated out before JS ranking (zero extra queries when uncapped).
+      if (
+        ftsCapped &&
+        !query.recordKinds &&
+        !query.seabedKinds &&
+        ledgerRealmIds.length > 0
+      ) {
+        const pass1Capped = pass1Res.total > pass1Res.rows.length;
+        const authExpr = pass1Capped
+          ? parsedQuery.ftsAndExpression
+          : parsedQuery.ftsOrExpression;
+        const authTargetMap = pass1Capped
+          ? pass1Map
+          : hasDistinctPass2
+            ? pass2Map
+            : pass1Map;
+        if (authExpr) {
+          const authRes = this.db.searchFtsUnified({
+            ftsExpression: authExpr,
+            ledgerRealmIds,
+            seabedRealmIds: [],
+            includeSuperseded,
+            recordKinds: ["rule", "decision"],
+            since: query.since,
+            until: query.until,
+            allowedEntryIds: query.allowedEntryIds,
+            perBucketLimit: candidateLimit,
+          });
+          for (const m of authRes.rows) {
+            if (!authTargetMap.has(m.itemId)) {
+              authTargetMap.set(m.itemId, {
+                sourceType: m.sourceType,
+                rank: m.rank,
+              });
+            }
+          }
+        }
+      }
     }
 
     let vectorUsed = false;
@@ -1628,6 +1671,8 @@ export class SeaEngine {
       coverageRatioBand: number;
       lexicalMatchFlag: number;
       statusPriority: number;
+      authorityBand: number;
+      authorityTier: number;
       matchSource: MatchSource;
       rawRelevance: number;
       relevanceBand: number;
@@ -2172,6 +2217,33 @@ export class SeaEngine {
         }
       }
 
+      const dated = params.occurredAt !== null;
+      const recKind = params.record?.kind;
+      const authorityBand =
+        coverageTier === 4
+          ? 0
+          : recKind === "rule"
+            ? 3
+            : recKind === "decision" && dated
+              ? 2
+              : dated || params.sourceType !== "record"
+                ? 1
+                : 0;
+      const authorityTier =
+        coverageTier === 4
+          ? 0
+          : recKind === "rule"
+            ? 5
+            : recKind === "decision"
+              ? 4
+              : params.sourceType === "distillation"
+                ? 3
+                : recKind === "proposal" || recKind === "claim"
+                  ? 1
+                  : params.sourceType === "seabed"
+                    ? 0
+                    : 2;
+
       return {
         id: params.id,
         sourceType: params.sourceType,
@@ -2186,6 +2258,8 @@ export class SeaEngine {
         coverageRatioBand,
         lexicalMatchFlag,
         statusPriority,
+        authorityBand,
+        authorityTier,
         matchSource,
         rawRelevance,
         relevanceBand: 1,
@@ -2415,10 +2489,10 @@ export class SeaEngine {
     }
 
     // Pre-compute unary isOlderSameObjectSibling within each exact
-    // (coverageTier, coverageRatioBand, lexicalMatchFlag, statusPriority, relevanceBand) bucket
+    // (coverageTier, coverageRatioBand, lexicalMatchFlag, statusPriority, authorityBand, relevanceBand, authorityTier) bucket
     const buckets = new Map<string, RankedCandidate[]>();
     for (const c of candidates) {
-      const bKey = `${c.coverageTier}:${c.coverageRatioBand}:${c.lexicalMatchFlag}:${c.statusPriority}:${c.relevanceBand}`;
+      const bKey = `${c.coverageTier}:${c.coverageRatioBand}:${c.lexicalMatchFlag}:${c.statusPriority}:${c.authorityBand}:${c.relevanceBand}:${c.authorityTier}`;
       const list = buckets.get(bKey) ?? [];
       list.push(c);
       buckets.set(bKey, list);
@@ -2507,8 +2581,14 @@ export class SeaEngine {
       if (b.statusPriority !== a.statusPriority) {
         return b.statusPriority - a.statusPriority;
       }
+      if (b.authorityBand !== a.authorityBand) {
+        return b.authorityBand - a.authorityBand;
+      }
       if (b.relevanceBand !== a.relevanceBand) {
         return b.relevanceBand - a.relevanceBand;
+      }
+      if (b.authorityTier !== a.authorityTier) {
+        return b.authorityTier - a.authorityTier;
       }
       if (a.isOlderSameObjectSibling !== b.isOlderSameObjectSibling) {
         return a.isOlderSameObjectSibling - b.isOlderSameObjectSibling;
@@ -2549,12 +2629,14 @@ export class SeaEngine {
 
     const computeDisplayScore = (c: RankedCandidate): number =>
       c.coverageTier * 1000 +
-      c.coverageRatioBand * 20 +
-      c.lexicalMatchFlag * 10 +
-      c.statusPriority * 4 +
-      c.relevanceBand -
-      c.isOlderSameObjectSibling * 0.5 +
-      c.focusFlag * 0.1;
+      c.coverageRatioBand * 80 +
+      c.lexicalMatchFlag * 40 +
+      c.statusPriority * 10 +
+      c.authorityBand * 2 +
+      (c.relevanceBand - 1) * 0.5 +
+      c.authorityTier * 0.05 +
+      (1 - c.isOlderSameObjectSibling) * 0.02 +
+      c.focusFlag * 0.005;
 
     const page: RecallItem[] = annotateRecallPage(
       pageCandidates.map((c) => {

@@ -427,6 +427,60 @@ function generateOverlappingBigrams(segment: string): string[] {
   return bigrams;
 }
 
+/**
+ * Splits a contiguous CJK run on stopword bigrams before generating overlapping bigrams
+ * so stopword removal never leaves cross-boundary seam garbage (e.g. `"怎么发生产"` -> `["发生", "生产"]`,
+ * never `"么发"`). Single-character leftover runs are kept unless they are standalone particles.
+ */
+function extractCjkNonFillerTerms(segment: string): string[] {
+  const chars = Array.from(segment);
+  if (chars.length === 1) {
+    return CJK_STANDALONE_PARTICLES.has(segment) ? [] : [segment];
+  }
+  if (chars.length === 2) {
+    return CJK_BIGRAM_STOPWORDS.has(segment) ? [] : [segment];
+  }
+  const masked = new Array<boolean>(chars.length).fill(false);
+  for (let i = 0; i <= chars.length - 2; i += 1) {
+    if (CJK_BIGRAM_STOPWORDS.has(`${chars[i]!}${chars[i + 1]!}`)) {
+      masked[i] = true;
+      masked[i + 1] = true;
+    }
+  }
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  let runStart = -1;
+  const flushRun = (end: number): void => {
+    if (runStart < 0) return;
+    const len = end - runStart;
+    if (len === 1) {
+      const ch = chars[runStart]!;
+      if (!CJK_STANDALONE_PARTICLES.has(ch) && !seen.has(ch)) {
+        seen.add(ch);
+        terms.push(ch);
+      }
+    } else if (len >= 2) {
+      for (let j = runStart; j <= end - 2; j += 1) {
+        const bg = `${chars[j]!}${chars[j + 1]!}`;
+        if (!seen.has(bg)) {
+          seen.add(bg);
+          terms.push(bg);
+        }
+      }
+    }
+    runStart = -1;
+  };
+  for (let i = 0; i < chars.length; i += 1) {
+    if (masked[i]) {
+      flushRun(i);
+    } else if (runStart < 0) {
+      runStart = i;
+    }
+  }
+  flushRun(chars.length);
+  return terms;
+}
+
 function makeCjkConcept(raw: string): SearchConcept | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -436,9 +490,11 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   if (chars.length <= 2) {
     terms = [trimmed];
   } else {
-    const allBigrams = Array.from(new Set(generateOverlappingBigrams(trimmed)));
-    const filtered = allBigrams.filter((bg) => !CJK_BIGRAM_STOPWORDS.has(bg));
-    terms = filtered.length > 0 ? filtered : allBigrams;
+    const nonFiller = extractCjkNonFillerTerms(trimmed);
+    terms =
+      nonFiller.length > 0
+        ? nonFiller
+        : Array.from(new Set(generateOverlappingBigrams(trimmed)));
   }
 
   const ftsPhrase = terms.join(" ");
@@ -576,25 +632,8 @@ export function parseSearchQuery(
   for (const seg of rawSegments) {
     fallbackRaw.push(seg);
     if (CJK_CHAR_RE.test(seg)) {
-      const chars = Array.from(seg);
-      if (chars.length === 1) {
-        if (CJK_STANDALONE_PARTICLES.has(seg)) {
-          continue;
-        }
+      if (extractCjkNonFillerTerms(seg).length > 0) {
         concreteRaw.push(seg);
-      } else if (chars.length === 2) {
-        if (CJK_BIGRAM_STOPWORDS.has(seg)) {
-          continue;
-        }
-        concreteRaw.push(seg);
-      } else {
-        const allBigrams = generateOverlappingBigrams(seg);
-        const nonFiller = allBigrams.filter(
-          (bg) => !CJK_BIGRAM_STOPWORDS.has(bg),
-        );
-        if (nonFiller.length > 0) {
-          concreteRaw.push(seg);
-        }
       }
     } else {
       if (!EN_STOPWORDS.has(seg.toLowerCase())) {
