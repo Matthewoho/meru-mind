@@ -126,6 +126,43 @@ const VOCAB = {
     actionIdle: "Idle",
     lastWriteTag: "Last write",
     otherSessionsHeading: "Other sessions",
+    pulseRawMessage: "message",
+    pulseRawArtifact: "artifact",
+    pulseRawEvidence: "evidence",
+    pulseRawSignal: "signal",
+    pulseRecordThing: "thing",
+    pulseRecordClaim: "claim",
+    pulseRecordProposal: "proposal",
+    pulseRecordVerdict: "verdict",
+    pulseRecordFinding: "finding",
+    pulseRecordDecision: "decision",
+    pulseRecordRule: "rule",
+    pulseStateActive: "active",
+    pulseStateInactive: "inactive",
+    pulseOpInspectObject: (target) => "inspecting " + target,
+    pulseOpReadEntry: (title) => title ? ('reading "' + title + '"') : "reading entry",
+    pulseOpReadRaw: (rawKind) => rawKind ? ("reading raw (" + rawKind + ")") : "reading raw entry",
+    pulseOpReadDistillation: (periodKey) => "reading distillation (" + periodKey + ")",
+    pulseOpReadFile: (target) => "reading file:" + target,
+    pulseOpSearch: (query) => query ? ('searching "' + query + '"') : "searching",
+    pulseOpWriteEntry: (recordKind, title) =>
+      recordKind && title
+        ? ("wrote " + recordKind + ': "' + title + '"')
+        : (recordKind ? ("wrote " + recordKind) : "wrote entry"),
+    pulseOpAddRaw: (rawKind) => rawKind ? ("added raw (" + rawKind + ")") : "added raw entry",
+    pulseOpSettle: (layer, target, periodKey) =>
+      target ? ("settled " + layer + " for " + target) : ("settled " + layer + " (" + periodKey + ")"),
+    pulseOpMoveEntries: (count) => "moved " + count + " " + (count === 1 ? "entry" : "entries"),
+    pulseOpAddRule: (title) => title ? ('added rule: "' + title + '"') : "added rule",
+    pulseOpCreateObject: (target) => "created " + target,
+    pulseOpEnsureObject: (target) => "ensured " + target,
+    pulseOpMoveObject: (target) => "moved " + target,
+    pulseOpDeleteObject: (target) => "deleted " + target,
+    pulseOpLinkObject: (target) => target ? ("linked " + target) : "linked object",
+    pulseOpUnlinkObject: (target) => target ? ("unlinked " + target) : "unlinked object",
+    pulseOpSetObjectState: (target, stateVal) => "set " + target + " state=" + stateVal,
+    pulseOpUpdateObjectScope: (target) => "updated scope for " + target,
+    pulseOpUpdateObjectAliases: (target) => "updated aliases for " + target,
 
     // Entries list & filters
     filterEntriesPlaceholder: "Filter entries...",
@@ -394,6 +431,17 @@ const VOCAB = {
       n ? (n + " newer entries added since this summary") : "Newer entries added since this summary",
     freshnessHardStale: "Outdated summary",
     freshnessHardStaleTooltip: "Summary is outdated because rules or decisions changed",
+    freshnessReasonMissingBasis: "Outdated: summary is missing baseline scope metadata (re-settle required)",
+    freshnessReasonDecisionSuperseded: (id, by) => id + " was superseded by " + by,
+    freshnessReasonDecisionRemoved: (id) => "Decision " + id + " is no longer active",
+    freshnessReasonRuleRemoved: (id, by) =>
+      by ? ("Rule " + id + " was superseded by " + by) : ("Rule " + id + " is no longer active"),
+    freshnessReasonRuleAdded: (id) => "New rule " + id + " added",
+    freshnessReasonDecisionAdded: (n) =>
+      "Newer entries since summary: +" + n + " decision" + (n === 1 ? "" : "s"),
+    freshnessReasonSep: "; ",
+    freshnessHardStaleSummary: (preview, total) =>
+      "Outdated: " + preview + (total > 2 ? (" (" + total + " changes total)") : "") + " (re-settle required)",
     hardStaleExpand: "Show outdated text",
     hardStaleCollapse: "Hide outdated text",
     hardStaleLoading: "Loading historic text...",
@@ -547,6 +595,43 @@ const VOCAB = {
     actionIdle: "空闲",
     lastWriteTag: "最近写入",
     otherSessionsHeading: "其他会话",
+    pulseRawMessage: "消息",
+    pulseRawArtifact: "产物",
+    pulseRawEvidence: "证据",
+    pulseRawSignal: "信号",
+    pulseRecordThing: "事项",
+    pulseRecordClaim: "主张",
+    pulseRecordProposal: "提议",
+    pulseRecordVerdict: "裁决",
+    pulseRecordFinding: "发现",
+    pulseRecordDecision: "决定",
+    pulseRecordRule: "规矩",
+    pulseStateActive: "活跃",
+    pulseStateInactive: "非活跃",
+    pulseOpInspectObject: (target) => "查看对象 " + target,
+    pulseOpReadEntry: (title) => title ? ("阅读记录：「" + title + "」") : "阅读记录",
+    pulseOpReadRaw: (rawKind) => rawKind ? ("阅读原始记录（" + rawKind + "）") : "阅读原始记录",
+    pulseOpReadDistillation: (periodKey) => "阅读沉淀摘要（" + periodKey + "）",
+    pulseOpReadFile: (target) => "阅读文件：" + target,
+    pulseOpSearch: (query) => query ? ("正在搜索「" + query + "」") : "正在搜索",
+    pulseOpWriteEntry: (recordKind, title) =>
+      recordKind && title
+        ? ("写入" + recordKind + "：「" + title + "」")
+        : (recordKind ? ("写入" + recordKind) : "写入记录"),
+    pulseOpAddRaw: (rawKind) => rawKind ? ("写入原始记录（" + rawKind + "）") : "写入原始记录",
+    pulseOpSettle: (_layer, target, periodKey) =>
+      target ? ("沉淀摘要 " + target) : ("沉淀摘要（" + periodKey + "）"),
+    pulseOpMoveEntries: (count) => "移动 " + count + " 条记录",
+    pulseOpAddRule: (title) => title ? ("新增规矩：「" + title + "」") : "新增规矩",
+    pulseOpCreateObject: (target) => "创建对象 " + target,
+    pulseOpEnsureObject: (target) => "确认对象 " + target,
+    pulseOpMoveObject: (target) => "移动对象 " + target,
+    pulseOpDeleteObject: (target) => "删除对象 " + target,
+    pulseOpLinkObject: (target) => target ? ("关联对象 " + target) : "关联对象",
+    pulseOpUnlinkObject: (target) => target ? ("解除关联 " + target) : "解除关联",
+    pulseOpSetObjectState: (target, stateVal) => "更新状态 " + target + " → " + stateVal,
+    pulseOpUpdateObjectScope: (target) => "更新范围 " + target,
+    pulseOpUpdateObjectAliases: (target) => "更新别名 " + target,
 
     // Entries list & filters
     filterEntriesPlaceholder: "筛选记录…",
@@ -814,6 +899,16 @@ const VOCAB = {
       n ? ("摘要生成后又有 " + n + " 条新记录") : "摘要生成后又有新记录",
     freshnessHardStale: "摘要已过时",
     freshnessHardStaleTooltip: "规矩或决定已变更，摘要已过时",
+    freshnessReasonMissingBasis: "已过时：卡片缺少基线范围信息（需重新 settle）",
+    freshnessReasonDecisionSuperseded: (id, by) => id + " 已被 " + by + " 取代",
+    freshnessReasonDecisionRemoved: (id) => "决定 " + id + " 已失效",
+    freshnessReasonRuleRemoved: (id, by) =>
+      by ? ("规矩 " + id + " 已被 " + by + " 取代") : ("规矩 " + id + " 已失效"),
+    freshnessReasonRuleAdded: (id) => "新增规矩 " + id,
+    freshnessReasonDecisionAdded: (n) => "其后新增：决定 +" + n,
+    freshnessReasonSep: "；",
+    freshnessHardStaleSummary: (preview, total) =>
+      "已过时：" + preview + (total > 2 ? (" 等 " + total + " 项变更") : "") + "（需重新 settle）",
     hardStaleExpand: "展开历史文本",
     hardStaleCollapse: "收起历史文本",
     hardStaleLoading: "正在加载历史文本…",
@@ -1540,6 +1635,182 @@ function getSessionActionKind(s) {
   return "idle";
 }
 
+function pulseRecordKindLabel(rawKind) {
+  switch (String(rawKind || "").trim().toLowerCase()) {
+    case "thing": return st("pulseRecordThing");
+    case "claim": return st("pulseRecordClaim");
+    case "proposal": return st("pulseRecordProposal");
+    case "verdict": return st("pulseRecordVerdict");
+    case "finding": return st("pulseRecordFinding");
+    case "decision": return st("pulseRecordDecision");
+    case "rule": return st("pulseRecordRule");
+    default: return "";
+  }
+}
+
+function pulseRawKindLabel(rawKind) {
+  switch (String(rawKind || "").trim().toLowerCase()) {
+    case "message": return st("pulseRawMessage");
+    case "artifact": return st("pulseRawArtifact");
+    case "evidence": return st("pulseRawEvidence");
+    case "signal": return st("pulseRawSignal");
+    default: return "";
+  }
+}
+
+function formatPulseActionDetail(detail) {
+  if (!detail || typeof detail !== "object" || typeof detail.op !== "string") {
+    return null;
+  }
+  const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : "");
+  switch (detail.op) {
+    case "inspect_object": {
+      const target = str(detail.target);
+      return target ? st("pulseOpInspectObject", target) : null;
+    }
+    case "read_entry":
+      return st("pulseOpReadEntry", str(detail.title));
+    case "read_raw": {
+      const rk = detail.rawKind ? pulseRawKindLabel(detail.rawKind) : "";
+      if (detail.rawKind && !rk) return null;
+      return st("pulseOpReadRaw", rk);
+    }
+    case "read_distillation": {
+      const pk = str(detail.periodKey);
+      return pk ? st("pulseOpReadDistillation", pk) : null;
+    }
+    case "read_file": {
+      const target = str(detail.target);
+      return target ? st("pulseOpReadFile", target) : null;
+    }
+    case "search":
+      return st("pulseOpSearch", str(detail.query));
+    case "write_entry": {
+      const rk = detail.recordKind ? pulseRecordKindLabel(detail.recordKind) : "";
+      if (detail.recordKind && !rk) return null;
+      return st("pulseOpWriteEntry", rk, rk ? str(detail.title) : "");
+    }
+    case "add_raw": {
+      const rk = detail.rawKind ? pulseRawKindLabel(detail.rawKind) : "";
+      if (detail.rawKind && !rk) return null;
+      return st("pulseOpAddRaw", rk);
+    }
+    case "settle": {
+      const layer = str(detail.layer);
+      const target = str(detail.target);
+      const pk = str(detail.periodKey);
+      if (!layer || (!target && !pk)) return null;
+      return st("pulseOpSettle", layer, target, pk);
+    }
+    case "move_entries":
+      return typeof detail.count === "number" && Number.isFinite(detail.count) && detail.count >= 0
+        ? st("pulseOpMoveEntries", Math.floor(detail.count))
+        : null;
+    case "add_rule":
+      return st("pulseOpAddRule", str(detail.title));
+    case "create_object": {
+      const target = str(detail.target);
+      return target ? st("pulseOpCreateObject", target) : null;
+    }
+    case "ensure_object": {
+      const target = str(detail.target);
+      return target ? st("pulseOpEnsureObject", target) : null;
+    }
+    case "move_object": {
+      const target = str(detail.target);
+      return target ? st("pulseOpMoveObject", target) : null;
+    }
+    case "delete_object": {
+      const target = str(detail.target);
+      return target ? st("pulseOpDeleteObject", target) : null;
+    }
+    case "link_object":
+      return st("pulseOpLinkObject", str(detail.target));
+    case "unlink_object":
+      return st("pulseOpUnlinkObject", str(detail.target));
+    case "set_object_state": {
+      const target = str(detail.target);
+      if (!target) return null;
+      if (detail.state !== "active" && detail.state !== "inactive") return null;
+      const stateLbl = detail.state === "inactive" ? st("pulseStateInactive") : st("pulseStateActive");
+      return st("pulseOpSetObjectState", target, stateLbl);
+    }
+    case "update_object_scope": {
+      const target = str(detail.target);
+      return target ? st("pulseOpUpdateObjectScope", target) : null;
+    }
+    case "update_object_aliases": {
+      const target = str(detail.target);
+      return target ? st("pulseOpUpdateObjectAliases", target) : null;
+    }
+    default:
+      return null;
+  }
+}
+
+function pulseItemText(item) {
+  if (!item) return "";
+  const localized = formatPulseActionDetail(item.detail);
+  if (localized) return localized;
+  return typeof item.summary === "string" ? item.summary.trim() : "";
+}
+
+function sessionActivityText(s) {
+  if (!s) return "";
+  const latestTrail = Array.isArray(s.trail) && s.trail.length > 0 ? s.trail[0] : null;
+  const trailText = pulseItemText(latestTrail);
+  if (trailText) return trailText;
+  const lwText = pulseItemText(s.lastWrite);
+  if (lwText) return lwText;
+  const detailText = formatPulseActionDetail(s.activityDetail);
+  if (detailText) return detailText;
+  return typeof s.activity === "string" ? s.activity.trim() : "";
+}
+
+function formatFreshnessSummary(freshness) {
+  if (!freshness || typeof freshness !== "object") return "";
+  const status = freshness.status;
+  if (status === "fresh") return "";
+  const reasons = Array.isArray(freshness.reasons) ? freshness.reasons : [];
+
+  if (status === "hard_stale") {
+    if (reasons.some((r) => r && r.kind === "missing_basis")) {
+      return st("freshnessReasonMissingBasis");
+    }
+    const hardMsgs = [];
+    for (const r of reasons) {
+      if (!r || typeof r.kind !== "string") continue;
+      if (r.kind === "decision_superseded" && r.entryId && r.replacedById) {
+        hardMsgs.push(st("freshnessReasonDecisionSuperseded", r.entryId, r.replacedById));
+      } else if (r.kind === "decision_removed" && r.entryId) {
+        hardMsgs.push(st("freshnessReasonDecisionRemoved", r.entryId));
+      } else if (r.kind === "rule_removed" && r.entryId) {
+        hardMsgs.push(st("freshnessReasonRuleRemoved", r.entryId, r.replacedById || null));
+      } else if (r.kind === "rule_added" && r.entryId) {
+        hardMsgs.push(st("freshnessReasonRuleAdded", r.entryId));
+      }
+    }
+    if (hardMsgs.length > 0) {
+      const preview = hardMsgs.slice(0, 2).join(st("freshnessReasonSep"));
+      return st("freshnessHardStaleSummary", preview, hardMsgs.length);
+    }
+    return freshness.summaryLine || st("freshnessHardStale");
+  }
+
+  if (status === "soft_stale") {
+    const decAdded = reasons.find((r) => r && r.kind === "decision_added" && typeof r.count === "number");
+    const count = decAdded
+      ? decAdded.count
+      : (Array.isArray(freshness.addedDecisionIds) ? freshness.addedDecisionIds.length : 0);
+    if (count > 0) {
+      return st("freshnessReasonDecisionAdded", count);
+    }
+    return freshness.summaryLine || st("freshnessSoftStale");
+  }
+
+  return freshness.summaryLine || "";
+}
+
 function getSessionCardPrimaryTitle(s) {
   const note = typeof s?.note === "string" ? s.note.trim() : "";
   if (note) return note;
@@ -1547,16 +1818,8 @@ function getSessionCardPrimaryTitle(s) {
     ? s.keys.find((k) => typeof k === "string" && k.trim())
     : "";
   if (firstKey) return firstKey.trim();
-  const latestTrail = Array.isArray(s?.trail) && s.trail.length > 0 ? s.trail[0] : null;
-  if (latestTrail?.summary && String(latestTrail.summary).trim()) {
-    return String(latestTrail.summary).trim();
-  }
-  if (s?.lastWrite?.summary && String(s.lastWrite.summary).trim()) {
-    return String(s.lastWrite.summary).trim();
-  }
-  if (typeof s?.activity === "string" && s.activity.trim()) {
-    return s.activity.trim();
-  }
+  const actText = sessionActivityText(s);
+  if (actText) return actText;
   return formatHumanRealmPath(s?.realmPath || "/");
 }
 
@@ -1567,10 +1830,8 @@ function getSessionPrimaryText(s, opts = {}) {
     ? s.keys.find((k) => typeof k === "string" && k.trim())
     : "";
   if (firstKey) return firstKey.trim();
-  const latestTrail = Array.isArray(s?.trail) && s.trail.length > 0 ? s.trail[0] : null;
-  if (latestTrail?.summary) return latestTrail.summary;
-  if (s?.lastWrite?.summary) return s.lastWrite.summary;
-  if (s?.activity) return s.activity;
+  const actText = sessionActivityText(s);
+  if (actText) return actText;
   const realmLabel = formatHumanRealmPath(s?.realmPath || "/");
   if (opts.nested) {
     const clientLbl = formatSessionClientName(s);
@@ -3976,8 +4237,8 @@ function buildPresencePane() {
 
     const sessionLbl = formatSessionDisplayLabel(s, opts.bucketCounts || allBucketCounts, { showActor: !opts.nested });
     const latestTrailSummary =
-      (Array.isArray(s?.trail) && s.trail.length > 0 && s.trail[0]?.summary) ||
-      s?.lastWrite?.summary ||
+      pulseItemText(Array.isArray(s?.trail) && s.trail.length > 0 ? s.trail[0] : null) ||
+      pulseItemText(s?.lastWrite) ||
       "";
     const trailTip = latestTrailSummary && latestTrailSummary !== primaryText ? latestTrailSummary : "";
     row.title = dedupTooltipParts([
@@ -6424,7 +6685,7 @@ function buildObjectPage() {
       }
       chip.appendChild(dot);
       chip.appendChild(who);
-      const summary = peer.note || (peer.trail && peer.trail[0]?.summary) || peer.lastWrite?.summary || peer.activity || "";
+      const summary = peer.note || sessionActivityText(peer) || "";
       if (summary) {
         const ctx = document.createElement("span");
         ctx.className = "peer-chip-ctx";
@@ -6828,7 +7089,7 @@ function buildObjectPage() {
       freshBadge.title = st("freshnessSoftStaleTooltip", newerCount);
     } else {
       freshBadge.textContent = st("freshnessHardStale");
-      freshBadge.title = freshness.summaryLine || st("freshnessHardStaleTooltip");
+      freshBadge.title = formatFreshnessSummary(freshness) || st("freshnessHardStaleTooltip");
     }
     secHead.appendChild(freshBadge);
     sec.appendChild(secHead);
@@ -6859,7 +7120,7 @@ function buildObjectPage() {
       bannerLeft.appendChild(ICONS.alertTriangle(14));
       const bannerText = document.createElement("span");
       bannerText.className = "hard-stale-banner-text";
-      bannerText.textContent = freshness.summaryLine || st("freshnessHardStale");
+      bannerText.textContent = formatFreshnessSummary(freshness) || st("freshnessHardStale");
       bannerLeft.appendChild(bannerText);
       banner.appendChild(bannerLeft);
 
@@ -7586,7 +7847,7 @@ function buildWorkspace() {
       chip.appendChild(dot);
       chip.appendChild(who);
 
-      const summary = peer.note || (peer.trail && peer.trail[0]?.summary) || peer.lastWrite?.summary || peer.activity || "";
+      const summary = peer.note || sessionActivityText(peer) || "";
       if (summary) {
         const ctx = document.createElement("span");
         ctx.className = "peer-chip-ctx";
@@ -7603,7 +7864,7 @@ function buildWorkspace() {
       chip.title = dedupTooltipParts([
         peerIdentity + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
         peer.note ? ('"' + peer.note + '"') : "",
-        (peer.trail && peer.trail[0]?.summary) || peer.activity || "",
+        sessionActivityText(peer) || "",
       ]);
 
       chip.addEventListener("click", (ev) => {
@@ -8033,7 +8294,7 @@ function buildInspector() {
         }
         const act = document.createElement("span");
         act.className = "rail-peer-act";
-        act.textContent = peer.activity || peer.note || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
+        act.textContent = sessionActivityText(peer) || peer.note || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
         pRow.appendChild(dot);
         pRow.appendChild(who);
         pRow.appendChild(act);
@@ -8119,7 +8380,7 @@ function buildInspector() {
       }
       const act = document.createElement("span");
       act.className = "rail-peer-act";
-      act.textContent = peer.note || (peer.trail && peer.trail[0]?.summary) || peer.lastWrite?.summary || peer.activity || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
+      act.textContent = peer.note || sessionActivityText(peer) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
       pRow.appendChild(dot);
       pRow.appendChild(who);
       pRow.appendChild(act);
@@ -8163,12 +8424,12 @@ function buildPopoverTrailList(s) {
   const rows = [];
   let matchedLastWrite = false;
   for (const item of rawTrail) {
-    if (!item || !item.summary) continue;
+    if (!item || !pulseItemText(item)) continue;
     const isLw = Boolean(lastWrite && isSameTrailItem(item, lastWrite));
     if (isLw) matchedLastWrite = true;
     rows.push({ item, isLastWrite: isLw, pinned: false });
   }
-  if (lastWrite && lastWrite.summary && !matchedLastWrite) {
+  if (lastWrite && pulseItemText(lastWrite) && !matchedLastWrite) {
     rows.push({ item: lastWrite, isLastWrite: true, pinned: true });
   }
   if (rows.length === 0) return null;
@@ -8198,9 +8459,10 @@ function buildPopoverTrailList(s) {
 
     const main = document.createElement("div");
     main.className = "popover-trail-main";
+    const itemText = pulseItemText(item);
     const summaryEl = document.createElement("div");
     summaryEl.className = "popover-trail-summary";
-    summaryEl.textContent = item.summary;
+    summaryEl.textContent = itemText;
     main.appendChild(summaryEl);
 
     const hintParts = [];
@@ -8210,7 +8472,8 @@ function buildPopoverTrailList(s) {
     if (
       item.targetRef &&
       !/^(rec|sea|dist)_/.test(String(item.targetRef)) &&
-      !String(item.summary).includes(item.targetRef)
+      !itemText.includes(item.targetRef) &&
+      !(item.detail?.op === "read_file" && item.detail.target && itemText.includes(item.detail.target))
     ) {
       hintParts.push(item.targetRef);
     }
@@ -8289,12 +8552,13 @@ function buildPopoverSessionItem(s, opts = {}) {
   item.appendChild(metaLine);
 
   const trailEl = opts.showTrail === false ? null : buildPopoverTrailList(s);
+  const fallbackAct = sessionActivityText(s);
   if (trailEl) {
     item.appendChild(trailEl);
-  } else if (s.activity && String(s.activity).trim() !== primaryTitle) {
+  } else if (fallbackAct && fallbackAct !== primaryTitle) {
     const actEl = document.createElement("div");
     actEl.className = "popover-session-activity";
-    actEl.textContent = s.activity;
+    actEl.textContent = fallbackAct;
     item.appendChild(actEl);
   }
 
@@ -8826,6 +9090,11 @@ function composerTitlePlaceholderForKind(kind) {
 }
 
 function parseSecretGuardError(err) {
+  const details = err?.details;
+  if (details && typeof details === "object" && details.reason === "secret_detected") {
+    const pattern = typeof details.pattern === "string" ? details.pattern.trim() : "";
+    return st("composerSecretBlocked", pattern);
+  }
   const msg = String(err?.message || "");
   const isSecret = /plaintext credential|secret_detected|non-secret memory|--sensitivity secret/i.test(msg);
   if (!isSecret) return null;

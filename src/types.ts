@@ -34,6 +34,7 @@ export interface SurfaceErrorPayload {
   message: string;
   candidates?: string[];
   try?: string;
+  details?: Record<string, unknown>;
 }
 
 export class MindError extends Error {

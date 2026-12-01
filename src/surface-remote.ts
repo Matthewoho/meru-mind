@@ -306,6 +306,11 @@ export class RemoteMindSurface implements MindSurface {
         engineCode,
         errObj.message ?? `HTTP ${res.status} from ${endpoint}`,
         {
+          ...(errObj.details &&
+          typeof errObj.details === "object" &&
+          !Array.isArray(errObj.details)
+            ? errObj.details
+            : {}),
           ...(errObj.candidates ? { candidates: errObj.candidates } : {}),
           ...(errObj.try ? { try: errObj.try } : {}),
         },

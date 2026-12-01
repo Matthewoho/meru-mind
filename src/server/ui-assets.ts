@@ -106,6 +106,7 @@ export class MeruClientError extends Error {
     this.code = payload?.error || "invalid_input";
     this.cliCommand = payload?.try || null;
     this.candidates = payload?.candidates || [];
+    this.details = payload?.details && typeof payload.details === "object" ? payload.details : null;
   }
 }
 

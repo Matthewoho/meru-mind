@@ -206,11 +206,23 @@ export function toSurfaceError(
       }
     }
 
+    const safeDetails: Record<string, unknown> = {};
+    if (err.details?.reason === "secret_detected") {
+      safeDetails.reason = "secret_detected";
+      if (
+        typeof err.details.pattern === "string" &&
+        err.details.pattern.trim().length > 0
+      ) {
+        safeDetails.pattern = err.details.pattern.trim();
+      }
+    }
+
     return {
       error: wireCode,
       message: err.message,
       ...(candidates.length > 0 ? { candidates } : {}),
       ...(tryCommand ? { try: tryCommand } : {}),
+      ...(Object.keys(safeDetails).length > 0 ? { details: safeDetails } : {}),
     };
   }
 
