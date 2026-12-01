@@ -80,6 +80,7 @@ import {
   type SeabedEntry,
   type SeabedKind,
   type SearchResult,
+  type SearchScopeSummary,
   type Sensitivity,
   type ShowContextResult,
   type ShowResult,
@@ -1101,22 +1102,99 @@ export class SeaEngine {
       return b.id.localeCompare(a.id);
     };
 
-    const annotateRecallPage = (items: RecallItem[]): RecallItem[] => {
+    const annotateRecallPage = (
+      items: RecallItem[],
+      preloaded?: {
+        objIdsByEntry?: Map<string, string[]>;
+        visibleObjById?: Map<string, MindObject>;
+      },
+    ): RecallItem[] => {
       if (items.length === 0 || !viewerRealm) return items;
+
+      const entryItemIds = items
+        .filter((it) => it.sourceType !== "distillation")
+        .map((it) => it.id);
+
+      let objIdsByEntry = preloaded?.objIdsByEntry;
+      let visibleObjById = preloaded?.visibleObjById;
+
+      if (entryItemIds.length > 0 && !objIdsByEntry) {
+        objIdsByEntry = this.db.listObjectIdsByEntryIds(
+          viewerRealm.orgId,
+          entryItemIds,
+        );
+      }
+      if (entryItemIds.length > 0 && objIdsByEntry && !visibleObjById) {
+        const linkedIds = Array.from(
+          new Set(entryItemIds.flatMap((id) => objIdsByEntry!.get(id) ?? [])),
+        );
+        visibleObjById = new Map<string, MindObject>();
+        if (linkedIds.length > 0) {
+          for (const o of this.db.getObjectsByIds(linkedIds)) {
+            if (
+              o.orgId === viewerRealm.orgId &&
+              allowedLedgerSet.has(o.realmId)
+            ) {
+              visibleObjById.set(o.id, o);
+            }
+          }
+        }
+      }
+
+      const pageVisibleObjs: MindObject[] = [];
+      const seenPageObjIds = new Set<string>();
+      if (objIdsByEntry && visibleObjById) {
+        for (const it of items) {
+          if (it.sourceType === "distillation") continue;
+          for (const oid of objIdsByEntry.get(it.id) ?? []) {
+            if (seenPageObjIds.has(oid)) continue;
+            const obj = visibleObjById.get(oid);
+            if (obj) {
+              seenPageObjIds.add(oid);
+              pageVisibleObjs.push(obj);
+            }
+          }
+        }
+      }
+
+      const { refById, preloadedInactiveObjects } =
+        this.resolveEntryObjectRefMap({
+          orgId: viewerRealm.orgId,
+          visibleObjects: pageVisibleObjs,
+          readableLedgerIds: scope.readableLedgerIds,
+          vis,
+        });
+
+      if (objIdsByEntry && refById.size > 0) {
+        for (const it of items) {
+          if (it.sourceType === "distillation") continue;
+          const refs: EntryLinkedObjectRef[] = [];
+          const seenRefs = new Set<string>();
+          for (const oid of objIdsByEntry.get(it.id) ?? []) {
+            if (seenRefs.has(oid)) continue;
+            const ref = refById.get(oid);
+            if (ref) {
+              seenRefs.add(oid);
+              refs.push(ref);
+            }
+          }
+          if (refs.length > 0) {
+            it.objectRefs = refs;
+          }
+        }
+      }
+
       const resolver = createInactiveBadgeResolver(
         this.db,
         viewerRealm.orgId,
         scope.readableLedgerIds,
+        preloadedInactiveObjects,
       );
       if (!resolver) return items;
-      const objIdsByEntry = this.db.listObjectIdsByEntryIds(
-        viewerRealm.orgId,
-        items.map((it) => it.id),
-      );
       for (const it of items) {
         const badges = resolver.resolveForItem({
           itemId: it.id,
-          linkedObjectIds: objIdsByEntry.get(it.id) ?? [],
+          linkedObjectIds: objIdsByEntry?.get(it.id) ?? [],
           text: `${it.title}\n${it.snippet}`,
         });
         if (badges.length > 0) {
@@ -2460,31 +2538,36 @@ export class SeaEngine {
       }
     }
 
-    // Step B: Batch fetch objectIds for pre-computed unary isOlderSameObjectSibling (1-2 SQL queries)
+    // Step B: Batch fetch objectIds + visible MindObjects for sibling ranking & page objectRefs (1-2 SQL queries)
     const entryCandidateIds = candidates
       .filter((c) => c.sourceType !== "distillation")
       .map((c) => c.id);
+    const stepBObjMap = new Map<string, string[]>();
+    const stepBVisibleObjById = new Map<string, MindObject>();
     if (entryCandidateIds.length > 0 && viewerRealm) {
       const objMap = this.db.listObjectIdsByEntryIds(
         viewerRealm.orgId,
         entryCandidateIds,
       );
+      for (const [eid, oids] of objMap.entries()) {
+        stepBObjMap.set(eid, oids);
+      }
       const allObjIds = Array.from(
         new Set(Array.from(objMap.values()).flat()),
       );
-      const visibleObjSet = new Set(
-        this.db
-          .getObjectsByIds(allObjIds)
-          .filter(
-            (o) =>
-              o.orgId === viewerRealm.orgId &&
-              allowedLedgerSet.has(o.realmId),
-          )
-          .map((o) => o.id),
-      );
+      if (allObjIds.length > 0) {
+        for (const o of this.db.getObjectsByIds(allObjIds)) {
+          if (
+            o.orgId === viewerRealm.orgId &&
+            allowedLedgerSet.has(o.realmId)
+          ) {
+            stepBVisibleObjById.set(o.id, o);
+          }
+        }
+      }
       for (const c of candidates) {
         const rawObjs = objMap.get(c.id) ?? [];
-        c.objectIds = rawObjs.filter((oid) => visibleObjSet.has(oid));
+        c.objectIds = rawObjs.filter((oid) => stepBVisibleObjById.has(oid));
       }
     }
 
@@ -2670,6 +2753,7 @@ export class SeaEngine {
           conceptDf,
         );
       }),
+      { objIdsByEntry: stepBObjMap, visibleObjById: stepBVisibleObjById },
     );
 
     return {
@@ -2708,6 +2792,48 @@ export class SeaEngine {
     return roots;
   }
 
+  private resolveEntryObjectRefMap(params: {
+    orgId: string;
+    visibleObjects: MindObject[];
+    readableLedgerIds: string[];
+    vis: VisibilityHelpers;
+  }): {
+    refById: Map<string, EntryLinkedObjectRef>;
+    preloadedInactiveObjects?: MindObject[];
+  } {
+    const refById = new Map<string, EntryLinkedObjectRef>();
+    if (params.visibleObjects.length === 0) {
+      return { refById };
+    }
+    const sanitizedVisible = params.vis.sanitizeObjects(params.visibleObjects);
+    let dupKeys: Set<string>;
+    let preloadedInactiveObjects: MindObject[] | undefined;
+    if (params.readableLedgerIds.length <= 1) {
+      // Cross-realm name collisions require >= 2 visible realms; skip listObjects SQL.
+      dupKeys = new Set<string>();
+    } else {
+      const rawScopeObjects = this.db.listObjects({
+        orgId: params.orgId,
+        realmIds: params.readableLedgerIds,
+      });
+      preloadedInactiveObjects = rawScopeObjects.filter(
+        (o) => o.state !== "active",
+      );
+      dupKeys = computeDuplicateObjectKeys(rawScopeObjects);
+    }
+    for (const o of sanitizedVisible) {
+      const rPath = params.vis.getSanitizedRealmPath(o.realmId);
+      refById.set(o.id, {
+        id: o.id,
+        ref: formatCanonicalObjectRef(o, rPath, dupKeys),
+        kind: o.kind,
+        name: o.name,
+        realmPath: rPath,
+      });
+    }
+    return { refById, preloadedInactiveObjects };
+  }
+
   private hydrateLsPage(params: {
     orgId: string;
     refs: UnifiedEntryRef[];
@@ -2744,37 +2870,25 @@ export class SeaEngine {
     );
     const visibleObjs =
       allLinkedObjIds.length > 0
-        ? params.vis.sanitizeObjects(
-            this.db
-              .getObjectsByIds(allLinkedObjIds)
-              .filter(
-                (o) =>
-                  o.orgId === params.orgId &&
-                  params.readableLedgerSet.has(o.realmId),
-              ),
-          )
+        ? this.db
+            .getObjectsByIds(allLinkedObjIds)
+            .filter(
+              (o) =>
+                o.orgId === params.orgId &&
+                params.readableLedgerSet.has(o.realmId),
+            )
         : [];
     const visibleObjSet = new Set(visibleObjs.map((o) => o.id));
-    const visibleObjRefById = new Map<string, EntryLinkedObjectRef>();
-    if (visibleObjs.length > 0) {
-      const scopeObjects = params.vis.sanitizeObjects(
-        this.db.listObjects({
-          orgId: params.orgId,
-          realmIds: Array.from(params.readableLedgerSet),
-        }),
-      );
-      const dupKeys = computeDuplicateObjectKeys(scopeObjects);
-      for (const o of visibleObjs) {
-        const rPath = params.vis.getSanitizedRealmPath(o.realmId);
-        visibleObjRefById.set(o.id, {
-          id: o.id,
-          ref: formatCanonicalObjectRef(o, rPath, dupKeys),
-          kind: o.kind,
-          name: o.name,
-          realmPath: rPath,
-        });
-      }
-    }
+    const readableLedgerIds = Array.from(params.readableLedgerSet);
+    const {
+      refById: visibleObjRefById,
+      preloadedInactiveObjects,
+    } = this.resolveEntryObjectRefMap({
+      orgId: params.orgId,
+      visibleObjects: visibleObjs,
+      readableLedgerIds,
+      vis: params.vis,
+    });
 
     const refsToPreload: string[] = [];
     for (const r of recsMap.values()) {
@@ -2791,7 +2905,8 @@ export class SeaEngine {
     const inactiveResolver = createInactiveBadgeResolver(
       this.db,
       params.orgId,
-      Array.from(params.readableLedgerSet),
+      readableLedgerIds,
+      preloadedInactiveObjects,
     );
 
     const out: LsEntry[] = [];
@@ -5737,11 +5852,43 @@ export class SeaEngine {
       offset,
     });
 
+    let scopeSummary: SearchScopeSummary | undefined;
+    if (!params.about?.trim() && recallRes.items.length >= 2) {
+      const objCounts = new Map<string, number>();
+      let unfiledCount = 0;
+      for (const item of recallRes.items) {
+        const refs = item.objectRefs;
+        if (refs && refs.length > 0) {
+          const seenItemRefs = new Set<string>();
+          for (const o of refs) {
+            if (seenItemRefs.has(o.ref)) continue;
+            seenItemRefs.add(o.ref);
+            objCounts.set(o.ref, (objCounts.get(o.ref) ?? 0) + 1);
+          }
+        } else if (item.sourceType === "record" && item.kind !== "rule") {
+          unfiledCount += 1;
+        }
+      }
+      const distinctObjects = Array.from(objCounts.entries())
+        .map(([ref, count]) => ({ ref, count }))
+        .sort((a, b) => b.count - a.count || a.ref.localeCompare(b.ref));
+      if (
+        distinctObjects.length >= 2 ||
+        (distinctObjects.length >= 1 && unfiledCount >= 1)
+      ) {
+        scopeSummary = {
+          objects: distinctObjects.slice(0, 5),
+          unfiledCount,
+        };
+      }
+    }
+
     return {
       ...recallRes,
       query: queryText,
       ...(inDisplay ? { in: inDisplay } : {}),
       ...(aboutDisplay ? { about: aboutDisplay } : {}),
+      ...(scopeSummary ? { scopeSummary } : {}),
       nextCursor:
         recallRes.omittedCount > 0 ? String(offset + recallRes.items.length) : null,
     };

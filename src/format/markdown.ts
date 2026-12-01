@@ -1392,6 +1392,20 @@ export function formatSearchMarkdown(res: SearchResult): string {
     `# Search "${res.query}"${scopeSuffix} (${res.items.length}/${res.totalMatched}, omitted: ${res.omittedCount})`,
     "",
   ];
+  if (res.scopeSummary && res.items.length > 0) {
+    const summaryParts = res.scopeSummary.objects
+      .slice(0, 5)
+      .map((o) => `\`${o.ref}\`×${o.count}`);
+    if (res.scopeSummary.unfiledCount > 0) {
+      summaryParts.push(`unfiled×${res.scopeSummary.unfiledCount}`);
+    }
+    if (summaryParts.length > 0) {
+      lines.push(
+        `Scope: hits span ${summaryParts.join(", ")} — no single hit is universal; narrow with --about <ref>`,
+        "",
+      );
+    }
+  }
   let anyTruncated = false;
   if (res.items.length === 0) {
     lines.push("_(no matches)_");
@@ -1415,6 +1429,18 @@ export function formatSearchMarkdown(res: SearchResult): string {
         : item.realmArchived
           ? " [archived]"
           : "";
+      let objectLabel = "";
+      if (item.objectRefs && item.objectRefs.length > 0) {
+        const shown = item.objectRefs
+          .slice(0, 2)
+          .map((o) => `\`${o.ref}\``)
+          .join(", ");
+        const extra =
+          item.objectRefs.length > 2 ? ` +${item.objectRefs.length - 2}` : "";
+        objectLabel = ` about ${shown}${extra}`;
+      } else if (item.sourceType === "record" && item.kind !== "rule") {
+        objectLabel = " [unfiled]";
+      }
       const truncBadge = item.truncated
         ? ` [${item.shownChars}/${item.contentChars} chars]`
         : "";
@@ -1423,7 +1449,7 @@ export function formatSearchMarkdown(res: SearchResult): string {
       }
       const inactiveSuffix = formatInactiveBadgesMarkdown(item.inactive);
       lines.push(
-        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${truncBadge}${inactiveSuffix}`,
+        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${truncBadge}${inactiveSuffix}`,
       );
     }
     if (res.omittedCount > 0 && res.nextCursor) {

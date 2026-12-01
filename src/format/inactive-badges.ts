@@ -292,10 +292,13 @@ export function createInactiveBadgeResolver(
   db: DbPort,
   orgId: string,
   readableLedgerIds: string[],
+  preloadedInactiveObjects?: MindObject[],
 ): InactiveBadgeResolver | null {
   if (readableLedgerIds.length === 0) return null;
 
-  const inactiveObjects = db.listInactiveObjects(orgId, readableLedgerIds);
+  const inactiveObjects = preloadedInactiveObjects
+    ? [...preloadedInactiveObjects]
+    : db.listInactiveObjects(orgId, readableLedgerIds);
   if (inactiveObjects.length === 0) {
     return null;
   }

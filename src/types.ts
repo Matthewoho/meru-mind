@@ -581,6 +581,8 @@ export interface RecallItem {
   orphanSuperseded?: boolean;
   matchedBy: Array<"id" | "filter" | "fts" | "vector">;
   score: number;
+  /** Visible linked canonical object refs on this entry; omitted when empty. */
+  objectRefs?: EntryLinkedObjectRef[];
   inactive?: string[];
   /** True when the entry's realm (or an ancestor realm) is archived; omitted when active */
   realmArchived?: boolean;
@@ -1299,10 +1301,18 @@ export type ShowResult =
       window: ShowWindow;
     };
 
+export interface SearchScopeSummary {
+  /** Distinct visible linked objects on this page, ordered by count DESC then ref ASC (max 5). */
+  objects: Array<{ ref: string; count: number }>;
+  /** Count of non-rule records on this page with zero visible linked objects. */
+  unfiledCount: number;
+}
+
 export interface SearchResult extends RecallResult {
   query: string;
   in?: string;
   about?: string;
+  scopeSummary?: SearchScopeSummary;
   nextCursor: string | null;
 }
 
