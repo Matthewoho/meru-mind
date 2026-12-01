@@ -1929,4 +1929,450 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(snapRaw).not.toContain(written.record.id);
     expect(snapRaw).not.toContain(dist.id);
   });
+
+  it("10. C5 hardening — U+FFFD replacement-character split secrets blocked in unit sanitizers and live HTTP search + show readback", async () => {
+    const fffdGh = ["gh\uFFFDp", "1234567890abcdefghij123456"].join("_");
+    const fffdSk = ["sk-\uFFFDproj", "FffdSplitSecretValue123456"].join("-");
+    const fffdMeru = ["mm_li\uFFFDve", "supersecret1234567890abcdef"].join("_");
+
+    for (const secret of [fffdGh, fffdSk, fffdMeru]) {
+      expect(settlePulseAction({ op: "search", query: secret })).toBeNull();
+      const w = settlePulseAction({
+        op: "write_entry",
+        recordKind: "finding",
+        title: `Audit ${secret}`,
+      });
+      expect(w).not.toBeNull();
+      expect(w!.detail).toEqual({ op: "write_entry", recordKind: "finding" });
+      expect(w!.summary).toBe("wrote finding");
+      const r = settlePulseAction({
+        op: "read_entry",
+        title: `Audit ${secret}`,
+      });
+      expect(r).not.toBeNull();
+      expect(r!.detail).toEqual({ op: "read_entry" });
+      expect(r!.summary).toBe("reading entry");
+      expect(sanitizeObservedActivity(secret)).toBeNull();
+      expect(sanitizePulseNoteText(`working on ${secret}`)).toBeNull();
+      expect(sanitizeActorDisplayName(`bot ${secret}`)).toBeNull();
+    }
+
+    // Live HTTP verification: URLSearchParams encodes lone surrogate \uD800 as UTF-8 U+FFFD (%EF%BF%BD)
+    const srv = await startMindServer({
+      homeDir: makeTempDir("meru-v087-c5-fffd-"),
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "fffd-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "sec",
+      name: "Sec",
+      scope: "Security tests.",
+    });
+    const botTok = await admin.createToken({
+      actorId: "fffd-bot",
+      actorKind: "agent",
+      boundRealmRef: "/sec",
+    });
+
+    const loneSplitQuery = ["gh\uD800p", "LiveFffdQuerySecret12345678"].join("_");
+    const searchUrl = new URL(`${srv.url}/v1/search`);
+    searchUrl.searchParams.set("in", "/sec");
+    searchUrl.searchParams.set("query", loneSplitQuery);
+    const searchRes = await fetch(searchUrl, {
+      headers: {
+        Authorization: `Bearer ${botTok.token}`,
+        "X-Meru-Session-Id": "sess-fffd-search",
+      },
+    });
+    expect(searchRes.status).toBe(200);
+
+    // Write & read-back an entry whose JSON title carries a U+FFFD-split secret
+    const fffdTitleSecret = ["sk-\uFFFDproj", "LiveFffdTitleSecret12345678"].join("-");
+    const writeRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botTok.token}`,
+        "Content-Type": "application/json",
+        "X-Meru-Session-Id": "sess-fffd-write",
+      },
+      body: JSON.stringify({
+        in: "/sec",
+        kind: "finding",
+        title: `Incident ${fffdTitleSecret}`,
+        body: "Clean body text.",
+      }),
+    });
+    expect(writeRes.status).toBe(200);
+    const written = (await writeRes.json()) as { record: { id: string } };
+
+    const showRes = await fetch(
+      `${srv.url}/v1/show?ref=${encodeURIComponent(written.record.id)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${botTok.token}`,
+          "X-Meru-Session-Id": "sess-fffd-read",
+        },
+      },
+    );
+    expect(showRes.status).toBe(200);
+
+    const pulseRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(pulseRes.status).toBe(200);
+    const pulseRaw = await pulseRes.text();
+    expect(pulseRaw).not.toContain("LiveFffdQuerySecret");
+    expect(pulseRaw).not.toContain("LiveFffdTitleSecret");
+
+    const pulseJson = JSON.parse(pulseRaw) as PulseListResult;
+    const writeSess = pulseJson.pulses.find((p) => p.sessionTag === "sess-fffd-write")!;
+    expect(writeSess.trail[0]?.summary).toBe("wrote finding");
+    expect(writeSess.trail[0]?.detail).toEqual({ op: "write_entry", recordKind: "finding" });
+    const readSess = pulseJson.pulses.find((p) => p.sessionTag === "sess-fffd-read")!;
+    expect(readSess.trail[0]?.summary).toBe("reading entry");
+    expect(readSess.trail[0]?.detail).toEqual({ op: "read_entry" });
+    const searchSess = pulseJson.pulses.find((p) => p.sessionTag === "sess-fffd-search")!;
+    expect(searchSess.trail).toEqual([]);
+
+    await admin.close();
+  });
+
+  it("11. C5 hardening — POST /v1/redact purges redacted entry title & ID from separate sessions' search trails and pulse notes (live + shutdown snapshot)", async () => {
+    const homeDir = makeTempDir("meru-v087-c5-redact-search-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "redact-human",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "legal",
+      name: "Legal",
+      scope: "Legal cases.",
+    });
+    const botATok = await admin.createToken({
+      actorId: "agent-a",
+      actorKind: "agent",
+      boundRealmRef: "/legal",
+    });
+    const botBTok = await admin.createToken({
+      actorId: "agent-b",
+      actorKind: "agent",
+      boundRealmRef: "/legal",
+    });
+    const botCTok = await admin.createToken({
+      actorId: "agent-c",
+      actorKind: "agent",
+      boundRealmRef: "/legal",
+    });
+
+    const botA = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-agent-a",
+    });
+    const botB = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botBTok.token,
+      sessionId: "sess-agent-b",
+    });
+
+    const secretTitle = "PROJECT_ZEPHYR_MERGER_TERMS_2026";
+    const written = await botA.write({
+      in: "/legal",
+      kind: "finding",
+      title: secretTitle,
+      body: "Confidential acquisition details.",
+    });
+
+    // Separate session Agent B searches with BOTH title and entry ID
+    await botB.search({
+      in: "/legal",
+      query: `${secretTitle} ${written.record.id}`,
+    });
+
+    // Separate session Agent C declares a pulse note mentioning the redacted title
+    const noteRes = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botCTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "sess-agent-c",
+        realmRef: "/legal",
+        note: `Reviewing ${secretTitle}`,
+      }),
+    });
+    expect(noteRes.status).toBe(200);
+
+    // Verify BEFORE redaction: Agent B's search trail and Agent C's note contain title & ID
+    const beforeRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(beforeRes.status).toBe(200);
+    const beforePulse = (await beforeRes.json()) as PulseListResult;
+    const beforeB = beforePulse.pulses.find((p) => p.actorId === "agent-b")!;
+    expect(beforeB.trail[0]?.summary).toContain(secretTitle);
+    expect(beforeB.trail[0]?.summary).toContain(written.record.id);
+    const beforeC = beforePulse.pulses.find((p) => p.actorId === "agent-c")!;
+    expect(beforeC.note).toContain(secretTitle);
+
+    // Human calls POST /v1/redact
+    const redactRes = await fetch(`${srv.url}/v1/redact`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        entryId: written.record.id,
+        reason: "cross-session search purge test",
+      }),
+    });
+    expect(redactRes.status).toBe(200);
+
+    // Live GET /v1/pulse MUST have ZERO residual title or entryId across ALL sessions
+    const afterRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(afterRes.status).toBe(200);
+    const afterRaw = await afterRes.text();
+    expect(afterRaw).not.toContain(secretTitle);
+    expect(afterRaw).not.toContain(written.record.id);
+
+    const afterPulse = JSON.parse(afterRaw) as PulseListResult;
+    const afterB = afterPulse.pulses.find((p) => p.actorId === "agent-b")!;
+    expect(afterB.trail).toEqual([]);
+    const afterC = afterPulse.pulses.find((p) => p.actorId === "agent-c")!;
+    expect(afterC.note).toBeNull();
+
+    // Shutdown snapshot MUST ALSO contain ZERO residual title or entryId
+    await botA.close();
+    await botB.close();
+    await admin.close();
+    const closedSrv = openServers.pop()!;
+    await closedSrv.close();
+
+    const snapRaw = fs.readFileSync(path.join(homeDir, "pulse-snapshot.json"), "utf8");
+    expect(snapRaw).not.toContain(secretTitle);
+    expect(snapRaw).not.toContain(written.record.id);
+  });
+
+  it("12. C5 hardening — object ops reject file: targets and snapshot unconditionally clamps known-op file: provenance to drive", async () => {
+    // 12a. settlePulseAction rejects file: targets on all object-scoped ops and settle
+    const objectTargetOps: PulseActionDetail[] = [
+      { op: "inspect_object", target: "file:runbook.md" },
+      { op: "create_object", target: "file:runbook.md" },
+      { op: "ensure_object", target: "file:runbook.md" },
+      { op: "move_object", target: "file:runbook.md" },
+      { op: "delete_object", target: "file:runbook.md" },
+      { op: "link_object", target: "file:runbook.md" },
+      { op: "unlink_object", target: "file:runbook.md" },
+      { op: "set_object_state", target: "file:runbook.md", state: "inactive" },
+      { op: "update_object_scope", target: "file:runbook.md" },
+      { op: "update_object_aliases", target: "file:runbook.md" },
+      { op: "settle", layer: "card_object", target: "file:runbook.md" },
+    ];
+    for (const bad of objectTargetOps) {
+      expect(settlePulseAction(bad), `op=${bad.op} must reject file: target`).toBeNull();
+    }
+    // Legitimate read_file still succeeds with assetClass="drive"
+    const goodFile = settlePulseAction({ op: "read_file", target: "runbook.md" });
+    expect(goodFile?.assetClass).toBe("drive");
+    expect(goodFile?.summary).toBe("reading file:runbook.md");
+
+    // 12b. Forged v3 snapshot rows with known ops + file: provenance MUST NOT leak to ledger-only mount
+    const homeDir = makeTempDir("meru-v087-c5-snap-drive-");
+    const srv1 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    const org = srv1.engine.db.listOrgs()[0]!;
+    const rootRealm = srv1.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv1.createToken({
+      actorId: "admin-drv",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv1.url,
+      token: adminTok.token,
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+    const teamA = await admin.createRealm({
+      parentRef: "/",
+      slug: "src-team",
+      name: "Src Team",
+      scope: "Source team.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "ledger-only",
+      name: "Ledger Only",
+      scope: "Ledger-only viewer.",
+    });
+    await admin.mountRealm({
+      viewerRef: "/ledger-only",
+      targetRef: "/src-team",
+      scope: "ledger",
+    });
+    const viewerTok = await admin.createToken({
+      actorId: "ledger-viewer",
+      actorKind: "agent",
+      boundRealmRef: "/ledger-only",
+    });
+    await admin.close();
+    await srv1.close();
+
+    const nowMs = Date.now();
+    const forgedSnapshot = {
+      version: PULSE_SNAPSHOT_VERSION,
+      savedAt: new Date(nowMs).toISOString(),
+      entries: [
+        {
+          compositeKey: `${org.id}\0src-bot\0tok_src\0bearer\0s1`,
+          principalNamespace: `${org.id}\0src-bot\0tok_src\0bearer`,
+          sessionTag: "s1",
+          parentSessionTag: null,
+          orgId: org.id,
+          homeRealmId: teamA.id,
+          lastNavRealmId: null,
+          actorId: "src-bot",
+          actorDisplayName: "Src Bot",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: [],
+          declaredKeys: [],
+          note: null,
+          declaredMs: null,
+          declaredMode: "observing",
+          trail: [
+            {
+              // Forged known object op with file: target -> dropped by settlePulseAction
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 100,
+              kind: "read",
+              summary: "inspecting file:runbook.md",
+              detail: { op: "inspect_object", target: "file:runbook.md" },
+              targetRef: "file:runbook.md",
+              keys: [{ key: "file:runbook.md", ownerRealmId: null }],
+            },
+            {
+              // Forged known write_entry with file: targetRef/keys & spoofed assetClass="ledger" -> clamped to "drive"
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 200,
+              kind: "write",
+              summary: 'wrote finding: "Normal note"',
+              detail: { op: "write_entry", recordKind: "finding", title: "Normal note" },
+              targetRef: "file:secret-roadmap.md",
+              keys: [{ key: "file:secret-roadmap.md", ownerRealmId: null }],
+            },
+            {
+              // Clean ledger item that SHOULD remain visible to ledger-only mount
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 300,
+              kind: "read",
+              summary: "inspecting service:core",
+              detail: { op: "inspect_object", target: "service:core" },
+              keys: [],
+            },
+          ],
+          lastWrite: {
+            realmId: teamA.id,
+            assetClass: "ledger",
+            atMs: nowMs - 200,
+            kind: "write",
+            summary: 'wrote finding: "Normal note"',
+            detail: { op: "write_entry", recordKind: "finding", title: "Normal note" },
+            targetRef: "file:secret-roadmap.md",
+            keys: [{ key: "file:secret-roadmap.md", ownerRealmId: null }],
+          },
+          source: "observed",
+          turnPhase: "none",
+          turnEndedMs: null,
+          heartbeat: false,
+          lastSeenMs: nowMs,
+        },
+      ],
+    };
+    fs.writeFileSync(
+      path.join(homeDir, "pulse-snapshot.json"),
+      JSON.stringify(forgedSnapshot),
+      "utf8",
+    );
+
+    const srv2 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv2);
+
+    // Admin sees write_entry (clamped to drive, readable by root admin) + clean inspect_object,
+    // while forged inspect_object(file:runbook.md) was DROPPED completely
+    const adminRes = await fetch(`${srv2.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${adminTok.token}` },
+    });
+    expect(adminRes.status).toBe(200);
+    const adminRaw = await adminRes.text();
+    expect(adminRaw).not.toContain("runbook.md");
+
+    // Ledger-only mounted viewer MUST see ONLY inspect_object(service:core) and ZERO drive items!
+    const viewerRes = await fetch(`${srv2.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${viewerTok.token}` },
+    });
+    expect(viewerRes.status).toBe(200);
+    const viewerRaw = await viewerRes.text();
+    expect(viewerRaw).not.toContain("runbook.md");
+    expect(viewerRaw).not.toContain("secret-roadmap.md");
+    const viewerPulse = JSON.parse(viewerRaw) as PulseListResult;
+    expect(viewerPulse.pulses.length).toBe(1);
+    expect(viewerPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
+      "inspecting service:core",
+    ]);
+    expect(viewerPulse.pulses[0]!.lastWrite).toBeNull();
+  });
 });

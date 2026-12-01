@@ -554,9 +554,27 @@ export function withLivePulse(
     },
 
     async redact(params) {
+      let priorRecord: { orgId: string; title: string } | null = null;
+      try {
+        const rec = ctx.db.getRecord(params.entryId);
+        if (rec) {
+          priorRecord = { orgId: rec.orgId, title: rec.title };
+        }
+      } catch {
+        // Ignore pre-redaction lookup errors; never touch pulseStore before inner.redact succeeds
+      }
       const out = await inner.redact(params);
       try {
-        ctx.pulseStore.purgeTargetRef(out.orgId, out.entryId);
+        const redactedTitles =
+          priorRecord &&
+          priorRecord.orgId === out.orgId &&
+          typeof priorRecord.title === "string" &&
+          priorRecord.title.trim()
+            ? [priorRecord.title]
+            : undefined;
+        ctx.pulseStore.purgeTargetRef(out.orgId, out.entryId, {
+          redactedTitles,
+        });
         for (const distId of out.retractedDistillationIds ?? []) {
           ctx.pulseStore.purgeTargetRef(out.orgId, distId);
         }

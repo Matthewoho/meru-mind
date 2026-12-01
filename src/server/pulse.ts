@@ -32,6 +32,7 @@ import {
   type Realm,
 } from "../types.js";
 import {
+  cleanSingleLineText,
   getPulseActionMeta,
   isCredentialLikeText,
   isKnownPulseActionOp,
@@ -437,7 +438,6 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     rec.assetClass === "drive" ? "drive" : "ledger";
   let summary: string | null = null;
   let detail: PulseActionDetail | undefined;
-  let usedKnownOp = false;
 
   if (rec.detail !== undefined && rec.detail !== null) {
     if (
@@ -458,7 +458,6 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       summary = settled.summary;
       kind = settled.actionKind;
       assetClass = settled.assetClass;
-      usedKnownOp = true;
     } else {
       // Valid future snake_case op (forward-compat): strip detail and keep sanitized summary
       summary = sanitizeObservedActivity(
@@ -476,13 +475,18 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
   const targetRef = sanitizeTargetRef(
     typeof rec.targetRef === "string" ? rec.targetRef : null,
   );
+  const detailTarget =
+    detail && "target" in detail && typeof detail.target === "string"
+      ? detail.target
+      : null;
   if (
-    !usedKnownOp &&
-    ((targetRef !== undefined && targetRef.toLowerCase().startsWith("file:")) ||
-      keys.some((k) => k.key.toLowerCase().startsWith("file:")) ||
-      /\bfile:/i.test(summary))
+    (targetRef !== undefined && /^file:/i.test(targetRef)) ||
+    keys.some((k) => /^file:/i.test(k.key)) ||
+    (detailTarget !== null && /^file:/i.test(detailTarget)) ||
+    /\bfile:/i.test(summary)
   ) {
-    // Fail-closed: prevent legacy or unknown-future-op items from spoofing drive visibility as ledger
+    // Unconditional fail-closed clamp: any snapshot row carrying `file:` provenance
+    // (known op, unknown future op, or legacy) MUST require drive readability.
     assetClass = "drive";
   }
 
@@ -2265,20 +2269,58 @@ export class MindPulseStore {
   }
 
   /**
-   * Immediately purges a redacted entry or retracted distillation reference across all active
-   * sessions in `orgId` (removing matching trail items, `lastWrite`, `focus`, and `declaredKeys`)
+   * Immediately purges a redacted entry or retracted distillation reference (and any associated
+   * redacted titles) across all active sessions in `orgId` — removing matching trail items
+   * (including cross-session search queries), `lastWrite`, `note`, `focus`, and `declaredKeys` —
    * so redacted titles and IDs never linger in live `/v1/pulse` responses or shutdown snapshots.
    */
-  purgeTargetRef(orgId: string, ref: string): number {
+  purgeTargetRef(
+    orgId: string,
+    ref: string,
+    opts?: { redactedTitles?: ReadonlyArray<string> },
+  ): number {
     const target = ref.trim();
     if (!target) return 0;
     const targetLower = target.toLowerCase();
+
+    const needleSet = new Set<string>([targetLower]);
+    if (opts?.redactedTitles) {
+      for (const rawTitle of opts.redactedTitles) {
+        if (typeof rawTitle !== "string") continue;
+        const cleaned = cleanSingleLineText(rawTitle);
+        if (!cleaned) continue;
+        needleSet.add(cleaned.toLowerCase());
+        const truncated = truncateSurrogateSafe(cleaned, MAX_ACTIVITY_CHARS, true);
+        if (truncated) {
+          needleSet.add(truncated.toLowerCase());
+        }
+      }
+    }
+    const needles = Array.from(needleSet);
+
     const matchesRef = (candidate?: string | null): boolean =>
       typeof candidate === "string" &&
       (candidate === target || candidate.toLowerCase() === targetLower);
+    const containsRedactedNeedle = (text?: string | null): boolean => {
+      if (typeof text !== "string" || !text) return false;
+      const lower = text.toLowerCase();
+      return needles.some((n) => lower.includes(n));
+    };
+    const detailMatchesRedacted = (detail?: PulseActionDetail): boolean => {
+      if (!detail) return false;
+      if ("title" in detail && containsRedactedNeedle(detail.title)) return true;
+      if ("query" in detail && containsRedactedNeedle(detail.query)) return true;
+      if ("target" in detail && containsRedactedNeedle(detail.target)) return true;
+      if ("periodKey" in detail && containsRedactedNeedle(detail.periodKey)) {
+        return true;
+      }
+      return false;
+    };
     const matchesTrail = (item: StoredTrailItem): boolean =>
       matchesRef(item.targetRef) ||
-      item.keys.some((k) => matchesRef(k.key));
+      item.keys.some((k) => matchesRef(k.key)) ||
+      containsRedactedNeedle(item.summary) ||
+      detailMatchesRedacted(item.detail);
 
     let purgedCount = 0;
     for (const [compositeKey, entry] of this.entries.entries()) {
@@ -2298,14 +2340,23 @@ export class MindPulseStore {
         changed = true;
       }
 
-      const nextFocus = entry.focus.filter((f) => !matchesRef(f));
+      let nextNote = entry.note;
+      if (nextNote && containsRedactedNeedle(nextNote)) {
+        nextNote = null;
+        purgedCount += 1;
+        changed = true;
+      }
+
+      const nextFocus = entry.focus.filter(
+        (f) => !matchesRef(f) && !containsRedactedNeedle(f),
+      );
       if (nextFocus.length !== entry.focus.length) {
         purgedCount += entry.focus.length - nextFocus.length;
         changed = true;
       }
 
       const nextDeclaredKeys = entry.declaredKeys.filter(
-        (k) => !matchesRef(k.key),
+        (k) => !matchesRef(k.key) && !containsRedactedNeedle(k.key),
       );
       if (nextDeclaredKeys.length !== entry.declaredKeys.length) {
         purgedCount += entry.declaredKeys.length - nextDeclaredKeys.length;
@@ -2317,6 +2368,7 @@ export class MindPulseStore {
           ...entry,
           trail: nextTrail,
           lastWrite: nextLastWrite,
+          note: nextNote,
           focus: nextFocus,
           declaredKeys: nextDeclaredKeys,
         });

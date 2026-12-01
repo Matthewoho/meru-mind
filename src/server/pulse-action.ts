@@ -31,9 +31,12 @@ export function isCredentialLikeText(text: string): boolean {
   if (CREDENTIAL_LIKE_RE.test(text) || detectPlaintextSecret(text) !== null) {
     return true;
   }
-  // Also scan after stripping control/bidi/default-ignorable chars (including \r, \n, \t)
-  // and lone surrogates so secrets split across newlines/tabs/zero-width chars cannot bypass.
-  const stripped = stripLoneSurrogates(text).replace(UNICODE_CTRL_AND_BIDI_RE, "");
+  // Also scan after stripping lone surrogates, control/bidi/default-ignorable chars
+  // (including \r, \n, \t), and U+FFFD replacement characters (produced when lone surrogates
+  // arrive over UTF-8 HTTP/JSON/URLSearchParams) so split secrets cannot bypass.
+  const stripped = stripLoneSurrogates(text)
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+    .replace(/\uFFFD/g, "");
   if (stripped !== text) {
     return (
       CREDENTIAL_LIKE_RE.test(stripped) ||
@@ -66,7 +69,7 @@ export function truncateSurrogateSafe(
   return trimmed ? `${trimmed}…` : "…";
 }
 
-function cleanSingleLineText(raw: string): string {
+export function cleanSingleLineText(raw: string): string {
   return stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
@@ -297,8 +300,13 @@ export function settlePulseAction(input: unknown): SettledPulseAction | null {
   const meta = PULSE_ACTION_OP_META[op];
 
   switch (op) {
+    case "read_file": {
+      const target = sanitizeIdentifierField(rec.target);
+      if (!target) return null;
+      return finalizeCandidates(meta, { op, target });
+    }
+
     case "inspect_object":
-    case "read_file":
     case "create_object":
     case "ensure_object":
     case "move_object":
@@ -306,7 +314,7 @@ export function settlePulseAction(input: unknown): SettledPulseAction | null {
     case "update_object_scope":
     case "update_object_aliases": {
       const target = sanitizeIdentifierField(rec.target);
-      if (!target) return null;
+      if (!target || /^file:/i.test(target)) return null;
       return finalizeCandidates(meta, { op, target });
     }
 
@@ -316,13 +324,13 @@ export function settlePulseAction(input: unknown): SettledPulseAction | null {
         return finalizeCandidates(meta, { op });
       }
       const target = sanitizeIdentifierField(rec.target);
-      if (!target) return null;
+      if (!target || /^file:/i.test(target)) return null;
       return finalizeCandidates(meta, { op, target });
     }
 
     case "set_object_state": {
       const target = sanitizeIdentifierField(rec.target);
-      if (!target) return null;
+      if (!target || /^file:/i.test(target)) return null;
       if (
         typeof rec.state !== "string" ||
         !VALID_OBJECT_STATES.has(rec.state as ObjectState)
@@ -416,7 +424,7 @@ export function settlePulseAction(input: unknown): SettledPulseAction | null {
       let periodKey: string | undefined;
       if (rec.target !== undefined) {
         const cleanTarget = sanitizeIdentifierField(rec.target);
-        if (!cleanTarget) return null;
+        if (!cleanTarget || /^file:/i.test(cleanTarget)) return null;
         target = cleanTarget;
       }
       if (rec.periodKey !== undefined) {
