@@ -525,8 +525,8 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.9");
-    expect(MERU_MIND_VERSION).toBe("0.8.9");
+    expect(pkg.version).toBe("0.8.10");
+    expect(MERU_MIND_VERSION).toBe("0.8.10");
     for (const rel of [
       "deploy/docker-compose.yml",
       "deploy/docker-compose.oidc-pocketid.yml",
@@ -534,10 +534,10 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
       "docs/deployment-and-frontend.md",
     ]) {
       expect(fs.readFileSync(path.resolve(rel), "utf8")).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.9}",
+        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.10}",
       );
     }
-    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("Known Limitations (`v0.8.9`)");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("Known Limitations (`v0.8.10`)");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.0`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.1`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.2`**:");
@@ -548,7 +548,8 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.7`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.8`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.9`**:");
-    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("已知局限（`v0.8.9`）");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.10`**:");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("已知局限（`v0.8.10`）");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.0`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.1`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.2`**：");
@@ -559,6 +560,7 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.7`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.8`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.9`**：");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.10`**：");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.8.0`)");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.8.2`)");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.8.4`)");

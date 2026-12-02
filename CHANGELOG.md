@@ -2,6 +2,17 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.10] - 2026-12-02
+
+Zero SQLite schema migration release (Schema stays `v17`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; `PULSE_SNAPSHOT_VERSION` stays `3`; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` 0-byte diff at strictly `25` lines).
+
+### Kernel — Single-Source `isObjectInactive()` Predicate & False Inactive-Badge Hotfix (P0)
+- **Eliminated False `⚠ ... inactive` Badges on Active Objects & Restored 0ms Resolver Fast-Path (`src/types.ts`, `src/format/inactive-badges.ts`, `src/engine/sea.ts`, `src/format/markdown.ts`, `src/engine/surface-write.ts`, `src/engine/refs.ts`)**: `SqliteDb.mapObject()` omits `state` (`undefined`) for active `MindObject` rows, causing bare `o.state !== "active"` filters in `src/engine/sea.ts` (multi-realm `resolveEntryObjectRefMap` with `>= 2` readable realms and tagged-candidate lookup) to treat every active object as inactive—emitting spurious `⚠ <kind>:<name> inactive` badges across multi-realm `search`/`ls` and bypassing the zero-overhead fast path. Introduced a single source-of-truth predicate `isObjectInactive(obj)` in `src/types.ts` (re-exported from `src/index.ts`), guarded `createInactiveBadgeResolver` by filtering `preloadedInactiveObjects` through `.filter(isObjectInactive)` and immediately returning `null` (0 alias queries) when empty, and unified all 12 object-state read sites across `sea.ts`, `markdown.ts`, `surface-write.ts`, and `refs.ts`.
+- **Regression & Source-Scan CI Guard (`test/v0810-active-object-not-inactive.test.ts`)**: Added end-to-end multi-realm (`>= 2` readable realms) and tagged-record `search`/`ls` (JSON & Markdown) regression tests verifying zero false badges and zero `listObjectAliases`/`countVisibleAliasOwners` calls when all objects are active, resolver choke-point tests, `isObjectInactive` unit tests, and a CI source-scan guard rejecting bare `.state ===/!== "active"|"inactive"` checks in `src/**/*.ts`.
+
+### CI & GHCR Compatibility
+- **Node 22 SQLite CLI Spawn Parity (`test/v089-kernel.test.ts`)**: Includes `--no-warnings` in the `v0.8.9` CLI test helper so `ExperimentalWarning: SQLite` never pollutes stderr under Node 22/24 CI and multi-arch GHCR Docker publishing passes cleanly.
+
 ## [0.8.9] - 2026-12-02
 
 SQLite Schema `v17` (`31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; pre-migration `VACUUM INTO` backup; `PULSE_SNAPSHOT_VERSION` stays `3`; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` 0-byte diff at strictly `25` lines).
