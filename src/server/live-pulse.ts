@@ -629,6 +629,7 @@ export function withLivePulse(
     setOrgPolicy: (params) => inner.setOrgPolicy(params),
     listTokens: (params) => inner.listTokens(params),
     createToken: (params) => inner.createToken(params),
+    updateToken: (params) => inner.updateToken(params),
     revokeToken: (params) => inner.revokeToken(params),
 
     async createObject(params) {
@@ -676,7 +677,7 @@ export function withLivePulse(
       const out = await inner.linkObject(params);
       const entryRealmId = resolveEntryRealmIdSafe(out.entryId);
       if (entryRealmId) {
-        const obj = ctx.db.getObject(out.objectId);
+        const obj = out.objectId ? ctx.db.getObject(out.objectId) : null;
         const canExpose =
           obj !== null && canExposeObjectKeyInRealm(obj.realmId, entryRealmId);
         const objKey = canExpose ? `${obj.kind}:${obj.name}` : null;

@@ -18,6 +18,7 @@ import {
   resolveWriteTargetRealm,
   sanitizeRealmsForScope,
   toSurfaceError,
+  UNFILED_RECORD_KINDS_SET,
   writeEverydayConclusion,
   type AccessScope,
   type Actor,
@@ -587,6 +588,13 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           );
         }
 
+        // Note: local direct-DB stdio MCP runs without a server auth token and is therefore
+        // not subject to token-level `require_about` / `strict_about` (those apply on HTTP REST/MCP).
+        const effectiveKind = (args.kind ?? "finding").trim().toLowerCase();
+        const aboutExplicitNone =
+          aboutRes.aboutSource === "explicit_none" &&
+          UNFILED_RECORD_KINDS_SET.has(effectiveKind);
+
         const rec = await writeEverydayConclusion({
           db: engine.db,
           ledger: engine.ledger,
@@ -600,6 +608,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           body: args.body,
           kind: args.kind,
           about: aboutRes.effectiveAbout,
+          aboutExplicitNone,
           supersedes: args.supersedes,
           because: args.because,
           occurredAt: args.occurred_at,

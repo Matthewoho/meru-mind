@@ -9,6 +9,7 @@ import { isUnfiledSearchHit } from "../engine/unfiled.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
 import type {
+  AuthTokenPublic,
   BehaviorClass,
   BriefOutput,
   CatResult,
@@ -240,8 +241,12 @@ export function formatLsMarkdown(res: LsResult): string {
     const approxNote = res.approximate
       ? " (approximate; >5000 recent unfiled records)"
       : "";
+    const importedNote =
+      res.importedUnfiledCount && res.importedUnfiledCount > 0
+        ? ` (imported unfiled: ${res.importedUnfiledCount})`
+        : "";
     lines.push(
-      `Showing ${res.items.length} of ${res.totalMatched} (omitted: ${res.omittedCount})${approxNote}`,
+      `Showing ${res.items.length} of ${res.totalMatched} (omitted: ${res.omittedCount})${approxNote}${importedNote}`,
     );
   }
   if (res.skippedGenericAliases && res.skippedGenericAliases.length > 0) {
@@ -325,6 +330,8 @@ export function formatCatMarkdown(res: CatResult): string {
       lines.push(
         `- **Objects**: ${res.objectIds.map((o) => `\`${o}\``).join(", ")}`,
       );
+    else if (r.aboutExplicitNone)
+      lines.push(`- **Objects**: none (\`--about none\`)`);
     if (res.resourceTags.length > 0)
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,
@@ -919,6 +926,29 @@ export function formatGenericMarkdown(title: string, data: unknown): string {
   );
 }
 
+export function formatTokenListMarkdown(tokens: AuthTokenPublic[]): string {
+  const lines: string[] = [`# Auth Tokens (${tokens.length})`];
+  if (tokens.length === 0) {
+    lines.push("", "_(none)_");
+    return lines.join("\n");
+  }
+  lines.push("");
+  for (const t of tokens) {
+    const activeFlags: string[] = [];
+    if (t.strictAbout) activeFlags.push("strict_about");
+    if (t.requireAbout) activeFlags.push("require_about");
+    if (t.noPulse) activeFlags.push("no_pulse");
+    const flagsLabel =
+      activeFlags.length > 0 ? activeFlags.join(", ") : "none";
+    const statusLabel = t.revokedAt ? `revoked (${t.revokedAt})` : "active";
+    const labelPart = t.label ? ` · label: "${t.label}"` : "";
+    lines.push(
+      `- \`${t.id}\` — actor \`${t.actorId}\` (${t.actorKind}), scope \`${t.writeScope}\`, realm \`${t.boundRealmId ?? "/"}\`, flags: [${flagsLabel}], status: ${statusLabel}${labelPart}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 export function formatWhoamiMarkdown(res: WhoamiResult): string {
   return [
     `# Whoami: ${res.org.name} (\`${res.org.id}\`, policy: \`${res.org.policy}\`)`,
@@ -927,6 +957,14 @@ export function formatWhoamiMarkdown(res: WhoamiResult): string {
     `- **Read**: policy=\`${res.read.policy}\`, realms=${res.read.ledgerRealms}, drive=${res.read.driveRealms}, raw=${res.read.seabedRealms}`,
     `- **Write**: ${res.write.allowed}`,
     ...(res.noPulse ? [`- **Pulse**: disabled (\`no_pulse\`)`] : []),
+    ...(res.strictAbout || res.requireAbout
+      ? [
+          `- **About Policy**: ${[
+            ...(res.strictAbout ? ["`strict_about`"] : []),
+            ...(res.requireAbout ? ["`require_about`"] : []),
+          ].join(", ")}`,
+        ]
+      : []),
     `- **Corpus**: realms=${res.corpus.realms}, objects=${res.corpus.objects}, rules=${res.corpus.rules}, conclusions=${res.corpus.conclusions}, raw=${res.corpus.raw}, files=${res.corpus.files}`,
     ...(res.inbox
       ? [
@@ -978,6 +1016,8 @@ function formatEntryHeaderLines(res: CatResult): string[] {
       lines.push(
         `- **Objects**: ${res.objectIds.map((o) => `\`${o}\``).join(", ")}`,
       );
+    else if (r.aboutExplicitNone)
+      lines.push(`- **Objects**: none (\`--about none\`)`);
     if (res.resourceTags.length > 0)
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,

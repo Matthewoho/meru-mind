@@ -23,6 +23,7 @@ import {
 } from "./engine/visibility.js";
 import { assertNoAccidentalSecret } from "./engine/secret-guard.js";
 import {
+  assertRequireAboutDeclared,
   assertStrictAboutResolved,
   buildWriteEcho,
   resolveEffectiveWriteAbout,
@@ -30,12 +31,14 @@ import {
   validateDefaultAboutHint,
   writeEverydayConclusion,
 } from "./engine/surface-write.js";
+import { UNFILED_RECORD_KINDS_SET } from "./engine/unfiled.js";
 import { buildWriteRecordPayload } from "./engine/content-hash.js";
 import { ChangeWakeBus, MindPump } from "./server/pump.js";
 import {
   createAuthToken,
   isPrincipalTokenActive,
   toPublicToken,
+  updateAuthToken,
 } from "./server/tokens.js";
 import {
   validateWorkBindingConfig,
@@ -72,6 +75,7 @@ import type {
   SurfaceTreeParams,
   SurfaceUnlinkObjectInput,
   SurfaceUpdateObjectAliasesInput,
+  SurfaceUpdateTokenInput,
   SurfaceWriteInput,
   SurfaceWriteResult,
 } from "./surface.js";
@@ -83,10 +87,10 @@ import {
   type ChangesResult,
   type CreateObjectResult,
   type Distillation,
-  type EntryObjectLink,
   type ImportBatchInput,
   type ImportBatchResult,
   type LedgerRecord,
+  type LinkObjectResult,
   type LsResult,
   type MindObject,
   type MoveEntriesResult,
@@ -341,6 +345,8 @@ export class LocalMindSurface implements MindSurface {
           this.principal.authKind !== "cookie",
       },
       ...(this.principal.noPulse ? { noPulse: true } : {}),
+      ...(this.principal.strictAbout ? { strictAbout: true } : {}),
+      ...(this.principal.requireAbout ? { requireAbout: true } : {}),
     };
   }
 
@@ -368,6 +374,8 @@ export class LocalMindSurface implements MindSurface {
       ref: params?.ref,
       only: params?.only,
       mode: params?.mode,
+      includeImported: params?.includeImported,
+      declaredNone: params?.declaredNone,
       kind: params?.kind,
       about: params?.about,
       since: params?.since,
@@ -507,8 +515,44 @@ export class LocalMindSurface implements MindSurface {
     });
 
     const allowAliasResolution = aboutRes.aboutSource === "explicit";
-    // Pre-routing zero-side-effect strict `--about` validation (v0.8.2 C7):
-    // MUST run strictly BEFORE resolveWriteTargetRealm (which can lazily create `/inbox` in open mode).
+    // Token-level policy is a strict floor: client flags can tighten but never disable it.
+    const effectiveStrictAbout =
+      params.strictAbout === true || this.principal.strictAbout === true;
+    const effectiveRequireAbout = this.principal.requireAbout === true;
+
+    let preferredRealmId = this.principal.boundRealmId;
+    if (params.in?.trim()) {
+      try {
+        preferredRealmId = resolveVisibleRealm({
+          realms: ctx.realms,
+          orgId: ctx.org.id,
+          ref: params.in.trim(),
+          scope: ctx.scope,
+        }).id;
+      } catch {
+        preferredRealmId = this.principal.boundRealmId;
+      }
+    }
+
+    // Pre-routing zero-side-effect `require_about` + `strict_about` validation (v0.8.2 C7 / v0.8.9):
+    // MUST run strictly BEFORE resolveWriteTargetRealm (which can lazily create `/inbox` in open mode),
+    // BEFORE idempotency checks, and BEFORE any DB or change_log write.
+    assertRequireAboutDeclared({
+      db: this.engine.db,
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      scope: ctx.scope,
+      orgId: ctx.org.id,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      kind: params.kind,
+      aboutSource: aboutRes.aboutSource,
+      requireAbout: effectiveRequireAbout,
+      title: params.title,
+      body: params.body,
+      sensitivity: params.sensitivity,
+      preferredRealmId,
+    });
     assertStrictAboutResolved({
       db: this.engine.db,
       realms: ctx.realms,
@@ -519,7 +563,7 @@ export class LocalMindSurface implements MindSurface {
       viewerRealmId: this.principal.boundRealmId,
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
-      strictAbout: params.strictAbout,
+      strictAbout: effectiveStrictAbout,
     });
 
     const routed = resolveWriteTargetRealm({
@@ -611,6 +655,11 @@ export class LocalMindSurface implements MindSurface {
       limit: 10,
     }).reverse();
 
+    const effectiveKind = (params.kind ?? "finding").trim().toLowerCase();
+    const aboutExplicitNone =
+      aboutRes.aboutSource === "explicit_none" &&
+      UNFILED_RECORD_KINDS_SET.has(effectiveKind);
+
     const record = await writeEverydayConclusion({
       db: this.engine.db,
       ledger: this.engine.ledger,
@@ -627,7 +676,8 @@ export class LocalMindSurface implements MindSurface {
       extKind: params.extKind,
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
-      strictAbout: params.strictAbout,
+      strictAbout: effectiveStrictAbout,
+      aboutExplicitNone,
       supersedes: params.supersedes,
       because: params.because,
       occurredAt: params.occurredAt,
@@ -1185,7 +1235,7 @@ export class LocalMindSurface implements MindSurface {
   async createToken(
     params: SurfaceCreateTokenInput,
   ): Promise<SurfaceCreateTokenResult> {
-    const cliCmd = `meru-mind token create --actor-id ${params.actorId} --kind ${params.actorKind}${params.boundRealmRef ? ` --in ${params.boundRealmRef}` : ""}${params.writeScope ? ` --write-scope ${params.writeScope}` : ""}${params.noPulse ? " --no-pulse" : ""}`;
+    const cliCmd = `meru-mind token create --actor-id ${params.actorId} --kind ${params.actorKind}${params.boundRealmRef ? ` --in ${params.boundRealmRef}` : ""}${params.writeScope ? ` --write-scope ${params.writeScope}` : ""}${params.noPulse ? " --no-pulse" : ""}${params.strictAbout ? " --strict-about" : ""}${params.requireAbout ? " --require-about" : ""}`;
     this.assertOrgRootHuman("create authentication tokens", cliCmd);
     return createAuthToken({
       db: this.engine.db,
@@ -1197,6 +1247,8 @@ export class LocalMindSurface implements MindSurface {
       boundRealmId: params.boundRealmRef,
       writeScope: params.writeScope,
       noPulse: params.noPulse,
+      strictAbout: params.strictAbout,
+      requireAbout: params.requireAbout,
       label: params.label,
       createdBy: this.principal.actor.id,
     });
@@ -1210,6 +1262,27 @@ export class LocalMindSurface implements MindSurface {
     return this.engine.db
       .listTokens(this.principal.orgId, Boolean(params?.includeRevoked))
       .map(toPublicToken);
+  }
+
+  async updateToken(params: SurfaceUpdateTokenInput): Promise<AuthTokenPublic> {
+    const flagParts: string[] = [];
+    if (params.strictAbout === true) flagParts.push("--strict-about");
+    else if (params.strictAbout === false) flagParts.push("--no-strict-about");
+    if (params.requireAbout === true) flagParts.push("--require-about");
+    else if (params.requireAbout === false) flagParts.push("--no-require-about");
+    if (params.noPulse === true) flagParts.push("--no-pulse");
+    else if (params.noPulse === false) flagParts.push("--pulse");
+    const cliCmd = `meru-mind token update ${formatShellSafeArg(params.tokenId)}${flagParts.length > 0 ? ` ${flagParts.join(" ")}` : ""}`;
+    this.assertOrgRootHuman("update authentication tokens", cliCmd);
+    return updateAuthToken({
+      db: this.engine.db,
+      orgId: this.principal.orgId,
+      tokenId: params.tokenId,
+      actorId: this.principal.actor.id,
+      strictAbout: params.strictAbout,
+      requireAbout: params.requireAbout,
+      noPulse: params.noPulse,
+    });
   }
 
   async revokeToken(params: { tokenId: string }): Promise<boolean> {
@@ -1290,7 +1363,7 @@ export class LocalMindSurface implements MindSurface {
     });
   }
 
-  async linkObject(params: SurfaceLinkObjectInput): Promise<EntryObjectLink> {
+  async linkObject(params: SurfaceLinkObjectInput): Promise<LinkObjectResult> {
     const ctx = this.resolveScopeContext(false);
     const entryId = params.entryId.trim();
     const rec = this.engine.db.getRecord(entryId);
@@ -1304,7 +1377,10 @@ export class LocalMindSurface implements MindSurface {
       this.assertNotWeakenedCookie("object link on rule", cliCmd);
       this.assertHuman("link rules to objects", cliCmd);
     }
-    const objectId = this.resolveObjectIdForSurface(params.objectRef, ctx);
+    const isExplicitNone = params.objectRef.trim().toLowerCase() === "none";
+    const objectId = isExplicitNone
+      ? null
+      : this.resolveObjectIdForSurface(params.objectRef, ctx);
     return this.engine.objects.linkEntryObject({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
@@ -1312,6 +1388,7 @@ export class LocalMindSurface implements MindSurface {
       objectId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
     });
   }
 
@@ -1337,6 +1414,7 @@ export class LocalMindSurface implements MindSurface {
       objectId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgAdmin: this.isOrgRootHumanAdmin(),
     });
   }
 

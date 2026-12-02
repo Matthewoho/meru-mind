@@ -14,13 +14,13 @@ import {
 } from "../format/inactive-badges.js";
 import { extractReadableText } from "../format/snippet.js";
 import {
+  assertContentOrOrgAdminWrite,
   assertWriteAccess,
   getAncestorIds,
   intersectAccessScopes,
   normalizeWriteScope,
   resolveAccess,
   resolveAccessScope,
-  resolveWriteAccess,
 } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
@@ -29,6 +29,7 @@ import {
   type Actor,
   type CreateObjectResult,
   type EntryObjectLink,
+  type LinkObjectResult,
   type MindObject,
   type ObjectAlias,
   type ObjectAliasUpdateResult,
@@ -43,7 +44,11 @@ import {
   type TokenWriteScope,
 } from "../types.js";
 import { normalizeScopeText } from "./scope-text.js";
-import { buildAliasFtsExpr } from "./unfiled.js";
+import {
+  buildAliasFtsExpr,
+  buildVisibleObjectLookup,
+  UNFILED_RECORD_KINDS_SET,
+} from "./unfiled.js";
 import { createVisibilityHelpers, sanitizeRealmsForScope } from "./visibility.js";
 import { hasActiveRulesOnObjectHierarchy } from "./object-rules.js";
 
@@ -730,7 +735,7 @@ export class ObjectEngine {
       // cannot probe whether active rules exist on objects they are not allowed to mutate.
       // Human actors whose `content` write is denied fall back to `admin` (enabling verified root
       // human org-admins while keeping agents strictly on `content` and preserving archive freeze).
-      const contentAccess = resolveWriteAccess({
+      assertContentOrOrgAdminWrite({
         realms,
         mounts,
         actor: params.actor,
@@ -739,34 +744,8 @@ export class ObjectEngine {
         assetKind: "ledger",
         orgPolicy,
         writeScope: params.writeScope ?? "self",
-        category: "content",
+        orgAdmin: params.orgAdmin,
       });
-      if (contentAccess === "write" || params.actor.kind !== "human") {
-        assertWriteAccess({
-          realms,
-          mounts,
-          actor: params.actor,
-          viewerRealmId: viewerRealm.id,
-          targetRealmId: obj.realmId,
-          assetKind: "ledger",
-          orgPolicy,
-          writeScope: params.writeScope ?? "self",
-          category: "content",
-        });
-      } else {
-        assertWriteAccess({
-          realms,
-          mounts,
-          actor: params.actor,
-          viewerRealmId: viewerRealm.id,
-          targetRealmId: obj.realmId,
-          assetKind: "ledger",
-          orgPolicy,
-          writeScope: params.writeScope ?? "self",
-          category: "admin",
-          orgAdmin: params.orgAdmin,
-        });
-      }
 
       const requiresAdminForActiveRules =
         params.state !== "active" &&
@@ -1068,7 +1047,7 @@ export class ObjectEngine {
         // Normal alias add: agents strictly require `content` write; human actors fall back to
         // `admin` when `content` is denied (preventing an inverted cliff for verified root admins
         // while keeping archive freeze enforced).
-        const contentAccess = resolveWriteAccess({
+        assertContentOrOrgAdminWrite({
           realms,
           mounts,
           actor: params.actor,
@@ -1077,34 +1056,8 @@ export class ObjectEngine {
           assetKind: "ledger",
           orgPolicy,
           writeScope: params.writeScope ?? "self",
-          category: "content",
+          orgAdmin: params.orgAdmin,
         });
-        if (contentAccess === "write" || params.actor.kind !== "human") {
-          assertWriteAccess({
-            realms,
-            mounts,
-            actor: params.actor,
-            viewerRealmId: viewerRealm.id,
-            targetRealmId: obj.realmId,
-            assetKind: "ledger",
-            orgPolicy,
-            writeScope: params.writeScope ?? "self",
-            category: "content",
-          });
-        } else {
-          assertWriteAccess({
-            realms,
-            mounts,
-            actor: params.actor,
-            viewerRealmId: viewerRealm.id,
-            targetRealmId: obj.realmId,
-            assetKind: "ledger",
-            orgPolicy,
-            writeScope: params.writeScope ?? "self",
-            category: "admin",
-            orgAdmin: params.orgAdmin,
-          });
-        }
       }
 
       // V8 anti-squatting: reject path alias ONLY when it collides with an existing VISIBLE realm path
@@ -1391,13 +1344,18 @@ export class ObjectEngine {
     actor: Actor;
     viewerRealmId: string;
     entryId: string;
-    objectId: string;
+    objectId: string | null;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
-  }): EntryObjectLink {
+    /** Verified org-root human admin flag (`role === "admin"`, non-Cookie); strictly ignored for `rule` entries. */
+    orgAdmin?: boolean;
+  }): LinkObjectResult {
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
     }
+    const isExplicitNone =
+      params.objectId === null ||
+      params.objectId.trim().toLowerCase() === "none";
     return this.db.transaction(() => {
       const { viewerRealm, orgPolicy, realms, scope } = this.resolveScope({
         viewerRealmId: params.viewerRealmId,
@@ -1437,19 +1395,104 @@ export class ObjectEngine {
       if (readLevel === "none") {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
       }
-      assertWriteAccess({
-        realms,
-        mounts,
-        actor: params.actor,
-        viewerRealmId: viewerRealm.id,
-        targetRealmId: entryRealmId,
-        assetKind,
-        orgPolicy,
-        writeScope: params.writeScope ?? "self",
-        category: assetKind === "rule" ? "admin" : "content",
-      });
+      if (assetKind === "rule") {
+        assertWriteAccess({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: entryRealmId,
+          assetKind: "rule",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "admin",
+        });
+      } else {
+        assertContentOrOrgAdminWrite({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: entryRealmId,
+          assetKind,
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          orgAdmin: params.orgAdmin,
+        });
+      }
 
-      const obj = this.db.getObject(params.objectId);
+      if (isExplicitNone) {
+        if (!rec) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Only active everyday ledger records (decision, finding, claim, proposal, verdict) can be marked as no-object (--to none); raw seabed entries are not eligible",
+          );
+        }
+        if (!UNFILED_RECORD_KINDS_SET.has(rec.kind) || rec.thingId !== null) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Record kind "${rec.kind}"${rec.thingId !== null ? " (attached to thing)" : ""} cannot be marked as no-object (--to none)`,
+          );
+        }
+        if (
+          rec.status !== "active" ||
+          rec.redactedAt !== null ||
+          rec.sensitivity === "secret"
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Only active, non-redacted, non-secret everyday records can be marked as no-object (--to none) (status="${rec.status}", sensitivity="${rec.sensitivity}")`,
+          );
+        }
+
+        const visibleObjects = this.db.listObjects({
+          orgId: viewerRealm.orgId,
+          realmIds: scope.readableLedgerIds,
+        });
+        const { visibleObjectIdSet, visibleObjectKeySet } =
+          buildVisibleObjectLookup(visibleObjects);
+        const linkedObjectIds = this.db.listObjectIdsForEntry(
+          rec.id,
+          viewerRealm.orgId,
+        );
+        const hasVisibleLink = linkedObjectIds.some((oid) =>
+          visibleObjectIdSet.has(oid),
+        );
+        const resourceTags = this.db.listResourceTagsForEntry(
+          rec.id,
+          viewerRealm.orgId,
+        );
+        const hasVisibleTag = resourceTags.some((t) =>
+          visibleObjectKeySet.has(t.trim().toLowerCase()),
+        );
+        if (hasVisibleLink || hasVisibleTag) {
+          throw new MindError(
+            "CONFLICT",
+            "Cannot mark entry as no-object while linked to visible object(s); unlink objects first",
+          );
+        }
+
+        this.db.setRecordAboutExplicitNone(rec.id, true);
+        if (!rec.aboutExplicitNone) {
+          this.db.appendChangeLog({
+            orgId: viewerRealm.orgId,
+            realmId: rec.realmId,
+            entityType: "record",
+            entityId: rec.id,
+            op: "update",
+            actorId: params.actor.id,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        return {
+          entryId: rec.id,
+          orgId: viewerRealm.orgId,
+          objectId: null,
+          explicitNone: true,
+        };
+      }
+
+      const obj = this.db.getObject(params.objectId!);
       if (
         !obj ||
         obj.orgId !== viewerRealm.orgId ||
@@ -1484,6 +1527,8 @@ export class ObjectEngine {
     objectId: string;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
+    /** Verified org-root human admin flag (`role === "admin"`, non-Cookie); strictly ignored for `rule` entries. */
+    orgAdmin?: boolean;
   }): boolean {
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
@@ -1527,17 +1572,31 @@ export class ObjectEngine {
       if (readLevel === "none") {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
       }
-      assertWriteAccess({
-        realms,
-        mounts,
-        actor: params.actor,
-        viewerRealmId: viewerRealm.id,
-        targetRealmId: entryRealmId,
-        assetKind,
-        orgPolicy,
-        writeScope: params.writeScope ?? "self",
-        category: assetKind === "rule" ? "admin" : "content",
-      });
+      if (assetKind === "rule") {
+        assertWriteAccess({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: entryRealmId,
+          assetKind: "rule",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "admin",
+        });
+      } else {
+        assertContentOrOrgAdminWrite({
+          realms,
+          mounts,
+          actor: params.actor,
+          viewerRealmId: viewerRealm.id,
+          targetRealmId: entryRealmId,
+          assetKind,
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          orgAdmin: params.orgAdmin,
+        });
+      }
 
       const obj = this.db.getObject(params.objectId);
       if (

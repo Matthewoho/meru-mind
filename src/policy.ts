@@ -707,3 +707,64 @@ export function assertWriteAccess(params: {
     );
   }
 }
+
+/**
+ * Shared write-access check for mutations that permit EITHER normal `content` write
+ * OR a verified org-root human admin (`category: "admin"` with `orgAdmin: true`).
+ *
+ * - Checks `resolveWriteAccess({ ..., category: "content" })`.
+ * - If `"write"` or `actor.kind !== "human"`, delegates to `assertWriteAccess({ ..., category: "content" })`
+ *   (preserving archive freeze and keeping agents strictly on `content`).
+ * - Otherwise (human actor lacking content write), delegates to `assertWriteAccess({ ..., category: "admin", orgAdmin })`
+ *   (enabling verified org-root human Bearer admins on descendant realms while keeping Cookie sessions
+ *   and non-admin humans strictly denied, and preserving archive freeze + rule exclusion).
+ */
+export function assertContentOrOrgAdminWrite(params: {
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  targetRealmId: string;
+  assetKind: AssetKind;
+  orgPolicy?: OrgPolicy;
+  writeScope?: TokenWriteScope;
+  orgAdmin?: boolean;
+}): void {
+  const contentAccess = resolveWriteAccess({
+    realms: params.realms,
+    mounts: params.mounts,
+    actor: params.actor,
+    viewerRealmId: params.viewerRealmId,
+    targetRealmId: params.targetRealmId,
+    assetKind: params.assetKind,
+    orgPolicy: params.orgPolicy,
+    writeScope: params.writeScope,
+    category: "content",
+  });
+  if (contentAccess === "write" || params.actor.kind !== "human") {
+    assertWriteAccess({
+      realms: params.realms,
+      mounts: params.mounts,
+      actor: params.actor,
+      viewerRealmId: params.viewerRealmId,
+      targetRealmId: params.targetRealmId,
+      assetKind: params.assetKind,
+      orgPolicy: params.orgPolicy,
+      writeScope: params.writeScope,
+      category: "content",
+    });
+  } else {
+    assertWriteAccess({
+      realms: params.realms,
+      mounts: params.mounts,
+      actor: params.actor,
+      viewerRealmId: params.viewerRealmId,
+      targetRealmId: params.targetRealmId,
+      assetKind: params.assetKind,
+      orgPolicy: params.orgPolicy,
+      writeScope: params.writeScope,
+      category: "admin",
+      orgAdmin: params.orgAdmin,
+    });
+  }
+}

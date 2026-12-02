@@ -34,6 +34,7 @@ import type {
   SurfaceSettleInput,
   SurfaceUnlinkObjectInput,
   SurfaceUpdateObjectAliasesInput,
+  SurfaceUpdateTokenInput,
   SurfaceWriteInput,
 } from "../surface.js";
 import {
@@ -200,6 +201,8 @@ export interface MindServerHandle {
     boundRealmId?: string | null;
     writeScope?: TokenWriteScope;
     noPulse?: boolean;
+    strictAbout?: boolean;
+    requireAbout?: boolean;
     label?: string | null;
     createdBy?: string;
     ttlDays?: number | null;
@@ -294,6 +297,26 @@ function parseOptionalBool(raw: string | null): boolean | undefined {
   if (low === "true" || low === "1") return true;
   if (low === "false" || low === "0") return false;
   throw new MindError("INVALID_INPUT", `Invalid boolean parameter: "${raw}"`);
+}
+
+function parseOptionalBoolAlias(
+  sp: URLSearchParams,
+  camelKey: string,
+  snakeKey: string,
+): boolean | undefined {
+  const camelVal = parseOptionalBool(sp.get(camelKey));
+  const snakeVal = parseOptionalBool(sp.get(snakeKey));
+  if (
+    camelVal !== undefined &&
+    snakeVal !== undefined &&
+    camelVal !== snakeVal
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Conflicting boolean query parameters "${camelKey}" and "${snakeKey}"`,
+    );
+  }
+  return camelVal !== undefined ? camelVal : snakeVal;
 }
 
 function parseOptionalDepth(raw: string | null): number | "all" | undefined {
@@ -763,6 +786,16 @@ export async function startMindServer(
                 ref: sp.get("ref") ?? undefined,
                 only: (onlyRaw ?? undefined) as LsOnlyFilter | undefined,
                 mode: (modeRaw ?? undefined) as LsMode | undefined,
+                includeImported: parseOptionalBoolAlias(
+                  sp,
+                  "includeImported",
+                  "include_imported",
+                ),
+                declaredNone: parseOptionalBoolAlias(
+                  sp,
+                  "declaredNone",
+                  "declared_none",
+                ),
                 kind: sp.get("kind") ?? undefined,
                 about: sp.get("about") ?? undefined,
                 since: sp.get("since") ?? undefined,
@@ -1115,6 +1148,70 @@ export async function startMindServer(
             if (method === "POST" && pathname === "/v1/tokens") {
               const body = (await readJsonBody(req)) as unknown as SurfaceCreateTokenInput;
               const out = await surface.createToken(body);
+              sendJson(res, 200, out);
+              return;
+            }
+
+            if (method === "POST" && pathname === "/v1/tokens/update") {
+              const raw = await readJsonBody(req);
+              const allowedKeys = new Set([
+                "tokenId",
+                "strictAbout",
+                "requireAbout",
+                "noPulse",
+              ]);
+              for (const k of Object.keys(raw)) {
+                if (!allowedKeys.has(k)) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    `Field "${k}" cannot be updated on an authentication token (only strictAbout, requireAbout, noPulse are mutable)`,
+                  );
+                }
+              }
+              if (typeof raw.tokenId !== "string" || !raw.tokenId.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "tokenId" must be a non-empty string',
+                );
+              }
+              if (
+                raw.strictAbout !== undefined &&
+                typeof raw.strictAbout !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "strictAbout" must be a boolean',
+                );
+              }
+              if (
+                raw.requireAbout !== undefined &&
+                typeof raw.requireAbout !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "requireAbout" must be a boolean',
+                );
+              }
+              if (
+                raw.noPulse !== undefined &&
+                typeof raw.noPulse !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "noPulse" must be a boolean',
+                );
+              }
+              const validated: SurfaceUpdateTokenInput = {
+                tokenId: raw.tokenId.trim(),
+                ...(raw.strictAbout !== undefined
+                  ? { strictAbout: raw.strictAbout }
+                  : {}),
+                ...(raw.requireAbout !== undefined
+                  ? { requireAbout: raw.requireAbout }
+                  : {}),
+                ...(raw.noPulse !== undefined ? { noPulse: raw.noPulse } : {}),
+              };
+              const out = await surface.updateToken(validated);
               sendJson(res, 200, out);
               return;
             }
@@ -2123,6 +2220,8 @@ export async function startMindServer(
           boundRealmId: params.boundRealmId,
           writeScope: params.writeScope,
           noPulse: params.noPulse,
+          strictAbout: params.strictAbout,
+          requireAbout: params.requireAbout,
           label: params.label,
           createdBy: params.createdBy ?? "serve-bootstrap",
           ttlDays: params.ttlDays,

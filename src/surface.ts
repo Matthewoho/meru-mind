@@ -17,10 +17,10 @@ import type {
   CreateObjectResult,
   Distillation,
   DistillationLayer,
-  EntryObjectLink,
   ImportBatchInput,
   ImportBatchResult,
   LedgerRecord,
+  LinkObjectResult,
   LsMode,
   LsOnlyFilter,
   LsResult,
@@ -64,6 +64,8 @@ export interface SurfaceLsParams {
   ref?: string;
   only?: LsOnlyFilter;
   mode?: LsMode;
+  includeImported?: boolean;
+  declaredNone?: boolean;
   kind?: string;
   about?: string;
   since?: string;
@@ -226,7 +228,16 @@ export interface SurfaceCreateTokenInput {
   boundRealmRef?: string | null;
   writeScope?: TokenWriteScope;
   noPulse?: boolean;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
   label?: string | null;
+}
+
+export interface SurfaceUpdateTokenInput {
+  tokenId: string;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
+  noPulse?: boolean;
 }
 
 export interface SurfaceCreateTokenResult {
@@ -315,13 +326,14 @@ export interface MindSurface {
   // Server token management (human bearer/local only)
   createToken(params: SurfaceCreateTokenInput): Promise<SurfaceCreateTokenResult>;
   listTokens(params?: { includeRevoked?: boolean }): Promise<AuthTokenPublic[]>;
+  updateToken(params: SurfaceUpdateTokenInput): Promise<AuthTokenPublic>;
   revokeToken(params: { tokenId: string }): Promise<boolean>;
 
   // Object lifecycle management (v0.6.5 remote & local parity)
   createObject(params: SurfaceCreateObjectInput): Promise<CreateObjectResult>;
   moveObject(params: SurfaceMoveObjectInput): Promise<MindObject>;
   deleteObject(params: SurfaceDeleteObjectInput): Promise<boolean>;
-  linkObject(params: SurfaceLinkObjectInput): Promise<EntryObjectLink>;
+  linkObject(params: SurfaceLinkObjectInput): Promise<LinkObjectResult>;
   unlinkObject(params: SurfaceUnlinkObjectInput): Promise<boolean>;
   setObjectState(params: SurfaceSetObjectStateInput): Promise<ObjectStateSetResult>;
   setObjectScope(params: SurfaceSetObjectScopeInput): Promise<ObjectScopeSetResult>;

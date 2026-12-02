@@ -25,6 +25,7 @@ import {
   formatShellSafeArg,
   formatShowMarkdown,
   formatSurfaceErrorText,
+  formatTokenListMarkdown,
   formatTreeMarkdown,
   formatUpgradeMarkdown,
   formatWhoamiMarkdown,
@@ -53,6 +54,8 @@ import {
   toPublicInvite,
   toPublicToken,
   toSurfaceError,
+  UNFILED_RECORD_KINDS_SET,
+  updateAuthToken,
   writeEverydayConclusion,
   type AccessScope,
   type Actor,
@@ -130,8 +133,14 @@ const BOOLEAN_FLAGS = new Set([
   "relocate",
   "unfiled",
   "mentions",
+  "include-imported",
+  "declared-none",
   "strict-about",
+  "no-strict-about",
+  "require-about",
+  "no-require-about",
   "no-pulse",
+  "pulse",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -463,10 +472,12 @@ Examples:
 `,
   ls: `Risk: read
 When to use: List sub-realms, objects, entries, and files in a realm, or all entries about an object.
-Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--unfiled | --mentions] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
+Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--unfiled [--include-imported | --declared-none] | --mentions] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
 Flags:
   --only <type>          Filter output to realms, objects, entries, or files
-  --unfiled              List active non-rule/thing records in a realm with no visible object link or matching tag
+  --unfiled              List active non-rule/thing records in a realm with no visible object link or matching tag (excludes imported & --about none by default)
+  --include-imported     With --unfiled, include imported records (source_ref IS NOT NULL)
+  --declared-none        With --unfiled, list records explicitly declared no-object (--about none / --to none)
   --mentions             List recent (90d) unfiled visible records mentioning an object's aliases
   --kind <k1,k2>         Comma-separated record/raw kinds
   --about <objRef>       Filter realm entries by unified object ref (<kind>:<name>)
@@ -576,8 +587,8 @@ Usage:
   meru-mind object create [--in <realm>] --kind <kind> --name <name> [--parent <objRef>] [--if-not-exists]
   meru-mind object move <objRef> --parent <parentObjRef|none>
   meru-mind object delete <objRef> [--as-human]
-  meru-mind object link <entryId> <objRef>
-  meru-mind object unlink <entryId> <objRef>
+  meru-mind object link <entryId> (<objRef> | --to <objRef|none>)
+  meru-mind object unlink <entryId> (<objRef> | --from <objRef>)
   meru-mind object set <objRef> --state inactive --label <slug> [--since YYYY-MM-DD] [--because <rec_id>]
   meru-mind object set <objRef> --state active
   meru-mind object set <objRef> --scope "<single-line scope, or empty string to clear>" --as-human
@@ -687,16 +698,19 @@ Examples:
   meru-mind ui eject ./my-custom-ui
 `,
   token: `Risk: high-risk-write (human-only)
-When to use: Issue, list, or revoke hashed authentication tokens for meru-mind serve.
+When to use: Issue, list, update policy flags, or revoke hashed authentication tokens for meru-mind serve.
 Usage:
-  meru-mind token create --actor-id <id> --kind human|agent [--role member|admin] [--in <realm>] [--write-scope self|subtree] [--no-pulse] [--family <model>] [--label <text>] [--as-human]
+  meru-mind token create --actor-id <id> --kind human|agent [--role member|admin] [--in <realm>] [--write-scope self|subtree] [--no-pulse] [--strict-about] [--require-about] [--family <model>] [--label <text>] [--as-human]
   meru-mind token list [--all] [--as-human]
+  meru-mind token update <tokenId> [--strict-about | --no-strict-about] [--require-about | --no-require-about] [--no-pulse | --pulse] [--as-human]
   meru-mind token revoke <tokenId> [--as-human]
 Flags:
-  --no-pulse   Suppress all MindPulse observation and reject POST /v1/pulse (for probes/monitors)
+  --no-pulse       Suppress all MindPulse observation and reject POST /v1/pulse (for probes/monitors)
+  --strict-about   Reject unresolved or ambiguous --about references on write (floor; client cannot disable)
+  --require-about  Require an explicit --about declaration (or --about none) on everyday record writes
 Examples:
-  meru-mind token create --actor-id claude-ci --kind agent --in /ops --write-scope subtree --as-human
-  meru-mind token create --actor-id parity-probe --kind agent --in /ops --no-pulse --as-human
+  meru-mind token create --actor-id claude-ci --kind agent --in /ops --write-scope subtree --strict-about --as-human
+  meru-mind token update tok_0123456789abcdef --strict-about --require-about --as-human
   meru-mind token list --as-human
 `,
   login: `Risk: write (authenticates CLI/SSH machine via self-issued OIDC device-code flow; saves 0600 credentials)
@@ -1496,6 +1510,8 @@ async function main(): Promise<void> {
           "only",
           "unfiled",
           "mentions",
+          "include-imported",
+          "declared-none",
           "kind",
           "about",
           "since",
@@ -1521,6 +1537,8 @@ async function main(): Promise<void> {
         : wantMentions
           ? "mentions"
           : undefined;
+      const includeImported = flagBool(flags, "include-imported");
+      const declaredNone = flagBool(flags, "declared-none");
       const includeDescendantSeabed = flagBool(
         flags,
         "include-descendant-seabed",
@@ -1536,6 +1554,8 @@ async function main(): Promise<void> {
         ref: sub,
         only: flagStr(flags, "only") as LsOnlyFilter | undefined,
         mode,
+        includeImported,
+        declaredNone,
         kind: flagStr(flags, "kind"),
         about: flagStr(flags, "about"),
         since: flagStr(flags, "since"),
@@ -1779,6 +1799,12 @@ async function main(): Promise<void> {
               includeDescendantSeabed: false,
             })
           : ctx.boundScope;
+      // Note: local direct-DB CLI runs without a server auth token and is therefore not subject
+      // to token-level `require_about` / `strict_about` (only explicit --strict-about / MERU_MIND_STRICT_ABOUT).
+      const effectiveKind = (flagStr(flags, "kind") ?? "finding").trim().toLowerCase();
+      const aboutExplicitNone =
+        aboutRes.aboutSource === "explicit_none" &&
+        UNFILED_RECORD_KINDS_SET.has(effectiveKind);
       const rec = await writeEverydayConclusion({
         db: engine.db,
         ledger: engine.ledger,
@@ -1794,6 +1820,7 @@ async function main(): Promise<void> {
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
         strictAbout,
+        aboutExplicitNone,
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
         occurredAt: parseOccurredAtFlag(flags),
@@ -2033,26 +2060,42 @@ async function main(): Promise<void> {
           { try: "meru-mind token list --as-human" },
         );
       }
+      const assertValidBoolFlag = (flagName: string): void => {
+        const raw = flags[flagName];
+        if (
+          raw !== undefined &&
+          raw !== true &&
+          raw !== false &&
+          raw !== "true" &&
+          raw !== "false"
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Flag --${flagName} must be a boolean, got "${String(raw)}"`,
+          );
+        }
+      };
       const orgId = resolveAdminOrgId(engine, orgFlag);
       if (sub === "create") {
         assertAllowedFlags(
           flags,
-          ["actor-id", "kind", "role", "in", "write-scope", "no-pulse", "family", "label"],
+          [
+            "actor-id",
+            "kind",
+            "role",
+            "in",
+            "write-scope",
+            "no-pulse",
+            "strict-about",
+            "require-about",
+            "family",
+            "label",
+          ],
           "token create",
         );
-        const rawNoPulse = flags["no-pulse"];
-        if (
-          rawNoPulse !== undefined &&
-          rawNoPulse !== true &&
-          rawNoPulse !== false &&
-          rawNoPulse !== "true" &&
-          rawNoPulse !== "false"
-        ) {
-          throw new MindError(
-            "INVALID_INPUT",
-            `Flag --no-pulse must be a boolean, got "${String(rawNoPulse)}"`,
-          );
-        }
+        assertValidBoolFlag("no-pulse");
+        assertValidBoolFlag("strict-about");
+        assertValidBoolFlag("require-about");
         const targetActorId = requireFlag(flags, "actor-id", "token create");
         const targetKind = requireFlag(flags, "kind", "token create") as
           | "human"
@@ -2092,6 +2135,8 @@ async function main(): Promise<void> {
           boundRealmId: boundRealmInput,
           writeScope: flagStr(flags, "write-scope") as TokenWriteScope | undefined,
           noPulse: flagBool(flags, "no-pulse"),
+          strictAbout: flagBool(flags, "strict-about"),
+          requireAbout: flagBool(flags, "require-about"),
           label: flagStr(flags, "label"),
           createdBy: actor.id,
         });
@@ -2109,7 +2154,79 @@ async function main(): Promise<void> {
         const tokens = engine.db
           .listTokens(orgId, flagBool(flags, "all"))
           .map(toPublicToken);
-        output(tokens, formatGenericMarkdown("Auth Tokens", tokens));
+        output(tokens, formatTokenListMarkdown(tokens));
+        return;
+      }
+      if (sub === "update") {
+        assertAllowedFlags(
+          flags,
+          [
+            "strict-about",
+            "no-strict-about",
+            "require-about",
+            "no-require-about",
+            "no-pulse",
+            "pulse",
+          ],
+          "token update",
+        );
+        if (!third?.trim()) {
+          throw new MindError("INVALID_INPUT", "token update requires <tokenId>", {
+            try: "meru-mind token update tok_... --strict-about --as-human",
+          });
+        }
+        assertValidBoolFlag("strict-about");
+        assertValidBoolFlag("no-strict-about");
+        assertValidBoolFlag("require-about");
+        assertValidBoolFlag("no-require-about");
+        assertValidBoolFlag("no-pulse");
+        assertValidBoolFlag("pulse");
+        if ("strict-about" in flags && "no-strict-about" in flags) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Cannot combine --strict-about and --no-strict-about",
+          );
+        }
+        if ("require-about" in flags && "no-require-about" in flags) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Cannot combine --require-about and --no-require-about",
+          );
+        }
+        if ("no-pulse" in flags && "pulse" in flags) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Cannot combine --no-pulse and --pulse",
+          );
+        }
+        const strictAbout =
+          "strict-about" in flags
+            ? flagBool(flags, "strict-about")
+            : "no-strict-about" in flags
+              ? !flagBool(flags, "no-strict-about")
+              : undefined;
+        const requireAbout =
+          "require-about" in flags
+            ? flagBool(flags, "require-about")
+            : "no-require-about" in flags
+              ? !flagBool(flags, "no-require-about")
+              : undefined;
+        const noPulse =
+          "no-pulse" in flags
+            ? flagBool(flags, "no-pulse")
+            : "pulse" in flags
+              ? !flagBool(flags, "pulse")
+              : undefined;
+        const updated = updateAuthToken({
+          db: engine.db,
+          orgId,
+          tokenId: third.trim(),
+          actorId: actor.id,
+          strictAbout,
+          requireAbout,
+          noPulse,
+        });
+        output(updated, formatGenericMarkdown("Token Updated", updated));
         return;
       }
       if (sub === "revoke") {
@@ -2896,37 +3013,76 @@ async function main(): Promise<void> {
         return;
       }
       if (sub === "link") {
-        assertAllowedFlags(flags, [], "object link");
+        assertAllowedFlags(flags, ["to"], "object link");
         const ctx = resolveSessionContext({ engine, flags });
-        if (!third?.trim() || !fourth?.trim()) {
+        const toFlag = flagStr(flags, "to")?.trim();
+        const posTarget = fourth?.trim();
+        if (toFlag && posTarget) {
           throw new MindError(
             "INVALID_INPUT",
-            "object link requires <entryId> and <objRef> positional arguments",
+            'Cannot pass both positional <objRef> and --to <objRef> to "object link"',
+            { try: "meru-mind object link rec_... --to none" },
+          );
+        }
+        const rawTargetRef = toFlag || posTarget;
+        if (!third?.trim() || !rawTargetRef) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "object link requires <entryId> and <objRef> (or --to <objRef|none>)",
             { try: "meru-mind object link rec_... service:api" },
           );
         }
-        const objectId = resolveSingleObjectIdForManage({
-          engine,
-          ctx,
+        const isExplicitNone = rawTargetRef.toLowerCase() === "none";
+        const objectId = isExplicitNone
+          ? null
+          : resolveSingleObjectIdForManage({
+              engine,
+              ctx,
+              actor,
+              rawRef: rawTargetRef,
+            });
+        const orgAdmin = isOrgRootHumanAdmin(engine.db, {
+          orgId: ctx.org.id,
           actor,
-          rawRef: fourth,
+          boundRealmId: ctx.boundViewerRealmId,
+          authKind: "local",
         });
         const link = engine.objects.linkEntryObject({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
           entryId: third.trim(),
           objectId,
+          scopeCeiling: ctx.boundScope,
+          orgAdmin,
         });
-        output(link, formatGenericMarkdown("Entry Linked to Object", link));
+        output(
+          link,
+          formatGenericMarkdown(
+            isExplicitNone
+              ? "Entry Marked as No-Object (--to none)"
+              : "Entry Linked to Object",
+            link,
+          ),
+        );
         return;
       }
       if (sub === "unlink") {
-        assertAllowedFlags(flags, [], "object unlink");
+        assertAllowedFlags(flags, ["from"], "object unlink");
         const ctx = resolveSessionContext({ engine, flags });
-        if (!third?.trim() || !fourth?.trim()) {
+        const fromFlag = flagStr(flags, "from")?.trim();
+        const posTarget = fourth?.trim();
+        if (fromFlag && posTarget) {
           throw new MindError(
             "INVALID_INPUT",
-            "object unlink requires <entryId> and <objRef> positional arguments",
+            'Cannot pass both positional <objRef> and --from <objRef> to "object unlink"',
+            { try: "meru-mind object unlink rec_... service:api" },
+          );
+        }
+        const rawTargetRef = fromFlag || posTarget;
+        if (!third?.trim() || !rawTargetRef) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "object unlink requires <entryId> and <objRef> (or --from <objRef>)",
             { try: "meru-mind object unlink rec_... service:api" },
           );
         }
@@ -2934,13 +3090,21 @@ async function main(): Promise<void> {
           engine,
           ctx,
           actor,
-          rawRef: fourth,
+          rawRef: rawTargetRef,
+        });
+        const orgAdmin = isOrgRootHumanAdmin(engine.db, {
+          orgId: ctx.org.id,
+          actor,
+          boundRealmId: ctx.boundViewerRealmId,
+          authKind: "local",
         });
         const removed = engine.objects.unlinkEntryObject({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
           entryId: third.trim(),
           objectId,
+          scopeCeiling: ctx.boundScope,
+          orgAdmin,
         });
         output(
           { removed },

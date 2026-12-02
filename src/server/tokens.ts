@@ -77,6 +77,8 @@ export function toPublicToken(rec: AuthTokenRecord): AuthTokenPublic {
     boundRealmId: rec.boundRealmId,
     writeScope: rec.writeScope === "subtree" ? "subtree" : "self",
     noPulse: Boolean(rec.noPulse),
+    strictAbout: Boolean(rec.strictAbout),
+    requireAbout: Boolean(rec.requireAbout),
     label: rec.label,
     createdBy: rec.createdBy,
     createdAt: rec.createdAt,
@@ -96,10 +98,22 @@ export interface CreateAuthTokenParams {
   boundRealmId?: string | null;
   writeScope?: TokenWriteScope;
   noPulse?: boolean;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
   label?: string | null;
   createdBy: string;
   expiresAt?: string | null;
   ttlDays?: number | null;
+}
+
+export interface UpdateAuthTokenParams {
+  db: DbPort;
+  orgId: string;
+  tokenId: string;
+  actorId: string;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
+  noPulse?: boolean;
 }
 
 export interface CreateAuthTokenResult {
@@ -150,7 +164,21 @@ export function createAuthToken(
       `Token noPulse must be a boolean, got "${typeof params.noPulse}"`,
     );
   }
+  if (params.strictAbout !== undefined && typeof params.strictAbout !== "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Token strictAbout must be a boolean, got "${typeof params.strictAbout}"`,
+    );
+  }
+  if (params.requireAbout !== undefined && typeof params.requireAbout !== "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Token requireAbout must be a boolean, got "${typeof params.requireAbout}"`,
+    );
+  }
   const noPulse = params.noPulse === true;
+  const strictAbout = params.strictAbout === true;
+  const requireAbout = params.requireAbout === true;
   const org = params.db.getOrg(params.orgId);
   if (!org) {
     throw new MindError("NOT_FOUND", `Organization not found: ${params.orgId}`);
@@ -214,6 +242,8 @@ export function createAuthToken(
     boundRealmId,
     writeScope,
     noPulse,
+    strictAbout,
+    requireAbout,
     label: params.label?.trim() || null,
     createdBy: params.createdBy,
     createdAt: now,
@@ -261,6 +291,91 @@ export function createAuthToken(
     token: plaintext,
     record: toPublicToken(fullRecord),
   };
+}
+
+/**
+ * Updates ONLY the mutable policy flags (`strictAbout`, `requireAbout`, `noPulse`) on an active
+ * non-revoked token in `orgId`, and appends an org-scoped audit row to `change_log`.
+ * Identity, realm binding, `writeScope`, and `expiresAt` remain strictly immutable.
+ */
+export function updateAuthToken(
+  params: UpdateAuthTokenParams,
+): AuthTokenPublic {
+  const tokenId = params.tokenId.trim();
+  if (!tokenId) {
+    throw new MindError("INVALID_INPUT", "Token tokenId must not be empty");
+  }
+  if (
+    params.strictAbout !== undefined &&
+    typeof params.strictAbout !== "boolean"
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Token strictAbout must be a boolean, got "${typeof params.strictAbout}"`,
+    );
+  }
+  if (
+    params.requireAbout !== undefined &&
+    typeof params.requireAbout !== "boolean"
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Token requireAbout must be a boolean, got "${typeof params.requireAbout}"`,
+    );
+  }
+  if (params.noPulse !== undefined && typeof params.noPulse !== "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Token noPulse must be a boolean, got "${typeof params.noPulse}"`,
+    );
+  }
+  if (
+    params.strictAbout === undefined &&
+    params.requireAbout === undefined &&
+    params.noPulse === undefined
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "At least one mutable token flag (strictAbout, requireAbout, noPulse) must be specified",
+    );
+  }
+
+  return params.db.transaction(() => {
+    const existing = params.db.getToken(tokenId);
+    if (!existing || existing.orgId !== params.orgId) {
+      throw new MindError("NOT_FOUND", `Token not found: ${tokenId}`);
+    }
+    if (existing.revokedAt !== null) {
+      throw new MindError(
+        "CONFLICT",
+        `Cannot update revoked token: ${tokenId}`,
+      );
+    }
+    const updated = params.db.updateTokenFlags({
+      orgId: params.orgId,
+      id: tokenId,
+      strictAbout: params.strictAbout,
+      requireAbout: params.requireAbout,
+      noPulse: params.noPulse,
+    });
+    if (!updated) {
+      throw new MindError(
+        "CONFLICT",
+        `Token could not be updated: ${tokenId}`,
+      );
+    }
+    params.db.appendChangeLog({
+      orgId: params.orgId,
+      realmId: "__org__",
+      entityType: "token",
+      entityId: tokenId,
+      op: "update",
+      assetClass: "org",
+      actorId: params.actorId,
+      createdAt: new Date().toISOString(),
+    });
+    return toPublicToken(updated);
+  });
 }
 
 export const DEFAULT_TOKEN_TOUCH_THROTTLE_MS = 60_000;
@@ -403,6 +518,8 @@ export function resolvePrincipalFromToken(params: {
     authKind: resolvedAuthKind,
     writeScope: resolvedWriteScope,
     ...(tokenRec.noPulse ? { noPulse: true } : {}),
+    ...(tokenRec.strictAbout ? { strictAbout: true } : {}),
+    ...(tokenRec.requireAbout ? { requireAbout: true } : {}),
   };
 }
 

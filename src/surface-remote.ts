@@ -27,6 +27,7 @@ import type {
   SurfaceTreeParams,
   SurfaceUnlinkObjectInput,
   SurfaceUpdateObjectAliasesInput,
+  SurfaceUpdateTokenInput,
   SurfaceWriteInput,
   SurfaceWriteResult,
 } from "./surface.js";
@@ -36,10 +37,10 @@ import {
   type ChangesResult,
   type CreateObjectResult,
   type Distillation,
-  type EntryObjectLink,
   type ImportBatchInput,
   type ImportBatchResult,
   type LedgerRecord,
+  type LinkObjectResult,
   type LsResult,
   type MindErrorCode,
   type MindObject,
@@ -200,6 +201,8 @@ export class RemoteMindSurface implements MindSurface {
       authKind: "bearer",
       writeScope: info.write.scope ?? "self",
       ...(info.noPulse ? { noPulse: true } : {}),
+      ...(info.strictAbout ? { strictAbout: true } : {}),
+      ...(info.requireAbout ? { requireAbout: true } : {}),
     };
     return surface;
   }
@@ -345,6 +348,8 @@ export class RemoteMindSurface implements MindSurface {
         ref: params?.ref,
         only: params?.only,
         mode: params?.mode,
+        includeImported: params?.includeImported,
+        declaredNone: params?.declaredNone,
         kind: params?.kind,
         about: params?.about,
         since: params?.since,
@@ -522,6 +527,12 @@ export class RemoteMindSurface implements MindSurface {
     });
   }
 
+  async updateToken(params: SurfaceUpdateTokenInput): Promise<AuthTokenPublic> {
+    return this.request<AuthTokenPublic>("POST", "/v1/tokens/update", {
+      body: params,
+    });
+  }
+
   async revokeToken(params: { tokenId: string }): Promise<boolean> {
     const res = await this.request<{ revoked: boolean }>(
       "POST",
@@ -554,8 +565,8 @@ export class RemoteMindSurface implements MindSurface {
     return res.removed;
   }
 
-  async linkObject(params: SurfaceLinkObjectInput): Promise<EntryObjectLink> {
-    return this.request<EntryObjectLink>("POST", "/v1/objects/link", {
+  async linkObject(params: SurfaceLinkObjectInput): Promise<LinkObjectResult> {
+    return this.request<LinkObjectResult>("POST", "/v1/objects/link", {
       body: params,
     });
   }

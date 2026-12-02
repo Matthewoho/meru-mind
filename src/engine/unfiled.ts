@@ -75,12 +75,16 @@ export function buildBoundedScanText(
 }
 
 /**
- * Single authoritative relative-to-visibility `unfiled` predicate (`S1`, `S2`).
+ * Single authoritative relative-to-visibility `unfiled` predicate (`S1`, `S2`, v0.8.9 three-state).
  *
  * A record is **unfiled (relative to viewer)** iff:
  * 1. It is an active, non-redacted, non-secret, everyday record (`kind` not `rule` or `thing`, `thingId === null`).
- * 2. It has ZERO links in `entry_objects` pointing to any **visible** object (`visibleObjectIdSet`).
- * 3. It has ZERO `resource_tags` matching `<o.kind>:<o.name>` (case-insensitive) of any **visible** object (`visibleObjectKeySet`).
+ * 2. Three-state filter:
+ *    - `declaredNoneOnly === true`: requires `aboutExplicitNone === true` (regardless of `sourceRef`).
+ *    - default (`declaredNoneOnly !== true`): requires `aboutExplicitNone !== true`, and when
+ *      `includeImported !== true` also requires `sourceRef == null`.
+ * 3. It has ZERO links in `entry_objects` pointing to any **visible** object (`visibleObjectIdSet`).
+ * 4. It has ZERO `resource_tags` matching `<o.kind>:<o.name>` (case-insensitive) of any **visible** object (`visibleObjectKeySet`).
  *
  * Links to hidden sibling-realm objects do NOT mark a record as filed -> zero 1-bit oracle.
  */
@@ -88,11 +92,16 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
   record: Pick<
     LedgerRecord,
     "status" | "redactedAt" | "sensitivity" | "kind" | "thingId"
-  >;
+  > & {
+    aboutExplicitNone?: boolean;
+    sourceRef?: string | null;
+  };
   linkedObjectIds: string[];
   resourceTags: string[];
   visibleObjectIdSet: Set<string>;
   visibleObjectKeySet: Set<string>;
+  includeImported?: boolean;
+  declaredNoneOnly?: boolean;
 }): boolean {
   const {
     record,
@@ -100,6 +109,8 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
     resourceTags,
     visibleObjectIdSet,
     visibleObjectKeySet,
+    includeImported = false,
+    declaredNoneOnly = false,
   } = params;
   if (
     record.status !== "active" ||
@@ -110,6 +121,13 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
     record.thingId !== null
   ) {
     return false;
+  }
+  const isExplicitNone = record.aboutExplicitNone === true;
+  if (declaredNoneOnly) {
+    if (!isExplicitNone) return false;
+  } else {
+    if (isExplicitNone) return false;
+    if (!includeImported && record.sourceRef != null) return false;
   }
   for (const oid of linkedObjectIds) {
     if (visibleObjectIdSet.has(oid)) return false;
@@ -124,15 +142,19 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
  * Single shared predicate for whether a sanitized search hit counts as unfiled in
  * `SearchResult.scopeSummary` and CLI Markdown (`[unfiled]`).
  *
- * Excludes distillations and realm-wide `rule` records (0-object rules are realm invariants,
- * not unfiled). Covers both non-rule `record` hits and `seabed` (raw) hits with zero visible `objectRefs`.
+ * Excludes distillations, realm-wide `rule` records (0-object rules are realm invariants,
+ * not unfiled), and records explicitly declared no-object (`aboutExplicitNone === true`).
+ * Covers both non-rule `record` hits and `seabed` (raw) hits with zero visible `objectRefs`.
  */
 export function isUnfiledSearchHit(
-  item: Pick<RecallItem, "sourceType" | "kind" | "objectRefs">,
+  item: Pick<RecallItem, "sourceType" | "kind" | "objectRefs" | "aboutExplicitNone">,
 ): boolean {
   if (item.objectRefs && item.objectRefs.length > 0) return false;
   if (item.sourceType === "distillation") return false;
   if (item.sourceType === "record" && item.kind === "rule") return false;
+  if (item.sourceType === "record" && item.aboutExplicitNone === true) {
+    return false;
+  }
   return true;
 }
 

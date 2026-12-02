@@ -281,6 +281,15 @@ export interface EntryObjectLink {
   objectId: string;
 }
 
+export interface EntryExplicitNoneLink {
+  entryId: string;
+  orgId: string;
+  objectId: null;
+  explicitNone: true;
+}
+
+export type LinkObjectResult = EntryObjectLink | EntryExplicitNoneLink;
+
 export interface ResourceTag {
   entryId: string;
   orgId: string;
@@ -307,6 +316,8 @@ export interface LedgerRecord {
   authorKind: ActorKind;
   authorFamily: string | null;
   confirmedByHuman: boolean;
+  /** True when the author (or admin via `object link <id> --to none`) explicitly declared this record has no object (omitted when false). */
+  aboutExplicitNone?: boolean;
   title: string;
   payload: Record<string, unknown>;
   refs: string[];
@@ -583,6 +594,8 @@ export interface RecallItem {
   score: number;
   /** Visible linked canonical object refs on this entry; omitted when empty. */
   objectRefs?: EntryLinkedObjectRef[];
+  /** True when a record was explicitly declared no-object (`--about none` / `--to none`); omitted when false. */
+  aboutExplicitNone?: boolean;
   inactive?: string[];
   /** True when the entry's realm (or an ancestor realm) is archived; omitted when active */
   realmArchived?: boolean;
@@ -667,6 +680,8 @@ export interface AuthTokenRecord {
   boundRealmId: string | null;
   writeScope?: TokenWriteScope;
   noPulse?: boolean;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
   label: string | null;
   createdBy: string;
   createdAt: string;
@@ -684,6 +699,8 @@ export interface AuthTokenPublic {
   boundRealmId: string | null;
   writeScope: TokenWriteScope;
   noPulse: boolean;
+  strictAbout: boolean;
+  requireAbout: boolean;
   label: string | null;
   createdBy: string;
   createdAt: string;
@@ -776,6 +793,8 @@ export interface Principal {
   authKind: AuthKind;
   writeScope?: TokenWriteScope;
   noPulse?: boolean;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
 }
 
 export interface ConsumerCursor {
@@ -936,6 +955,8 @@ export interface LsEntry {
   objectIds: string[];
   objectRefs?: EntryLinkedObjectRef[];
   resourceTags: string[];
+  /** True when a record was explicitly declared no-object (`--about none` / `--to none`); omitted when false. */
+  aboutExplicitNone?: boolean;
   inactive?: string[];
 }
 
@@ -977,6 +998,8 @@ export interface LsResult {
   driveFiles?: LsDriveFileItem[];
   skippedGenericAliases?: string[];
   approximate?: boolean;
+  /** Count of active unfiled imported records (`about_explicit_none = 0 AND source_ref IS NOT NULL`) in this realm; populated only on `mode === "unfiled"` when > 0. */
+  importedUnfiledCount?: number;
   /** Set when positional `/path` ref fell back to a visible object path alias (V8). */
   resolvedFrom?: string;
   resolvedAs?: string;
@@ -1030,6 +1053,8 @@ export interface WhoamiResult {
   version: string;
   schemaVersion: number;
   noPulse?: boolean;
+  strictAbout?: boolean;
+  requireAbout?: boolean;
   inbox?: {
     realmId: string;
     path: string;

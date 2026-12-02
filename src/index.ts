@@ -77,6 +77,7 @@ export type {
   SurfaceMountRealmInput,
   SurfaceCreateTokenInput,
   SurfaceCreateTokenResult,
+  SurfaceUpdateTokenInput,
   SurfaceCreateObjectInput,
   SurfaceMoveObjectInput,
   SurfaceDeleteObjectInput,
@@ -110,12 +111,14 @@ export {
   generateAuthTokenPlaintext,
   toPublicToken,
   createAuthToken,
+  updateAuthToken,
   resolvePrincipalFromToken,
   isPrincipalTokenActive,
   TokenTouchThrottle,
   DEFAULT_TOKEN_TOUCH_THROTTLE_MS,
   type CreateAuthTokenParams,
   type CreateAuthTokenResult,
+  type UpdateAuthTokenParams,
 } from "./server/tokens.js";
 export {
   OidcManager,
@@ -375,7 +378,9 @@ export {
   type UnifiedObjectResolution,
 } from "./engine/refs.js";
 export {
+  assertRequireAboutDeclared,
   assertStrictAboutResolved,
+  suggestVisibleObjectsForWriteText,
   writeEverydayConclusion,
   findBoundRulesForEcho,
   findCrossKindVisibleObjectsForUnresolvedAbout,
@@ -399,6 +404,7 @@ export {
   type ResolvedWriteTarget,
   type WriteAboutSource,
   type WriteEchoResult,
+  type WriteTextObjectSuggestion,
 } from "./engine/surface-write.js";
 export {
   discoverProcessDefaultAbout,
@@ -548,6 +554,7 @@ export {
   formatShowMarkdown,
   formatTagsMarkdown,
   formatThingsMarkdown,
+  formatTokenListMarkdown,
   formatTreeMarkdown,
   formatWhoamiMarkdown,
 } from "./format/markdown.js";

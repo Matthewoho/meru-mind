@@ -219,6 +219,7 @@ export interface DbPort {
 
   // Records (truth source 2: append-only ledger with supersede chains)
   insertRecord(record: LedgerRecord): void;
+  setRecordAboutExplicitNone(id: string, value: boolean): boolean;
   /** Atomic CAS supersede: returns true iff the target row was active and unsuperseded (changes === 1). */
   markRecordSuperseded(oldId: string, newId: string, orgId?: string): boolean;
   getRecord(id: string): LedgerRecord | null;
@@ -392,9 +393,19 @@ export interface DbPort {
     kinds?: RecordKind[];
     since?: string;
     until?: string;
+    includeImported?: boolean;
+    declaredNone?: boolean;
     limit: number;
     offset: number;
   }): { rows: UnifiedEntryRef[]; total: number };
+  countImportedUnfiledRecords(params: {
+    orgId: string;
+    targetRealmId: string;
+    visibleRealmIds: string[];
+    kinds?: RecordKind[];
+    since?: string;
+    until?: string;
+  }): number;
   countUnfiledRecordsBounded(params: {
     orgId: string;
     targetRealmId: string;
@@ -627,11 +638,18 @@ export interface DbPort {
   }): { generation: number; topologyVersion: number; frames: PumpChangeFrame[] };
   resetChangeLog(): { generation: number; clearedCount: number };
 
-  // Auth Tokens (Migration v9 + v12 expires_at)
+  // Auth Tokens (Migration v9 + v12 expires_at + v14 write_scope + v16 no_pulse + v17 strict_about/require_about)
   insertToken(token: AuthTokenRecord): void;
   getToken(id: string): AuthTokenRecord | null;
   getTokenByHash(tokenHash: string): AuthTokenRecord | null;
   listTokens(orgId: string, includeRevoked?: boolean): AuthTokenRecord[];
+  updateTokenFlags(params: {
+    orgId: string;
+    id: string;
+    strictAbout?: boolean;
+    requireAbout?: boolean;
+    noPulse?: boolean;
+  }): AuthTokenRecord | null;
   revokeToken(orgId: string, id: string, revokedAt: string): boolean;
   revokeTokensForActor(orgId: string, actorId: string, revokedAt: string): number;
   touchTokenLastUsed(id: string, usedAt: string): void;

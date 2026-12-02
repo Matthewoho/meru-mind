@@ -61,6 +61,7 @@ import {
   buildVisibleObjectLookup,
   isRecordUnfiledRelativeToVisibleObjects,
   MENTIONS_BODY_SCAN_MAX_CHARS,
+  UNFILED_RECORD_KINDS_SET,
 } from "./unfiled.js";
 import { createVisibilityHelpers, type VisibilityHelpers } from "./visibility.js";
 import {
@@ -86,11 +87,24 @@ export interface BoundRuleEcho {
   sourceRef: string;
 }
 
-export type WriteAboutSource = "explicit" | "env" | "workspace_marker" | "none";
+export type WriteAboutSource =
+  | "explicit"
+  | "explicit_none"
+  | "env"
+  | "workspace_marker"
+  | "none";
 
 export interface IgnoredDefaultAboutEntry {
   source: DefaultAboutSource;
   reason: "unresolved" | "ambiguous";
+}
+
+export interface WriteTextObjectSuggestion {
+  ref: string;
+  id: string;
+  kind: string;
+  name: string;
+  matchedBy: "literal" | "title" | "alias";
 }
 
 export interface SuggestedObjectEcho {
@@ -235,6 +249,77 @@ export function assertStrictAboutResolved(params: {
   }
 
   return resolved;
+}
+
+/**
+ * Pre-routing zero-side-effect `require_about` validator (v0.8.9).
+ * MUST be invoked strictly BEFORE `resolveWriteTargetRealm` (so `open`-mode Tier 4 never lazily
+ * creates `/inbox`), BEFORE idempotency checks, and BEFORE any DB or change_log write.
+ *
+ * - Only triggers when `requireAbout === true`, `kind` is an everyday unfiled-eligible kind
+ *   (`decision`, `finding`, `claim`, `proposal`, `verdict`), and `aboutSource === "none"`
+ *   (omitted `--about`, `about: []`, or unresolved `.meru-mind-about`).
+ * - Explicit `--about none` (`aboutSource === "explicit_none"`) and resolved default hints
+ *   (`aboutSource === "env"` / `"workspace_marker"`) satisfy the gate.
+ * - Never echoes `title` or `body` in the error message; computes visible-only `suggestedObjects`
+ *   via the shared bounded text scanner (omitted when `sensitivity === "secret"`).
+ */
+export function assertRequireAboutDeclared(params: {
+  db: DbPort;
+  realms: Realm[];
+  mounts: RealmMount[];
+  scope: AccessScope;
+  orgId: string;
+  actor: Actor;
+  viewerRealmId: string;
+  kind?: string;
+  aboutSource: WriteAboutSource;
+  requireAbout?: boolean;
+  title?: string;
+  body?: string;
+  sensitivity?: Sensitivity;
+  preferredRealmId?: string;
+}): void {
+  if (params.requireAbout !== true) return;
+  const rawKind = (params.kind ?? "finding").trim().toLowerCase();
+  if (!UNFILED_RECORD_KINDS_SET.has(rawKind)) return;
+  if (params.aboutSource !== "none") return;
+
+  let suggestedObjects: WriteTextObjectSuggestion[] = [];
+  if (params.sensitivity !== "secret") {
+    try {
+      const scan = suggestVisibleObjectsForWriteText({
+        db: params.db,
+        realms: params.realms,
+        mounts: params.mounts,
+        actor: params.actor,
+        viewerRealmId: params.viewerRealmId,
+        scope: params.scope,
+        orgId: params.orgId,
+        title: typeof params.title === "string" ? params.title : "",
+        bodyOrPayload: typeof params.body === "string" ? params.body : "",
+        preferredRealmId: params.preferredRealmId ?? params.viewerRealmId,
+      });
+      suggestedObjects = scan.suggestions;
+    } catch {
+      suggestedObjects = [];
+    }
+  }
+
+  const top = suggestedObjects[0];
+  const tryHint = top
+    ? `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${formatShellSafeObjectRef(top.ref, top.id)} (or --about none)`
+    : 'meru-mind write --in <realm> --title "<title>" --body "<body>" --about <kind>:<name> (or --about none)';
+
+  throw new MindError(
+    "INVALID_INPUT",
+    "This token requires an explicit --about declaration on write (pass --about <kind>:<name> or --about none)",
+    {
+      reason: "ABOUT_REQUIRED",
+      ...(suggestedObjects.length > 0 ? { suggestedObjects } : {}),
+      try: tryHint,
+    },
+  );
 }
 
 export interface ResolveWriteTargetParams {
@@ -416,6 +501,8 @@ export interface SurfaceWriteParams {
   allowAliasResolution?: boolean;
   /** Optional strict mode (v0.8.2 C7): reject unresolved or ambiguous `--about` refs with zero DB side effects. */
   strictAbout?: boolean;
+  /** True when the caller explicitly passed `--about none` / `about: ["none"]` (persists `records.about_explicit_none = 1`). */
+  aboutExplicitNone?: boolean;
   supersedes?: string[];
   because?: string[];
   occurredAt?: string | null;
@@ -557,6 +644,7 @@ export async function writeEverydayConclusion(
       payload,
       objectIds: resolvedAbout.objectIds,
       resourceTags: resolvedAbout.resourceTags,
+      ...(params.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
       thingId: resolvedAbout.thingId ?? null,
       supersedesIds,
       refs: becauseRefs,
@@ -625,6 +713,7 @@ export async function writeEverydayConclusion(
     refs: becauseRefs,
     objectIds: resolvedAbout.objectIds,
     resourceTags: resolvedAbout.resourceTags,
+    aboutExplicitNone: params.aboutExplicitNone,
     supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
     occurredAt: params.occurredAt,
     sensitivity,
@@ -1057,7 +1146,7 @@ export function resolveEffectiveWriteAbout(params: {
       }
       return {
         effectiveAbout: [],
-        aboutSource: "none",
+        aboutSource: "explicit_none",
         ignoredDefaultAbout: [],
       };
     }
@@ -1266,6 +1355,231 @@ function compareSuggestionRanks(
     return a.inTargetOrAncestor ? -1 : 1;
   }
   return a.suggestion.ref.localeCompare(b.suggestion.ref);
+}
+
+/**
+ * Shared bounded title/body text scanner for visible active object suggestions (v0.8.9).
+ * Reused identically by BOTH pre-write `assertRequireAboutDeclared` (no `newRecord`) and
+ * post-write `buildWriteEcho` (zero duplication, 4,000-char body cap, `readableLedgerIds`
+ * visibility only, 5,000-alias circuit breaker, >=2 owner duplicate-alias skip).
+ */
+export function suggestVisibleObjectsForWriteText(params: {
+  db: DbPort;
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  scope: AccessScope;
+  orgId: string;
+  title: string;
+  bodyOrPayload: string | Record<string, unknown>;
+  preferredRealmId?: string;
+  excludeObjectIds?: Set<string>;
+  entryIdForLinkCommand?: string;
+  preloaded?: {
+    vis: VisibilityHelpers;
+    allVisibleObjects: MindObject[];
+    aliasesByObject: Map<string, ObjectAlias[]>;
+    ownerIdsByNorm: Map<string, Set<string>>;
+    dupKeys: Set<string>;
+    exceededAliasBreaker: boolean;
+  };
+}): {
+  ranks: CandidateSuggestionRank[];
+  suggestions: WriteTextObjectSuggestion[];
+  suggestionsSkipped: boolean;
+} {
+  const {
+    db,
+    realms,
+    mounts,
+    actor,
+    viewerRealmId,
+    scope,
+    orgId,
+    title,
+    bodyOrPayload,
+    excludeObjectIds,
+    entryIdForLinkCommand,
+  } = params;
+
+  let vis: VisibilityHelpers;
+  let allVisibleObjects: MindObject[];
+  let aliasesByObject: Map<string, ObjectAlias[]>;
+  let ownerIdsByNorm: Map<string, Set<string>>;
+  let dupKeys: Set<string>;
+  let exceededAliasBreaker: boolean;
+
+  if (params.preloaded) {
+    ({
+      vis,
+      allVisibleObjects,
+      aliasesByObject,
+      ownerIdsByNorm,
+      dupKeys,
+      exceededAliasBreaker,
+    } = params.preloaded);
+  } else {
+    vis = createVisibilityHelpers({
+      db,
+      realms,
+      mounts,
+      actor,
+      viewerRealmId,
+      scope,
+    });
+    allVisibleObjects = vis.sanitizeObjects(
+      db.listObjects({
+        orgId,
+        realmIds: scope.readableLedgerIds,
+      }),
+    );
+    if (allVisibleObjects.length === 0) {
+      return { ranks: [], suggestions: [], suggestionsSkipped: false };
+    }
+    dupKeys = computeDuplicateObjectKeys(allVisibleObjects);
+    const allAliases = db.listObjectAliases(allVisibleObjects.map((o) => o.id));
+    exceededAliasBreaker = allAliases.length > MAX_WRITE_ECHO_VISIBLE_ALIASES;
+    ownerIdsByNorm = new Map<string, Set<string>>();
+    aliasesByObject = new Map<string, ObjectAlias[]>();
+    if (!exceededAliasBreaker) {
+      for (const a of allAliases) {
+        let owners = ownerIdsByNorm.get(a.aliasNorm);
+        if (!owners) {
+          owners = new Set<string>();
+          ownerIdsByNorm.set(a.aliasNorm, owners);
+        }
+        owners.add(a.objectId);
+        const list = aliasesByObject.get(a.objectId);
+        if (list) list.push(a);
+        else aliasesByObject.set(a.objectId, [a]);
+      }
+    }
+  }
+
+  if (exceededAliasBreaker || allVisibleObjects.length === 0) {
+    return {
+      ranks: [],
+      suggestions: [],
+      suggestionsSkipped: exceededAliasBreaker,
+    };
+  }
+
+  const orgRealmsById = new Map(
+    realms.filter((r) => r.orgId === orgId).map((r) => [r.id, r]),
+  );
+  const anchorRealmId = params.preferredRealmId ?? viewerRealmId;
+  const targetAndAncestors = new Set<string>([
+    anchorRealmId,
+    ...getAncestorIds(orgRealmsById, anchorRealmId),
+  ]);
+
+  const titleNfkc = title.normalize("NFKC");
+  const titleLower = titleNfkc.toLowerCase();
+  const rawBody =
+    typeof bodyOrPayload === "string"
+      ? bodyOrPayload
+      : extractReadableText(bodyOrPayload);
+  const boundedBody =
+    rawBody.length > MENTIONS_BODY_SCAN_MAX_CHARS
+      ? rawBody.slice(0, MENTIONS_BODY_SCAN_MAX_CHARS)
+      : rawBody;
+  const fullNfkc = `${title}\n${boundedBody}`.normalize("NFKC");
+  const fullLower = fullNfkc.toLowerCase();
+
+  const bestByObjId = new Map<string, CandidateSuggestionRank>();
+  const considerForObj = (objId: string, cand: CandidateSuggestionRank) => {
+    const existing = bestByObjId.get(objId);
+    if (!existing || compareSuggestionRanks(cand, existing) < 0) {
+      bestByObjId.set(objId, cand);
+    }
+  };
+
+  for (const obj of allVisibleObjects) {
+    // Skip inactive objects for passive body/title text mentions
+    if (obj.state && obj.state !== "active") continue;
+    if (excludeObjectIds?.has(obj.id)) continue;
+
+    const canonicalRef = formatCanonicalObjectRef(
+      obj,
+      vis.getSanitizedRealmPath(obj.realmId),
+      dupKeys,
+    );
+    const safeLinkTarget = formatShellSafeObjectRef(canonicalRef, obj.id);
+    const linkCommand = entryIdForLinkCommand
+      ? `meru-mind object link ${entryIdForLinkCommand} ${safeLinkTarget}`
+      : "";
+    const inTargetOrAncestor = targetAndAncestors.has(obj.realmId);
+
+    // Signal 1: literal `kind:name`
+    const literalRe = buildLiteralKindNameRegex(obj.kind, obj.name);
+    const literalTitleHit = literalRe.test(titleNfkc);
+    const literalFullHit = literalTitleHit || literalRe.test(fullNfkc);
+    if (literalFullHit) {
+      considerForObj(obj.id, {
+        suggestion: {
+          ref: canonicalRef,
+          id: obj.id,
+          kind: obj.kind,
+          name: obj.name,
+          matchedBy: "literal",
+          linkCommand,
+        },
+        aboutPriority: 0,
+        isLiteral: true,
+        inTitle: literalTitleHit,
+        isExplicitAlias: false,
+        aliasLen: `${obj.kind}:${obj.name}`.length,
+        inTargetOrAncestor,
+      });
+    }
+
+    // Signal 2: eligible unique aliases
+    const objAliases = aliasesByObject.get(obj.id) ?? [];
+    for (const a of objAliases) {
+      if (!isAliasRowMentionEligible(a)) continue;
+      if ((ownerIdsByNorm.get(a.aliasNorm)?.size ?? 0) >= 2) continue;
+      const matcher = compileAliasMatcher(a.aliasNorm);
+      const aliasTitleHit = matchesCompiledAlias(titleNfkc, titleLower, matcher);
+      const aliasFullHit =
+        aliasTitleHit || matchesCompiledAlias(fullNfkc, fullLower, matcher);
+      if (aliasFullHit) {
+        considerForObj(obj.id, {
+          suggestion: {
+            ref: canonicalRef,
+            id: obj.id,
+            kind: obj.kind,
+            name: obj.name,
+            matchedBy: aliasTitleHit ? "title" : "alias",
+            linkCommand,
+          },
+          aboutPriority: 0,
+          isLiteral: false,
+          inTitle: aliasTitleHit,
+          isExplicitAlias: a.isExplicit || !a.isName,
+          aliasLen: a.aliasNorm.length,
+          inTargetOrAncestor,
+        });
+      }
+    }
+  }
+
+  const ranks = Array.from(bestByObjId.values()).sort(compareSuggestionRanks);
+  const suggestions: WriteTextObjectSuggestion[] = ranks
+    .slice(0, MAX_WRITE_ECHO_SUGGESTIONS)
+    .map((r) => ({
+      ref: r.suggestion.ref,
+      id: r.suggestion.id,
+      kind: r.suggestion.kind,
+      name: r.suggestion.name,
+      matchedBy: r.suggestion.matchedBy as WriteTextObjectSuggestion["matchedBy"],
+    }));
+
+  return {
+    ranks,
+    suggestions,
+    suggestionsSkipped: false,
+  };
 }
 
 /**
@@ -1523,87 +1837,32 @@ export async function buildWriteEcho(params: {
         }
       }
 
-      // Signals 1 & 2: title/body text scanning for unfiled records (unchanged v0.8.0 ranking)
+      // Signals 1 & 2: title/body text scanning for unfiled records (shared with assertRequireAboutDeclared)
       if (unfiled && !exceededAliasBreaker) {
-        const titleNfkc = newRecord.title.normalize("NFKC");
-        const titleLower = titleNfkc.toLowerCase();
-        const rawBody = extractReadableText(newRecord.payload);
-        const boundedBody =
-          rawBody.length > MENTIONS_BODY_SCAN_MAX_CHARS
-            ? rawBody.slice(0, MENTIONS_BODY_SCAN_MAX_CHARS)
-            : rawBody;
-        const fullNfkc = `${newRecord.title}\n${boundedBody}`.normalize("NFKC");
-        const fullLower = fullNfkc.toLowerCase();
-
-        for (const obj of allVisibleObjects) {
-          // Skip inactive objects for passive body/title text mentions
-          if (obj.state && obj.state !== "active") continue;
-          if (linkedObjectIdSet.has(obj.id)) continue;
-
-          const canonicalRef = formatCanonicalObjectRef(
-            obj,
-            vis.getSanitizedRealmPath(obj.realmId),
+        const textScan = suggestVisibleObjectsForWriteText({
+          db,
+          realms,
+          mounts,
+          actor,
+          viewerRealmId,
+          scope,
+          orgId: newRecord.orgId,
+          title: newRecord.title,
+          bodyOrPayload: newRecord.payload,
+          preferredRealmId: newRecord.realmId,
+          excludeObjectIds: linkedObjectIdSet,
+          entryIdForLinkCommand: newRecord.id,
+          preloaded: {
+            vis,
+            allVisibleObjects,
+            aliasesByObject,
+            ownerIdsByNorm,
             dupKeys,
-          );
-          const safeLinkTarget = formatShellSafeObjectRef(canonicalRef, obj.id);
-          const inTargetOrAncestor = targetAndAncestors.has(obj.realmId);
-
-          // Signal 1: literal `kind:name`
-          const literalRe = buildLiteralKindNameRegex(obj.kind, obj.name);
-          const literalTitleHit = literalRe.test(titleNfkc);
-          const literalFullHit = literalTitleHit || literalRe.test(fullNfkc);
-          if (literalFullHit) {
-            considerForObj(obj.id, {
-              suggestion: {
-                ref: canonicalRef,
-                id: obj.id,
-                kind: obj.kind,
-                name: obj.name,
-                matchedBy: "literal",
-                linkCommand: `meru-mind object link ${newRecord.id} ${safeLinkTarget}`,
-              },
-              aboutPriority: 0,
-              isLiteral: true,
-              inTitle: literalTitleHit,
-              isExplicitAlias: false,
-              aliasLen: `${obj.kind}:${obj.name}`.length,
-              inTargetOrAncestor,
-            });
-          }
-
-          // Signal 2: eligible unique aliases
-          const objAliases = aliasesByObject.get(obj.id) ?? [];
-          for (const a of objAliases) {
-            if (!isAliasRowMentionEligible(a)) continue;
-            if ((ownerIdsByNorm.get(a.aliasNorm)?.size ?? 0) >= 2) continue;
-            const matcher = compileAliasMatcher(a.aliasNorm);
-            const aliasTitleHit = matchesCompiledAlias(
-              titleNfkc,
-              titleLower,
-              matcher,
-            );
-            const aliasFullHit =
-              aliasTitleHit ||
-              matchesCompiledAlias(fullNfkc, fullLower, matcher);
-            if (aliasFullHit) {
-              considerForObj(obj.id, {
-                suggestion: {
-                  ref: canonicalRef,
-                  id: obj.id,
-                  kind: obj.kind,
-                  name: obj.name,
-                  matchedBy: aliasTitleHit ? "title" : "alias",
-                  linkCommand: `meru-mind object link ${newRecord.id} ${safeLinkTarget}`,
-                },
-                aboutPriority: 0,
-                isLiteral: false,
-                inTitle: aliasTitleHit,
-                isExplicitAlias: a.isExplicit || !a.isName,
-                aliasLen: a.aliasNorm.length,
-                inTargetOrAncestor,
-              });
-            }
-          }
+            exceededAliasBreaker,
+          },
+        });
+        for (const rank of textScan.ranks) {
+          considerForObj(rank.suggestion.id, rank);
         }
       }
 

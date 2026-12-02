@@ -93,7 +93,7 @@ export interface SqliteDbOptions {
   enableVector?: boolean;
 }
 
-export const CURRENT_SCHEMA_VERSION = 16;
+export const CURRENT_SCHEMA_VERSION = 17;
 
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
@@ -1709,6 +1709,31 @@ export class SqliteDb implements DbPort {
           .run(nowV16);
       }
 
+      // Migration v17: v0.8.9 unfiled three-state (records.about_explicit_none) & token about policy (tokens.strict_about, tokens.require_about)
+      if (!applied.has(17)) {
+        const nowV17 = new Date().toISOString();
+        this.ensureColumn(
+          "records",
+          "about_explicit_none",
+          "INTEGER NOT NULL DEFAULT 0",
+        );
+        this.ensureColumn(
+          "tokens",
+          "strict_about",
+          "INTEGER NOT NULL DEFAULT 0",
+        );
+        this.ensureColumn(
+          "tokens",
+          "require_about",
+          "INTEGER NOT NULL DEFAULT 0",
+        );
+        this.db
+          .prepare(
+            `INSERT INTO schema_migrations (version, name, applied_at) VALUES (17, 'v17_v089_unfiled_three_state_and_token_about_policy', ?)`,
+          )
+          .run(nowV17);
+      }
+
       if (this.vecEnabled && !this.tableExists("vec_items")) {
         this.createVecItemsTable();
       }
@@ -2279,8 +2304,8 @@ export class SqliteDb implements DbPort {
     this.db
       .prepare(
         `INSERT INTO records
-         (id, org_id, realm_id, thing_id, kind, ext_kind, status, supersedes_id, supersedes_ids_json, superseded_by_id, author_id, author_kind, author_family, confirmed_by_human, title, payload_json, refs_json, external_ref, source_ref, occurred_at, origin_session_id, sensitivity, redacted_at, redacted_by, redacted_reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, org_id, realm_id, thing_id, kind, ext_kind, status, supersedes_id, supersedes_ids_json, superseded_by_id, author_id, author_kind, author_family, confirmed_by_human, about_explicit_none, title, payload_json, refs_json, external_ref, source_ref, occurred_at, origin_session_id, sensitivity, redacted_at, redacted_by, redacted_reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -2297,6 +2322,7 @@ export class SqliteDb implements DbPort {
         record.authorKind,
         record.authorFamily,
         record.confirmedByHuman ? 1 : 0,
+        record.aboutExplicitNone ? 1 : 0,
         record.title,
         JSON.stringify(record.payload),
         JSON.stringify(record.refs),
@@ -2310,6 +2336,13 @@ export class SqliteDb implements DbPort {
         record.redactedReason,
         record.createdAt,
       );
+  }
+
+  setRecordAboutExplicitNone(id: string, value: boolean): boolean {
+    const res = this.db
+      .prepare(`UPDATE records SET about_explicit_none = ? WHERE id = ?`)
+      .run(value ? 1 : 0, id);
+    return Number(res.changes) > 0;
   }
 
   markRecordSuperseded(oldId: string, newId: string, orgId?: string): boolean {
@@ -3468,6 +3501,8 @@ export class SqliteDb implements DbPort {
     realmConditionParams: SQLInputValue[];
     extraConditionsSql?: string[];
     extraParams?: SQLInputValue[];
+    includeImported?: boolean;
+    declaredNoneOnly?: boolean;
   }): {
     ctePrefix: string;
     whereClause: string;
@@ -3480,6 +3515,12 @@ export class SqliteDb implements DbPort {
       WHERE o.org_id = ?
         AND o.realm_id IN (SELECT value FROM json_each(?))
     )`;
+    const stateClauses: string[] = params.declaredNoneOnly === true
+      ? [`r.about_explicit_none = 1`]
+      : [
+          `r.about_explicit_none = 0`,
+          ...(params.includeImported === true ? [] : [`r.source_ref IS NULL`]),
+        ];
     const where: string[] = [
       `+r.org_id = ?`,
       params.realmConditionSql,
@@ -3488,6 +3529,7 @@ export class SqliteDb implements DbPort {
       `r.sensitivity != 'secret'`,
       `r.kind NOT IN ('rule', 'thing')`,
       `r.thing_id IS NULL`,
+      ...stateClauses,
       ...(params.extraConditionsSql ?? []),
       `NOT EXISTS (
         SELECT 1
@@ -3525,6 +3567,8 @@ export class SqliteDb implements DbPort {
     kinds?: RecordKind[];
     since?: string;
     until?: string;
+    includeImported?: boolean;
+    declaredNone?: boolean;
     limit: number;
     offset: number;
   }): { rows: UnifiedEntryRef[]; total: number } {
@@ -3554,6 +3598,8 @@ export class SqliteDb implements DbPort {
         realmConditionParams: [params.targetRealmId],
         extraConditionsSql: extraWhere,
         extraParams,
+        includeImported: params.includeImported === true,
+        declaredNoneOnly: params.declaredNone === true,
       });
 
     const totalRow = this.db
@@ -3586,6 +3632,50 @@ export class SqliteDb implements DbPort {
     };
   }
 
+  countImportedUnfiledRecords(params: {
+    orgId: string;
+    targetRealmId: string;
+    visibleRealmIds: string[];
+    kinds?: RecordKind[];
+    since?: string;
+    until?: string;
+  }): number {
+    if (params.visibleRealmIds.length === 0) {
+      return 0;
+    }
+    const extraWhere: string[] = [`r.source_ref IS NOT NULL`];
+    const extraParams: SQLInputValue[] = [];
+    if (params.kinds && params.kinds.length > 0) {
+      extraWhere.push(`r.kind IN (${placeholders(params.kinds.length)})`);
+      extraParams.push(...params.kinds);
+    }
+    if (params.since) {
+      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
+      extraParams.push(params.since);
+    }
+    if (params.until) {
+      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
+      extraParams.push(params.until);
+    }
+
+    const { ctePrefix, whereClause, sqlParams } =
+      this.buildUnfiledVisibleObjectsCteAndPredicates({
+        orgId: params.orgId,
+        visibleRealmIds: params.visibleRealmIds,
+        realmConditionSql: `r.realm_id = ?`,
+        realmConditionParams: [params.targetRealmId],
+        extraConditionsSql: extraWhere,
+        extraParams,
+        includeImported: true,
+        declaredNoneOnly: false,
+      });
+
+    const row = this.db
+      .prepare(`${ctePrefix} SELECT COUNT(*) AS c FROM records r WHERE ${whereClause}`)
+      .get(...sqlParams) as { c: number };
+    return Number(row.c);
+  }
+
   countUnfiledRecordsBounded(params: {
     orgId: string;
     targetRealmId: string;
@@ -3601,6 +3691,8 @@ export class SqliteDb implements DbPort {
         visibleRealmIds: params.visibleRealmIds,
         realmConditionSql: `r.realm_id = ?`,
         realmConditionParams: [params.targetRealmId],
+        includeImported: false,
+        declaredNoneOnly: false,
       });
     const row = this.db
       .prepare(
@@ -3645,6 +3737,8 @@ export class SqliteDb implements DbPort {
         realmConditionParams: [visJson],
         extraConditionsSql: extraWhere,
         extraParams,
+        includeImported: true,
+        declaredNoneOnly: false,
       });
     const rows = this.db
       .prepare(
@@ -3885,6 +3979,9 @@ export class SqliteDb implements DbPort {
       authorKind: String(row.author_kind) as LedgerRecord["authorKind"],
       authorFamily: row.author_family ? String(row.author_family) : null,
       confirmedByHuman: Number(row.confirmed_by_human ?? 0) === 1,
+      ...(Number(row.about_explicit_none ?? 0) === 1
+        ? { aboutExplicitNone: true }
+        : {}),
       title: String(row.title),
       payload: JSON.parse(String(row.payload_json)) as Record<string, unknown>,
       refs: JSON.parse(String(row.refs_json)) as string[],
@@ -4340,12 +4437,21 @@ export class SqliteDb implements DbPort {
   }
 
   insertEntryObject(link: EntryObjectLink): void {
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO entry_objects (entry_id, org_id, object_id)
-         VALUES (?, ?, ?)`,
-      )
-      .run(link.entryId, link.orgId, link.objectId);
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO entry_objects (entry_id, org_id, object_id)
+           VALUES (?, ?, ?)`,
+        )
+        .run(link.entryId, link.orgId, link.objectId);
+      this.db
+        .prepare(
+          `UPDATE records
+           SET about_explicit_none = 0
+           WHERE id = ? AND about_explicit_none != 0`,
+        )
+        .run(link.entryId);
+    });
   }
 
   deleteEntryObject(entryId: string, objectId: string): boolean {
@@ -5664,16 +5770,18 @@ export class SqliteDb implements DbPort {
     });
   }
 
-  // ---- Auth Tokens (Migration v9 + v12 expires_at + v14 write_scope + v16 no_pulse) ----
+  // ---- Auth Tokens (Migration v9 + v12 expires_at + v14 write_scope + v16 no_pulse + v17 strict_about/require_about) ----
 
   insertToken(token: AuthTokenRecord): void {
     const writeScope = token.writeScope === "subtree" ? "subtree" : "self";
     const noPulse = token.noPulse ? 1 : 0;
+    const strictAbout = token.strictAbout ? 1 : 0;
+    const requireAbout = token.requireAbout ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO tokens
-         (id, org_id, token_hash, actor_id, actor_kind, actor_family, bound_realm_id, write_scope, no_pulse, label, created_by, created_at, expires_at, revoked_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, org_id, token_hash, actor_id, actor_kind, actor_family, bound_realm_id, write_scope, no_pulse, strict_about, require_about, label, created_by, created_at, expires_at, revoked_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         token.id,
@@ -5685,6 +5793,8 @@ export class SqliteDb implements DbPort {
         token.boundRealmId,
         writeScope,
         noPulse,
+        strictAbout,
+        requireAbout,
         token.label,
         token.createdBy,
         token.createdAt,
@@ -5705,6 +5815,8 @@ export class SqliteDb implements DbPort {
       boundRealmId: row.bound_realm_id ? String(row.bound_realm_id) : null,
       writeScope: row.write_scope === "subtree" ? "subtree" : "self",
       noPulse: Boolean(Number(row.no_pulse ?? 0)),
+      strictAbout: Boolean(Number(row.strict_about ?? 0)),
+      requireAbout: Boolean(Number(row.require_about ?? 0)),
       label: row.label ? String(row.label) : null,
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
@@ -5712,6 +5824,43 @@ export class SqliteDb implements DbPort {
       revokedAt: row.revoked_at ? String(row.revoked_at) : null,
       lastUsedAt: row.last_used_at ? String(row.last_used_at) : null,
     };
+  }
+
+  updateTokenFlags(params: {
+    orgId: string;
+    id: string;
+    strictAbout?: boolean;
+    requireAbout?: boolean;
+    noPulse?: boolean;
+  }): AuthTokenRecord | null {
+    const sets: string[] = [];
+    const values: SQLInputValue[] = [];
+    if (params.strictAbout !== undefined) {
+      sets.push(`strict_about = ?`);
+      values.push(params.strictAbout ? 1 : 0);
+    }
+    if (params.requireAbout !== undefined) {
+      sets.push(`require_about = ?`);
+      values.push(params.requireAbout ? 1 : 0);
+    }
+    if (params.noPulse !== undefined) {
+      sets.push(`no_pulse = ?`);
+      values.push(params.noPulse ? 1 : 0);
+    }
+    if (sets.length === 0) {
+      return null;
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE tokens
+         SET ${sets.join(", ")}
+         WHERE org_id = ? AND id = ? AND revoked_at IS NULL`,
+      )
+      .run(...values, params.orgId, params.id);
+    if (Number(res.changes) === 0) {
+      return null;
+    }
+    return this.getToken(params.id);
   }
 
   getToken(id: string): AuthTokenRecord | null {

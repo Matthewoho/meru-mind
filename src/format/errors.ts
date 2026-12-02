@@ -61,9 +61,31 @@ function adaptTryHintForMcp(
   explicitTry: string | undefined,
   candidates: string[],
   options?: SurfaceErrorOptions,
+  details?: Record<string, unknown>,
 ): string | undefined {
   const realmRef = safeMcpRealmRef(options);
   const writeRealmRef = safeMcpWriteRealmRef(options);
+
+  if (code === "INVALID_INPUT" && details?.reason === "ABOUT_REQUIRED") {
+    const inPart =
+      options?.orgPolicy === "tree"
+        ? `in: ${JSON.stringify(writeRealmRef)}, `
+        : "";
+    const rawSuggested = Array.isArray(details.suggestedObjects)
+      ? details.suggestedObjects
+      : [];
+    const topRef =
+      rawSuggested.length > 0 &&
+      rawSuggested[0] &&
+      typeof rawSuggested[0] === "object" &&
+      typeof (rawSuggested[0] as Record<string, unknown>).ref === "string"
+        ? String((rawSuggested[0] as Record<string, unknown>).ref)
+        : null;
+    if (topRef) {
+      return `mind_write({ ${inPart}title: "<title>", body: "<body>", about: [${JSON.stringify(topRef)}] }) (or about: ["none"])`;
+    }
+    return `mind_write({ ${inPart}title: "<title>", body: "<body>", about: ["<kind>:<name>"] }) (or about: ["none"])`;
+  }
 
   if (code === "RULE_REQUIRES_HUMAN") {
     return "Rules are human-only and cannot be written over MCP; ask a human to run 'meru-mind rule add --as-human' on CLI";
@@ -189,8 +211,13 @@ export function toSurfaceError(
     let tryCommand: string | undefined;
     if (surface === "mcp") {
       tryCommand =
-        adaptTryHintForMcp(err.code, explicitTry, candidates, options) ??
-        defaultTryHint(err.code, options);
+        adaptTryHintForMcp(
+          err.code,
+          explicitTry,
+          candidates,
+          options,
+          err.details,
+        ) ?? defaultTryHint(err.code, options);
     } else {
       tryCommand = explicitTry ?? defaultTryHint(err.code, options);
       if (tryCommand && options?.remote) {
@@ -214,6 +241,26 @@ export function toSurfaceError(
         err.details.pattern.trim().length > 0
       ) {
         safeDetails.pattern = err.details.pattern.trim();
+      }
+    } else if (err.details?.reason === "ABOUT_REQUIRED") {
+      safeDetails.reason = "ABOUT_REQUIRED";
+      if (Array.isArray(err.details.suggestedObjects)) {
+        const safeSuggested = err.details.suggestedObjects
+          .filter(
+            (s): s is Record<string, unknown> =>
+              Boolean(s) && typeof s === "object" && !Array.isArray(s),
+          )
+          .map((s) => ({
+            ref: String(s.ref ?? ""),
+            id: String(s.id ?? ""),
+            kind: String(s.kind ?? ""),
+            name: String(s.name ?? ""),
+            matchedBy: String(s.matchedBy ?? ""),
+          }))
+          .filter((s) => s.ref.length > 0 && s.id.length > 0);
+        if (safeSuggested.length > 0) {
+          safeDetails.suggestedObjects = safeSuggested;
+        }
       }
     }
 
@@ -239,6 +286,22 @@ export function formatSurfaceErrorText(payload: SurfaceErrorPayload): string {
   ];
   if (payload.candidates && payload.candidates.length > 0) {
     lines.push(`candidates: ${payload.candidates.join(", ")}`);
+  }
+  if (
+    payload.details?.reason === "ABOUT_REQUIRED" &&
+    Array.isArray(payload.details.suggestedObjects)
+  ) {
+    const refs = payload.details.suggestedObjects
+      .filter(
+        (s): s is { ref: string } =>
+          Boolean(s) &&
+          typeof s === "object" &&
+          typeof (s as { ref?: unknown }).ref === "string",
+      )
+      .map((s) => s.ref);
+    if (refs.length > 0) {
+      lines.push(`suggested: ${refs.join(", ")}`);
+    }
   }
   if (payload.try) {
     lines.push(`try: ${payload.try}`);

@@ -1137,6 +1137,7 @@ export class SeaEngine {
         supersedesIds: clean.supersedesIds,
         supersededById: clean.supersededById,
         ...(isSuperseded ? { currentHeadId, orphanSuperseded } : {}),
+        ...(clean.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
         ...(archivedRealmIds.has(clean.realmId) ? { realmArchived: true } : {}),
         matchedBy,
         score,
@@ -3125,6 +3126,7 @@ export class SeaEngine {
           objectIds,
           ...(objectRefs.length > 0 ? { objectRefs } : {}),
           resourceTags,
+          ...(clean.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
           ...(inactive.length > 0 ? { inactive } : {}),
         });
       } else {
@@ -3453,6 +3455,8 @@ export class SeaEngine {
     targetType?: LsTargetType;
     only?: LsOnlyFilter;
     mode?: LsMode;
+    includeImported?: boolean;
+    declaredNone?: boolean;
     kind?: string;
     kinds?: string[];
     tag?: string;
@@ -3504,6 +3508,22 @@ export class SeaEngine {
       throw new MindError(
         "INVALID_INPUT",
         `Invalid ls mode "${String(mode)}". Allowed: unfiled, mentions`,
+      );
+    }
+    const includeImported = Boolean(params.includeImported);
+    const declaredNone = Boolean(params.declaredNone);
+    if ((includeImported || declaredNone) && mode !== "unfiled") {
+      throw new MindError(
+        "INVALID_INPUT",
+        `ls ${declaredNone ? "--declared-none" : "--include-imported"} requires --unfiled`,
+        { try: "meru-mind ls / --unfiled" },
+      );
+    }
+    if (includeImported && declaredNone) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Cannot combine --include-imported and --declared-none",
+        { try: "meru-mind ls / --unfiled --declared-none" },
       );
     }
 
@@ -3687,6 +3707,7 @@ export class SeaEngine {
     let objectsList: LsObjectSummary[] | undefined;
     let skippedGenericAliases: string[] | undefined;
     let mentionsApproximate = false;
+    let importedUnfiledCount = 0;
     let resolvedFrom: string | undefined;
     let resolvedAs: string | undefined;
     let unifiedRes: { rows: UnifiedEntryRef[]; total: number } = {
@@ -3712,16 +3733,30 @@ export class SeaEngine {
       displayTarget = targetRealm.path;
       targetRealmArchived = isRealmEffectivelyArchived(realms, targetRealm.id);
       if (readableLedgerSet.has(targetRealm.id)) {
+        const unfiledKinds =
+          kindList.length > 0 ? (kindList as RecordKind[]) : undefined;
         unifiedRes = this.db.lsUnfiledRecords({
           orgId: viewerRealm.orgId,
           targetRealmId: targetRealm.id,
           visibleRealmIds: scope.readableLedgerIds,
-          kinds: kindList.length > 0 ? (kindList as RecordKind[]) : undefined,
+          kinds: unfiledKinds,
           since: params.since,
           until: params.until,
+          includeImported,
+          declaredNone,
           limit,
           offset,
         });
+        if (!declaredNone) {
+          importedUnfiledCount = this.db.countImportedUnfiledRecords({
+            orgId: viewerRealm.orgId,
+            targetRealmId: targetRealm.id,
+            visibleRealmIds: scope.readableLedgerIds,
+            kinds: unfiledKinds,
+            since: params.since,
+            until: params.until,
+          });
+        }
       }
     } else if (mode === "mentions") {
       if (targetType !== "unified_object" && targetType !== "object") {
@@ -4110,6 +4145,7 @@ export class SeaEngine {
         ? { skippedGenericAliases }
         : {}),
       ...(mentionsApproximate ? { approximate: true } : {}),
+      ...(importedUnfiledCount > 0 ? { importedUnfiledCount } : {}),
       ...(resolvedFrom ? { resolvedFrom, resolvedAs } : {}),
     };
   }

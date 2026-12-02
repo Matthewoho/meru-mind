@@ -41,6 +41,7 @@ import {
   type TokenWriteScope,
 } from "../types.js";
 import { normalizeScopeText } from "./scope-text.js";
+import { UNFILED_RECORD_KINDS_SET } from "./unfiled.js";
 import {
   createVisibilityHelpers,
   parseDriveSourceRef,
@@ -1493,6 +1494,7 @@ export class LedgerEngine {
     sourceRef?: string | null;
     objectIds?: string[];
     resourceTags?: string[];
+    aboutExplicitNone?: boolean;
     supersedesId?: string | null;
     supersedesIds?: string[];
     initialStatus?: "active" | "superseded";
@@ -1562,6 +1564,12 @@ export class LedgerEngine {
       typeof params.occurredAt === "string"
         ? params.occurredAt.trim() || null
         : null;
+    const aboutExplicitNone =
+      params.aboutExplicitNone === true &&
+      UNFILED_RECORD_KINDS_SET.has(params.kind) &&
+      objectIds.length === 0 &&
+      resourceTags.length === 0 &&
+      !params.thingId;
 
     const payloadHash = idempotencyKey
       ? computePayloadHash({
@@ -1577,6 +1585,7 @@ export class LedgerEngine {
           ...(sourceRef ? { sourceRef } : {}),
           ...(objectIds.length > 0 ? { objectIds } : {}),
           ...(resourceTags.length > 0 ? { resourceTags } : {}),
+          ...(aboutExplicitNone ? { aboutExplicitNone: true } : {}),
           supersedesId: supersedesList[0] ?? null,
           ...(supersedesList.length > 1 ? { supersedesIds: supersedesList } : {}),
           ...(initialStatus !== "active" ? { initialStatus } : {}),
@@ -1823,6 +1832,7 @@ export class LedgerEngine {
         authorKind: actor.kind,
         authorFamily: actor.family ?? null,
         confirmedByHuman: actor.kind === "human",
+        ...(aboutExplicitNone ? { aboutExplicitNone: true } : {}),
         title,
         payload,
         refs,
@@ -1930,6 +1940,7 @@ export class LedgerEngine {
     sourceRef?: string | null;
     objectIds?: string[];
     resourceTags?: string[];
+    aboutExplicitNone?: boolean;
     supersedesId?: string | null;
     supersedesIds?: string[];
     initialStatus?: "active" | "superseded";

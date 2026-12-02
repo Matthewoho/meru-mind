@@ -10,6 +10,7 @@ import {
   formatLsMarkdown,
   formatSearchMarkdown,
   formatShowMarkdown,
+  formatTokenListMarkdown,
   formatTreeMarkdown,
   formatWhoamiMarkdown,
   mergeVerifyImportResults,
@@ -165,6 +166,8 @@ export async function runRemoteCliCommand(
         ref: sub,
         only: str(flags, "only") as LsOnlyFilter | undefined,
         mode,
+        includeImported: bool(flags, "include-imported") ? true : undefined,
+        declaredNone: bool(flags, "declared-none") ? true : undefined,
         kind: str(flags, "kind"),
         about: str(flags, "about"),
         since: str(flags, "since"),
@@ -251,7 +254,7 @@ export async function runRemoteCliCommand(
             'Cannot combine "--about none" with other --about references',
           );
         }
-        explicitAbout = hasNone ? [] : rawAbout;
+        explicitAbout = hasNone ? ["none"] : rawAbout;
       } else if (params.defaultAboutEnvError) {
         throw params.defaultAboutEnvError;
       }
@@ -544,20 +547,25 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "token") {
-      if (sub === "create") {
-        const rawNoPulse = flags["no-pulse"];
+      const assertValidBoolFlag = (flagName: string): void => {
+        const raw = flags[flagName];
         if (
-          rawNoPulse !== undefined &&
-          rawNoPulse !== true &&
-          rawNoPulse !== false &&
-          rawNoPulse !== "true" &&
-          rawNoPulse !== "false"
+          raw !== undefined &&
+          raw !== true &&
+          raw !== false &&
+          raw !== "true" &&
+          raw !== "false"
         ) {
           throw new MindError(
             "INVALID_INPUT",
-            `Flag --no-pulse must be a boolean, got "${String(rawNoPulse)}"`,
+            `Flag --${flagName} must be a boolean, got "${String(raw)}"`,
           );
         }
+      };
+      if (sub === "create") {
+        assertValidBoolFlag("no-pulse");
+        assertValidBoolFlag("strict-about");
+        assertValidBoolFlag("require-about");
         const res = await surface.createToken({
           actorId: reqStr(flags, "actor-id", "token create"),
           actorKind: reqStr(flags, "kind", "token create") as "human" | "agent",
@@ -566,6 +574,8 @@ export async function runRemoteCliCommand(
           boundRealmRef: str(flags, "in"),
           writeScope: str(flags, "write-scope") as TokenWriteScope | undefined,
           noPulse: bool(flags, "no-pulse") ? true : undefined,
+          strictAbout: bool(flags, "strict-about") ? true : undefined,
+          requireAbout: bool(flags, "require-about") ? true : undefined,
           label: str(flags, "label"),
         });
         output(
@@ -581,7 +591,90 @@ export async function runRemoteCliCommand(
         const res = await surface.listTokens({
           includeRevoked: bool(flags, "all"),
         });
-        output(res, formatGenericMarkdown("Auth Tokens", res));
+        output(res, formatTokenListMarkdown(res));
+        return;
+      }
+      if (sub === "update") {
+        const allowedUpdateFlags = new Set([
+          "strict-about",
+          "no-strict-about",
+          "require-about",
+          "no-require-about",
+          "no-pulse",
+          "pulse",
+          "home",
+          "url",
+          "token",
+          "drive",
+          "actor",
+          "org",
+          "json",
+          "help",
+          "version",
+        ]);
+        for (const k of Object.keys(flags)) {
+          if (!allowedUpdateFlags.has(k)) {
+            throw new MindError(
+              "UNKNOWN_FLAG",
+              `Unknown or immutable flag "--${k}" for "token update" (only --strict-about/--no-strict-about, --require-about/--no-require-about, --no-pulse/--pulse are mutable)`,
+              { try: "meru-mind token --help" },
+            );
+          }
+        }
+        if (!third?.trim()) {
+          throw new MindError("INVALID_INPUT", "token update requires <tokenId>", {
+            try: "meru-mind token update tok_... --strict-about",
+          });
+        }
+        assertValidBoolFlag("strict-about");
+        assertValidBoolFlag("no-strict-about");
+        assertValidBoolFlag("require-about");
+        assertValidBoolFlag("no-require-about");
+        assertValidBoolFlag("no-pulse");
+        assertValidBoolFlag("pulse");
+        if ("strict-about" in flags && "no-strict-about" in flags) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Cannot combine --strict-about and --no-strict-about",
+          );
+        }
+        if ("require-about" in flags && "no-require-about" in flags) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Cannot combine --require-about and --no-require-about",
+          );
+        }
+        if ("no-pulse" in flags && "pulse" in flags) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Cannot combine --no-pulse and --pulse",
+          );
+        }
+        const strictAbout =
+          "strict-about" in flags
+            ? bool(flags, "strict-about")
+            : "no-strict-about" in flags
+              ? !bool(flags, "no-strict-about")
+              : undefined;
+        const requireAbout =
+          "require-about" in flags
+            ? bool(flags, "require-about")
+            : "no-require-about" in flags
+              ? !bool(flags, "no-require-about")
+              : undefined;
+        const noPulse =
+          "no-pulse" in flags
+            ? bool(flags, "no-pulse")
+            : "pulse" in flags
+              ? !bool(flags, "pulse")
+              : undefined;
+        const updated = await surface.updateToken({
+          tokenId: third.trim(),
+          ...(strictAbout !== undefined ? { strictAbout } : {}),
+          ...(requireAbout !== undefined ? { requireAbout } : {}),
+          ...(noPulse !== undefined ? { noPulse } : {}),
+        });
+        output(updated, formatGenericMarkdown("Token Updated", updated));
         return;
       }
       if (sub === "revoke") {
@@ -647,31 +740,60 @@ export async function runRemoteCliCommand(
         return;
       }
       if (sub === "link") {
-        if (!third?.trim() || !fourth?.trim()) {
+        const toFlag = str(flags, "to")?.trim();
+        const posTarget = fourth?.trim();
+        if (toFlag && posTarget) {
           throw new MindError(
             "INVALID_INPUT",
-            "object link requires <entryId> and <objRef> positional arguments",
+            'Cannot pass both positional <objRef> and --to <objRef> to "object link"',
+            { try: "meru-mind object link rec_... --to none" },
+          );
+        }
+        const rawTargetRef = toFlag || posTarget;
+        if (!third?.trim() || !rawTargetRef) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "object link requires <entryId> and <objRef> (or --to <objRef|none>)",
             { try: "meru-mind object link rec_... service:api" },
           );
         }
         const link = await surface.linkObject({
           entryId: third.trim(),
-          objectRef: fourth.trim(),
+          objectRef: rawTargetRef,
         });
-        output(link, formatGenericMarkdown("Entry Linked to Object", link));
+        const isExplicitNone = "explicitNone" in link && link.explicitNone === true;
+        output(
+          link,
+          formatGenericMarkdown(
+            isExplicitNone
+              ? "Entry Marked as No-Object (--to none)"
+              : "Entry Linked to Object",
+            link,
+          ),
+        );
         return;
       }
       if (sub === "unlink") {
-        if (!third?.trim() || !fourth?.trim()) {
+        const fromFlag = str(flags, "from")?.trim();
+        const posTarget = fourth?.trim();
+        if (fromFlag && posTarget) {
           throw new MindError(
             "INVALID_INPUT",
-            "object unlink requires <entryId> and <objRef> positional arguments",
+            'Cannot pass both positional <objRef> and --from <objRef> to "object unlink"',
+            { try: "meru-mind object unlink rec_... service:api" },
+          );
+        }
+        const rawTargetRef = fromFlag || posTarget;
+        if (!third?.trim() || !rawTargetRef) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "object unlink requires <entryId> and <objRef> (or --from <objRef>)",
             { try: "meru-mind object unlink rec_... service:api" },
           );
         }
         const removed = await surface.unlinkObject({
           entryId: third.trim(),
-          objectRef: fourth.trim(),
+          objectRef: rawTargetRef,
         });
         output(
           { removed },
