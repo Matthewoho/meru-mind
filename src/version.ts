@@ -12,7 +12,7 @@ function loadPackageVersion(): string {
   } catch {
     // Fallback if package.json is unavailable in a custom bundle
   }
-  return "0.8.8";
+  return "0.8.9";
 }
 
 export const MERU_MIND_VERSION: string = loadPackageVersion();
