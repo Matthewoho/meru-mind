@@ -2560,7 +2560,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
     });
     expect(validRes.status).toBe(200);
 
-    // 5. Remote CLI `rule add --about ''` rejects with exitCode !== 0 and invalid_input
+    // 5. Remote CLI `rule add` rejects `--about ''`, enforces strict_about on missing ref, and accepts valid ref (no --as-human)
     const remoteCliRes = await runCli(
       [
         "rule",
@@ -2573,15 +2573,118 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
         "Should fail",
         "--about",
         "",
-        "--as-human",
         "--json",
       ],
       { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: tok.token },
     );
     expect(remoteCliRes.exitCode).not.toBe(0);
-    expect((JSON.parse(remoteCliRes.stderr || remoteCliRes.stdout) as { error?: string }).error).toBe(
-      "invalid_input",
+    const remoteErr = JSON.parse(remoteCliRes.stderr || remoteCliRes.stdout) as {
+      error?: string;
+      message?: string;
+    };
+    expect(remoteErr.error).toBe("invalid_input");
+    expect(remoteErr.message).toMatch(/--about values must not be empty/i);
+
+    const remoteMissingRes = await runCli(
+      [
+        "rule",
+        "add",
+        "--in",
+        "/",
+        "--title",
+        "Missing remote rule",
+        "--body",
+        "Should fail strict_about",
+        "--about",
+        "service:missing",
+        "--json",
+      ],
+      { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: tok.token },
     );
+    expect(remoteMissingRes.exitCode).not.toBe(0);
+    expect(
+      (JSON.parse(remoteMissingRes.stderr || remoteMissingRes.stdout) as { error?: string })
+        .error,
+    ).toBe("not_found");
+
+    const remoteValidRes = await runCli(
+      [
+        "rule",
+        "add",
+        "--in",
+        "/",
+        "--title",
+        "Valid remote rule",
+        "--body",
+        "Should pass strict_about",
+        "--about",
+        "service:alpha",
+        "--json",
+      ],
+      { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: tok.token },
+    );
+    expect(remoteValidRes.exitCode).toBe(0);
+
+    // 5B. Mixed valid + ambiguous MERU_MIND_DEFAULT_ABOUT fails fast with 400 ambiguous_ref and zero write side effects
+    const ambA = eng.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "amb-a",
+      name: "Amb A",
+    });
+    const ambB = eng.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "amb-b",
+      name: "Amb B",
+    });
+    eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: ambA.id,
+      kind: "service",
+      name: "dup-env",
+    });
+    eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: ambB.id,
+      kind: "service",
+      name: "dup-env",
+    });
+    const recCountBeforeAmb = eng.db.listAllRecords().length;
+    const changeSeqBeforeAmb = eng.db.getLatestVisibleChangeLogSeq({
+      orgId: org.id,
+      ledgerRealmIds: [rootRealm.id, ambA.id, ambB.id],
+      seabedRealmIds: [rootRealm.id],
+      includeSecret: true,
+    });
+    const ambRes = await fetch(`${srv.url}/v1/write`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "Ambiguous env default write",
+        body: "Must fail fast with 400 ambiguous_ref",
+        defaultAboutHint: { source: "env", refs: ["service:alpha", "service:dup-env"] },
+      }),
+    });
+    expect(ambRes.status).toBe(400);
+    const ambBody = (await ambRes.json()) as { error?: string };
+    expect(ambBody.error).toBe("ambiguous_ref");
+    expect(eng.db.listAllRecords().length).toBe(recCountBeforeAmb);
+    expect(
+      eng.db.getLatestVisibleChangeLogSeq({
+        orgId: org.id,
+        ledgerRealmIds: [rootRealm.id, ambA.id, ambB.id],
+        seabedRealmIds: [rootRealm.id],
+        includeSecret: true,
+      }),
+    ).toBe(changeSeqBeforeAmb);
 
     // 6. Local CLI `rule add --about ''` rejects with exitCode !== 0 and invalid_input
     const localHome = makeTempDir("meru-v089-r2-local-rule-about-");
