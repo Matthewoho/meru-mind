@@ -415,7 +415,10 @@ export async function runRemoteCliCommand(
         in: reqStr(flags, "in", "rule add"),
         title: reqStr(flags, "title", "rule add"),
         body: reqStr(flags, "body", "rule add"),
-        about: multi(multiFlags, "about"),
+        about:
+          multiFlags["about"] !== undefined
+            ? multiFlags["about"].slice()
+            : undefined,
         supersedes: multi(multiFlags, "supersedes"),
         because: multi(multiFlags, "because"),
         occurredAt,

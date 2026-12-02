@@ -3329,7 +3329,10 @@ async function main(): Promise<void> {
             in: inRef,
             title,
             body,
-            about: flagMulti(multiFlags, "about"),
+            about:
+              multiFlags["about"] !== undefined
+                ? multiFlags["about"].slice()
+                : undefined,
             supersedes: flagMulti(multiFlags, "supersedes"),
             because: flagMulti(multiFlags, "because"),
             occurredAt: parseOccurredAtFlag(flags),

@@ -2421,14 +2421,14 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
       boundRealmId: rootRealm.id,
     });
 
-    // Reject numeric & non-textual booleans ("1", "0", "yes", "no", "") on all 4 param names
+    // Reject numeric, non-textual, uppercase, whitespace-padded, and repeated bad booleans
     for (const param of [
       "includeImported",
       "include_imported",
       "declaredNone",
       "declared_none",
     ]) {
-      for (const badVal of ["1", "0", "yes", "no", ""]) {
+      for (const badVal of ["1", "0", "yes", "no", "", "TRUE", "FALSE", " true ", " false"]) {
         const res = await fetch(
           `${srv.url}/v1/ls?ref=/ops&mode=unfiled&${param}=${encodeURIComponent(badVal)}`,
           { headers: { Authorization: `Bearer ${tok.token}` } },
@@ -2437,7 +2437,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
         const body = (await res.json()) as { error?: string };
         expect(body.error).toBe("invalid_input");
       }
-      for (const okVal of ["true", "false", "TRUE", "FALSE"]) {
+      for (const okVal of ["true", "false"]) {
         const res = await fetch(
           `${srv.url}/v1/ls?ref=/ops&mode=unfiled&${param}=${okVal}`,
           { headers: { Authorization: `Bearer ${tok.token}` } },
@@ -2446,11 +2446,173 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
       }
     }
 
-    // Conflicting camel + snake rejected with 400
-    const conflictRes = await fetch(
-      `${srv.url}/v1/ls?ref=/ops&mode=unfiled&includeImported=true&include_imported=false`,
-      { headers: { Authorization: `Bearer ${tok.token}` } },
+    // Repeated / conflicting values across same key or camel+snake aliases rejected with 400
+    for (const badQuery of [
+      "includeImported=true&includeImported=1",
+      "includeImported=true&includeImported=false",
+      "declaredNone=true&declared_none=false",
+      "includeImported=true&include_imported=false",
+    ]) {
+      const badRes = await fetch(
+        `${srv.url}/v1/ls?ref=/ops&mode=unfiled&${badQuery}`,
+        { headers: { Authorization: `Bearer ${tok.token}` } },
+      );
+      expect(badRes.status, badQuery).toBe(400);
+    }
+  });
+
+  it("11. R2 P2 #4 — rule add rejects malformed about values and enforces token strict_about floor while remaining exempted from require_about", async () => {
+    const homeDir = makeTempDir("meru-v089-r2-rule-about-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const eng = srv.engine;
+    const org = eng.db.listOrgs()[0]!;
+    const rootRealm = eng.db.getRealmByPath(org.id, "/")!;
+    eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      kind: "service",
+      name: "alpha",
+    });
+
+    const tok = srv.createToken({
+      actorId: "matthew",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+      strictAbout: true,
+      requireAbout: true,
+    });
+
+    // 1. Realm-wide rule with omitted about still SUCCEEDS (exempted from require_about)
+    const wallRes = await fetch(`${srv.url}/v1/rules`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        in: "/",
+        title: "Root wall rule",
+        body: "Always require peer review.",
+      }),
+    });
+    expect(wallRes.status).toBe(200);
+
+    // 2. Malformed about arrays on POST /v1/rules are rejected with 400 INVALID_INPUT
+    for (const badAbout of [[""], ["  "], ["service:alpha", ""], ["none"], ["NONE"]]) {
+      const res = await fetch(`${srv.url}/v1/rules`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          in: "/",
+          title: "Bad rule",
+          body: "Should reject",
+          about: badAbout,
+        }),
+      });
+      expect(res.status, `rule about=${JSON.stringify(badAbout)}`).toBe(400);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toBe("invalid_input");
+    }
+
+    // 3. Missing object ref under strict_about token is rejected with 404 NOT_FOUND (not degraded to tag)
+    const missingRes = await fetch(`${srv.url}/v1/rules`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        in: "/",
+        title: "Typo object rule",
+        body: "Must fail under strict_about",
+        about: ["service:missing"],
+      }),
+    });
+    expect(missingRes.status).toBe(404);
+    const missingBody = (await missingRes.json()) as { error?: string };
+    expect(missingBody.error).toBe("not_found");
+
+    // 4. Valid existing object ref under strict_about token SUCCEEDS
+    const validRes = await fetch(`${srv.url}/v1/rules`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        in: "/",
+        title: "Scoped rule for alpha",
+        body: "Always test alpha.",
+        about: ["service:alpha"],
+      }),
+    });
+    expect(validRes.status).toBe(200);
+
+    // 5. Remote CLI `rule add --about ''` rejects with exitCode !== 0 and invalid_input
+    const remoteCliRes = await runCli(
+      [
+        "rule",
+        "add",
+        "--in",
+        "/",
+        "--title",
+        "Bad remote rule",
+        "--body",
+        "Should fail",
+        "--about",
+        "",
+        "--as-human",
+        "--json",
+      ],
+      { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: tok.token },
     );
-    expect(conflictRes.status).toBe(400);
+    expect(remoteCliRes.exitCode).not.toBe(0);
+    expect((JSON.parse(remoteCliRes.stderr || remoteCliRes.stdout) as { error?: string }).error).toBe(
+      "invalid_input",
+    );
+
+    // 6. Local CLI `rule add --about ''` rejects with exitCode !== 0 and invalid_input
+    const localHome = makeTempDir("meru-v089-r2-local-rule-about-");
+    const localEng = await createMindEngine({ homeDir: localHome, enableVector: false });
+    const { rootRealm: localRoot } = localEng.ledger.createOrg({
+      name: "LocalRuleAbout",
+      policy: "tree",
+    });
+    await localEng.close();
+    const localCliRes = await runCli(
+      [
+        "rule",
+        "add",
+        "--home",
+        localHome,
+        "--in",
+        "/",
+        "--title",
+        "Bad local rule",
+        "--body",
+        "Should fail",
+        "--about",
+        "",
+        "--as-human",
+        "--json",
+      ],
+      { MERU_MIND_VIEWER_REALM_ID: localRoot.id },
+    );
+    expect(localCliRes.exitCode).not.toBe(0);
+    expect((JSON.parse(localCliRes.stderr || localCliRes.stdout) as { error?: string }).error).toBe(
+      "invalid_input",
+    );
   });
 });

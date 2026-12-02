@@ -301,12 +301,11 @@ function parseOptionalBool(raw: string | null): boolean | undefined {
 
 function parseStrictTextBoolQuery(raw: string | null): boolean | undefined {
   if (raw === null) return undefined;
-  const low = raw.trim().toLowerCase();
-  if (low === "true") return true;
-  if (low === "false") return false;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
   throw new MindError(
     "INVALID_INPUT",
-    `Invalid boolean parameter: "${raw}" (expected "true" or "false")`,
+    `Invalid boolean parameter: "${raw}" (expected exact "true" or "false")`,
   );
 }
 
@@ -315,19 +314,19 @@ function parseOptionalStrictTextBoolAlias(
   camelKey: string,
   snakeKey: string,
 ): boolean | undefined {
-  const camelVal = parseStrictTextBoolQuery(sp.get(camelKey));
-  const snakeVal = parseStrictTextBoolQuery(sp.get(snakeKey));
-  if (
-    camelVal !== undefined &&
-    snakeVal !== undefined &&
-    camelVal !== snakeVal
-  ) {
-    throw new MindError(
-      "INVALID_INPUT",
-      `Conflicting boolean query parameters "${camelKey}" and "${snakeKey}"`,
-    );
+  const rawValues = [...sp.getAll(camelKey), ...sp.getAll(snakeKey)];
+  let resolved: boolean | undefined;
+  for (const raw of rawValues) {
+    const parsed = parseStrictTextBoolQuery(raw);
+    if (resolved !== undefined && parsed !== resolved) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Conflicting boolean query parameters for "${camelKey}" / "${snakeKey}"`,
+      );
+    }
+    resolved = parsed;
   }
-  return camelVal !== undefined ? camelVal : snakeVal;
+  return resolved;
 }
 
 function parseOptionalDepth(raw: string | null): number | "all" | undefined {

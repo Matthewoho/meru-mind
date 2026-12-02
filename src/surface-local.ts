@@ -934,7 +934,24 @@ export class LocalMindSurface implements MindSurface {
   }
 
   async addRule(params: SurfaceAddRuleInput): Promise<LedgerRecord> {
-    const aboutList = (params.about ?? []).map((a) => a.trim()).filter(Boolean);
+    const rawAbout = params.about ?? [];
+    for (const item of rawAbout) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "--about values must not be empty",
+          { try: 'Omit --about for a realm-wide rule, or pass "--about <kind>:<name>"' },
+        );
+      }
+      if (item.trim().toLowerCase() === "none") {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Rules do not accept "--about none"; omit --about for a realm-wide rule',
+          { try: 'Omit --about for a realm-wide rule, or pass "--about <kind>:<name>"' },
+        );
+      }
+    }
+    const aboutList = rawAbout.map((a) => a.trim());
     const aboutHint =
       aboutList.length > 0
         ? ` ${aboutList.map((a) => `--about ${a}`).join(" ")}`
@@ -955,6 +972,21 @@ export class LocalMindSurface implements MindSurface {
       sensitivity,
       surfaceHint: "Remove plaintext credentials before adding a rule.",
     });
+    const effectiveStrictAbout = this.principal.strictAbout === true;
+    if (effectiveStrictAbout && aboutList.length > 0) {
+      assertStrictAboutResolved({
+        db: this.engine.db,
+        realms: ctx.realms,
+        mounts: ctx.mounts,
+        scope: ctx.scope,
+        orgId: ctx.org.id,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        about: aboutList,
+        allowAliasResolution: true,
+        strictAbout: true,
+      });
+    }
     const vis = createVisibilityHelpers({
       db: this.engine.db,
       realms: ctx.realms,
