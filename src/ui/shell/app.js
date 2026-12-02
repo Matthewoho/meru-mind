@@ -468,21 +468,57 @@ const VOCAB = {
     unfiledTooltip: () => "Not linked to any object",
     unfiledTitle: "Unfiled Records",
     unfiledSubtitle: (realm) => "Records in " + realm + " not yet linked to any visible object.",
+    unfiledDeclaredNoneSubtitle: (realm) => "Records in " + realm + " explicitly declared as having no object. Link to any object to re-file.",
     backToRealm: "Back",
     selectAll: "Select all",
     selectedCount: (n) => n + " selected",
     chooseTargetObject: "Choose target object...",
+    selectedObjectsCount: (m) => m + (m === 1 ? " object selected" : " objects selected"),
+    clearSelection: "Clear",
     filterTargetObjects: "Filter objects...",
     noObjectsAvailable: "No visible objects available.",
     linkToObject: "Link to object",
+    linkNToM: (n, m) => "Link " + n + " \u2192 " + m + (m === 1 ? " object" : " objects"),
     linkingObjects: "Linking...",
+    copyCliAction: "Copy CLI",
+    copyCliNM: (n, m) => "Copy CLI (" + n + "\u00d7" + m + ")",
+    unfiledCopiedCliToast: (n) => "Copied " + n + " CLI link command" + (n === 1 ? "" : "s") + " (run with Bearer token)",
+    unfiledCopiedNoneCliToast: (n) => "Copied " + n + " no-object CLI command" + (n === 1 ? "" : "s") + " (run with Bearer token)",
+    unfiledReadonlyNotice: "Browser Cookie sessions are read-only in this realm. Select records and target objects to copy Bearer CLI commands.",
+    unfiledMarkNone: "No object",
+    unfiledMarkingNone: "Marking...",
+    unfiledMarkNoneTooltip: "Mark selected records as explicitly having no object",
+    unfiledMarkNoneReadonlyTooltip: "Copy CLI commands to mark selected records as no-object",
+    unfiledMarkedNoneToast: (n) => "Marked " + n + " record" + (n === 1 ? "" : "s") + " as no-object",
+    unfiledTagSelectTooltip: "Select records with this tag",
+    unfiledIncludeImported: (k) => "Include imported (" + k + ")",
+    unfiledDeclaredNoneToggle: "Declared none",
     unfiledEmpty: "All visible records in this realm are linked to objects.",
+    unfiledDeclaredNoneEmpty: "No records in this realm are declared as no-object.",
     unfiledLinkedToast: (n, ref) => "Linked " + n + " record" + (n === 1 ? "" : "s") + " to " + ref,
+    unfiledLinkedMultiToast: (n, m) => "Linked " + n + " record" + (n === 1 ? "" : "s") + " to " + m + " objects",
     unfiledPartialToast: (ok, err) => ok + " linked, " + err + " failed",
+    unfiledMarkNonePartialToast: (ok, err) => ok + " marked, " + err + " failed",
     unfiledItemOk: "Linked",
     unfiledItemPending: "Linking...",
     unfiledFailedHeading: "Items requiring attention",
     linkFailed: "Failed to link record",
+    unlinkFailed: "Failed to unlink object",
+    explicitNoneChip: "No object",
+    explicitNoneChipTooltip: "Explicitly declared as having no linked object",
+    editEntryObjectsTooltip: "Link or edit objects",
+    copyEntryObjectCliTooltip: "Read-only: choose an object to copy CLI command",
+    unlinkObjectAria: (ref) => "Unlink " + ref,
+    unlinkedObjectToast: (ref) => "Unlinked " + ref,
+    linkedObjectToast: (ref) => "Linked to " + ref,
+    markedNoObjectToast: "Marked as no-object",
+    markAsNoObjectOption: "Mark as no-object",
+    readerPickerReadonlyHint: "Read-only here \u2014 selecting copies a Bearer CLI command.",
+    copiedObjectCliToast: (ref) => "Copied CLI command for " + ref + " (run with Bearer token)",
+    errCodeForbidden: "Permission denied for this browser session (read-only outside your bound realm).",
+    errCodeConflict: "Operation conflicts with current entry links or state.",
+    errCodeNotFound: "Entry or target object was not found in your visible scope.",
+    errCodeInvalidInput: "This entry does not support the requested object operation.",
     signalMentions: "Mentions",
     mentionsTooltip: "Mentioned in text, not yet linked",
     mentionsApproxTooltip: "Mentioned in text, not yet linked · Last 90 days only",
@@ -938,21 +974,57 @@ const VOCAB = {
     unfiledTooltip: () => "未关联到任何对象",
     unfiledTitle: "未归位记录",
     unfiledSubtitle: (realm) => realm + " 中尚未关联到任何可见对象的记录，勾选后可归位。",
+    unfiledDeclaredNoneSubtitle: (realm) => realm + " 中已声明无对象的记录，仍可勾选归位到任意对象。",
     backToRealm: "返回",
     selectAll: "全选",
     selectedCount: (n) => "已选 " + n + " 条",
     chooseTargetObject: "选择目标对象…",
+    selectedObjectsCount: (m) => "已选 " + m + " 个对象",
+    clearSelection: "清空",
     filterTargetObjects: "筛选对象…",
     noObjectsAvailable: "当前没有可用的可见对象。",
     linkToObject: "归位到对象",
+    linkNToM: (n, m) => "归位 " + n + " 条 \u2192 " + m + " 个对象",
     linkingObjects: "归位中…",
+    copyCliAction: "复制 CLI 命令",
+    copyCliNM: (n, m) => "复制 CLI (" + n + "\u00d7" + m + ")",
+    unfiledCopiedCliToast: (n) => "已复制 " + n + " 条 CLI 归位命令（需 Bearer 令牌执行）",
+    unfiledCopiedNoneCliToast: (n) => "已复制 " + n + " 条无对象 CLI 命令（需 Bearer 令牌执行）",
+    unfiledReadonlyNotice: "浏览器 Cookie 会话在当前识界为只读模式，勾选记录与目标对象后可复制 Bearer 令牌 CLI 命令。",
+    unfiledMarkNone: "无对象",
+    unfiledMarkingNone: "标记中…",
+    unfiledMarkNoneTooltip: "将已选记录标记为明确无对象",
+    unfiledMarkNoneReadonlyTooltip: "复制将已选记录标记为无对象的 CLI 命令",
+    unfiledMarkedNoneToast: (n) => "已将 " + n + " 条记录标记为无对象",
+    unfiledTagSelectTooltip: "选中同标签记录",
+    unfiledIncludeImported: (k) => "含历史导入 (" + k + ")",
+    unfiledDeclaredNoneToggle: "已声明无对象",
     unfiledEmpty: "当前识界下的可见记录已全部归位。",
+    unfiledDeclaredNoneEmpty: "当前识界下没有已声明无对象的记录。",
     unfiledLinkedToast: (n, ref) => "已将 " + n + " 条记录归位到 " + ref,
+    unfiledLinkedMultiToast: (n, m) => "已将 " + n + " 条记录归位到 " + m + " 个对象",
     unfiledPartialToast: (ok, err) => "成功归位 " + ok + " 条，失败 " + err + " 条",
+    unfiledMarkNonePartialToast: (ok, err) => "成功标记 " + ok + " 条，失败 " + err + " 条",
     unfiledItemOk: "已归位",
     unfiledItemPending: "归位中…",
     unfiledFailedHeading: "未完成归位的记录",
     linkFailed: "归位失败",
+    unlinkFailed: "解除对象关联失败",
+    explicitNoneChip: "无对象",
+    explicitNoneChipTooltip: "已明确声明无关联对象",
+    editEntryObjectsTooltip: "添加或管理关联对象",
+    copyEntryObjectCliTooltip: "只读模式：选择对象复制 CLI 命令",
+    unlinkObjectAria: (ref) => "解除与 " + ref + " 的关联",
+    unlinkedObjectToast: (ref) => "已解除与 " + ref + " 的关联",
+    linkedObjectToast: (ref) => "已关联到 " + ref,
+    markedNoObjectToast: "已标记为无对象",
+    markAsNoObjectOption: "标记为无对象",
+    readerPickerReadonlyHint: "当前识界只读 \u2014 点选将复制 Bearer CLI 命令。",
+    copiedObjectCliToast: (ref) => "已复制 " + ref + " 的 CLI 命令（需 Bearer 令牌执行）",
+    errCodeForbidden: "当前浏览器会话无写入权限（仅绑定识界可写）。",
+    errCodeConflict: "操作与记录当前关联状态冲突。",
+    errCodeNotFound: "可见范围内未找到该记录或目标对象。",
+    errCodeInvalidInput: "当前记录不支持该对象操作。",
     signalMentions: "提及",
     mentionsTooltip: "正文提到了它但还没关联",
     mentionsApproxTooltip: "正文提到了它但还没关联 · 仅统计近 90 天",
@@ -1054,7 +1126,7 @@ const ICONS = {
     "M16 3.13a4 4 0 0 1 0 7.75",
   ], 13),
   search: () => makeSvg(["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z", "M21 21l-4.35-4.35"], 15),
-  plus: () => makeSvg(["M12 5v14", "M5 12h14"], 15),
+  plus: (size = 15) => makeSvg(["M12 5v14", "M5 12h14"], size),
   refresh: () => makeSvg(["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"], 15),
   panelRight: () => makeSvg(["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z", "M15 3v18"], 15),
   settings: () => makeSvg([
@@ -1066,7 +1138,11 @@ const ICONS = {
   check: () => makeSvg(["M5 12.5l4.2 4.2L19 7"], 13),
   arrowRight: () => makeSvg(["M5 12h14", "M13 6l6 6-6 6"], 14),
   arrowLeft: () => makeSvg(["M19 12H5", "M11 18l-6-6 6-6"], 13),
-  close: () => makeSvg(["M18 6L6 18", "M6 6l12 12"], 15),
+  close: (size = 15) => makeSvg(["M18 6L6 18", "M6 6l12 12"], size),
+  circleSlash: (size = 14) => makeSvg([
+    { tag: "circle", attrs: { cx: 12, cy: 12, r: 9 } },
+    "M5.64 5.64l12.72 12.72",
+  ], size),
   menu: () => makeSvg(["M4 7h16", "M4 12h16", "M4 17h16"], 16),
   logout: () => makeSvg(["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "M16 17l5-5-5-5", "M21 12H9"], 14),
   work: () => makeSvg(["M6 3v12", "M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 9a9 9 0 0 1-9 9"], 13),
@@ -1463,6 +1539,82 @@ function objectStateLabel(rawState) {
 }
 
 const OBJECT_TAG_CHIP_RE = /^[a-z][a-z0-9_-]*:[^\s]+$/i;
+const UNFILED_RECORD_KINDS = new Set(["decision", "finding", "claim", "proposal", "verdict"]);
+
+function shellQuoteArg(val) {
+  const cleaned = String(val ?? "")
+    .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "");
+  if (/^[A-Za-z0-9._:/@-]+$/.test(cleaned) && !cleaned.startsWith("-")) {
+    return cleaned;
+  }
+  return "'" + cleaned.replaceAll("'", "'\\''") + "'";
+}
+
+function buildObjectLinkCli(entryId, targetRef) {
+  const cleanId = String(entryId ?? "")
+    .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "");
+  const cleanRef = String(targetRef ?? "")
+    .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "");
+  const refArg = cleanRef.startsWith("-") ? ("--to=" + shellQuoteArg(cleanRef)) : ("--to " + shellQuoteArg(cleanRef));
+  return "meru-mind object link " + shellQuoteArg(cleanId) + " " + refArg;
+}
+
+function buildObjectUnlinkCli(entryId, targetRef) {
+  const cleanId = String(entryId ?? "")
+    .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "");
+  const cleanRef = String(targetRef ?? "")
+    .replace(/[\t\n\r\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "");
+  const refArg = cleanRef.startsWith("-") ? ("--from=" + shellQuoteArg(cleanRef)) : ("--from " + shellQuoteArg(cleanRef));
+  return "meru-mind object unlink " + shellQuoteArg(cleanId) + " " + refArg;
+}
+
+function formatApiErrorByCode(err, fallbackKey = "linkFailed") {
+  const code = String(err?.code || "").trim().toLowerCase();
+  if (code === "forbidden") return st("errCodeForbidden");
+  if (code === "conflict") return st("errCodeConflict");
+  if (code === "not_found") return st("errCodeNotFound");
+  if (code === "invalid_input") return st("errCodeInvalidInput");
+  return st(fallbackKey);
+}
+
+function extractErrorTryCmd(err) {
+  const raw = err?.try || err?.cliCommand || null;
+  return raw ? String(raw) : null;
+}
+
+function filterVisibleObjects(query) {
+  const q = String(query || "").trim().toLowerCase();
+  const allObjs = state.visibleObjects || [];
+  if (!q) return allObjs;
+  return allObjs.filter((o) => {
+    const hay = [
+      o.canonicalRef,
+      o.name,
+      o.kind,
+      objectKindLabel(o.kind),
+      o.realmPath,
+      o.scope,
+      ...(o.aliases || []),
+    ].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function entryObjectLinkSignature(entry) {
+  if (!entry) return "";
+  const refs = Array.isArray(entry.objectRefs)
+    ? entry.objectRefs.map((o) => String(o?.ref || "")).sort().join(",")
+    : "";
+  const ids = Array.isArray(entry.objectIds)
+    ? entry.objectIds.map((id) => String(id || "")).sort().join(",")
+    : "";
+  return ids + "|" + refs + "|" + (entry.aboutExplicitNone ? "1" : "0");
+}
 
 function getEntryObjectChips(item) {
   const chips = [];
@@ -1473,7 +1625,7 @@ function getEntryObjectChips(item) {
       const key = String(o.ref).toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      chips.push({ ref: String(o.ref), label: String(o.ref), kind: o.kind || "", name: o.name || "" });
+      chips.push({ ref: String(o.ref), label: String(o.ref), kind: o.kind || "", name: o.name || "", linked: true });
     }
   }
   if (Array.isArray(item?.resourceTags)) {
@@ -1483,7 +1635,7 @@ function getEntryObjectChips(item) {
       const key = t.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      chips.push({ ref: t, label: t, kind: t.split(":")[0] || "", name: t.slice(t.indexOf(":") + 1) });
+      chips.push({ ref: t, label: t, kind: t.split(":")[0] || "", name: t.slice(t.indexOf(":") + 1), linked: false });
     }
   }
   return chips;
@@ -2315,9 +2467,15 @@ const state = {
   unfiledLoadingMore: false,
   unfiledReqSeq: 0,
   unfiledSelectedIds: new Set(),
-  unfiledTargetObjectRef: "",
+  unfiledTargetObjectRefs: new Set(),
+  unfiledIncludeImported: false,
+  unfiledDeclaredNone: false,
+  unfiledImportedCount: 0,
   unfiledBatchLinking: false,
+  unfiledMarkingNone: false,
   unfiledItemStatus: new Map(), // entryId -> { status: "pending" | "ok" | "error", statusCode?, message?, cliCommand?, title? }
+  readerObjectMutatingRefs: new Set(),
+  readerObjectError: null, // null | { entryId: string, message: string, cliCommand: string | null }
   brief: null,
   realmEntries: [],
   realmEntriesTotal: null,
@@ -3222,7 +3380,11 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     state.unfiledLoadingMore = false;
     state.unfiledSelectedIds = new Set();
     state.unfiledItemStatus = new Map();
-    state.unfiledTargetObjectRef = "";
+    state.unfiledTargetObjectRefs = new Set();
+    state.unfiledIncludeImported = false;
+    state.unfiledDeclaredNone = false;
+    state.unfiledImportedCount = 0;
+    state.readerObjectError = null;
   }
   if (!opts.keepReader) {
     teardownStudioReader();
@@ -3337,7 +3499,8 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         nextFlat.title === state.openEntry.title &&
         nextFlat.status === state.openEntry.status &&
         nextFlat.redactedAt === state.openEntry.redactedAt &&
-        nextFlat.updatedAt === state.openEntry.updatedAt
+        nextFlat.updatedAt === state.openEntry.updatedAt &&
+        entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry)
       )),
     );
     if (entryUnchanged) {
@@ -3373,11 +3536,17 @@ async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
   }
   let res;
   try {
-    res = await client.ls(reqRealmPath, {
+    const lsOpts = {
       mode: "unfiled",
       limit: 50,
       cursor: reset ? undefined : (state.unfiledCursor || undefined),
-    });
+    };
+    if (state.unfiledDeclaredNone) {
+      lsOpts.declaredNone = true;
+    } else if (state.unfiledIncludeImported) {
+      lsOpts.includeImported = true;
+    }
+    res = await client.ls(reqRealmPath, lsOpts);
   } catch (err) {
     if (reqToken !== state.unfiledReqSeq || reqRealmPath !== state.activeRealmPath) {
       return { ok: false, stale: true, error: err };
@@ -3407,6 +3576,10 @@ async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
     }
   }
   state.unfiledEntriesRealmPath = reqRealmPath;
+  if (!state.unfiledDeclaredNone) {
+    state.unfiledImportedCount =
+      typeof res?.importedUnfiledCount === "number" ? res.importedUnfiledCount : 0;
+  }
   // Strictly intersect selected IDs with currently loaded visible entries for this realm
   const visibleIds = new Set(state.unfiledEntries.map((x) => x.id));
   for (const sid of Array.from(state.unfiledSelectedIds)) {
@@ -3457,30 +3630,54 @@ async function openUnfiledTriageView(opts = {}) {
 
 /**
  * Single-item bounded-concurrency object linking (concurrency <= 4, zero bulk endpoint).
+ * Supports linking each entry to one or multiple target object refs (N×M).
  * Surfaces per-item results so Cookie 403 / permission failures on any single item never
  * block valid items in the same batch.
  */
-async function runBatchObjectLink(entryIds, targetObjectRef, onItemUpdate) {
+async function runBatchObjectLink(entryIds, targetObjectRefs, onItemUpdate) {
   const MAX_CONCURRENCY = 4;
   const queue = Array.from(entryIds).filter(Boolean);
+  const refs = (Array.isArray(targetObjectRefs) ? targetObjectRefs : [targetObjectRefs])
+    .map((r) => String(r || "").trim())
+    .filter(Boolean);
   const results = [];
   let idx = 0;
   async function worker() {
     while (idx < queue.length) {
       const current = queue[idx++];
       if (onItemUpdate) onItemUpdate(current, { status: "pending" });
-      try {
-        await client.objects.link(targetObjectRef, current);
+      let firstError = null;
+      let failedRefs = [];
+      for (const targetObjectRef of refs) {
+        try {
+          await client.objects.link(targetObjectRef, current);
+        } catch (err) {
+          failedRefs.push(targetObjectRef);
+          if (!firstError) {
+            firstError = {
+              statusCode: err?.status || 0,
+              code: err?.code || "",
+              message: formatApiErrorByCode(err, "linkFailed"),
+              cliCommand: extractErrorTryCmd(err),
+              targetRef: targetObjectRef,
+            };
+          }
+        }
+      }
+      if (!firstError) {
         const okRes = { entryId: current, ok: true };
         results.push(okRes);
         if (onItemUpdate) onItemUpdate(current, { status: "ok" });
-      } catch (err) {
+      } else {
+        const msgWithTarget = refs.length > 1
+          ? (firstError.message + " (" + failedRefs.join(", ") + ")")
+          : firstError.message;
         const failRes = {
           entryId: current,
           ok: false,
-          statusCode: err?.status || 0,
-          message: err?.message || st("linkFailed"),
-          cliCommand: err?.cliCommand || null,
+          statusCode: firstError.statusCode,
+          message: msgWithTarget,
+          cliCommand: firstError.cliCommand,
         };
         results.push(failRes);
         if (onItemUpdate) {
@@ -3502,19 +3699,33 @@ async function runBatchObjectLink(entryIds, targetObjectRef, onItemUpdate) {
 async function batchLinkSelectedUnfiled() {
   if (state.unfiledBatchLinking) return;
   const originRealmPath = state.activeRealmPath;
-  const targetRef = String(state.unfiledTargetObjectRef || "").trim();
+  const targetRefs = Array.from(state.unfiledTargetObjectRefs)
+    .map((r) => String(r || "").trim())
+    .filter(Boolean);
   const visibleEntries =
     state.unfiledEntriesRealmPath === originRealmPath ? state.unfiledEntries : [];
   const visibleIdSet = new Set(visibleEntries.map((x) => x.id));
   const ids = Array.from(state.unfiledSelectedIds).filter((id) => visibleIdSet.has(id));
-  if (!targetRef || ids.length === 0) return;
+  if (targetRefs.length === 0 || ids.length === 0) return;
+
+  if (!isPulseRealmWritable(originRealmPath)) {
+    const lines = [];
+    for (const id of ids) {
+      for (const ref of targetRefs) {
+        lines.push(buildObjectLinkCli(id, ref));
+      }
+    }
+    await copyText(lines.join("\n"), st("unfiledCopiedCliToast", lines.length));
+    return;
+  }
 
   const titleById = new Map(visibleEntries.map((x) => [x.id, x.title || x.id]));
   const localItemStatus = new Map();
   state.unfiledBatchLinking = true;
+  state.unfiledMarkingNone = false;
   render();
 
-  const results = await runBatchObjectLink(ids, targetRef, (entryId, patch) => {
+  const results = await runBatchObjectLink(ids, targetRefs, (entryId, patch) => {
     const info = {
       ...patch,
       title: titleById.get(entryId) || entryId,
@@ -3557,9 +3768,84 @@ async function batchLinkSelectedUnfiled() {
   }
 
   if (failed.length === 0 && succeeded.length > 0) {
-    showToast(st("unfiledLinkedToast", succeeded.length, targetRef));
+    if (targetRefs.length === 1) {
+      showToast(st("unfiledLinkedToast", succeeded.length, targetRefs[0]));
+    } else {
+      showToast(st("unfiledLinkedMultiToast", succeeded.length, targetRefs.length));
+    }
   } else if (failed.length > 0) {
     showToast(st("unfiledPartialToast", succeeded.length, failed.length));
+  }
+  render();
+}
+
+async function batchMarkSelectedUnfiledNone() {
+  if (state.unfiledBatchLinking) return;
+  const originRealmPath = state.activeRealmPath;
+  const visibleEntries =
+    state.unfiledEntriesRealmPath === originRealmPath ? state.unfiledEntries : [];
+  const visibleIdSet = new Set(visibleEntries.map((x) => x.id));
+  const ids = Array.from(state.unfiledSelectedIds).filter((id) => visibleIdSet.has(id));
+  if (ids.length === 0) return;
+
+  if (!isPulseRealmWritable(originRealmPath)) {
+    const lines = ids.map((id) => buildObjectLinkCli(id, "none"));
+    await copyText(lines.join("\n"), st("unfiledCopiedNoneCliToast", lines.length));
+    return;
+  }
+
+  const titleById = new Map(visibleEntries.map((x) => [x.id, x.title || x.id]));
+  const localItemStatus = new Map();
+  state.unfiledBatchLinking = true;
+  state.unfiledMarkingNone = true;
+  render();
+
+  const results = await runBatchObjectLink(ids, ["none"], (entryId, patch) => {
+    const info = {
+      ...patch,
+      title: titleById.get(entryId) || entryId,
+    };
+    localItemStatus.set(entryId, info);
+    if (state.activeRealmPath === originRealmPath) {
+      state.unfiledItemStatus.set(entryId, info);
+    }
+  });
+
+  state.unfiledBatchLinking = false;
+  state.unfiledMarkingNone = false;
+  const succeeded = results.filter((r) => r.ok);
+  const failed = results.filter((r) => !r.ok);
+
+  if (state.activeRealmPath === originRealmPath) {
+    for (const ok of succeeded) {
+      state.unfiledSelectedIds.delete(ok.entryId);
+    }
+  }
+
+  const retainedErrors = new Map();
+  for (const f of failed) {
+    retainedErrors.set(f.entryId, localItemStatus.get(f.entryId));
+  }
+
+  if (state.activeRealmPath === originRealmPath) {
+    const [briefRes] = await Promise.all([
+      client.brief(originRealmPath).catch(() => null),
+      loadUnfiledEntries(originRealmPath, true, { preserveStatus: true }),
+      loadRealmEntries(originRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
+    ]);
+    if (state.activeRealmPath === originRealmPath) {
+      if (briefRes?.refType === "realm") {
+        state.brief = briefRes.brief;
+        cacheObjectScopesFromBriefAndRealm();
+      }
+      state.unfiledItemStatus = retainedErrors;
+    }
+  }
+
+  if (failed.length === 0 && succeeded.length > 0) {
+    showToast(st("unfiledMarkedNoneToast", succeeded.length));
+  } else if (failed.length > 0) {
+    showToast(st("unfiledMarkNonePartialToast", succeeded.length, failed.length));
   }
   render();
 }
@@ -3740,11 +4026,168 @@ async function fetchFlatEntry(entryId) {
     resourceTags: Array.isArray(e.resourceTags) ? e.resourceTags : [],
   };
   const flat = e.kind === "record"
-    ? { ...e.record, ...linkedMeta, realmPath: e.realmPath, body: showRes.content }
+    ? {
+        ...e.record,
+        ...linkedMeta,
+        sourceType: "record",
+        aboutExplicitNone: Boolean(e.record?.aboutExplicitNone),
+        realmPath: e.realmPath,
+        body: showRes.content,
+      }
     : e.kind === "seabed"
-      ? { ...e.seabed, ...linkedMeta, realmPath: e.realmPath, title: e.seabed.kind + ":" + e.seabed.id, body: showRes.content }
-      : { id: entryId, title: entryId, ...linkedMeta, body: showRes.content };
+      ? {
+          ...e.seabed,
+          ...linkedMeta,
+          sourceType: "seabed",
+          aboutExplicitNone: false,
+          realmPath: e.realmPath,
+          title: e.seabed.kind + ":" + e.seabed.id,
+          body: showRes.content,
+        }
+      : {
+          id: entryId,
+          title: entryId,
+          ...linkedMeta,
+          sourceType: e.kind || "other",
+          aboutExplicitNone: false,
+          body: showRes.content,
+        };
   return { flat, chainRes };
+}
+
+async function refreshAfterEntryObjectMutation(entryId, originRealmPath) {
+  const shouldRefreshUnfiled =
+    state.unfiledTriageOpen || state.unfiledEntriesRealmPath === originRealmPath;
+  const [fetched, briefRes] = await Promise.all([
+    fetchFlatEntry(entryId).catch(() => null),
+    client.brief(originRealmPath).catch(() => null),
+    loadRealmEntries(originRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
+    shouldRefreshUnfiled
+      ? loadUnfiledEntries(originRealmPath, true, { preserveStatus: true }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  if (fetched?.flat && state.openEntry?.id === entryId) {
+    state.openEntry = fetched.flat;
+    if (state.focusedEntryId === entryId) {
+      state.focusedEntry = fetched.flat;
+      state.selectedChain = fetched.chainRes;
+    }
+  }
+  if (briefRes?.refType === "realm" && state.activeRealmPath === originRealmPath) {
+    state.brief = briefRes.brief;
+    cacheObjectScopesFromBriefAndRealm();
+  }
+  render();
+  if (
+    state.popover &&
+    state.popover.kind === "reader-object-picker" &&
+    state.popover.entryId === entryId &&
+    typeof state.popover.syncPopover === "function"
+  ) {
+    state.popover.syncPopover();
+  }
+}
+
+async function unlinkReaderEntryObject(entryId, objectRef) {
+  const key = entryId + "|" + objectRef.toLowerCase();
+  if (state.readerObjectMutatingRefs.has(key)) return;
+  const originRealmPath = state.activeRealmPath;
+  state.readerObjectMutatingRefs.add(key);
+  state.readerObjectError = null;
+  render();
+  try {
+    await client.objects.unlink(objectRef, entryId);
+    await refreshAfterEntryObjectMutation(entryId, originRealmPath);
+    showToast(st("unlinkedObjectToast", objectRef));
+  } catch (err) {
+    const msg = formatApiErrorByCode(err, "unlinkFailed");
+    const cliCommand = extractErrorTryCmd(err);
+    if (state.openEntry?.id === entryId) {
+      state.readerObjectError = { entryId, message: msg, cliCommand };
+    }
+    showToast(msg);
+  } finally {
+    state.readerObjectMutatingRefs.delete(key);
+    render();
+    if (
+      state.popover &&
+      state.popover.kind === "reader-object-picker" &&
+      state.popover.entryId === entryId &&
+      typeof state.popover.syncPopover === "function"
+    ) {
+      state.popover.syncPopover();
+    }
+  }
+}
+
+async function toggleReaderEntryObject(entryId, objectRef, currentlyLinked) {
+  const key = entryId + "|" + objectRef.toLowerCase();
+  if (state.readerObjectMutatingRefs.has(key)) return;
+  const originRealmPath = state.activeRealmPath;
+  state.readerObjectMutatingRefs.add(key);
+  state.readerObjectError = null;
+  if (state.popover?.kind === "reader-object-picker" && typeof state.popover.syncPopover === "function") {
+    state.popover.syncPopover();
+  }
+  try {
+    if (currentlyLinked) {
+      await client.objects.unlink(objectRef, entryId);
+    } else {
+      await client.objects.link(objectRef, entryId);
+    }
+    await refreshAfterEntryObjectMutation(entryId, originRealmPath);
+    showToast(currentlyLinked ? st("unlinkedObjectToast", objectRef) : st("linkedObjectToast", objectRef));
+  } catch (err) {
+    const msg = formatApiErrorByCode(err, currentlyLinked ? "unlinkFailed" : "linkFailed");
+    const cliCommand = extractErrorTryCmd(err);
+    if (state.openEntry?.id === entryId) {
+      state.readerObjectError = { entryId, message: msg, cliCommand };
+    }
+    showToast(msg);
+  } finally {
+    state.readerObjectMutatingRefs.delete(key);
+    render();
+    if (
+      state.popover &&
+      state.popover.kind === "reader-object-picker" &&
+      state.popover.entryId === entryId &&
+      typeof state.popover.syncPopover === "function"
+    ) {
+      state.popover.syncPopover();
+    }
+  }
+}
+
+async function markReaderEntryNoObject(entryId) {
+  const key = entryId + "|none";
+  if (state.readerObjectMutatingRefs.has(key)) return;
+  const originRealmPath = state.activeRealmPath;
+  state.readerObjectMutatingRefs.add(key);
+  state.readerObjectError = null;
+  try {
+    await client.objects.link("none", entryId);
+    closePopover();
+    await refreshAfterEntryObjectMutation(entryId, originRealmPath);
+    showToast(st("markedNoObjectToast"));
+  } catch (err) {
+    const msg = formatApiErrorByCode(err, "linkFailed");
+    const cliCommand = extractErrorTryCmd(err);
+    if (state.openEntry?.id === entryId) {
+      state.readerObjectError = { entryId, message: msg, cliCommand };
+    }
+    showToast(msg);
+  } finally {
+    state.readerObjectMutatingRefs.delete(key);
+    render();
+    if (
+      state.popover &&
+      state.popover.kind === "reader-object-picker" &&
+      state.popover.entryId === entryId &&
+      typeof state.popover.syncPopover === "function"
+    ) {
+      state.popover.syncPopover();
+    }
+  }
 }
 
 function pickInitialReaderView(flat, requestedView) {
@@ -3782,6 +4225,7 @@ async function openEntryInCenter(entryId, opts = {}) {
     state.focusedEntry = flat;
     state.selectedChain = chainRes;
     state.railCliCommand = null;
+    state.readerObjectError = null;
     state.readerView = pickInitialReaderView(flat, opts.requestedView || null);
     if (window.innerWidth > 1120) {
       state.inspectorOpen = true;
@@ -3808,6 +4252,7 @@ function closeReaderToList(opts = {}) {
   state.focusedEntry = null;
   state.selectedChain = null;
   state.railCliCommand = null;
+  state.readerObjectError = null;
   if (returnObj) {
     state.selectedObject = returnObj;
     state.focusedObjectRef = returnObj.ref || null;
@@ -6383,10 +6828,20 @@ function buildDocumentReader() {
     submeta.appendChild(tsSpan);
   }
   const readerObjChips = !isRedacted ? getEntryObjectChips(e) : [];
-  if (readerObjChips.length > 0) {
+  const linkedObjChipsCount = Array.isArray(e.objectRefs) ? e.objectRefs.length : 0;
+  const isRuleOrThing = e.kind === "rule" || e.kind === "thing";
+  const canEditEntryObjects = !isRuleOrThing && isPulseRealmWritable(e.realmPath || state.activeRealmPath);
+  if (!isRedacted && (readerObjChips.length > 0 || e.aboutExplicitNone || !isRuleOrThing)) {
     const chipsWrap = document.createElement("span");
     chipsWrap.className = "entry-object-chips reader-object-chips";
+    chipsWrap.dataset.ui = "reader-object-chips";
     for (const chip of readerObjChips) {
+      const canUnlinkChip = canEditEntryObjects && chip.linked;
+      const chipItem = document.createElement("span");
+      chipItem.className = "reader-object-chip-item" + (canUnlinkChip ? " is-editable" : "");
+      chipItem.dataset.ui = "reader-object-chip-item";
+      chipItem.dataset.objectRef = chip.ref;
+
       const chipBtn = document.createElement("button");
       chipBtn.type = "button";
       chipBtn.className = "entry-object-chip";
@@ -6397,11 +6852,96 @@ function buildDocumentReader() {
       chipBtn.addEventListener("click", () => {
         void selectObjectByRef(chip.ref, false);
       });
-      chipsWrap.appendChild(chipBtn);
+      chipItem.appendChild(chipBtn);
+
+      if (canUnlinkChip) {
+        const unlinkKey = e.id + "|" + chip.ref.toLowerCase();
+        const unlinkBtn = document.createElement("button");
+        unlinkBtn.type = "button";
+        unlinkBtn.className = "reader-object-unlink-btn";
+        unlinkBtn.dataset.ui = "reader-object-unlink";
+        unlinkBtn.dataset.objectRef = chip.ref;
+        unlinkBtn.disabled = Boolean(state.readerObjectMutatingRefs && state.readerObjectMutatingRefs.has(unlinkKey));
+        const unlinkLabel = st("unlinkObjectAria", chip.ref);
+        unlinkBtn.title = unlinkLabel;
+        unlinkBtn.setAttribute("aria-label", unlinkLabel);
+        unlinkBtn.appendChild(ICONS.close(11));
+        unlinkBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void unlinkReaderEntryObject(e.id, chip.ref);
+        });
+        chipItem.appendChild(unlinkBtn);
+      }
+
+      chipsWrap.appendChild(chipItem);
+    }
+
+    if (linkedObjChipsCount === 0 && e.aboutExplicitNone === true) {
+      const noneChip = document.createElement("span");
+      noneChip.className = "reader-explicit-none-chip";
+      noneChip.dataset.ui = "reader-explicit-none-chip";
+      noneChip.textContent = st("explicitNoneChip");
+      noneChip.title = st("explicitNoneChipTooltip");
+      chipsWrap.appendChild(noneChip);
+    }
+
+    if (!isRuleOrThing) {
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "reader-object-add-btn" + (canEditEntryObjects ? "" : " is-readonly");
+      addBtn.dataset.ui = "reader-object-add-btn";
+      if (!canEditEntryObjects) addBtn.dataset.readonlyCopy = "true";
+      const addLabel = canEditEntryObjects
+        ? st("editEntryObjectsTooltip")
+        : st("copyEntryObjectCliTooltip");
+      addBtn.title = addLabel;
+      addBtn.setAttribute("aria-label", addLabel);
+      addBtn.setAttribute("aria-haspopup", "dialog");
+      addBtn.appendChild(ICONS.plus(12));
+      addBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (state.popover && state.popover.kind === "reader-object-picker" && state.popover.entryId === e.id) {
+          closePopover();
+          return;
+        }
+        state.popover = {
+          kind: "reader-object-picker",
+          entryId: e.id,
+          canEdit: canEditEntryObjects,
+          anchorRect: rectOf(addBtn),
+          placement: "below",
+          filterQuery: "",
+          syncPopover: null,
+        };
+        renderPopoverLayer();
+        requestAnimationFrame(() => {
+          const inp = document.querySelector('[data-ui="reader-object-picker-filter"]');
+          if (inp && typeof inp.focus === "function") inp.focus();
+        });
+      });
+      chipsWrap.appendChild(addBtn);
     }
     submeta.appendChild(chipsWrap);
   }
   canvas.appendChild(submeta);
+
+  if (state.readerObjectError && state.readerObjectError.entryId === e.id) {
+    const errStrip = document.createElement("div");
+    errStrip.className = "triage-item-error reader-object-error";
+    errStrip.dataset.ui = "reader-object-error";
+    errStrip.setAttribute("role", "alert");
+    const msgSpan = document.createElement("span");
+    msgSpan.textContent = state.readerObjectError.message || st("linkFailed");
+    errStrip.appendChild(msgSpan);
+    if (state.readerObjectError.cliCommand) {
+      const cmdCode = document.createElement("code");
+      cmdCode.className = "triage-item-cli";
+      cmdCode.textContent = state.readerObjectError.cliCommand;
+      errStrip.appendChild(cmdCode);
+      errStrip.appendChild(makeIconBtn(ICONS.copy(), st("copyCmd"), () => copyText(state.readerObjectError.cliCommand)));
+    }
+    canvas.appendChild(errStrip);
+  }
 
   populateReaderBody(false);
   canvas.appendChild(bodyWrap);
@@ -6984,8 +7524,8 @@ function buildObjectPage() {
             if (state.selectedObject?.ref === targetObjRef) {
               state.objectMentionsItemStatus.set(item.id, {
                 status: "error",
-                message: err?.message || st("linkFailed"),
-                cliCommand: err?.cliCommand || null,
+                message: formatApiErrorByCode(err, "linkFailed"),
+                cliCommand: extractErrorTryCmd(err),
               });
               render();
               const wsErr = document.querySelector(".workspace-scroll");
@@ -7569,6 +8109,9 @@ function buildUnfiledTriageView() {
   const entriesForActiveRealm = hasActiveRealmEntries ? state.unfiledEntries : [];
   const listedIds = new Set(entriesForActiveRealm.map((x) => x.id));
   const selectedVisibleCount = Array.from(state.unfiledSelectedIds).filter((id) => listedIds.has(id)).length;
+  const canWriteRealm = isPulseRealmWritable(state.activeRealmPath);
+  const selectedTargetRefs = Array.from(state.unfiledTargetObjectRefs).filter(Boolean);
+  const targetCount = selectedTargetRefs.length;
 
   const titleRow = document.createElement("div");
   titleRow.className = "title-row";
@@ -7580,17 +8123,75 @@ function buildUnfiledTriageView() {
     const cnt = document.createElement("span");
     cnt.className = "object-section-count";
     cnt.dataset.ui = "unfiled-total-count";
-    cnt.textContent = state.brief?.unfiledCountDisplay || fmtNum(state.unfiledTotal);
+    cnt.textContent = (state.unfiledDeclaredNone || state.unfiledIncludeImported)
+      ? fmtNum(state.unfiledTotal)
+      : (state.brief?.unfiledCountDisplay || fmtNum(state.unfiledTotal));
     titleRow.appendChild(cnt);
   }
   head.appendChild(titleRow);
 
   const subP = document.createElement("p");
   subP.className = "scope-line";
-  subP.textContent = st("unfiledSubtitle", state.activeRealmPath);
+  subP.textContent = state.unfiledDeclaredNone
+    ? st("unfiledDeclaredNoneSubtitle", state.activeRealmPath)
+    : st("unfiledSubtitle", state.activeRealmPath);
   head.appendChild(subP);
 
-  // Batch Triage Action Bar (Select All + Custom Filterable Object Picker + Link Button)
+  // Secondary quiet filter strip (Include imported (K) + Declared none audit toggle)
+  const filterStrip = document.createElement("div");
+  filterStrip.className = "unfiled-filter-strip";
+  filterStrip.dataset.ui = "unfiled-filter-strip";
+
+  if (state.unfiledImportedCount > 0 && !state.unfiledDeclaredNone) {
+    const impBtn = document.createElement("button");
+    impBtn.type = "button";
+    impBtn.className = "unfiled-filter-pill" + (state.unfiledIncludeImported ? " active" : "");
+    impBtn.dataset.ui = "unfiled-include-imported-toggle";
+    impBtn.setAttribute("aria-pressed", String(state.unfiledIncludeImported));
+    impBtn.disabled = state.unfiledBatchLinking;
+    if (state.unfiledIncludeImported) impBtn.appendChild(ICONS.check());
+    const impLbl = document.createElement("span");
+    impLbl.textContent = st("unfiledIncludeImported", fmtNum(state.unfiledImportedCount));
+    impBtn.appendChild(impLbl);
+    impBtn.addEventListener("click", async () => {
+      if (state.unfiledBatchLinking) return;
+      state.unfiledIncludeImported = !state.unfiledIncludeImported;
+      state.unfiledDeclaredNone = false;
+      state.unfiledSelectedIds.clear();
+      state.unfiledItemStatus.clear();
+      render();
+      await loadUnfiledEntries(state.activeRealmPath, true);
+      render();
+    });
+    filterStrip.appendChild(impBtn);
+  }
+
+  const declNoneBtn = document.createElement("button");
+  declNoneBtn.type = "button";
+  declNoneBtn.className = "unfiled-filter-pill" + (state.unfiledDeclaredNone ? " active" : "");
+  declNoneBtn.dataset.ui = "unfiled-declared-none-toggle";
+  declNoneBtn.setAttribute("aria-pressed", String(state.unfiledDeclaredNone));
+  declNoneBtn.disabled = state.unfiledBatchLinking;
+  if (state.unfiledDeclaredNone) declNoneBtn.appendChild(ICONS.check());
+  const declNoneLbl = document.createElement("span");
+  declNoneLbl.textContent = st("unfiledDeclaredNoneToggle");
+  declNoneBtn.appendChild(declNoneLbl);
+  declNoneBtn.addEventListener("click", async () => {
+    if (state.unfiledBatchLinking) return;
+    state.unfiledDeclaredNone = !state.unfiledDeclaredNone;
+    if (state.unfiledDeclaredNone) {
+      state.unfiledIncludeImported = false;
+    }
+    state.unfiledSelectedIds.clear();
+    state.unfiledItemStatus.clear();
+    render();
+    await loadUnfiledEntries(state.activeRealmPath, true);
+    render();
+  });
+  filterStrip.appendChild(declNoneBtn);
+  head.appendChild(filterStrip);
+
+  // Batch Triage Action Bar (Select All + Custom Multi-Select Object Picker + Link/Copy CLI + No Object)
   const toolbar = document.createElement("div");
   toolbar.className = "unfiled-toolbar";
   toolbar.dataset.ui = "unfiled-toolbar";
@@ -7628,7 +8229,7 @@ function buildUnfiledTriageView() {
   const rightTools = document.createElement("div");
   rightTools.className = "unfiled-toolbar-right";
 
-  // Custom accessible filterable Object Picker (zero native OS <select>)
+  // Custom accessible multi-select filterable Object Picker (zero native OS <select>)
   const pickerBtn = document.createElement("button");
   pickerBtn.type = "button";
   pickerBtn.className = "realm-picker-trigger unfiled-object-picker-trigger";
@@ -7638,9 +8239,18 @@ function buildUnfiledTriageView() {
   pickerBtn.disabled = state.unfiledBatchLinking;
   pickerBtn.appendChild(ICONS.objects());
   const pickerVal = document.createElement("span");
-  pickerVal.className = "realm-picker-value" + (state.unfiledTargetObjectRef ? "" : " is-placeholder");
+  pickerVal.className = "realm-picker-value" + (targetCount > 0 ? "" : " is-placeholder");
   pickerVal.dataset.ui = "unfiled-target-value";
-  pickerVal.textContent = state.unfiledTargetObjectRef || st("chooseTargetObject");
+  if (targetCount === 0) {
+    pickerVal.textContent = st("chooseTargetObject");
+    pickerBtn.title = st("chooseTargetObject");
+  } else if (targetCount === 1) {
+    pickerVal.textContent = selectedTargetRefs[0];
+    pickerBtn.title = selectedTargetRefs[0];
+  } else {
+    pickerVal.textContent = st("selectedObjectsCount", targetCount);
+    pickerBtn.title = selectedTargetRefs.join(", ");
+  }
   pickerBtn.appendChild(pickerVal);
   pickerBtn.appendChild(ICONS.chevronDown());
   pickerBtn.addEventListener("click", (ev) => {
@@ -7667,18 +8277,68 @@ function buildUnfiledTriageView() {
   linkBtn.type = "button";
   linkBtn.className = "meru-btn primary";
   linkBtn.dataset.ui = "unfiled-batch-link-btn";
-  linkBtn.disabled = state.unfiledBatchLinking || selectedVisibleCount === 0 || !state.unfiledTargetObjectRef;
-  linkBtn.appendChild(ICONS.link());
+  if (!canWriteRealm) {
+    linkBtn.dataset.readonlyCopy = "true";
+  }
+  linkBtn.disabled = state.unfiledBatchLinking || selectedVisibleCount === 0 || targetCount === 0;
+  linkBtn.appendChild(canWriteRealm ? ICONS.link() : ICONS.copy());
   const linkLbl = document.createElement("span");
-  linkLbl.textContent = state.unfiledBatchLinking ? st("linkingObjects") : st("linkToObject");
+  if (!canWriteRealm) {
+    linkLbl.textContent = (selectedVisibleCount > 0 && targetCount > 0)
+      ? st("copyCliNM", selectedVisibleCount, targetCount)
+      : st("copyCliAction");
+  } else if (state.unfiledBatchLinking && !state.unfiledMarkingNone) {
+    linkLbl.textContent = st("linkingObjects");
+  } else if (selectedVisibleCount > 0 && targetCount > 0) {
+    linkLbl.textContent = st("linkNToM", selectedVisibleCount, targetCount);
+  } else {
+    linkLbl.textContent = st("linkToObject");
+  }
   linkBtn.appendChild(linkLbl);
   linkBtn.addEventListener("click", () => {
     void batchLinkSelectedUnfiled();
   });
   rightTools.appendChild(linkBtn);
 
+  if (!state.unfiledDeclaredNone) {
+    const markNoneBtn = document.createElement("button");
+    markNoneBtn.type = "button";
+    markNoneBtn.className = "meru-btn secondary unfiled-mark-none-btn";
+    markNoneBtn.dataset.ui = "unfiled-mark-none-btn";
+    if (!canWriteRealm) {
+      markNoneBtn.dataset.readonlyCopy = "true";
+    }
+    markNoneBtn.disabled = state.unfiledBatchLinking || selectedVisibleCount === 0;
+    markNoneBtn.title = canWriteRealm
+      ? st("unfiledMarkNoneTooltip")
+      : st("unfiledMarkNoneReadonlyTooltip");
+    markNoneBtn.setAttribute("aria-label", markNoneBtn.title);
+    markNoneBtn.appendChild(ICONS.circleSlash(14));
+    const markNoneLbl = document.createElement("span");
+    markNoneLbl.textContent = (state.unfiledBatchLinking && state.unfiledMarkingNone)
+      ? st("unfiledMarkingNone")
+      : st("unfiledMarkNone");
+    markNoneBtn.appendChild(markNoneLbl);
+    markNoneBtn.addEventListener("click", () => {
+      void batchMarkSelectedUnfiledNone();
+    });
+    rightTools.appendChild(markNoneBtn);
+  }
+
   toolbar.appendChild(rightTools);
   head.appendChild(toolbar);
+
+  if (!canWriteRealm) {
+    const roNotice = document.createElement("div");
+    roNotice.className = "unfiled-readonly-notice";
+    roNotice.dataset.ui = "unfiled-readonly-notice";
+    roNotice.appendChild(ICONS.terminal());
+    const roText = document.createElement("span");
+    roText.textContent = st("unfiledReadonlyNotice");
+    roNotice.appendChild(roText);
+    head.appendChild(roNotice);
+  }
+
   main.appendChild(head);
 
   const scroll = document.createElement("div");
@@ -7735,7 +8395,7 @@ function buildUnfiledTriageView() {
     ico.appendChild(ICONS.unfiledTray(18));
     const desc = document.createElement("p");
     desc.className = "teaching-empty-desc";
-    desc.textContent = st("unfiledEmpty");
+    desc.textContent = state.unfiledDeclaredNone ? st("unfiledDeclaredNoneEmpty") : st("unfiledEmpty");
     empty.appendChild(ico);
     empty.appendChild(desc);
     scroll.appendChild(empty);
@@ -7782,6 +8442,9 @@ function buildUnfiledTriageView() {
       iconWrap.appendChild(km.icon(14));
       rowMain.appendChild(iconWrap);
 
+      const contentCol = document.createElement("div");
+      contentCol.className = "unfiled-row-content";
+
       const bodyBtn = document.createElement("button");
       bodyBtn.type = "button";
       bodyBtn.className = "unfiled-row-body-btn";
@@ -7815,7 +8478,46 @@ function buildUnfiledTriageView() {
       bodyBtn.addEventListener("click", () => {
         void openEntryInCenter(item.id, { fromObject: false });
       });
-      rowMain.appendChild(bodyBtn);
+      contentCol.appendChild(bodyBtn);
+
+      const cardTags = Array.isArray(item.resourceTags)
+        ? item.resourceTags.map((t) => String(t || "").trim()).filter(Boolean)
+        : [];
+      if (cardTags.length > 0) {
+        const tagsWrap = document.createElement("div");
+        tagsWrap.className = "unfiled-card-tags";
+        for (const tag of cardTags) {
+          const matchingEntries = entriesForActiveRealm.filter(
+            (entry) => Array.isArray(entry.resourceTags) && entry.resourceTags.includes(tag),
+          );
+          const allMatchingSelected = matchingEntries.length > 0 &&
+            matchingEntries.every((entry) => state.unfiledSelectedIds.has(entry.id));
+          const tagBtn = document.createElement("button");
+          tagBtn.type = "button";
+          tagBtn.className = "unfiled-card-tag" + (allMatchingSelected ? " active" : "");
+          tagBtn.dataset.ui = "unfiled-card-tag";
+          tagBtn.dataset.tag = tag;
+          tagBtn.disabled = state.unfiledBatchLinking;
+          tagBtn.title = st("unfiledTagSelectTooltip");
+          tagBtn.setAttribute("aria-label", st("unfiledTagSelectTooltip") + ": " + tag);
+          tagBtn.setAttribute("aria-pressed", String(allMatchingSelected));
+          tagBtn.textContent = tag;
+          tagBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (state.unfiledBatchLinking) return;
+            if (allMatchingSelected) {
+              for (const entry of matchingEntries) state.unfiledSelectedIds.delete(entry.id);
+            } else {
+              for (const entry of matchingEntries) state.unfiledSelectedIds.add(entry.id);
+            }
+            render();
+          });
+          tagsWrap.appendChild(tagBtn);
+        }
+        contentCol.appendChild(tagsWrap);
+      }
+
+      rowMain.appendChild(contentCol);
 
       if (itemSt?.status === "pending" || itemSt?.status === "ok") {
         const pill = document.createElement("span");
@@ -8714,29 +9416,47 @@ function renderPopover() {
     filterWrap.appendChild(filterInp);
     pop.appendChild(filterWrap);
 
+    const selectionBar = document.createElement("div");
+    selectionBar.className = "picker-selection-bar";
+    selectionBar.dataset.ui = "unfiled-object-picker-selection";
+    pop.appendChild(selectionBar);
+
     const listEl = document.createElement("div");
     listEl.className = "picker-option-list";
     listEl.setAttribute("role", "listbox");
+    listEl.setAttribute("aria-multiselectable", "true");
     pop.appendChild(listEl);
+
+    const renderSelectionBar = () => {
+      clearEl(selectionBar);
+      const count = state.unfiledTargetObjectRefs.size;
+      if (count === 0) {
+        selectionBar.hidden = true;
+        return;
+      }
+      selectionBar.hidden = false;
+      const cntLbl = document.createElement("span");
+      cntLbl.className = "picker-selection-count";
+      cntLbl.textContent = st("selectedObjectsCount", count);
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "picker-clear-btn";
+      clearBtn.dataset.ui = "unfiled-object-picker-clear";
+      clearBtn.textContent = st("clearSelection");
+      clearBtn.addEventListener("click", () => {
+        state.unfiledTargetObjectRefs.clear();
+        renderSelectionBar();
+        renderOptions();
+        render();
+      });
+      selectionBar.appendChild(cntLbl);
+      selectionBar.appendChild(clearBtn);
+    };
 
     const renderOptions = () => {
       clearEl(listEl);
-      const q = String(state.popover?.filterQuery || "").trim().toLowerCase();
       const allObjs = state.visibleObjects || [];
-      const matches = q
-        ? allObjs.filter((o) => {
-            const hay = [
-              o.canonicalRef,
-              o.name,
-              o.kind,
-              objectKindLabel(o.kind),
-              o.realmPath,
-              o.scope,
-              ...(o.aliases || []),
-            ].filter(Boolean).join(" ").toLowerCase();
-            return hay.includes(q);
-          })
-        : allObjs;
+      const matches = filterVisibleObjects(state.popover?.filterQuery || "");
 
       if (matches.length === 0) {
         const empty = document.createElement("div");
@@ -8751,7 +9471,7 @@ function renderPopover() {
       const shown = matches.slice(0, 80);
       for (const obj of shown) {
         const ref = obj.canonicalRef;
-        const isSelected = state.unfiledTargetObjectRef === ref;
+        const isSelected = state.unfiledTargetObjectRefs.has(ref);
         const optBtn = document.createElement("button");
         optBtn.type = "button";
         optBtn.setAttribute("role", "option");
@@ -8778,8 +9498,13 @@ function renderPopover() {
         optBtn.appendChild(ico);
         optBtn.appendChild(textWrap);
         optBtn.addEventListener("click", () => {
-          state.unfiledTargetObjectRef = ref;
-          closePopover();
+          if (state.unfiledTargetObjectRefs.has(ref)) {
+            state.unfiledTargetObjectRefs.delete(ref);
+          } else {
+            state.unfiledTargetObjectRefs.add(ref);
+          }
+          renderSelectionBar();
+          renderOptions();
           render();
         });
         listEl.appendChild(optBtn);
@@ -8800,7 +9525,170 @@ function renderPopover() {
       }
     });
 
+    renderSelectionBar();
     renderOptions();
+    return pop;
+  }
+
+  if (state.popover.kind === "reader-object-picker") {
+    const pickerState = state.popover;
+    const entryId = pickerState.entryId;
+    const canEdit = Boolean(pickerState.canEdit);
+    pop.className += " unfiled-object-picker-menu reader-object-picker-menu";
+    pop.setAttribute("role", "dialog");
+
+    const filterWrap = document.createElement("div");
+    filterWrap.className = "picker-filter-wrap";
+    const filterInp = document.createElement("input");
+    filterInp.type = "search";
+    filterInp.className = "picker-filter-input";
+    filterInp.dataset.ui = "reader-object-picker-filter";
+    filterInp.placeholder = st("filterTargetObjects");
+    filterInp.value = pickerState.filterQuery || "";
+    filterWrap.appendChild(filterInp);
+    pop.appendChild(filterWrap);
+
+    if (!canEdit) {
+      const roHint = document.createElement("div");
+      roHint.className = "picker-readonly-hint";
+      roHint.dataset.ui = "reader-object-picker-readonly";
+      roHint.textContent = st("readerPickerReadonlyHint");
+      pop.appendChild(roHint);
+    }
+
+    const listEl = document.createElement("div");
+    listEl.className = "picker-option-list";
+    listEl.setAttribute("role", "listbox");
+    listEl.setAttribute("aria-multiselectable", "true");
+    pop.appendChild(listEl);
+
+    const footerEl = document.createElement("div");
+    footerEl.className = "picker-footer-actions";
+    pop.appendChild(footerEl);
+
+    const getLiveEntry = () => (state.openEntry && state.openEntry.id === entryId ? state.openEntry : null);
+
+    const renderPickerBody = () => {
+      clearEl(listEl);
+      clearEl(footerEl);
+      const liveEntry = getLiveEntry();
+      const linkedSet = new Set(
+        (Array.isArray(liveEntry?.objectRefs) ? liveEntry.objectRefs : [])
+          .map((o) => String(o?.ref || "").toLowerCase())
+          .filter(Boolean),
+      );
+      const allObjs = state.visibleObjects || [];
+      const matches = filterVisibleObjects(pickerState.filterQuery || "");
+
+      if (matches.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "picker-empty";
+        empty.textContent = allObjs.length === 0
+          ? st("noObjectsAvailable")
+          : st("emptyObjectsFiltered", pickerState.filterQuery || "");
+        listEl.appendChild(empty);
+      } else {
+        const shown = matches.slice(0, 80);
+        for (const obj of shown) {
+          const ref = obj.canonicalRef;
+          const isLinked = linkedSet.has(ref.toLowerCase());
+          const mutKey = entryId + "|" + ref.toLowerCase();
+          const isBusy = state.readerObjectMutatingRefs.has(mutKey);
+
+          const optBtn = document.createElement("button");
+          optBtn.type = "button";
+          optBtn.setAttribute("role", "option");
+          optBtn.setAttribute("aria-selected", String(isLinked));
+          optBtn.className = "menu-item realm-picker-option unfiled-object-option" + (isLinked ? " active" : "");
+          optBtn.dataset.ui = "reader-object-option";
+          optBtn.dataset.objectRef = ref;
+          optBtn.disabled = isBusy;
+
+          const ico = document.createElement("span");
+          ico.className = "realm-picker-check";
+          if (isLinked) ico.appendChild(ICONS.check());
+
+          const textWrap = document.createElement("span");
+          textWrap.className = "picker-option-text";
+          const mainLbl = document.createElement("span");
+          mainLbl.className = "picker-option-ref";
+          mainLbl.textContent = ref;
+          textWrap.appendChild(mainLbl);
+          const subLbl = document.createElement("span");
+          subLbl.className = "picker-option-meta";
+          subLbl.textContent = objectKindLabel(obj.kind) + " · " + (obj.realmPath || "/");
+          textWrap.appendChild(subLbl);
+
+          optBtn.appendChild(ico);
+          optBtn.appendChild(textWrap);
+          optBtn.addEventListener("click", () => {
+            if (!canEdit) {
+              const cliCmd = isLinked
+                ? buildObjectUnlinkCli(entryId, ref)
+                : buildObjectLinkCli(entryId, ref);
+              void copyText(cliCmd, st("copiedObjectCliToast", ref));
+              return;
+            }
+            void toggleReaderEntryObject(entryId, ref, isLinked);
+          });
+          listEl.appendChild(optBtn);
+        }
+      }
+
+      const canOfferMarkNone = Boolean(
+        liveEntry &&
+        linkedSet.size === 0 &&
+        !liveEntry.aboutExplicitNone &&
+        liveEntry.sourceType !== "seabed" &&
+        liveEntry.status === "active" &&
+        !liveEntry.thingId &&
+        liveEntry.sensitivity !== "secret" &&
+        UNFILED_RECORD_KINDS.has(liveEntry.kind),
+      );
+      if (canOfferMarkNone) {
+        footerEl.hidden = false;
+        const noneBtn = document.createElement("button");
+        noneBtn.type = "button";
+        noneBtn.className = "menu-item picker-mark-none-btn";
+        noneBtn.dataset.ui = "reader-object-mark-none";
+        if (!canEdit) noneBtn.dataset.readonlyCopy = "true";
+        noneBtn.disabled = state.readerObjectMutatingRefs.has(entryId + "|none");
+        noneBtn.appendChild(ICONS.circleSlash(13));
+        const noneLbl = document.createElement("span");
+        noneLbl.textContent = st("markAsNoObjectOption");
+        noneBtn.appendChild(noneLbl);
+        noneBtn.addEventListener("click", () => {
+          if (!canEdit) {
+            const cliCmd = buildObjectLinkCli(entryId, "none");
+            closePopover();
+            void copyText(cliCmd, st("unfiledCopiedNoneCliToast", 1));
+            return;
+          }
+          void markReaderEntryNoObject(entryId);
+        });
+        footerEl.appendChild(noneBtn);
+      } else {
+        footerEl.hidden = true;
+      }
+    };
+
+    pickerState.syncPopover = renderPickerBody;
+
+    filterInp.addEventListener("input", () => {
+      if (state.popover && state.popover.kind === "reader-object-picker") {
+        state.popover.filterQuery = filterInp.value;
+      }
+      renderPickerBody();
+    });
+    filterInp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closePopover();
+      }
+    });
+
+    renderPickerBody();
     return pop;
   }
 

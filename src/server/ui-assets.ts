@@ -104,6 +104,7 @@ export class MeruClientError extends Error {
     this.name = "MeruClientError";
     this.status = status;
     this.code = payload?.error || "invalid_input";
+    this.try = payload?.try || null;
     this.cliCommand = payload?.try || null;
     this.candidates = payload?.candidates || [];
     this.details = payload?.details && typeof payload.details === "object" ? payload.details : null;
@@ -360,9 +361,22 @@ export function createMindClient(options = {}) {
     whoami: () => apiRequest("GET", "/v1/whoami"),
     tree: (params = {}) => apiRequest("GET", "/v1/tree", { query: params }),
     ls: (refOrParams = {}, maybeOpts = undefined) => {
-      const query = typeof refOrParams === "string"
+      const raw = typeof refOrParams === "string"
         ? { ref: refOrParams, ...(maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {}) }
-        : (refOrParams && typeof refOrParams === "object" ? refOrParams : {});
+        : (refOrParams && typeof refOrParams === "object" ? { ...refOrParams } : {});
+      const query = { ...raw };
+      if (raw.includeImported !== undefined && raw.includeImported !== null) {
+        query.include_imported = raw.includeImported ? "true" : "false";
+        delete query.includeImported;
+      } else if (raw.include_imported !== undefined && raw.include_imported !== null) {
+        query.include_imported = raw.include_imported ? "true" : "false";
+      }
+      if (raw.declaredNone !== undefined && raw.declaredNone !== null) {
+        query.declared_none = raw.declaredNone ? "true" : "false";
+        delete query.declaredNone;
+      } else if (raw.declared_none !== undefined && raw.declared_none !== null) {
+        query.declared_none = raw.declared_none ? "true" : "false";
+      }
       return apiRequest("GET", "/v1/ls", { query });
     },
     show: (ref, params = {}) => apiRequest("GET", "/v1/show", { query: { ref, ...params } }),
@@ -386,6 +400,8 @@ export function createMindClient(options = {}) {
         apiRequest("POST", "/v1/objects", { body: input }),
       link: (objectRef, entryId) =>
         apiRequest("POST", "/v1/objects/link", { body: { objectRef, entryId } }),
+      unlink: (objectRef, entryId) =>
+        apiRequest("POST", "/v1/objects/unlink", { body: { objectRef, entryId } }),
     },
     pulse: {
       list: () => apiRequest("GET", "/v1/pulse"),
