@@ -60,10 +60,14 @@ async function runCli(
     }
   }
   try {
-    const res = await execFileAsync(process.execPath, [cliBin, ...args], {
-      env: env as NodeJS.ProcessEnv,
-      timeout: 20_000,
-    });
+    const res = await execFileAsync(
+      process.execPath,
+      ["--no-warnings", cliBin, ...args],
+      {
+        env: env as NodeJS.ProcessEnv,
+        timeout: 20_000,
+      },
+    );
     return { stdout: res.stdout, stderr: res.stderr, exitCode: 0 };
   } catch (err) {
     const e = err as {
