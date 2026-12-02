@@ -34,6 +34,7 @@ import type {
   UnifiedEntryRef,
 } from "../ports.js";
 import {
+  isObjectInactive,
   MindError,
   type AccessScope,
   type Actor,
@@ -859,7 +860,7 @@ export class SeaEngine {
             kind: o.kind,
             name: o.name,
             ...(o.scope ? { scope: o.scope } : {}),
-            ...(o.state && o.state !== "active"
+            ...(isObjectInactive(o)
               ? { state: o.state, stateLabel: o.stateLabel ?? null }
               : {}),
           };
@@ -1413,9 +1414,7 @@ export class SeaEngine {
             realmIds: scope.readableLedgerIds,
           });
         if (effectivePreloadedInactive === undefined) {
-          effectivePreloadedInactive = allVisibleObjects.filter(
-            (o) => o.state !== "active",
-          );
+          effectivePreloadedInactive = allVisibleObjects.filter(isObjectInactive);
         }
         const lookup = buildVisibleObjectLookup(allVisibleObjects);
         visibleObjectIdSet = lookup.visibleObjectIdSet;
@@ -3111,9 +3110,7 @@ export class SeaEngine {
         orgId: params.orgId,
         realmIds: params.readableLedgerIds,
       });
-      preloadedInactiveObjects = rawScopeObjects.filter(
-        (o) => o.state !== "active",
-      );
+      preloadedInactiveObjects = rawScopeObjects.filter(isObjectInactive);
       dupKeys = computeDuplicateObjectKeys(rawScopeObjects);
     }
     for (const o of sanitizedVisible) {
@@ -4092,7 +4089,7 @@ export class SeaEngine {
               realmPath: targetRealm!.path,
               parentObjectId: o.parentObjectId,
               ...(o.scope ? { scope: o.scope } : {}),
-              ...(o.state && o.state !== "active"
+              ...(isObjectInactive(o)
                 ? {
                     state: o.state,
                     stateLabel: o.stateLabel ?? null,
@@ -5499,7 +5496,7 @@ export class SeaEngine {
                 name: o.name,
                 realmId: o.realmId,
                 realmPath: rPath,
-                ...(o.state && o.state !== "active"
+                ...(isObjectInactive(o)
                   ? { state: o.state, stateLabel: o.stateLabel ?? null }
                   : {}),
               };

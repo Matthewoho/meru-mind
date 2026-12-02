@@ -1,5 +1,10 @@
 import type { DbPort } from "../ports.js";
-import { MindError, type MindObject, type ObjectAlias } from "../types.js";
+import {
+  isObjectInactive,
+  MindError,
+  type MindObject,
+  type ObjectAlias,
+} from "../types.js";
 
 const CJK_CHAR_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -297,7 +302,7 @@ export function createInactiveBadgeResolver(
   if (readableLedgerIds.length === 0) return null;
 
   const inactiveObjects = preloadedInactiveObjects
-    ? [...preloadedInactiveObjects]
+    ? preloadedInactiveObjects.filter(isObjectInactive)
     : db.listInactiveObjects(orgId, readableLedgerIds);
   if (inactiveObjects.length === 0) {
     return null;

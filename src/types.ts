@@ -212,6 +212,16 @@ export type BehaviorClass = "rule" | "conclusion" | "raw";
 
 export type ObjectState = "active" | "inactive";
 
+/**
+ * Single source of truth for object inactive semantics.
+ * Active objects omit `state` (`undefined`) in persisted/serialized form.
+ */
+export function isObjectInactive(
+  obj: Pick<MindObject, "state"> | null | undefined,
+): boolean {
+  return Boolean(obj?.state && obj.state !== "active");
+}
+
 export interface MindObject {
   id: string;
   orgId: string;

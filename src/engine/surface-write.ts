@@ -12,6 +12,7 @@ import {
 import { extractReadableText } from "../format/snippet.js";
 import type { DbPort } from "../ports.js";
 import {
+  isObjectInactive,
   MindError,
   type AccessScope,
   type Actor,
@@ -1356,8 +1357,8 @@ export function findCrossKindVisibleObjectsForUnresolvedAbout(params: {
 
   hits.sort((a, b) => {
     if (a.isExactName !== b.isExactName) return a.isExactName ? -1 : 1;
-    const aActive = !a.obj.state || a.obj.state === "active";
-    const bActive = !b.obj.state || b.obj.state === "active";
+    const aActive = !isObjectInactive(a.obj);
+    const bActive = !isObjectInactive(b.obj);
     if (aActive !== bActive) return aActive ? -1 : 1;
     return a.ref.localeCompare(b.ref) || a.obj.id.localeCompare(b.obj.id);
   });
@@ -1534,7 +1535,7 @@ export function suggestVisibleObjectsForWriteText(params: {
 
   for (const obj of allVisibleObjects) {
     // Skip inactive objects for passive body/title text mentions
-    if (obj.state && obj.state !== "active") continue;
+    if (isObjectInactive(obj)) continue;
     if (excludeObjectIds?.has(obj.id)) continue;
 
     const canonicalRef = formatCanonicalObjectRef(

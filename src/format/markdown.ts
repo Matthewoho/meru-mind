@@ -8,34 +8,35 @@ import {
 import { isUnfiledSearchHit } from "../engine/unfiled.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
-import type {
-  AuthTokenPublic,
-  BehaviorClass,
-  BriefOutput,
-  CatResult,
-  ChangesResult,
-  ExportMdResult,
-  ImportBatchResult,
-  ImportConsistencyResult,
-  ImportDryRunResult,
-  ImportJsonlResult,
-  ImportMdResult,
-  LedgerRecord,
-  LsEntry,
-  LsResult,
-  MindObject,
-  ObjectTreeNode,
-  RealmTreeCounts,
-  RealmTreeNode,
-  RecallResult,
-  ReplayResult,
-  ResourceTagSummary,
-  SearchResult,
-  ShowContextResult,
-  ShowResult,
-  ShowWindow,
-  TreeResult,
-  WhoamiResult,
+import {
+  isObjectInactive,
+  type AuthTokenPublic,
+  type BehaviorClass,
+  type BriefOutput,
+  type CatResult,
+  type ChangesResult,
+  type ExportMdResult,
+  type ImportBatchResult,
+  type ImportConsistencyResult,
+  type ImportDryRunResult,
+  type ImportJsonlResult,
+  type ImportMdResult,
+  type LedgerRecord,
+  type LsEntry,
+  type LsResult,
+  type MindObject,
+  type ObjectTreeNode,
+  type RealmTreeCounts,
+  type RealmTreeNode,
+  type RecallResult,
+  type ReplayResult,
+  type ResourceTagSummary,
+  type SearchResult,
+  type ShowContextResult,
+  type ShowResult,
+  type ShowWindow,
+  type TreeResult,
+  type WhoamiResult,
 } from "../types.js";
 
 export function formatBehaviorBadge(
@@ -100,10 +101,9 @@ function renderObjectTreeLines(
     const o = node.object;
     const rPath = realmPathById.get(o.realmId) ?? "/";
     const canonicalRef = formatCanonicalObjectRef(o, rPath, duplicateKeys);
-    const stateSuffix =
-      o.state && o.state !== "active"
-        ? ` [${o.stateLabel || "inactive"}]`
-        : "";
+    const stateSuffix = isObjectInactive(o)
+      ? ` [${o.stateLabel || "inactive"}]`
+      : "";
     lines.push(`${indent}- \`${canonicalRef}\` (\`${o.id}\`)${stateSuffix}`);
     if (remainingBudget) remainingBudget.left -= 1;
     if (node.children.length > 0 && (!remainingBudget || remainingBudget.left > 0)) {
@@ -263,10 +263,9 @@ export function formatLsMarkdown(res: LsResult): string {
     lines.push(
       `Objects (${res.objects.length}): ${res.objects
         .map((o) => {
-          const statePart =
-            o.state && o.state !== "active"
-              ? ` [${o.stateLabel || "inactive"}]`
-              : "";
+          const statePart = isObjectInactive(o)
+            ? ` [${o.stateLabel || "inactive"}]`
+            : "";
           const scopePart = o.scope ? ` — ${o.scope}` : "";
           return `\`${o.ref}\`${statePart}${scopePart}`;
         })
@@ -585,10 +584,9 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
     for (const group of brief.objectIndex) {
       lines.push(`### ${group.rootKind}`);
       for (const item of group.items) {
-        const stateTag =
-          item.state && item.state !== "active"
-            ? ` [${item.stateLabel || item.state}]`
-            : "";
+        const stateTag = isObjectInactive(item)
+          ? ` [${item.stateLabel || item.state}]`
+          : "";
         const scopeSuffix = item.scope ? ` — ${item.scope}` : "";
         lines.push(`- \`${item.ref}\`${stateTag}${scopeSuffix}`);
       }
@@ -1154,7 +1152,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       ? `${c.realmPath} › ${c.kind} › ${c.name}`
       : `${c.kind} › ${c.name}`;
     let stateBadge = "";
-    if (c.object && c.object.state && c.object.state !== "active") {
+    if (c.object && isObjectInactive(c.object)) {
       const stateParts: string[] = [];
       if (c.object.stateLabel) stateParts.push(c.object.stateLabel);
       if (c.object.stateSince) stateParts.push(`since ${c.object.stateSince}`);
@@ -1267,10 +1265,9 @@ export function formatShowMarkdown(res: ShowResult): string {
         `## 下级 (${c.children.length}) · 同现 (${c.coOccurring.length})`,
       );
       for (const ch of c.children) {
-        const chState =
-          ch.state && ch.state !== "active"
-            ? ` [${ch.stateLabel || ch.state}]`
-            : "";
+        const chState = isObjectInactive(ch)
+          ? ` [${ch.stateLabel || ch.state}]`
+          : "";
         lines.push(`- [child] \`${ch.ref}\` (\`${ch.id}\`)${chState}`);
       }
       for (const co of c.coOccurring) {

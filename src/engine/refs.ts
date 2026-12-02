@@ -6,6 +6,7 @@ import {
 } from "../format/inactive-badges.js";
 import type { ChangeLogAboutFilter, DbPort } from "../ports.js";
 import {
+  isObjectInactive,
   MindError,
   type AccessScope,
   type MindObject,
@@ -1197,7 +1198,7 @@ export function resolveAboutRefsForWrite(params: {
             const echoKey = `${trimmed}\0${hit.obj.id}`;
             if (!seenAliasEcho.has(echoKey)) {
               seenAliasEcho.add(echoKey);
-              const isInactive = hit.obj.state === "inactive";
+              const isInactive = isObjectInactive(hit.obj);
               resolvedViaAlias.push({
                 input: trimmed,
                 canonicalRef,
