@@ -4,10 +4,11 @@ import { createVisibilityHelpers } from "../engine/visibility.js";
 import { getAncestorIds, resolveAccessScope } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import type { MindSurface } from "../surface.js";
-import type {
-  Principal,
-  PulseActionDetail,
-  ShowResult,
+import {
+  isObjectInactive,
+  type Principal,
+  type PulseActionDetail,
+  type ShowResult,
 } from "../types.js";
 import type { MindPulseStore, PulseKeyInput } from "./pulse.js";
 import { sanitizeObservedActivity } from "./pulse.js";
@@ -734,7 +735,7 @@ export function withLivePulse(
         action: {
           op: "set_object_state",
           target: objKey,
-          state: out.object.state ?? params.state,
+          state: isObjectInactive(out.object) ? "inactive" : "active",
         },
         keys: [{ key: objKey, ownerRealmId: out.object.realmId }],
         targetRef: objKey,
