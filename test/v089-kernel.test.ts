@@ -12,9 +12,11 @@ import {
   buildVisibleObjectLookup,
   createMindEngine,
   CURRENT_SCHEMA_VERSION,
+  formatSearchMarkdown,
   isRecordUnfiledRelativeToVisibleObjects,
   isUnfiledSearchHit,
   LocalMindSurface,
+  normalizeObjectTagKey,
   RemoteMindSurface,
   startMindServer,
   type Actor,
@@ -1872,5 +1874,583 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
         (i) => i.id,
       ),
     ).toEqual([recNative.id]);
+  });
+
+  it("7. R1 Fix 1 — Search unfiled predicate 100% unified with SQL & TS across 6-finding matrix, visible-tag creation transition, seabed & Remote CLI Markdown", async () => {
+    const homeDir = makeTempDir("meru-v089-r1-search-unfiled-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const eng = srv.engine;
+    const org = eng.db.listOrgs()[0]!;
+    const rootRealm = eng.db.getRealmByPath(org.id, "/")!;
+    const ops = eng.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    const anchorObj = eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "anchor-svc",
+    });
+
+    const tok = srv.createToken({
+      actorId: "matthew",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+
+    // 0) Filed anchor finding linked to service:anchor-svc (so scopeSummary triggers when >= 1 unfiled hit exists)
+    const recFiledAnchor = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Filed anchor r1matrixtoken",
+      payload: { body: "Linked to anchor-svc r1matrixtoken" },
+      objectIds: [anchorObj.id],
+    });
+    // 1) Active native finding with NO links/tags -> unfiled = true
+    const recNativeUnfiled = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Native unfiled r1matrixtoken",
+      payload: { body: "No object link or tag r1matrixtoken" },
+    });
+    // 2) Active native finding with tag service:alpha BEFORE service:alpha exists -> unfiled = true, then false after creation!
+    const recTagOnly = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Tagged alpha r1matrixtoken",
+      payload: { body: "Has service:alpha tag before object exists r1matrixtoken" },
+      resourceTags: ["service:alpha"],
+    });
+    // 3) Active native finding with about_explicit_none = 1 -> unfiled = false
+    const recExplicitNone = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Explicit none r1matrixtoken",
+      payload: { body: "Explicitly declared no-object r1matrixtoken" },
+      aboutExplicitNone: true,
+    });
+    // 4) Imported finding (source_ref != null) -> unfiled = false
+    const recImported = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Imported finding r1matrixtoken",
+      payload: { body: "Imported historical note r1matrixtoken" },
+      sourceRef: "import://notes/r1-matrix.md",
+    });
+    // 5) kind === "thing" -> unfiled = false
+    const recThing = await eng.ledger.createThing({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      title: "Thing anchor r1matrixtoken",
+      externalRef: "proj:r1matrixtoken",
+    });
+    // 6) Finding with thingId != null -> unfiled = false
+    const recThingAttached = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      thingId: recThing.id,
+      title: "Thing attached r1matrixtoken",
+      payload: { body: "Attached to thing anchor r1matrixtoken" },
+    });
+    // 7) Superseded finding (searched with --history) -> unfiled = false
+    const recSuperseded = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Superseded finding r1matrixtoken",
+      payload: { body: "Old superseded finding r1matrixtoken" },
+      initialStatus: "superseded",
+    });
+
+    // BEFORE creating service:alpha -> 2 unfiled hits (recNativeUnfiled + recTagOnly)
+    const lsBefore = await eng.sea.ls({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      ref: "/ops",
+      mode: "unfiled",
+    });
+    expect(lsBefore.items.map((i) => i.id).sort()).toEqual(
+      [recNativeUnfiled.id, recTagOnly.id].sort(),
+    );
+
+    const searchBefore = await eng.sea.search({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      in: "/ops",
+      query: "r1matrixtoken",
+      history: true,
+      limit: 20,
+    });
+    expect(searchBefore.scopeSummary).toEqual({
+      objects: [{ ref: "service:anchor-svc", count: 1 }],
+      unfiledCount: 2,
+    });
+    const beforeUnfiledIds = searchBefore.items
+      .filter((it) => isUnfiledSearchHit(it))
+      .map((it) => it.id)
+      .sort();
+    expect(beforeUnfiledIds).toEqual(
+      [recNativeUnfiled.id, recTagOnly.id].sort(),
+    );
+    for (const nonUnfiledId of [
+      recFiledAnchor.id,
+      recExplicitNone.id,
+      recImported.id,
+      recThing.id,
+      recThingAttached.id,
+      recSuperseded.id,
+    ]) {
+      const hit = searchBefore.items.find((i) => i.id === nonUnfiledId);
+      expect(hit, `expected hit ${nonUnfiledId}`).toBeDefined();
+      expect(hit!.unfiled, `expected unfiled=false for ${nonUnfiledId}`).toBe(
+        false,
+      );
+      expect(isUnfiledSearchHit(hit!)).toBe(false);
+    }
+
+    // Now create visible object service:alpha -> recTagOnly becomes FILED in both SQL and Search!
+    eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "alpha",
+    });
+
+    const lsAfter = await eng.sea.ls({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      ref: "/ops",
+      mode: "unfiled",
+    });
+    expect(lsAfter.items.map((i) => i.id)).toEqual([recNativeUnfiled.id]);
+
+    const searchAfter = await eng.sea.search({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      in: "/ops",
+      query: "r1matrixtoken",
+      history: true,
+      limit: 20,
+    });
+    expect(searchAfter.scopeSummary).toEqual({
+      objects: [{ ref: "service:anchor-svc", count: 1 }],
+      unfiledCount: 1,
+    });
+    const tagHitAfter = searchAfter.items.find((i) => i.id === recTagOnly.id)!;
+    expect(tagHitAfter.unfiled).toBe(false);
+    expect(isUnfiledSearchHit(tagHitAfter)).toBe(false);
+
+    const mdAfter = formatSearchMarkdown(searchAfter);
+    expect(mdAfter).toContain("unfiled×1");
+    expect(mdAfter.split("\n").find((l) => l.includes(recNativeUnfiled.id))).toContain("[unfiled]");
+    expect(mdAfter.split("\n").find((l) => l.includes(recTagOnly.id))).not.toContain("[unfiled]");
+    expect(mdAfter.split("\n").find((l) => l.includes(recImported.id))).not.toContain("[unfiled]");
+    expect(mdAfter.split("\n").find((l) => l.includes(recThing.id))).not.toContain("[unfiled]");
+    expect(mdAfter.split("\n").find((l) => l.includes(recThingAttached.id))).not.toContain("[unfiled]");
+    expect(mdAfter.split("\n").find((l) => l.includes(recSuperseded.id))).not.toContain("[unfiled]");
+
+    // Verify Remote CLI over HTTP preserves authoritative `unfiled` flag in Markdown output
+    const remoteSearchCli = await runCli(
+      ["search", "r1matrixtoken", "--in", "/ops", "--history", "--limit", "20"],
+      { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: tok.token },
+    );
+    expect(remoteSearchCli.exitCode).toBe(0);
+    expect(remoteSearchCli.stdout).toContain("unfiled×1");
+    expect(
+      remoteSearchCli.stdout.split("\n").find((l) => l.includes(recTagOnly.id)),
+    ).not.toContain("[unfiled]");
+    expect(
+      remoteSearchCli.stdout.split("\n").find((l) => l.includes(recNativeUnfiled.id)),
+    ).toContain("[unfiled]");
+  });
+
+  it("8. R1 Fix 2 — Strict literal ['none'] validation & raw CLI --about preservation across REST, HTTP MCP, stdio MCP, Local & Remote CLI with zero side effects", async () => {
+    const homeDir = makeTempDir("meru-v089-r1-strict-none-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const eng = srv.engine;
+    const org = eng.db.listOrgs()[0]!;
+    const rootRealm = eng.db.getRealmByPath(org.id, "/")!;
+    const ops = eng.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "a",
+    });
+
+    const tok = srv.createToken({
+      actorId: "strict-bot",
+      actorKind: "agent",
+      strictAbout: true,
+      requireAbout: true,
+    });
+
+    const rawDb = (eng.db as unknown as { rawDb: DatabaseSync }).rawDb;
+    const snapshotCounts = () => ({
+      records: eng.db.listAllRecords().length,
+      changeSeq: eng.db.getLatestChangeLogSeq(org.id),
+      idem: Number(
+        (rawDb.prepare("SELECT COUNT(*) AS c FROM idempotency_keys").get() as { c: number }).c,
+      ),
+      inbox: eng.db.getRealmByPath(org.id, "/inbox"),
+    });
+    const before = snapshotCounts();
+    expect(before.inbox).toBeNull();
+
+    const malformedArrays: string[][] = [
+      ["none", ""],
+      [""],
+      ["  "],
+      ["NONE"],
+      [" none "],
+      ["none", "service:a"],
+      ["service:a", ""],
+      ["none", "none"],
+    ];
+
+    // 8A. REST POST /v1/write rejects every malformed `about` with 400 INVALID_INPUT
+    for (const badAbout of malformedArrays) {
+      const res = await fetch(`${srv.url}/v1/write`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: `Malformed REST ${JSON.stringify(badAbout)}`,
+          body: "Must be rejected with zero side effects",
+          about: badAbout,
+        }),
+      });
+      expect(res.status, `REST about=${JSON.stringify(badAbout)}`).toBe(400);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toBe("invalid_input");
+    }
+
+    // 8B. HTTP MCP mind_write rejects every malformed `about` with invalid_input
+    const mcpSurf = new LocalMindSurface({
+      engine: eng,
+      principal: {
+        tokenId: tok.record.id,
+        orgId: org.id,
+        actor: { id: "strict-bot", kind: "agent" },
+        boundRealmId: rootRealm.id,
+        boundSource: "token-root:/",
+        authKind: "bearer",
+        strictAbout: true,
+        requireAbout: true,
+      },
+      ownsEngine: false,
+    });
+    const httpMcp = createSurfaceMcpServer(mcpSurf);
+    const [mt1, mt2] = InMemoryTransport.createLinkedPair();
+    await httpMcp.connect(mt1);
+    const mcpClient = new Client({ name: "v089-r1-mcp", version: "1.0.0" });
+    await mcpClient.connect(mt2);
+
+    for (const badAbout of malformedArrays) {
+      const res = await mcpClient.callTool({
+        name: "mind_write",
+        arguments: {
+          title: `Malformed MCP ${JSON.stringify(badAbout)}`,
+          body: "Must be rejected with zero side effects",
+          about: badAbout,
+        },
+      });
+      expect(res.isError, `MCP about=${JSON.stringify(badAbout)}`).toBe(true);
+      const errJson = JSON.parse(
+        (res.content as Array<{ text: string }>)[0]!.text,
+      ) as { error?: string };
+      expect(errJson.error).toBe("invalid_input");
+    }
+    await mcpClient.close();
+    await httpMcp.close();
+    await mcpSurf.close();
+
+    // 8C. Remote CLI preserves empty strings and rejects malformed --about flags
+    for (const cliAboutFlags of [
+      ["--about", "none", "--about", ""],
+      ["--about", ""],
+      ["--about", "  "],
+      ["--about", "NONE"],
+      ["--about", " none "],
+      ["--about", "none", "--about", "service:a"],
+    ]) {
+      const cliRes = await runCli(
+        [
+          "write",
+          "--title",
+          "Malformed remote CLI",
+          "--body",
+          "Must be rejected",
+          ...cliAboutFlags,
+          "--json",
+        ],
+        { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: tok.token },
+      );
+      expect(cliRes.exitCode, `Remote CLI ${JSON.stringify(cliAboutFlags)}`).not.toBe(0);
+      const errJson = JSON.parse(cliRes.stderr || cliRes.stdout) as { error?: string };
+      expect(errJson.error).toBe("invalid_input");
+    }
+
+    // Verify ZERO DB, idempotency, change_log, or lazy /inbox side effects!
+    expect(snapshotCounts()).toEqual(before);
+
+    // 8D. Local CLI also preserves empty strings and rejects malformed --about flags with zero side effects
+    const localHome = makeTempDir("meru-v089-r1-local-cli-none-");
+    const localEng = await createMindEngine({ homeDir: localHome, enableVector: false });
+    localEng.ledger.createOrg({ name: "LocalStrictNone", policy: "open" });
+    await localEng.close();
+
+    for (const cliAboutFlags of [
+      ["--about", "none", "--about", ""],
+      ["--about", ""],
+      ["--about", "NONE"],
+    ]) {
+      const localRes = await runCli([
+        "write",
+        "--home",
+        localHome,
+        "--title",
+        "Malformed local CLI",
+        "--body",
+        "Must fail",
+        ...cliAboutFlags,
+        "--json",
+      ]);
+      expect(localRes.exitCode, `Local CLI ${JSON.stringify(cliAboutFlags)}`).not.toBe(0);
+      const errJson = JSON.parse(localRes.stderr || localRes.stdout) as { error?: string };
+      expect(errJson.error).toBe("invalid_input");
+    }
+    const verifyLocal = await createMindEngine({ homeDir: localHome, enableVector: false });
+    openEngines.push(verifyLocal);
+    expect(verifyLocal.db.listAllRecords()).toHaveLength(0);
+  });
+
+  it("9. R1 Fix 3 — Unicode-aware tag normalization (service:äpi / NFD service:a\\u0308pi vs service:Äpi) matches identically across SQL, TS, Brief, Search & --to none 409", async () => {
+    const homeDir = makeTempDir("meru-v089-r1-unicode-tags-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const eng = srv.engine;
+    const org = eng.db.listOrgs()[0]!;
+    const rootRealm = eng.db.getRealmByPath(org.id, "/")!;
+    const ops = eng.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Ops",
+    });
+
+    expect(normalizeObjectTagKey("service:Äpi")).toBe("service:äpi");
+    expect(normalizeObjectTagKey("service:a\u0308pi")).toBe("service:äpi");
+
+    // Write findings tagged with NFC `service:äpi` and NFD `service:a\u0308pi` BEFORE object exists
+    const recNfc = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Unicode NFC tag unicodetagcanary",
+      payload: { body: "Tagged service:äpi unicodetagcanary" },
+      resourceTags: ["service:äpi"],
+    });
+    const recNfd = await eng.ledger.appendRecord({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      targetRealmId: ops.id,
+      kind: "finding",
+      title: "Unicode NFD tag unicodetagcanary",
+      payload: { body: "Tagged decomposed a+diaeresis unicodetagcanary" },
+      resourceTags: ["service:a\u0308pi"],
+    });
+
+    // Before object exists: BOTH are unfiled in SQL, Brief, and Search
+    expect(
+      (await eng.sea.ls({ actor: humanAdmin, viewerRealmId: ops.id, ref: "/ops", mode: "unfiled" }))
+        .items.map((i) => i.id)
+        .sort(),
+    ).toEqual([recNfc.id, recNfd.id].sort());
+    expect(
+      eng.sea.brief({ actor: humanAdmin, viewerRealmId: ops.id, target: "/ops" }).unfiledCount,
+    ).toBe(2);
+
+    // Create visible object `service:Äpi` (uppercase non-ASCII Unicode!)
+    eng.objects.createObject({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      kind: "service",
+      name: "Äpi",
+    });
+
+    // After object exists: SQL ls --unfiled, Brief, TS predicate, and Search ALL agree BOTH are FILED!
+    const lsAfter = await eng.sea.ls({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      ref: "/ops",
+      mode: "unfiled",
+    });
+    expect(lsAfter.items).toHaveLength(0);
+    expect(
+      eng.sea.brief({ actor: humanAdmin, viewerRealmId: ops.id, target: "/ops" }).unfiledCount ?? 0,
+    ).toBe(0);
+
+    const visObjs = eng.db.listObjects({ orgId: org.id, realmIds: [rootRealm.id, ops.id] });
+    const { visibleObjectIdSet, visibleObjectKeySet } = buildVisibleObjectLookup(visObjs);
+    for (const r of [recNfc, recNfd]) {
+      expect(
+        isRecordUnfiledRelativeToVisibleObjects({
+          record: eng.db.getRecord(r.id)!,
+          linkedObjectIds: eng.db.listObjectIdsForEntry(r.id, org.id),
+          resourceTags: eng.db.listResourceTagsForEntry(r.id, org.id),
+          visibleObjectIdSet,
+          visibleObjectKeySet,
+        }),
+      ).toBe(false);
+    }
+
+    const searchAfter = await eng.sea.search({
+      actor: humanAdmin,
+      viewerRealmId: ops.id,
+      in: "/ops",
+      query: "unicodetagcanary",
+    });
+    expect(searchAfter.items).toHaveLength(2);
+    for (const it of searchAfter.items) {
+      expect(it.unfiled).toBe(false);
+      expect(isUnfiledSearchHit(it)).toBe(false);
+    }
+
+    // --to none rejects BOTH with 409 CONFLICT
+    const tok = srv.createToken({
+      actorId: "matthew",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    for (const r of [recNfc, recNfd]) {
+      const linkRes = await fetch(`${srv.url}/v1/objects/link`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tok.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ objectRef: "none", entryId: r.id }),
+      });
+      expect(linkRes.status).toBe(409);
+    }
+  });
+
+  it("10. R1 Fix 5 — GET /v1/ls strictly requires textual true/false for includeImported/include_imported and declaredNone/declared_none", async () => {
+    const homeDir = makeTempDir("meru-v089-r1-strict-bool-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const eng = srv.engine;
+    const org = eng.db.listOrgs()[0]!;
+    const rootRealm = eng.db.getRealmByPath(org.id, "/")!;
+    eng.ledger.createRealm({
+      orgId: org.id,
+      actor: humanAdmin,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "ops",
+      name: "Ops",
+    });
+    const tok = srv.createToken({
+      actorId: "matthew",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+
+    // Reject numeric & non-textual booleans ("1", "0", "yes", "no", "") on all 4 param names
+    for (const param of [
+      "includeImported",
+      "include_imported",
+      "declaredNone",
+      "declared_none",
+    ]) {
+      for (const badVal of ["1", "0", "yes", "no", ""]) {
+        const res = await fetch(
+          `${srv.url}/v1/ls?ref=/ops&mode=unfiled&${param}=${encodeURIComponent(badVal)}`,
+          { headers: { Authorization: `Bearer ${tok.token}` } },
+        );
+        expect(res.status, `${param}=${JSON.stringify(badVal)}`).toBe(400);
+        const body = (await res.json()) as { error?: string };
+        expect(body.error).toBe("invalid_input");
+      }
+      for (const okVal of ["true", "false", "TRUE", "FALSE"]) {
+        const res = await fetch(
+          `${srv.url}/v1/ls?ref=/ops&mode=unfiled&${param}=${okVal}`,
+          { headers: { Authorization: `Bearer ${tok.token}` } },
+        );
+        expect(res.status, `${param}=${okVal}`).toBe(200);
+      }
+    }
+
+    // Conflicting camel + snake rejected with 400
+    const conflictRes = await fetch(
+      `${srv.url}/v1/ls?ref=/ops&mode=unfiled&includeImported=true&include_imported=false`,
+      { headers: { Authorization: `Bearer ${tok.token}` } },
+    );
+    expect(conflictRes.status).toBe(400);
   });
 });

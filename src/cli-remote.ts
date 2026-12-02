@@ -20,6 +20,7 @@ import {
   planSourceVerification,
   RemoteMindSurface,
   runRealmDoctor,
+  validateExplicitWriteAbout,
   type ActorRole,
   type DefaultAboutHint,
   type DistillationLayer,
@@ -246,15 +247,9 @@ export async function runRemoteCliCommand(
       const hasExplicitAboutFlag = "about" in flags;
       let explicitAbout: string[] | undefined;
       if (hasExplicitAboutFlag) {
-        const rawAbout = multi(multiFlags, "about");
-        const hasNone = rawAbout.some((s) => s.toLowerCase() === "none");
-        if (hasNone && rawAbout.length > 1) {
-          throw new MindError(
-            "INVALID_INPUT",
-            'Cannot combine "--about none" with other --about references',
-          );
-        }
-        explicitAbout = hasNone ? ["none"] : rawAbout;
+        const rawAbout = (multiFlags["about"] ?? []).slice();
+        validateExplicitWriteAbout(rawAbout);
+        explicitAbout = rawAbout;
       } else if (params.defaultAboutEnvError) {
         throw params.defaultAboutEnvError;
       }

@@ -299,13 +299,24 @@ function parseOptionalBool(raw: string | null): boolean | undefined {
   throw new MindError("INVALID_INPUT", `Invalid boolean parameter: "${raw}"`);
 }
 
-function parseOptionalBoolAlias(
+function parseStrictTextBoolQuery(raw: string | null): boolean | undefined {
+  if (raw === null) return undefined;
+  const low = raw.trim().toLowerCase();
+  if (low === "true") return true;
+  if (low === "false") return false;
+  throw new MindError(
+    "INVALID_INPUT",
+    `Invalid boolean parameter: "${raw}" (expected "true" or "false")`,
+  );
+}
+
+function parseOptionalStrictTextBoolAlias(
   sp: URLSearchParams,
   camelKey: string,
   snakeKey: string,
 ): boolean | undefined {
-  const camelVal = parseOptionalBool(sp.get(camelKey));
-  const snakeVal = parseOptionalBool(sp.get(snakeKey));
+  const camelVal = parseStrictTextBoolQuery(sp.get(camelKey));
+  const snakeVal = parseStrictTextBoolQuery(sp.get(snakeKey));
   if (
     camelVal !== undefined &&
     snakeVal !== undefined &&
@@ -786,12 +797,12 @@ export async function startMindServer(
                 ref: sp.get("ref") ?? undefined,
                 only: (onlyRaw ?? undefined) as LsOnlyFilter | undefined,
                 mode: (modeRaw ?? undefined) as LsMode | undefined,
-                includeImported: parseOptionalBoolAlias(
+                includeImported: parseOptionalStrictTextBoolAlias(
                   sp,
                   "includeImported",
                   "include_imported",
                 ),
-                declaredNone: parseOptionalBoolAlias(
+                declaredNone: parseOptionalStrictTextBoolAlias(
                   sp,
                   "declaredNone",
                   "declared_none",

@@ -47,6 +47,7 @@ import { normalizeScopeText } from "./scope-text.js";
 import {
   buildAliasFtsExpr,
   buildVisibleObjectLookup,
+  normalizeObjectTagKey,
   UNFILED_RECORD_KINDS_SET,
 } from "./unfiled.js";
 import { createVisibilityHelpers, sanitizeRealmsForScope } from "./visibility.js";
@@ -1463,7 +1464,7 @@ export class ObjectEngine {
           viewerRealm.orgId,
         );
         const hasVisibleTag = resourceTags.some((t) =>
-          visibleObjectKeySet.has(t.trim().toLowerCase()),
+          visibleObjectKeySet.has(normalizeObjectTagKey(t)),
         );
         if (hasVisibleLink || hasVisibleTag) {
           throw new MindError(

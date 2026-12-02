@@ -205,6 +205,14 @@ export class SqliteDb implements DbPort {
       allowExtension: wantVec,
     });
     this.rawDb = rawDb;
+    // Register deterministic Unicode-aware normalizer matching TS `normalizeObjectTagKey`
+    // (SQLite's built-in LOWER() is ASCII-only).
+    this.rawDb.function(
+      "unicode_lower",
+      { deterministic: true },
+      (v: SQLInputValue) =>
+        v == null ? null : String(v).trim().normalize("NFC").toLowerCase(),
+    );
     const self = this;
     this.db = {
       prepare(sql: string) {
@@ -3510,7 +3518,7 @@ export class SqliteDb implements DbPort {
   } {
     const visJson = JSON.stringify(params.visibleRealmIds);
     const ctePrefix = `WITH vis_objs(id, ltag) AS MATERIALIZED (
-      SELECT o.id, LOWER(o.kind || ':' || o.name)
+      SELECT o.id, unicode_lower(o.kind || ':' || o.name)
       FROM objects o
       WHERE o.org_id = ?
         AND o.realm_id IN (SELECT value FROM json_each(?))
@@ -3543,7 +3551,7 @@ export class SqliteDb implements DbPort {
         FROM resource_tags rt
         WHERE rt.entry_id = r.id
           AND +rt.org_id = r.org_id
-          AND LOWER(rt.tag) IN (SELECT ltag FROM vis_objs)
+          AND unicode_lower(rt.tag) IN (SELECT ltag FROM vis_objs)
       )`,
     ];
     const sqlParams: SQLInputValue[] = [

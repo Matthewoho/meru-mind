@@ -1605,6 +1605,42 @@ function filterVisibleObjects(query) {
   });
 }
 
+function normalizeObjectTagKey(raw) {
+  return String(raw || "").trim().normalize("NFC").toLowerCase();
+}
+
+function isEntryVisiblyFiledByTag(entry) {
+  if (!entry || !Array.isArray(entry.resourceTags) || entry.resourceTags.length === 0) {
+    return false;
+  }
+  const allObjs = state.visibleObjects || [];
+  if (allObjs.length === 0) return false;
+  const visibleKeys = new Set();
+  for (const o of allObjs) {
+    if (!o || !o.kind || !o.name) continue;
+    visibleKeys.add(normalizeObjectTagKey(o.kind + ":" + o.name));
+  }
+  for (const tag of entry.resourceTags) {
+    if (visibleKeys.has(normalizeObjectTagKey(tag))) return true;
+  }
+  return false;
+}
+
+function canOfferReaderMarkNoObject(entry) {
+  if (!entry) return false;
+  const linkedCount = Array.isArray(entry.objectRefs) ? entry.objectRefs.length : 0;
+  return Boolean(
+    linkedCount === 0 &&
+    !isEntryVisiblyFiledByTag(entry) &&
+    !entry.aboutExplicitNone &&
+    entry.sourceType !== "seabed" &&
+    entry.status === "active" &&
+    !entry.thingId &&
+    entry.sensitivity !== "secret" &&
+    UNFILED_RECORD_KINDS.has(entry.kind),
+  );
+}
+
 function entryObjectLinkSignature(entry) {
   if (!entry) return "";
   const refs = Array.isArray(entry.objectRefs)
@@ -9635,16 +9671,7 @@ function renderPopover() {
         }
       }
 
-      const canOfferMarkNone = Boolean(
-        liveEntry &&
-        linkedSet.size === 0 &&
-        !liveEntry.aboutExplicitNone &&
-        liveEntry.sourceType !== "seabed" &&
-        liveEntry.status === "active" &&
-        !liveEntry.thingId &&
-        liveEntry.sensitivity !== "secret" &&
-        UNFILED_RECORD_KINDS.has(liveEntry.kind),
-      );
+      const canOfferMarkNone = canOfferReaderMarkNoObject(liveEntry);
       if (canOfferMarkNone) {
         footerEl.hidden = false;
         const noneBtn = document.createElement("button");
@@ -10091,11 +10118,7 @@ function parseSecretGuardError(err) {
     const pattern = typeof details.pattern === "string" ? details.pattern.trim() : "";
     return st("composerSecretBlocked", pattern);
   }
-  const msg = String(err?.message || "");
-  const isSecret = /plaintext credential|secret_detected|non-secret memory|--sensitivity secret/i.test(msg);
-  if (!isSecret) return null;
-  const m = /\(([^()]+)\)\s+in non-secret memory/i.exec(msg);
-  return st("composerSecretBlocked", m ? m[1] : "");
+  return null;
 }
 
 async function submitComposer() {

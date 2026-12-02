@@ -1743,7 +1743,7 @@ async function main(): Promise<void> {
       }
       const hasExplicitAboutFlag = "about" in flags;
       const explicitAbout = hasExplicitAboutFlag
-        ? flagMulti(multiFlags, "about")
+        ? (multiFlags["about"] ?? []).slice()
         : undefined;
       const aboutRes = resolveEffectiveWriteAbout({
         db: engine.db,

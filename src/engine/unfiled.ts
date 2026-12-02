@@ -75,6 +75,14 @@ export function buildBoundedScanText(
 }
 
 /**
+ * Single shared Unicode-aware tag/object key normalizer used identically in TypeScript
+ * and in SQLite's custom deterministic `unicode_lower(...)` function (`NFC` + lowercase).
+ */
+export function normalizeObjectTagKey(raw: string): string {
+  return raw.trim().normalize("NFC").toLowerCase();
+}
+
+/**
  * Single authoritative relative-to-visibility `unfiled` predicate (`S1`, `S2`, v0.8.9 three-state).
  *
  * A record is **unfiled (relative to viewer)** iff:
@@ -84,7 +92,7 @@ export function buildBoundedScanText(
  *    - default (`declaredNoneOnly !== true`): requires `aboutExplicitNone !== true`, and when
  *      `includeImported !== true` also requires `sourceRef == null`.
  * 3. It has ZERO links in `entry_objects` pointing to any **visible** object (`visibleObjectIdSet`).
- * 4. It has ZERO `resource_tags` matching `<o.kind>:<o.name>` (case-insensitive) of any **visible** object (`visibleObjectKeySet`).
+ * 4. It has ZERO `resource_tags` matching `<o.kind>:<o.name>` (Unicode NFC case-insensitive) of any **visible** object (`visibleObjectKeySet`).
  *
  * Links to hidden sibling-realm objects do NOT mark a record as filed -> zero 1-bit oracle.
  */
@@ -133,7 +141,7 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
     if (visibleObjectIdSet.has(oid)) return false;
   }
   for (const tag of resourceTags) {
-    if (visibleObjectKeySet.has(tag.trim().toLowerCase())) return false;
+    if (visibleObjectKeySet.has(normalizeObjectTagKey(tag))) return false;
   }
   return true;
 }
@@ -142,24 +150,36 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
  * Single shared predicate for whether a sanitized search hit counts as unfiled in
  * `SearchResult.scopeSummary` and CLI Markdown (`[unfiled]`).
  *
- * Excludes distillations, realm-wide `rule` records (0-object rules are realm invariants,
- * not unfiled), and records explicitly declared no-object (`aboutExplicitNone === true`).
- * Covers both non-rule `record` hits and `seabed` (raw) hits with zero visible `objectRefs`.
+ * When hydrated by `SeaEngine.recallInternal()`, `item.unfiled` is precomputed from the
+ * exact authoritative visibility-filtered predicate (`isRecordUnfiledRelativeToVisibleObjects`
+ * for records, matching eligibility + visible links/tags for seabed, `false` for distillations).
+ * When `item.unfiled` is absent (e.g. synthetic objects), falls back to local field checks.
  */
 export function isUnfiledSearchHit(
-  item: Pick<RecallItem, "sourceType" | "kind" | "objectRefs" | "aboutExplicitNone">,
+  item: Pick<
+    RecallItem,
+    "sourceType" | "kind" | "objectRefs" | "aboutExplicitNone" | "unfiled"
+  > &
+    Partial<Pick<RecallItem, "status" | "sourceRefs">>,
 ): boolean {
+  if (typeof item.unfiled === "boolean") {
+    return item.unfiled;
+  }
   if (item.objectRefs && item.objectRefs.length > 0) return false;
   if (item.sourceType === "distillation") return false;
-  if (item.sourceType === "record" && item.kind === "rule") return false;
-  if (item.sourceType === "record" && item.aboutExplicitNone === true) {
-    return false;
+  if (item.sourceType === "record") {
+    if (item.status && item.status !== "active") return false;
+    if (item.kind === "rule" || item.kind === "thing") return false;
+    if (item.aboutExplicitNone === true) return false;
+    return true;
   }
+  if (item.status === "retracted") return false;
+  if (item.sourceRefs && item.sourceRefs.length > 0) return false;
   return true;
 }
 
 /**
- * Computes the lower-cased visible object key set (`<kind>:<name>`) and ID set
+ * Computes the Unicode-normalized visible object key set (`<kind>:<name>`) and ID set
  * for the shared relative-to-visibility unfiled predicate.
  */
 export function buildVisibleObjectLookup(visibleObjects: MindObject[]): {
@@ -170,7 +190,7 @@ export function buildVisibleObjectLookup(visibleObjects: MindObject[]): {
   const visibleObjectKeySet = new Set<string>();
   for (const o of visibleObjects) {
     visibleObjectIdSet.add(o.id);
-    visibleObjectKeySet.add(`${o.kind}:${o.name}`.toLowerCase());
+    visibleObjectKeySet.add(normalizeObjectTagKey(`${o.kind}:${o.name}`));
   }
   return { visibleObjectIdSet, visibleObjectKeySet };
 }

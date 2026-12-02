@@ -56,6 +56,7 @@ export {
   findUnfiledMentionsForObject,
   isRecordUnfiledRelativeToVisibleObjects,
   isUnfiledSearchHit,
+  normalizeObjectTagKey,
   type UnfiledMentionsResult,
 } from "./engine/unfiled.js";
 export type {
@@ -391,11 +392,13 @@ export {
   buildWriteEcho,
   resolveEffectiveWriteAbout,
   validateDefaultAboutHint,
+  validateExplicitWriteAbout,
   MAX_WRITE_ECHO_SUGGESTIONS,
   MAX_WRITE_ECHO_VISIBLE_ALIASES,
   type BoundRuleEcho,
   type CrossKindObjectMatch,
   type EffectiveWriteAboutResolution,
+  type ExplicitWriteAboutValidation,
   type IgnoredDefaultAboutEntry,
   type RelatedActiveEcho,
   type SuggestedObjectEcho,

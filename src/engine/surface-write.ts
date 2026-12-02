@@ -1114,9 +1114,68 @@ export interface EffectiveWriteAboutResolution {
   ignoredDefaultAbout: IgnoredDefaultAboutEntry[];
 }
 
+export interface ExplicitWriteAboutValidation {
+  effectiveAbout: string[];
+  aboutSource: "explicit" | "explicit_none" | "none";
+}
+
+/**
+ * Validates raw caller-supplied `about` / `--about` values BEFORE any trimming or filtering:
+ * - `[]`: valid explicit opt-out of default hints (`aboutSource: "none"`; rejected under `require_about`).
+ * - Any empty / whitespace-only element (e.g. `[""]`, `["  "]`, `["none", ""]`): `INVALID_INPUT`.
+ * - Any case-insensitive `"none"` combined with other values: `INVALID_INPUT`.
+ * - Non-literal `"none"` (e.g. `["NONE"]`, `[" none "]`): `INVALID_INPUT`.
+ * - Exact literal singleton `["none"]`: `aboutSource: "explicit_none"`.
+ * - Otherwise: trimmed refs with `aboutSource: "explicit"`.
+ */
+export function validateExplicitWriteAbout(
+  explicitAbout: string[],
+): ExplicitWriteAboutValidation {
+  if (explicitAbout.length === 0) {
+    return {
+      effectiveAbout: [],
+      aboutSource: "none",
+    };
+  }
+  if (explicitAbout.some((s) => s.trim().length === 0)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "--about values must not be empty",
+      { try: 'Use either "--about none" or "--about <kind>:<name>"' },
+    );
+  }
+  const hasNone = explicitAbout.some((s) => s.trim().toLowerCase() === "none");
+  if (hasNone) {
+    if (explicitAbout.length > 1) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Cannot combine "--about none" with other --about references',
+        { try: 'Use either "--about none" or "--about <kind>:<name>"' },
+      );
+    }
+    if (explicitAbout[0] !== "none") {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Explicit no-object declaration must be the exact literal "none"',
+        { try: 'Use "--about none" or about: ["none"]' },
+      );
+    }
+    return {
+      effectiveAbout: [],
+      aboutSource: "explicit_none",
+    };
+  }
+  return {
+    effectiveAbout: explicitAbout.map((s) => s.trim()),
+    aboutSource: "explicit",
+  };
+}
+
 /**
  * Applies strict precedence for everyday `write` ONLY (`S3`, `S4`, `T1 #12-#16`):
- * 1. Explicit `about: []` or `--about none` -> `aboutSource: "none"`, ignore defaults.
+ * 1. Explicit `about: []` -> `aboutSource: "none"` (suppresses defaults; rejected under `require_about`).
+ *    Exact literal `about: ["none"]` / `--about none` -> `aboutSource: "explicit_none"`.
+ *    Malformed values (`[""]`, `["  "]`, `["none", ""]`, `["NONE"]`, `["none", "service:a"]`) throw `INVALID_INPUT`.
  * 2. Non-empty explicit `about` -> `aboutSource: "explicit"`, NEVER merge defaults.
  * 3. `MERU_MIND_DEFAULT_ABOUT` (`source: "env"`) -> every ref must resolve to 1 existing visible
  *    object row; failure throws naming `MERU_MIND_DEFAULT_ABOUT`.
@@ -1134,32 +1193,10 @@ export function resolveEffectiveWriteAbout(params: {
   defaultAboutEnvError?: unknown;
 }): EffectiveWriteAboutResolution {
   if (params.explicitAbout !== undefined) {
-    const cleaned = params.explicitAbout.map((s) => s.trim()).filter(Boolean);
-    const hasNone = cleaned.some((s) => s.toLowerCase() === "none");
-    if (hasNone) {
-      if (cleaned.length > 1) {
-        throw new MindError(
-          "INVALID_INPUT",
-          'Cannot combine "--about none" with other --about references',
-          { try: 'Use either "--about none" or "--about <kind>:<name>"' },
-        );
-      }
-      return {
-        effectiveAbout: [],
-        aboutSource: "explicit_none",
-        ignoredDefaultAbout: [],
-      };
-    }
-    if (cleaned.length === 0) {
-      return {
-        effectiveAbout: [],
-        aboutSource: "none",
-        ignoredDefaultAbout: [],
-      };
-    }
+    const validated = validateExplicitWriteAbout(params.explicitAbout);
     return {
-      effectiveAbout: cleaned,
-      aboutSource: "explicit",
+      effectiveAbout: validated.effectiveAbout,
+      aboutSource: validated.aboutSource,
       ignoredDefaultAbout: [],
     };
   }

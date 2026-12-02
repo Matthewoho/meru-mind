@@ -18,16 +18,39 @@ import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
+const ARCHIVE_SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage"]);
+const ARCHIVE_SKIP_FILE_RE = /(?:^|\/)\.DS_Store$|\.sqlite(?:-wal|-shm)?$/i;
+
+function walkArchiveFiles(dir, relPrefix = "", out = []) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (ARCHIVE_SKIP_DIRS.has(entry.name)) continue;
+      const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      walkArchiveFiles(path.join(dir, entry.name), nextRel, out);
+    } else if (entry.isFile()) {
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (ARCHIVE_SKIP_FILE_RE.test(rel)) continue;
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
 function listCandidateFiles() {
-  const out = execFileSync(
-    "git",
-    ["ls-files", "--cached", "--others", "--exclude-standard"],
-    { cwd: repoRoot, encoding: "utf8" },
-  );
-  return out
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  try {
+    const out = execFileSync(
+      "git",
+      ["ls-files", "--cached", "--others", "--exclude-standard"],
+      { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+    return out
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return walkArchiveFiles(repoRoot).sort((a, b) => a.localeCompare(b));
+  }
 }
 
 function loadExternalDenylist() {

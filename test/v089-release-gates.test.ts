@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -597,5 +598,209 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     expect(shellJsText).toContain("unfiled-mark-none-btn");
     expect(shellJsText).toContain("unfiled-readonly-notice");
     expect(clientJsText).toContain("/v1/objects/unlink");
+  });
+
+  it("Gate 6: R1 Fixes 4, 6, 7 — Reader visible-tag no-object eligibility, strictly structured parseSecretGuardError, and check-oss.mjs zero-.git archive fallback", async () => {
+    const extractBlock = (source: string, anchor: string): string => {
+      const start = source.indexOf(anchor);
+      if (start < 0) throw new Error(`Anchor not found: ${anchor}`);
+      const openBrace = source.indexOf("{", start);
+      if (openBrace < 0) throw new Error(`No opening brace for ${anchor}`);
+      let depth = 0;
+      let inSingle = false;
+      let inDouble = false;
+      let inTemplate = false;
+      let inLineComment = false;
+      let inBlockComment = false;
+      let escaped = false;
+      for (let i = openBrace; i < source.length; i += 1) {
+        const ch = source[i]!;
+        const next = source[i + 1] ?? "";
+        if (inLineComment) {
+          if (ch === "\n") inLineComment = false;
+          continue;
+        }
+        if (inBlockComment) {
+          if (ch === "*" && next === "/") {
+            inBlockComment = false;
+            i += 1;
+          }
+          continue;
+        }
+        if (inSingle || inDouble || inTemplate) {
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === "\\") {
+            escaped = true;
+            continue;
+          }
+          if (inSingle && ch === "'") inSingle = false;
+          else if (inDouble && ch === '"') inDouble = false;
+          else if (inTemplate && ch === "`") inTemplate = false;
+          continue;
+        }
+        if (ch === "/" && next === "/") {
+          inLineComment = true;
+          i += 1;
+          continue;
+        }
+        if (ch === "/" && next === "*") {
+          inBlockComment = true;
+          i += 1;
+          continue;
+        }
+        if (ch === "'") {
+          inSingle = true;
+          continue;
+        }
+        if (ch === '"') {
+          inDouble = true;
+          continue;
+        }
+        if (ch === "`") {
+          inTemplate = true;
+          continue;
+        }
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            let end = i + 1;
+            if (source[end] === ";") end += 1;
+            return source.slice(start, end);
+          }
+        }
+      }
+      throw new Error(`Unclosed block for ${anchor}`);
+    };
+
+    const bundle = [
+      'const UNFILED_RECORD_KINDS = new Set(["decision", "finding", "claim", "proposal", "verdict"]);',
+      extractBlock(DEFAULT_SHELL_JS, "const VOCAB = {"),
+      extractBlock(DEFAULT_SHELL_JS, "function st("),
+      extractBlock(DEFAULT_SHELL_JS, "function normalizeObjectTagKey("),
+      extractBlock(DEFAULT_SHELL_JS, "function isEntryVisiblyFiledByTag("),
+      extractBlock(DEFAULT_SHELL_JS, "function canOfferReaderMarkNoObject("),
+      extractBlock(DEFAULT_SHELL_JS, "function parseSecretGuardError("),
+      "({ isEntryVisiblyFiledByTag, canOfferReaderMarkNoObject, parseSecretGuardError })",
+    ].join("\n\n");
+
+    const state: Record<string, unknown> = {
+      lang: "zh-CN",
+      visibleObjects: [
+        { id: "obj_1", kind: "service", name: "alpha", canonicalRef: "service:alpha" },
+        { id: "obj_2", kind: "service", name: "Äpi", canonicalRef: "service:Äpi" },
+      ],
+    };
+    const api = vm.runInNewContext(bundle, { state }) as {
+      isEntryVisiblyFiledByTag: (entry: unknown) => boolean;
+      canOfferReaderMarkNoObject: (entry: unknown) => boolean;
+      parseSecretGuardError: (err: unknown) => string | null;
+    };
+
+    // Fix 4: Tag-only finding whose tagged object is visible MUST NOT be offered "Mark as no-object"
+    const tagFiledEntry = {
+      id: "rec_tag_vis",
+      sourceType: "record",
+      kind: "finding",
+      status: "active",
+      sensitivity: "internal",
+      thingId: null,
+      aboutExplicitNone: false,
+      objectRefs: [],
+      resourceTags: ["service:alpha"],
+    };
+    expect(api.isEntryVisiblyFiledByTag(tagFiledEntry)).toBe(true);
+    expect(api.canOfferReaderMarkNoObject(tagFiledEntry)).toBe(false);
+
+    // Unicode tag match (`service:äpi` vs visible `service:Äpi`) also disables "Mark as no-object"
+    const unicodeTagFiledEntry = {
+      ...tagFiledEntry,
+      id: "rec_tag_uni",
+      resourceTags: ["service:äpi"],
+    };
+    expect(api.isEntryVisiblyFiledByTag(unicodeTagFiledEntry)).toBe(true);
+    expect(api.canOfferReaderMarkNoObject(unicodeTagFiledEntry)).toBe(false);
+
+    // Orphan tag (not matching any visible object) STILL offers "Mark as no-object"
+    const orphanTagEntry = {
+      ...tagFiledEntry,
+      id: "rec_tag_orphan",
+      resourceTags: ["service:not-created-yet"],
+    };
+    expect(api.isEntryVisiblyFiledByTag(orphanTagEntry)).toBe(false);
+    expect(api.canOfferReaderMarkNoObject(orphanTagEntry)).toBe(true);
+
+    // Fix 6: parseSecretGuardError routes strictly through details.reason === "secret_detected"
+    // Two invalid_input errors without details produce identical null even when message has English secret keywords!
+    expect(
+      api.parseSecretGuardError({
+        code: "invalid_input",
+        message: "Generic invalid input",
+      }),
+    ).toBeNull();
+    expect(
+      api.parseSecretGuardError({
+        code: "invalid_input",
+        message: "Refused to store plaintext credential (OpenAI/Anthropic API key) in non-secret memory; --sensitivity secret",
+      }),
+    ).toBeNull();
+    // Structured details.reason === "secret_detected" localizes cleanly in both zh-CN and en
+    const zhSecret = api.parseSecretGuardError({
+      code: "invalid_input",
+      message: "anything",
+      details: { reason: "secret_detected", pattern: "OpenAI/Anthropic API key" },
+    });
+    expect(zhSecret).toContain("OpenAI/Anthropic API key");
+    state.lang = "en";
+    const enSecret = api.parseSecretGuardError({
+      code: "invalid_input",
+      message: "anything",
+      details: { reason: "secret_detected", pattern: "OpenAI/Anthropic API key" },
+    });
+    expect(enSecret).toContain("OpenAI/Anthropic API key");
+
+    // Fix 7: scripts/check-oss.mjs passes cleanly inside a zero-.git archive copy
+    const archiveDir = makeTempDir("meru-v089-zero-git-archive-");
+    fs.mkdirSync(path.join(archiveDir, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(archiveDir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(archiveDir, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(archiveDir, "node_modules/pkg"), { recursive: true });
+    fs.copyFileSync(
+      path.resolve("scripts/check-oss.mjs"),
+      path.join(archiveDir, "scripts/check-oss.mjs"),
+    );
+    fs.writeFileSync(
+      path.join(archiveDir, "src/clean.ts"),
+      "export const ok = true;\n",
+      "utf8",
+    );
+    // Skipped directories/files in archive fallback MUST NOT trigger false failures
+    const fakeHomePath = ["", "Users", "ignored-artifact", ""].join("/");
+    fs.writeFileSync(
+      path.join(archiveDir, "dist/bundle.js"),
+      `// ${fakeHomePath}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(archiveDir, "node_modules/pkg/index.js"),
+      `// ${fakeHomePath}\n`,
+      "utf8",
+    );
+    fs.writeFileSync(path.join(archiveDir, ".DS_Store"), "ignored", "utf8");
+    fs.writeFileSync(
+      path.join(archiveDir, "temp.sqlite"),
+      "SQLite format 3\0",
+      "utf8",
+    );
+    expect(fs.existsSync(path.join(archiveDir, ".git"))).toBe(false);
+
+    const { stdout: archiveOssOut } = await execFileAsync(process.execPath, [
+      "--no-warnings",
+      path.join(archiveDir, "scripts/check-oss.mjs"),
+    ]);
+    expect(archiveOssOut).toContain("PASSED (2 files scanned");
   });
 });

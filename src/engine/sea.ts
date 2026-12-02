@@ -131,8 +131,11 @@ import {
 } from "./proposals.js";
 import {
   BRIEF_UNFILED_COUNT_CAP,
+  buildVisibleObjectLookup,
   findUnfiledMentionsForObject,
+  isRecordUnfiledRelativeToVisibleObjects,
   isUnfiledSearchHit,
+  normalizeObjectTagKey,
   UNFILED_RECORD_KINDS_SET,
 } from "./unfiled.js";
 import {
@@ -1273,6 +1276,8 @@ export class SeaEngine {
       preloaded?: {
         objIdsByEntry?: Map<string, string[]>;
         visibleObjById?: Map<string, MindObject>;
+        recordsById?: Map<string, LedgerRecord>;
+        seabedById?: Map<string, SeabedEntry>;
       },
     ): RecallItem[] => {
       if (items.length === 0 || !viewerRealm) return items;
@@ -1323,7 +1328,7 @@ export class SeaEngine {
         }
       }
 
-      const { refById, preloadedInactiveObjects } =
+      const { refById, preloadedInactiveObjects, rawScopeObjects } =
         this.resolveEntryObjectRefMap({
           orgId: viewerRealm.orgId,
           visibleObjects: pageVisibleObjs,
@@ -1350,11 +1355,114 @@ export class SeaEngine {
         }
       }
 
+      // Compute authoritative relative-to-visibility `unfiled` aligned 100% with SQL `ls --unfiled`
+      // and `isRecordUnfiledRelativeToVisibleObjects` (batch resource_tags fetch only for eligible
+      // entries with zero visible links; reuse already-fetched visible objects to avoid redundant SQL).
+      const tagCandidateIds: string[] = [];
+      for (const it of items) {
+        if (it.sourceType === "distillation") continue;
+        const rawLinkedIds = objIdsByEntry?.get(it.id) ?? [];
+        if (rawLinkedIds.some((oid) => visibleObjById?.has(oid))) continue;
+        if (it.sourceType === "record") {
+          const rec = preloaded?.recordsById?.get(it.id);
+          if (
+            rec &&
+            rec.status === "active" &&
+            rec.redactedAt === null &&
+            rec.sensitivity !== "secret" &&
+            rec.kind !== "rule" &&
+            rec.kind !== "thing" &&
+            rec.thingId === null &&
+            rec.aboutExplicitNone !== true &&
+            rec.sourceRef == null
+          ) {
+            tagCandidateIds.push(it.id);
+          }
+        } else if (it.sourceType === "seabed") {
+          const sea = preloaded?.seabedById?.get(it.id);
+          if (
+            sea &&
+            sea.redactedAt === null &&
+            sea.sensitivity !== "secret" &&
+            sea.sourceRef == null
+          ) {
+            tagCandidateIds.push(it.id);
+          }
+        }
+      }
+
+      const tagsByEntry =
+        tagCandidateIds.length > 0
+          ? this.db.listResourceTagsByEntryIds(
+              viewerRealm.orgId,
+              tagCandidateIds,
+            )
+          : new Map<string, string[]>();
+      const anyCandidateHasTags = Array.from(tagsByEntry.values()).some(
+        (tags) => tags.length > 0,
+      );
+
+      let effectivePreloadedInactive = preloadedInactiveObjects;
+      let visibleObjectIdSet: Set<string>;
+      let visibleObjectKeySet: Set<string>;
+      if (anyCandidateHasTags) {
+        const allVisibleObjects =
+          rawScopeObjects ??
+          this.db.listObjects({
+            orgId: viewerRealm.orgId,
+            realmIds: scope.readableLedgerIds,
+          });
+        if (effectivePreloadedInactive === undefined) {
+          effectivePreloadedInactive = allVisibleObjects.filter(
+            (o) => o.state !== "active",
+          );
+        }
+        const lookup = buildVisibleObjectLookup(allVisibleObjects);
+        visibleObjectIdSet = lookup.visibleObjectIdSet;
+        visibleObjectKeySet = lookup.visibleObjectKeySet;
+      } else {
+        visibleObjectIdSet = new Set(visibleObjById?.keys() ?? []);
+        visibleObjectKeySet = new Set<string>();
+      }
+
+      for (const it of items) {
+        if (it.sourceType === "distillation") {
+          it.unfiled = false;
+          continue;
+        }
+        const rawLinkedIds = objIdsByEntry?.get(it.id) ?? [];
+        const entryTags = tagsByEntry.get(it.id) ?? [];
+        if (it.sourceType === "record") {
+          const rec = preloaded?.recordsById?.get(it.id);
+          it.unfiled = rec
+            ? isRecordUnfiledRelativeToVisibleObjects({
+                record: rec,
+                linkedObjectIds: rawLinkedIds,
+                resourceTags: entryTags,
+                visibleObjectIdSet,
+                visibleObjectKeySet,
+                includeImported: false,
+              })
+            : false;
+        } else {
+          const sea = preloaded?.seabedById?.get(it.id);
+          it.unfiled = sea
+            ? sea.redactedAt === null &&
+              sea.sensitivity !== "secret" &&
+              sea.sourceRef == null &&
+              !rawLinkedIds.some((oid) => visibleObjectIdSet.has(oid)) &&
+              !entryTags.some((t) =>
+                visibleObjectKeySet.has(normalizeObjectTagKey(t)),
+              )
+            : false;
+        }
+      }
+
       const resolver = createInactiveBadgeResolver(
         this.db,
         viewerRealm.orgId,
         scope.readableLedgerIds,
-        preloadedInactiveObjects,
+        effectivePreloadedInactive,
       );
       if (!resolver) return items;
       for (const it of items) {
@@ -1426,7 +1534,14 @@ export class SeaEngine {
         }
         items.push(toDistillationItem(safeDist, ["id"], 1));
       }
-      annotateRecallPage(items);
+      const stage1RecordsById = new Map<string, LedgerRecord>();
+      const stage1SeabedById = new Map<string, SeabedEntry>();
+      if (rec && vis.canSeeRecord(rec)) stage1RecordsById.set(rec.id, rec);
+      if (sea && vis.canSeeSeabed(sea)) stage1SeabedById.set(sea.id, sea);
+      annotateRecallPage(items, {
+        recordsById: stage1RecordsById,
+        seabedById: stage1SeabedById,
+      });
       return {
         result: {
           viewerRealmId: query.viewerRealmId,
@@ -1470,6 +1585,7 @@ export class SeaEngine {
       vis.preloadRefs(refsToPreload);
       const items = annotateRecallPage(
         visible.map((r) => toRecordItem(r, ["id", "filter"], 1)),
+        { recordsById: new Map(visible.map((r) => [r.id, r])) },
       );
       return {
         result: {
@@ -1555,7 +1671,10 @@ export class SeaEngine {
         ...rawSeas.map((s) => toSeabedItem(s, ["filter"], 0.9)),
       ];
       combined.sort(compareRecencyDesc);
-      const page = annotateRecallPage(combined.slice(offset, offset + limit));
+      const page = annotateRecallPage(combined.slice(offset, offset + limit), {
+        recordsById: new Map(rawRecs.map((r) => [r.id, r])),
+        seabedById: new Map(rawSeas.map((s) => [s.id, s])),
+      });
       return {
         result: {
           viewerRealmId: query.viewerRealmId,
@@ -2880,6 +2999,13 @@ export class SeaEngine {
     }
     vis.preloadRefs(pageRefs);
 
+    const pageRecordsById = new Map<string, LedgerRecord>();
+    const pageSeabedById = new Map<string, SeabedEntry>();
+    for (const c of pageCandidates) {
+      if (c.record) pageRecordsById.set(c.record.id, c.record);
+      else if (c.seabed) pageSeabedById.set(c.seabed.id, c.seabed);
+    }
+
     const page: RecallItem[] = annotateRecallPage(
       pageCandidates.map((c) => {
         const displayScore = computeRankedCandidateDisplayScore(c);
@@ -2912,7 +3038,12 @@ export class SeaEngine {
           conceptDf,
         );
       }),
-      { objIdsByEntry: stepBObjMap, visibleObjById: stepBVisibleObjById },
+      {
+        objIdsByEntry: stepBObjMap,
+        visibleObjById: stepBVisibleObjById,
+        recordsById: pageRecordsById,
+        seabedById: pageSeabedById,
+      },
     );
 
     return {
@@ -2962,6 +3093,7 @@ export class SeaEngine {
   }): {
     refById: Map<string, EntryLinkedObjectRef>;
     preloadedInactiveObjects?: MindObject[];
+    rawScopeObjects?: MindObject[];
   } {
     const refById = new Map<string, EntryLinkedObjectRef>();
     if (params.visibleObjects.length === 0) {
@@ -2970,11 +3102,12 @@ export class SeaEngine {
     const sanitizedVisible = params.vis.sanitizeObjects(params.visibleObjects);
     let dupKeys: Set<string>;
     let preloadedInactiveObjects: MindObject[] | undefined;
+    let rawScopeObjects: MindObject[] | undefined;
     if (params.readableLedgerIds.length <= 1) {
       // Cross-realm name collisions require >= 2 visible realms; skip listObjects SQL.
       dupKeys = new Set<string>();
     } else {
-      const rawScopeObjects = this.db.listObjects({
+      rawScopeObjects = this.db.listObjects({
         orgId: params.orgId,
         realmIds: params.readableLedgerIds,
       });
@@ -2993,7 +3126,7 @@ export class SeaEngine {
         realmPath: rPath,
       });
     }
-    return { refById, preloadedInactiveObjects };
+    return { refById, preloadedInactiveObjects, rawScopeObjects };
   }
 
   private hydrateLsPage(params: {

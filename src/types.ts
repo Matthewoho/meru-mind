@@ -596,6 +596,11 @@ export interface RecallItem {
   objectRefs?: EntryLinkedObjectRef[];
   /** True when a record was explicitly declared no-object (`--about none` / `--to none`); omitted when false. */
   aboutExplicitNone?: boolean;
+  /**
+   * Authoritative relative-to-visibility unfiled flag computed during search hydration
+   * (aligned with SQL `ls --unfiled` and `isRecordUnfiledRelativeToVisibleObjects`).
+   */
+  unfiled?: boolean;
   inactive?: string[];
   /** True when the entry's realm (or an ancestor realm) is archived; omitted when active */
   realmArchived?: boolean;
