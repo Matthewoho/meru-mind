@@ -111,8 +111,8 @@ afterEach(async () => {
 });
 
 describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () => {
-  it("C1.1 Fresh DB starts at Schema v16 (31 tables, 37 indexes, 0 sqlite_stat%) and v15->v16 migration creates pre-v16-from-v15 backup defaulting existing tokens to noPulse=false", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(16);
+  it("C1.1 Fresh DB starts at Schema v17 (31 tables, 37 indexes, 0 sqlite_stat%) and v15->v17 migration creates pre-v17-from-v15 backup defaulting existing tokens to noPulse=false", async () => {
+    expect(CURRENT_SCHEMA_VERSION).toBe(17);
 
     const homeDir = makeTempDir("meru-v084-c1-mig16-");
     const srv1 = await startMindServer({
@@ -154,7 +154,7 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
         .prepare("PRAGMA table_info(tokens)")
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(16);
+      expect(schemaRow.v).toBe(17);
       expect(coreTables).toHaveLength(31);
       expect(coreIndexes).toHaveLength(37);
       expect(statTables).toHaveLength(0);
@@ -163,18 +163,21 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
       checkFresh.close();
     }
 
-    // Downgrade on-disk DB to an authentic v15 schema (drop no_pulse column + remove v16 migration row)
+    // Downgrade on-disk DB to an authentic v15 schema (drop v16/v17 columns + remove >=16 migration rows)
     const rawDowngrade = new DatabaseSync(dbPath);
     try {
       rawDowngrade.exec(`
         ALTER TABLE tokens DROP COLUMN no_pulse;
+        ALTER TABLE tokens DROP COLUMN strict_about;
+        ALTER TABLE tokens DROP COLUMN require_about;
+        ALTER TABLE records DROP COLUMN about_explicit_none;
         DELETE FROM schema_migrations WHERE version >= 16;
       `);
     } finally {
       rawDowngrade.close();
     }
 
-    // Reopen -> triggers automatic VACUUM INTO pre-v16-from-v15-*.sqlite backup + idempotent v16 migration
+    // Reopen -> triggers automatic VACUUM INTO pre-v17-from-v15-*.sqlite backup + idempotent v16/v17 migration
     const eng2 = await createMindEngine({ homeDir, enableVector: false });
     openEngines.push(eng2);
 
@@ -182,7 +185,7 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v16-from-v15-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v17-from-v15-") && f.endsWith(".sqlite"));
     expect(backups).toHaveLength(1);
 
     const restoredLegacy = eng2.db.getToken(legacyTok.record.id);
@@ -204,7 +207,7 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
           "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
         )
         .all();
-      expect(schemaRow.v).toBe(16);
+      expect(schemaRow.v).toBe(17);
       expect(coreTables).toHaveLength(31);
       expect(coreIndexes).toHaveLength(37);
     } finally {

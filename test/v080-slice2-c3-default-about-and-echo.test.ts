@@ -238,7 +238,7 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     expect(wMarker.realmPath).toBe("/ops");
     expect(wMarker.unfiled).toBeUndefined();
 
-    // 4. Exit hatch: CLI `--about none` ignores BOTH env and marker -> aboutSource: "none"
+    // 4. Exit hatch: CLI `--about none` ignores BOTH env and marker -> aboutSource: "explicit_none" & not unfiled (v0.8.9)
     const wNone = runCliJson(
       homeDir,
       [
@@ -257,8 +257,9 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
         env: { MERU_MIND_DEFAULT_ABOUT: "service:env-svc" },
       },
     );
-    expect(wNone.aboutSource).toBe("none");
-    expect(wNone.unfiled).toBe(true);
+    expect(wNone.aboutSource).toBe("explicit_none");
+    expect(wNone.aboutExplicitNone).toBe(true);
+    expect(wNone.unfiled).toBeUndefined();
 
     // Verify exact DB links (no accidental merges!)
     const verifyEng = await createMindEngine({ homeDir, enableVector: false });

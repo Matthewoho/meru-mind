@@ -74,7 +74,7 @@ describe("v0.8.4 C7 — Hard-Budget Release Gates & Version/Docs Parity", () => 
         .prepare("PRAGMA table_info(tokens)")
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(16);
+      expect(schemaRow.v).toBe(17);
       expect(coreTables.length).toBe(31);
       expect(coreIndexes.length).toBe(37);
       expect(statTables.length).toBe(0);

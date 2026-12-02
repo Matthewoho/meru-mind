@@ -760,7 +760,7 @@ describe("v0.7.0 Commit 1: Slice 0 security fixes (L1/L2), remote rule --about, 
     const maxV = rawDb
       .prepare("SELECT MAX(version) AS v FROM schema_migrations")
       .get() as { v: number };
-    expect(maxV.v).toBe(16);
+    expect(maxV.v).toBe(17);
     const tables = (
       rawDb
         .prepare(
@@ -775,7 +775,7 @@ describe("v0.7.0 Commit 1: Slice 0 security fixes (L1/L2), remote rule --about, 
       boundSource: "test",
       storePath: homeDir,
     });
-    expect(who.schemaVersion).toBe(16);
+    expect(who.schemaVersion).toBe(17);
     expect(tables).not.toContain("card_objects");
     expect(tables).toContain("distillations");
     expect(tables).toContain("objects");

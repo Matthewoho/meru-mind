@@ -421,7 +421,8 @@ describe("v0.8.2 Track 3 Commit C8: policy.ts root human org-admin symmetry (org
     expect(engine.db.getObject(deletableObj.id)).toBeNull();
 
     // Unchanged security boundaries for root human admin on child realm:
-    // - content writes (write --in child, object create --in child, object link/unlink in child) STAY DENIED!
+    // - content writes (write --in child, object create --in child) STAY DENIED!
+    // - (v0.8.9 enables root human Bearer orgAdmin channel for non-rule ledger link/unlink to triage unfiled records)
     await expect(
       adminSurf.write({
         in: "/ops/sub",
@@ -438,12 +439,17 @@ describe("v0.8.2 Track 3 Commit C8: policy.ts root human org-admin symmetry (org
       }),
     ).rejects.toMatchObject({ code: "ACCESS_DENIED" });
 
-    await expect(
-      adminSurf.linkObject({
-        entryId: subFinding.id,
-        objectRef: targetObj.id,
-      }),
-    ).rejects.toMatchObject({ code: "ACCESS_DENIED" });
+    // v0.8.9: root human Bearer CAN link/unlink non-rule ledger entries in descendant realms via orgAdmin channel
+    const childLink = await adminSurf.linkObject({
+      entryId: subFinding.id,
+      objectRef: targetObj.id,
+    });
+    expect(childLink.objectId).toBe(targetObj.id);
+    const childUnlink = await adminSurf.unlinkObject({
+      entryId: subFinding.id,
+      objectRef: targetObj.id,
+    });
+    expect(childUnlink).toBe(true);
 
     // - rule writes (rule add --in child, rule link/unlink in child) STAY DENIED!
     await expect(

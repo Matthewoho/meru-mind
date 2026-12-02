@@ -1454,7 +1454,8 @@ describe("v0.8.2 Track 2 Commit C7: Optional strict mode (--strict-about / stric
       about: ["none"],
       strictAbout: true,
     });
-    expect(r5.aboutSource).toBe("none");
+    expect(r5.aboutSource).toBe("explicit_none");
+    expect(r5.record.aboutExplicitNone).toBe(true);
 
     await surf.close();
   });

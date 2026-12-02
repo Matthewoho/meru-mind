@@ -74,7 +74,7 @@ describe("v0.8.5 C6 — Hard-Budget Release Gates & Version/Docs Parity", () => 
         )
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(16);
+      expect(schemaRow.v).toBe(17);
       expect(coreTables.length).toBe(31);
       expect(coreIndexes.length).toBe(37);
       expect(statTables.length).toBe(0);

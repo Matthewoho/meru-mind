@@ -1035,7 +1035,7 @@ describe("v0.8.1 Cold-Planner Performance Gate (Zero ANALYZE, Single-Org)", () =
     const maxSchemaRow = rawDb
       .prepare(`SELECT MAX(version) AS v FROM schema_migrations`)
       .get() as { v: number };
-    expect(Number(maxSchemaRow.v)).toBe(16);
+    expect(Number(maxSchemaRow.v)).toBe(17);
 
     const coreTables = rawDb
       .prepare(
