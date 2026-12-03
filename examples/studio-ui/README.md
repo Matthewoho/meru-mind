@@ -7,7 +7,7 @@ As of `v0.5.7`, the Studio UI has been promoted to be Meru Mind's **single offic
 
 ```bash
 meru-mind ui eject ./my-ui
-meru-mind serve --demo --host 127.0.0.1 --port 3800 --web-dir ./my-ui
+meru-mind serve --demo --fixtures --host 127.0.0.1 --port 3800 --web-dir ./my-ui
 ```
 
 See [docs/UI_BUILDER_SKILL.md](../../docs/UI_BUILDER_SKILL.md) for the `/_meru/client.js` contract and security guardrails.

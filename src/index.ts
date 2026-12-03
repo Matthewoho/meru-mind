@@ -279,7 +279,14 @@ export {
   MERMAID_FRAME_JS_SOURCE,
 } from "./server/mermaid-frame.js";
 export { MERU_MIND_VERSION } from "./version.js";
-export { seedDemoOrg, type DemoSeedSummary } from "./server/demo-seed.js";
+export {
+  ADVERSARIAL_FIXTURE_KEYS,
+  DEMO_ORG_ID,
+  seedAdversarialFixtures,
+  seedDemoOrg,
+  type AdversarialFixturesSummary,
+  type DemoSeedSummary,
+} from "./server/demo-seed.js";
 export {
   attachPumpWebSocketServer,
   isOriginAllowed,

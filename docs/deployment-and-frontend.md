@@ -15,11 +15,19 @@ Meru Mind `v0.3+` runs as a **single Node.js 22+ process owning one SQLite WAL d
 
 A 1 vCPU / 1 GB RAM instance handles a small-to-medium human-AI team comfortably with zero heavy middleware (no Kafka, no Elasticsearch, no Neo4j, no CockroachDB).
 
-All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.10}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
+All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.11}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
+
+Bind address & port environment variables (`v0.8.11`):
+- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.8.11 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
+- When mapping a non-`3800` host port (e.g. `-p 127.0.0.1:8080:3800`), pass `-e MERU_MIND_PUBLIC_URL=http://localhost:8080` so printed UI, REST, WS, MCP, Mermaid CSP, and 60-second login URLs match the external host port:
+  ```bash
+  docker run --rm -p 127.0.0.1:8080:3800 -e MERU_MIND_PUBLIC_URL=http://localhost:8080 \
+    ghcr.io/matthewoho/meru-mind:v0.8.11 serve --demo
+  ```
 
 Upgrading CLI & Server (`v0.6.2`):
 - **Check both CLI and remote server versions side-by-side**: `meru-mind upgrade --check --url https://mind.example.com`
@@ -161,5 +169,5 @@ Browser (v0.4: --web-dir custom shell strictly loopback-only; team servers serve
 6. **Loopback-Only `--web-dir` in `v0.4`**: Binding `--web-dir` on a non-loopback address fails fast at startup.
 
 ### Agent Custom UI Workflow
-- `meru-mind serve --demo` boots a seeded sandbox containing rule-tail sentinels, stored-XSS test records, and unknown record kinds so any coding agent builds against real edge cases.
+- `meru-mind serve --demo` boots an isolated Northstar showcase sandbox (automatically using a temporary directory if `--home` / `MERU_MIND_HOME` is unset and refusing to mutate non-demo stores). Pass `--demo --fixtures` to overlay adversarial UI edge cases (`RULE-TAIL-SENTINEL`, stored-XSS probe, redacted tombstone, unknown `extKind`) when verifying custom shells.
 - `meru-mind ui eject ./my-ui` copies the built-in official shell source (which imports only `/_meru/client.js`), paired with `UI_BUILDER_SKILL.md` so the user's Agent can craft a bespoke zero-build or framework shell without breaking upgrades.

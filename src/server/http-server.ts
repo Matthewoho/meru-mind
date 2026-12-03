@@ -5,7 +5,10 @@ import http, {
   type ServerResponse,
 } from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { toSurfaceError } from "../format/errors.js";
 import {
@@ -53,7 +56,12 @@ import {
 } from "../types.js";
 import { MERU_MIND_VERSION } from "../version.js";
 import { createSurfaceMcpServer } from "./mcp-http.js";
-import { seedDemoOrg, type DemoSeedSummary } from "./demo-seed.js";
+import {
+  ADVERSARIAL_FIXTURE_KEYS,
+  DEMO_ORG_ID,
+  seedDemoOrg,
+  type DemoSeedSummary,
+} from "./demo-seed.js";
 import { withLivePulse } from "./live-pulse.js";
 import {
   createInvite,
@@ -147,8 +155,12 @@ export interface MindServerOptions {
   webDir?: string;
   /** Optional explicit WebSocket Origin allowlist (defaults to same-host origin) */
   allowedOrigins?: string[];
-  /** Seed demo org with rule-tail sentinel, stored-XSS probe, redacted tombstone, unknown extKind & inbox item */
-  demo?: boolean;
+  /**
+   * Seed the isolated Northstar showcase demo org (`true`), or additionally overlay adversarial
+   * custom-UI regression fixtures (`"adversarial"`): 12 rules + sentinel, stored-XSS probe,
+   * redacted tombstone, and unknown `extKind`.
+   */
+  demo?: boolean | "adversarial";
   /** Optional custom WorkProviderRegistry (defaults to official Linear + GitHub static registry) */
   workRegistry?: WorkProviderRegistry;
   /**
@@ -182,6 +194,7 @@ export interface MindServerOptions {
 
 export interface MindServerHandle {
   readonly url: string;
+  readonly browserUrl: string;
   readonly host: string;
   readonly port: number;
   readonly homeDir: string;
@@ -350,6 +363,153 @@ function formatHostForUrl(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
+function isWildcardHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  return lower === "0.0.0.0" || lower === "::" || lower === "[::]";
+}
+
+function openSqliteReadOnlySnapshot(dbPath: string): {
+  db: DatabaseSync;
+  close(): void;
+} {
+  const sidecars = ["-wal", "-shm", "-journal"];
+  const hasSidecar = sidecars.some((s) => fs.existsSync(`${dbPath}${s}`));
+  if (!hasSidecar) {
+    try {
+      const db = new DatabaseSync(
+        `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`,
+        { readOnly: true },
+      );
+      return { db, close: () => db.close() };
+    } catch {
+      // Fall through to isolated scratch copy so SQLite never creates sidecars in homeDir.
+    }
+  }
+
+  // Copy DB + any existing sidecars into a throwaway temp dir before opening so SQLite
+  // can inspect uncheckpointed WAL frames (and create any temporary -shm) strictly in /tmp.
+  const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "meru-mind-ro-"));
+  try {
+    const scratchDb = path.join(scratchDir, "mind.sqlite");
+    fs.copyFileSync(dbPath, scratchDb);
+    for (const suffix of sidecars) {
+      const src = `${dbPath}${suffix}`;
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, `${scratchDb}${suffix}`);
+      }
+    }
+    const db = new DatabaseSync(scratchDb, { readOnly: true });
+    return {
+      db,
+      close() {
+        try {
+          db.close();
+        } finally {
+          fs.rmSync(scratchDir, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (err) {
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+/**
+ * Strict read-only pre-flight guard for `--demo` / `--demo --fixtures`.
+ * Runs BEFORE `createMindEngine` opens `mind.sqlite` writable so a refused `--demo`
+ * can never run schema migrations, create pre-migration backups, or mutate a single byte.
+ */
+function assertDemoStoreAllowedBeforeOpen(params: {
+  homeDir: string;
+  demo: true | "adversarial";
+  requestedOrgId?: string;
+}): void {
+  const { homeDir, demo, requestedOrgId } = params;
+  if (requestedOrgId && requestedOrgId !== DEMO_ORG_ID) {
+    throw new MindError(
+      "CONFLICT",
+      `Refusing to run --demo against non-demo organization "${requestedOrgId}". Use an isolated temporary directory without --org for --demo.`,
+      {
+        reason: "demo_non_demo_org",
+        requestedOrgId,
+        try: 'MERU_MIND_HOME="$(mktemp -d)" meru-mind serve --demo',
+      },
+    );
+  }
+
+  const dbPath = path.join(path.resolve(homeDir), "mind.sqlite");
+  if (!fs.existsSync(dbPath)) {
+    return;
+  }
+
+  const snapshot = openSqliteReadOnlySnapshot(dbPath);
+  const roDb = snapshot.db;
+  try {
+    const hasOrgsTable = Boolean(
+      roDb
+        .prepare(
+          `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'orgs' LIMIT 1`,
+        )
+        .get(),
+    );
+    if (hasOrgsTable) {
+      const orgRows = roDb
+        .prepare(`SELECT id FROM orgs`)
+        .all() as Array<{ id: string }>;
+      const nonDemoOrgIds = orgRows
+        .map((r) => String(r.id))
+        .filter((id) => id !== DEMO_ORG_ID);
+      if (nonDemoOrgIds.length > 0) {
+        throw new MindError(
+          "CONFLICT",
+          `Refusing to run --demo against "${homeDir}": store already contains non-demo organization(s) (${nonDemoOrgIds.join(", ")}). Use an isolated temporary directory for --demo.`,
+          {
+            reason: "demo_non_demo_store",
+            existingOrgIds: nonDemoOrgIds,
+            try: 'MERU_MIND_HOME="$(mktemp -d)" meru-mind serve --demo',
+          },
+        );
+      }
+    }
+
+    if (demo === true) {
+      const hasIdempotencyTable = Boolean(
+        roDb
+          .prepare(
+            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_keys' LIMIT 1`,
+          )
+          .get(),
+      );
+      if (hasIdempotencyTable && ADVERSARIAL_FIXTURE_KEYS.length > 0) {
+        const keyPlaceholders = ADVERSARIAL_FIXTURE_KEYS.map(() => "?").join(
+          ", ",
+        );
+        const foundFixtures = roDb
+          .prepare(
+            `SELECT key FROM idempotency_keys WHERE org_id = ? AND key IN (${keyPlaceholders})`,
+          )
+          .all(DEMO_ORG_ID, ...ADVERSARIAL_FIXTURE_KEYS) as Array<{
+          key: string;
+        }>;
+        if (foundFixtures.length > 0) {
+          throw new MindError(
+            "CONFLICT",
+            "Existing demo store already contains adversarial fixtures; pass --fixtures or use a fresh directory.",
+            {
+              reason: "demo_has_adversarial_fixtures",
+              existingFixtureKeys: foundFixtures.map((r) => String(r.key)),
+              try: 'meru-mind serve --demo --fixtures  # or MERU_MIND_HOME="$(mktemp -d)" meru-mind serve --demo',
+            },
+          );
+        }
+      }
+    }
+  } finally {
+    snapshot.close();
+  }
+}
+
 /**
  * Starts the single-writer Meru Mind HTTP + Streamable HTTP MCP server (`meru-mind serve`).
  * Enforces:
@@ -382,6 +542,15 @@ export async function startMindServer(
   let oidcManager: OidcManager | null = null;
 
   try {
+    const isDemoMode = Boolean(options.demo);
+    if (isDemoMode) {
+      assertDemoStoreAllowedBeforeOpen({
+        homeDir,
+        demo: options.demo === "adversarial" ? "adversarial" : true,
+        requestedOrgId: options.orgId,
+      });
+    }
+
     engine = await createMindEngine({
       homeDir,
       enableVector: options.enableVector ?? true,
@@ -389,8 +558,34 @@ export async function startMindServer(
       isServerOwner: true,
     });
 
-    // Enforce single-org per server instance
+    // Enforce single-org per server instance (with demo isolation guardrail before org selection)
     const orgs = engine.ledger.listOrgs();
+    if (isDemoMode) {
+      const nonDemoOrgs = orgs.filter((o) => o.id !== DEMO_ORG_ID);
+      if (nonDemoOrgs.length > 0) {
+        throw new MindError(
+          "CONFLICT",
+          `Refusing to run --demo against "${homeDir}": store already contains non-demo organization(s) (${nonDemoOrgs.map((o) => o.id).join(", ")}). Use an isolated temporary directory for --demo.`,
+          {
+            reason: "demo_non_demo_store",
+            existingOrgIds: nonDemoOrgs.map((o) => o.id),
+            try: 'MERU_MIND_HOME="$(mktemp -d)" meru-mind serve --demo',
+          },
+        );
+      }
+      if (options.orgId && options.orgId !== DEMO_ORG_ID) {
+        throw new MindError(
+          "CONFLICT",
+          `Refusing to run --demo against non-demo organization "${options.orgId}". Use an isolated temporary directory without --org for --demo.`,
+          {
+            reason: "demo_non_demo_org",
+            requestedOrgId: options.orgId,
+            try: 'MERU_MIND_HOME="$(mktemp -d)" meru-mind serve --demo',
+          },
+        );
+      }
+    }
+
     let orgId: string;
     if (options.orgId) {
       const found = engine.db.getOrg(options.orgId);
@@ -400,7 +595,8 @@ export async function startMindServer(
       orgId = found.id;
     } else if (orgs.length === 0) {
       const created = engine.ledger.createOrg({
-        name: options.demo ? "Meru Demo" : "Default",
+        ...(isDemoMode ? { id: DEMO_ORG_ID } : {}),
+        name: isDemoMode ? "Northstar" : "Default",
         isPersonalRoot: true,
         policy: "open",
       });
@@ -414,8 +610,10 @@ export async function startMindServer(
       );
     }
 
-    const demoSeed = options.demo
-      ? await seedDemoOrg(engine, orgId)
+    const demoSeed = isDemoMode
+      ? await seedDemoOrg(engine, orgId, {
+          fixtures: options.demo === "adversarial",
+        })
       : undefined;
 
     const wakeBus = new ChangeWakeBus();
@@ -432,7 +630,11 @@ export async function startMindServer(
     oidcManager = resolvedOidcConfig
       ? new OidcManager(resolvedOidcConfig)
       : null;
-    const serverUrlRef = { value: `http://${formatHostForUrl(host)}:${requestedPort}` };
+    const serverUrlRef = {
+      value: isWildcardHost(host)
+        ? `http://localhost:${requestedPort}`
+        : `http://${formatHostForUrl(host)}:${requestedPort}`,
+    };
     const configuredPublicBaseUrl = (() => {
       const raw = process.env.MERU_MIND_PUBLIC_URL?.trim();
       if (!raw) return null;
@@ -1881,9 +2083,10 @@ export async function startMindServer(
               const publicBase =
                 reqHost &&
                 !reqHost.startsWith("0.0.0.0") &&
-                !reqHost.startsWith("[::]")
+                !reqHost.startsWith("[::]") &&
+                reqHost !== "::"
                   ? `${proto}://${reqHost}`
-                  : serverUrlRef.value;
+                  : (configuredPublicBaseUrl ?? serverUrlRef.value);
               sendJson(res, 200, {
                 ...minted,
                 path: authPath,
@@ -2172,7 +2375,11 @@ export async function startMindServer(
     const addr = httpServer.address() as AddressInfo;
     const boundPort = addr.port;
     const url = `http://${formatHostForUrl(host)}:${boundPort}`;
-    serverUrlRef.value = url;
+    const loopbackUrl = isWildcardHost(host)
+      ? `http://localhost:${boundPort}`
+      : url;
+    serverUrlRef.value = loopbackUrl;
+    const browserUrl = configuredPublicBaseUrl ?? loopbackUrl;
 
     // Update lock file in-place with actual bound port and orgId (zero lock-release window)
     lockHandle.updateInfo({ url, orgId });
@@ -2208,6 +2415,7 @@ export async function startMindServer(
 
     return {
       url,
+      browserUrl,
       host,
       port: boundPort,
       homeDir,
@@ -2242,7 +2450,7 @@ export async function startMindServer(
         const minted = uiSessions.mintLoginCode(principal);
         return {
           ...minted,
-          loginUrl: `${url}/_meru/auth?code=${encodeURIComponent(minted.code)}`,
+          loginUrl: `${browserUrl}/_meru/auth?code=${encodeURIComponent(minted.code)}`,
         };
       },
       close,

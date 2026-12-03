@@ -6,14 +6,14 @@ Use this skill when crafting a bespoke local governance UI for a user's Meru Min
 
 ## Quick Start (Zero-Build or Any Framework)
 
-1. Start a live sandbox seeded with edge cases (12 rules + rule-tail sentinel, stored XSS probe, redacted tombstone, unknown `extKind`, supersede chain, `/inbox` triage queue):
+1. Start a live sandbox seeded with the Northstar showcase plus adversarial edge-case fixtures (12 rules + rule-tail sentinel, stored XSS probe, redacted tombstone, unknown `extKind`, supersede chain, `/inbox` triage queue):
    ```bash
-   meru-mind serve --demo --host 127.0.0.1 --port 3800
+   meru-mind serve --demo --fixtures --host 127.0.0.1 --port 3800
    ```
 2. Optional — eject the built-in official shell as a working starting point:
    ```bash
    meru-mind ui eject ./my-ui
-   meru-mind serve --demo --host 127.0.0.1 --port 3800 --web-dir ./my-ui
+   meru-mind serve --demo --fixtures --host 127.0.0.1 --port 3800 --web-dir ./my-ui
    ```
 3. Open the 60-second single-use login URL printed by `meru-mind ui login` (or `--demo`). The built-in fallback shell is always reachable at `/_meru/shell`.
 
@@ -40,8 +40,8 @@ import {
 
 ## Non-Negotiable UI & Security Invariants
 
-1. **Never truncate rules**: Render every item in `brief.middleMind.rules.items` (verify `RULE-TAIL-SENTINEL` is visible in `--demo`).
-2. **Never use `innerHTML` on record titles/bodies**: Use `<meru-entry>`, `<meru-markdown>`, `textContent`, or `applyHighlightRanges()` (verify `window.__xss === undefined` on `--demo`).
+1. **Never truncate rules**: Render every item in `brief.middleMind.rules.items` (verify `RULE-TAIL-SENTINEL` is visible in `--demo --fixtures`).
+2. **Never use `innerHTML` on record titles/bodies**: Use `<meru-entry>`, `<meru-markdown>`, `textContent`, or `applyHighlightRanges()` (verify `window.__xss === undefined` on `--demo --fixtures`).
 3. **Never rely only on `activeDecisions`/`recentFindings` for realm lists**: Always paginate generic entries via `client.ls({ ref, only: "entries" })` so `claim` and custom `extKind` entries never produce blank lists.
 4. **Respect strict CSP**: No inline `<script>` tags and no remote CDN scripts (`script-src 'self'`).
 5. **No browser token inputs**: Authentication happens exclusively via `meru-mind ui login` (60s single-use code requiring top-level browser navigation -> `HttpOnly; SameSite=Strict` Cookie, `__Host-meru_session` over HTTPS).

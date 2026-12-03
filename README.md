@@ -82,8 +82,8 @@ node dist/cli.js search "SQLite WAL" --in /backend
 node dist/cli.js entry move <rec_id> --to /backend --dry-run --as-human
 node dist/cli.js realm archive /marketing --as-human
 
-# 7. Start the single-writer HTTP + Pump WS + Streamable HTTP MCP + Web UI server (seeded demo)
-node dist/cli.js serve --demo --host 127.0.0.1 --port 3800
+# 7. Start the single-writer HTTP + Pump WS + Streamable HTTP MCP + Web UI server (isolated Northstar showcase demo)
+MERU_MIND_HOME="$(mktemp -d)" node dist/cli.js serve --demo --host 127.0.0.1 --port 3800
 
 # 8. Optional: eject the built-in shell for custom Agent-authored UI, or bind Linear/GitHub SSOT
 node dist/cli.js ui eject ./my-custom-ui
@@ -150,7 +150,7 @@ export MERU_MIND_EMBED_DIM="1536"
 - **Experimental surfaces** (marked `[experimental]` in `--help`, excluded from the official Agent Skill): `file` (local shared drive), `raw` (direct seabed CLI capture), `settle` (distillation cards), and the `thing` record kind.
 - **SQLite canonical backend**: SQLite (`node:sqlite` WAL) is the sole core backend and online source of truth. Migrating to Postgres is a future trigger-based project (not a zero-rewrite port swap).
 
-### Known Limitations (`v0.8.10`)
+### Known Limitations (`v0.8.11`)
 1. **Lexical-only by default**: Without an external embedding endpoint configured, recall relies purely on CJK-bigram + Latin FTS5 and windowed coverage.
 2. **Bulk import does not auto-link `supersedes`**: Imported Markdown/JSONL entries without explicit `supersedes` references remain active side-by-side until explicitly linked (live writes return a neutral related-active echo so agents can link them explicitly).
 3. **Single-writer SQLite server model**: `meru-mind serve` takes an exclusive writer lock on `mind.sqlite` and expects persistent local block storage (avoid multi-replica containers over NFS/SMB).
@@ -179,7 +179,7 @@ We evaluated Meru Mind (lexical-only, `vector_enabled: false`) against a real-wo
 
 ---
 
-## Shipped Capabilities (`v0.2.0` → `v0.8.10`)
+## Shipped Capabilities (`v0.2.0` → `v0.8.11`)
 
 See [`CHANGELOG.md`](./CHANGELOG.md), [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md), [`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md), and [`THREAT_MODEL.md`](./THREAT_MODEL.md) for full release notes, deployment, security, and custom UI authoring details:
 
@@ -208,6 +208,7 @@ See [`CHANGELOG.md`](./CHANGELOG.md), [`docs/deployment-and-frontend.md`](./docs
 - **`v0.8.8`**: Zero-migration Normative Search Ranking, CJK Stopword-Seam Fix, Authoritative Supplement Pool & Scope Ambiguity Transparency (Schema stays `v16`: `31` core tables / `37` core indexes / `0` `sqlite_stat%`; `PULSE_SNAPSHOT_VERSION = 3`; MCP strictly `7` tools `<= 6000` chars; `TOP_LEVEL_HELP <= 30` lines; `SKILL.md` `25` lines) — splits contiguous CJK runs on stopword bigrams before bigram generation (`extractCjkNonFillerTerms`, eliminating cross-boundary seam garbage), deduplicates single-concept Pass-2 FTS queries, adds a bounded `rule`/`decision` authoritative supplement pass strictly when FTS is capped with no explicit `--kind`, introduces unary `authorityBand` / `authorityTier` ranking keys (preserving `coverageTier === 4` title-all-covered parity and strictly monotonic `computeDisplayScore`), surfaces visible sanitized `objectRefs` and multi-scope `scopeSummary` ambiguity hints across JSON, Markdown (`Scope:` line + per-hit `about`/`[unfiled]`), and Studio Search (reused `entry-object-chip` badges, dates/`undated`, and instant EN/ZH-CN `[data-ui="search-scope-banner"]`) with flat-or-lower uncapped SQL statement counts and zero hidden-object leakage.
 - **`v0.8.9`**: Three-State Unfiled Model, Token-Level About Enforcement, Human Admin Link Channel & Studio Object Filing Ergonomics (Schema `v17`: `records.about_explicit_none`, `tokens.strict_about`, `tokens.require_about`; `31` core tables / `37` core indexes / `0` `sqlite_stat%`; `PULSE_SNAPSHOT_VERSION = 3`; MCP strictly `7` tools `<= 6000` chars; `TOP_LEVEL_HELP <= 30` lines; `SKILL.md` 0-byte diff at `25` lines) — makes explicit no-object (`about: ["none"]` / retroactive `object link <id> --to none`) a first-class persisted state with automatic reset on object link, mutes imported records from default unfiled badges (`ls --unfiled --include-imported` & `--declared-none`), adds live root-human `token update` for token-level `strict_about` / `require_about` / `no_pulse` with zero-side-effect pre-routing `ABOUT_REQUIRED` rejections on authenticated daemon surfaces, extends `assertContentOrOrgAdminWrite` so verified root human Bearer/local admins can link/unlink descendant ledger records (Cookie, rule, and descendant seabed invariants preserved), and upgrades Studio's Client SDK (`objects.unlink`, `ls` flags, error `code`/`try`), Unfiled view (read-only Bearer CLI copy, N×M multi-select target objects, batch `"No object"`, clickable `resourceTags` batch-select pills, imported & declared-none filters), and Entry Detail editable object chips (`+`, hover `×`, quiet `"No object"` chip).
 - **`v0.8.10`**: Zero-migration P0 Hotfix — Single-Source `isObjectInactive()` Predicate, Resolver Choke-Point Guard & Node 22 CI Parity (Schema stays `v17`: `31` core tables / `37` core indexes / `0` `sqlite_stat%`; `PULSE_SNAPSHOT_VERSION = 3`; MCP strictly `7` tools `<= 6000` chars; `TOP_LEVEL_HELP <= 30` lines; `SKILL.md` 0-byte diff at `25` lines) — eliminates spurious `⚠ ... inactive` badges on active objects (`state === undefined`) in multi-realm `search`/`ls` and restores the zero-query `createInactiveBadgeResolver` fast path by introducing `isObjectInactive()` in `src/types.ts`, filtering `preloadedInactiveObjects` inside `createInactiveBadgeResolver`, unifying object-state read sites across `sea.ts`, `markdown.ts`, `surface-write.ts`, `refs.ts`, and `live-pulse.ts`, adding a CI source-scan regression guard, and bundling the Node 22 `--no-warnings` CLI test spawn fix for clean Node 22/24 CI and GHCR Docker publishing.
+- **`v0.8.11`**: Zero-migration Northstar Showcase Demo, Demo Isolation Guardrail & Wildcard/Docker Ergonomics (Schema stays `v17`: `31` core tables / `37` core indexes / `0` `sqlite_stat%`; `PULSE_SNAPSHOT_VERSION = 3`; MCP strictly `7` tools `<= 6000` chars; `TOP_LEVEL_HELP <= 30` lines; `SKILL.md` 0-byte diff at `25` lines) — upgrades `serve --demo` to a clean, realistic **Northstar** showcase dataset (nested `/engineering/api` realms, 5 distinct human rules, 2 scoped `service:*` objects, `decision -> decision` supersede chain, active proposal, and `/inbox` triage item) while isolating adversarial UI fixtures (`RULE-TAIL-SENTINEL`, XSS probe, redacted tombstone, unknown `extKind`) behind `serve --demo --fixtures` (`seedAdversarialFixtures`), adds fixed `DEMO_ORG_ID` refusal on real stores plus automatic isolated temp directories and fresh `Demo 60s Login URL` minting on `--demo` restarts, wires `MERU_MIND_HOST`/`MERU_MIND_PORT` in `serve`, and normalizes wildcard bind hosts (`0.0.0.0`/`::`) via `browserUrl` across login URLs, CLI endpoints, and Mermaid sandbox CSP without weakening `isOriginAllowed`.
 
 ## License
 

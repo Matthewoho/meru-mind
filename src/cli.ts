@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import {
   assertStrictAboutResolved,
   buildWriteEcho,
@@ -30,6 +31,7 @@ import {
   formatUpgradeMarkdown,
   formatWhoamiMarkdown,
   isOrgRootHumanAdmin,
+  isPrincipalTokenActive,
   isRealmEffectivelyArchived,
   LocalMindSurface,
   lookupSavedCredential,
@@ -118,6 +120,7 @@ const BOOLEAN_FLAGS = new Set([
   "init-token",
   "include-confidential",
   "demo",
+  "fixtures",
   "history",
   "full",
   "include-descendant-seabed",
@@ -676,17 +679,18 @@ Examples:
   serve: `Risk: write (starts single-writer HTTP + WebSocket + Streamable HTTP MCP + Web Governance UI server)
 When to use: Serve one organization over HTTP (/v1/*), Pump WS (/v1/ws), Streamable HTTP MCP (/mcp), and the composable Web UI (/).
 Usage:
-  meru-mind serve [--host 127.0.0.1] [--port 3800] [--org <orgId>] [--init-token] [--demo] [--web-dir <dir>] [--origin <origin>]
+  meru-mind serve [--host 127.0.0.1] [--port 3800] [--org <orgId>] [--init-token] [--demo [--fixtures]] [--web-dir <dir>] [--origin <origin>]
 Flags:
-  --host <addr>      Bind address (default: 127.0.0.1)
-  --port <port>      Listen port (default: 3800)
+  --host <addr>      Bind address (default: MERU_MIND_HOST or 127.0.0.1)
+  --port <port>      Listen port (default: MERU_MIND_PORT or 3800)
   --init-token       If no active tokens exist, mint and print one bootstrap human admin token once
-  --demo             Seed demo realms, 12 rules (with sentinel), XSS probe, supersede chain, redacted tombstone & inbox item
+  --demo             Seed isolated Northstar showcase demo (uses temp dir if --home / MERU_MIND_HOME unset)
+  --fixtures         With --demo, also overlay adversarial UI fixtures (12 rules + sentinel, XSS probe, redacted tombstone, unknown extKind)
   --web-dir <dir>    Serve custom UI bundle on loopback hosts only (/_meru/* and /v1/* stay reserved)
   --origin <origin>  Explicit WebSocket Origin allowlist (repeatable)
 Examples:
-  meru-mind serve --demo --host 127.0.0.1 --port 3800
-  meru-mind serve --host 127.0.0.1 --port 3800 --web-dir ./my-ui
+  meru-mind serve --demo
+  meru-mind serve --demo --fixtures --host 127.0.0.1 --port 3800 --web-dir ./my-ui
 `,
   ui: `Risk: read / write (CLI helper for browser login codes and ejecting the official shell)
 When to use: Mint a 60-second single-use browser login URL or eject the built-in official shell for custom UI authoring.
@@ -1341,54 +1345,160 @@ async function main(): Promise<void> {
   if (cmd === "serve") {
     assertAllowedFlags(
       flags,
-      ["host", "port", "init-token", "demo", "web-dir", "origin"],
+      ["host", "port", "init-token", "demo", "fixtures", "web-dir", "origin"],
       "serve",
     );
-    const host = flagStr(flags, "host") ?? "127.0.0.1";
-    const port = parseIntFlag(flags, "port", { min: 0 }) ?? 3800;
     const isDemo = flagBool(flags, "demo");
+    const withFixtures = flagBool(flags, "fixtures");
+    if (withFixtures && !isDemo) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Flag "--fixtures" requires "--demo"',
+        { try: "meru-mind serve --demo --fixtures" },
+      );
+    }
+    const host =
+      flagStr(flags, "host")?.trim() ||
+      process.env.MERU_MIND_HOST?.trim() ||
+      "127.0.0.1";
+    const cliPort = parseIntFlag(flags, "port", { min: 0 });
+    let envPort: number | undefined;
+    if (cliPort === undefined) {
+      const rawEnvPort = process.env.MERU_MIND_PORT?.trim();
+      if (rawEnvPort) {
+        if (!/^\d+$/.test(rawEnvPort)) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `MERU_MIND_PORT must be an integer between 0 and 65535, got "${rawEnvPort}"`,
+            { try: "MERU_MIND_PORT=3800 meru-mind serve" },
+          );
+        }
+        const parsedEnvPort = Number.parseInt(rawEnvPort, 10);
+        if (
+          !Number.isSafeInteger(parsedEnvPort) ||
+          parsedEnvPort < 0 ||
+          parsedEnvPort > 65535
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `MERU_MIND_PORT must be an integer between 0 and 65535, got "${rawEnvPort}"`,
+            { try: "MERU_MIND_PORT=3800 meru-mind serve" },
+          );
+        }
+        envPort = parsedEnvPort;
+      }
+    }
+    const port = cliPort ?? envPort ?? 3800;
     const allowedOrigins = flagMulti(multiFlags, "origin");
-    const srv = await startMindServer({
-      homeDir: flagStr(flags, "home"),
-      host,
-      port,
-      orgId: orgFlag,
-      demo: isDemo,
-      webDir: flagStr(flags, "web-dir"),
-      allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
-    });
+    const explicitHome = flagStr(flags, "home")?.trim();
+    const envHome = process.env.MERU_MIND_HOME?.trim();
+    const implicitDemoHome =
+      isDemo && !explicitHome && !envHome
+        ? fs.mkdtempSync(path.join(os.tmpdir(), "meru-mind-demo-"))
+        : undefined;
+    let srv: Awaited<ReturnType<typeof startMindServer>>;
+    try {
+      srv = await startMindServer({
+        homeDir: explicitHome || implicitDemoHome,
+        host,
+        port,
+        orgId: orgFlag,
+        demo: isDemo ? (withFixtures ? "adversarial" : true) : false,
+        webDir: flagStr(flags, "web-dir"),
+        allowedOrigins: allowedOrigins.length > 0 ? allowedOrigins : undefined,
+      });
+    } catch (err) {
+      if (implicitDemoHome) {
+        fs.rmSync(implicitDemoHome, { recursive: true, force: true });
+      }
+      throw err;
+    }
     let bootstrapToken: string | null = null;
     let demoLoginUrl: string | null = null;
-    if (flagBool(flags, "init-token") || isDemo) {
+    if (isDemo) {
       const existing = srv.engine.db.listTokens(srv.orgId, false);
-      if (existing.length === 0) {
+      const root = srv.engine.db.getRealmByPath(srv.orgId, "/")!;
+      const activeHumans = existing
+        .filter((tok) => tok.actorKind === "human")
+        .map((tok) => {
+          const actorRec = srv.engine.db.getActor(srv.orgId, tok.actorId);
+          return {
+            tok,
+            principal: {
+              tokenId: tok.id,
+              orgId: srv.orgId,
+              actor: {
+                id: tok.actorId,
+                kind: tok.actorKind,
+                ...(actorRec?.role ? { role: actorRec.role } : {}),
+                ...(actorRec?.displayName
+                  ? { displayName: actorRec.displayName }
+                  : {}),
+              },
+              boundRealmId: tok.boundRealmId ?? root.id,
+              boundSource: "demo" as const,
+              authKind: "bearer" as const,
+            },
+          };
+        })
+        .filter(({ principal }) =>
+          isPrincipalTokenActive(srv.engine.db, principal),
+        );
+      const chosen =
+        activeHumans.find(({ tok }) => tok.label === "demo-human") ??
+        activeHumans.find(({ tok }) => tok.actorId === "demo-lead") ??
+        activeHumans[0];
+      if (chosen) {
+        demoLoginUrl = srv.mintUiLoginCode(chosen.principal).loginUrl;
+      } else {
         const minted = srv.createToken({
-          actorId: flagStr(flags, "actor") ?? (isDemo ? "demo-lead" : "admin"),
+          actorId: flagStr(flags, "actor") ?? "demo-lead",
           actorKind: "human",
-          label: isDemo ? "demo-human" : "bootstrap-admin",
+          label: "demo-human",
           createdBy: "serve-init",
         });
         bootstrapToken = minted.token;
-        if (isDemo) {
-          const root = srv.engine.db.getRealmByPath(srv.orgId, "/")!;
-          demoLoginUrl = srv.mintUiLoginCode({
-            tokenId: minted.record.id,
-            orgId: srv.orgId,
-            actor: { id: minted.record.actorId, kind: "human" },
-            boundRealmId: root.id,
-            boundSource: "demo",
-            authKind: "bearer",
-          }).loginUrl;
-        }
+        const actorRec = srv.engine.db.getActor(
+          srv.orgId,
+          minted.record.actorId,
+        );
+        demoLoginUrl = srv.mintUiLoginCode({
+          tokenId: minted.record.id,
+          orgId: srv.orgId,
+          actor: {
+            id: minted.record.actorId,
+            kind: "human",
+            ...(actorRec?.role ? { role: actorRec.role } : {}),
+            ...(actorRec?.displayName
+              ? { displayName: actorRec.displayName }
+              : {}),
+          },
+          boundRealmId: root.id,
+          boundSource: "demo",
+          authKind: "bearer",
+        }).loginUrl;
+      }
+    } else if (flagBool(flags, "init-token")) {
+      const existing = srv.engine.db.listTokens(srv.orgId, false);
+      if (existing.length === 0) {
+        const minted = srv.createToken({
+          actorId: flagStr(flags, "actor") ?? "admin",
+          actorKind: "human",
+          label: "bootstrap-admin",
+          createdBy: "serve-init",
+        });
+        bootstrapToken = minted.token;
       }
     }
+    const displayUrl = srv.browserUrl;
     const startPayload = {
       url: srv.url,
+      browserUrl: displayUrl,
       orgId: srv.orgId,
       homeDir: srv.homeDir,
-      mcpEndpoint: `${srv.url}/mcp`,
-      wsEndpoint: `${srv.url.replace(/^http/, "ws")}/v1/ws`,
-      officialShellUrl: `${srv.url}/_meru/shell`,
+      mcpEndpoint: `${displayUrl}/mcp`,
+      wsEndpoint: `${displayUrl.replace(/^http/, "ws")}/v1/ws`,
+      officialShellUrl: `${displayUrl}/_meru/shell`,
       ...(bootstrapToken
         ? {
             bootstrapToken,
@@ -1401,10 +1511,13 @@ async function main(): Promise<void> {
       startPayload,
       [
         `Meru Mind server listening at ${srv.url} (org: ${srv.orgId})`,
-        `  UI:   ${srv.url}/   (official fallback: ${srv.url}/_meru/shell)`,
-        `  REST: ${srv.url}/v1/whoami`,
-        `  WS:   ${srv.url.replace(/^http/, "ws")}/v1/ws`,
-        `  MCP:  ${srv.url}/mcp`,
+        ...(implicitDemoHome
+          ? [`  Data: ${srv.homeDir} (isolated temporary demo directory)`]
+          : []),
+        `  UI:   ${displayUrl}/   (official fallback: ${displayUrl}/_meru/shell)`,
+        `  REST: ${displayUrl}/v1/whoami`,
+        `  WS:   ${displayUrl.replace(/^http/, "ws")}/v1/ws`,
+        `  MCP:  ${displayUrl}/mcp`,
         ...(bootstrapToken
           ? [`  Admin Token (shown ONCE): ${bootstrapToken}`]
           : []),
