@@ -1,6 +1,6 @@
 // Meru Mind Official Built-In Studio UI
 // Built strictly on the server-hosted `/_meru/client.js` contract (zero direct /v1/* calls, zero raw HTML injection, strict CSP).
-import { createMindClient, applyHighlightRanges, loadMarkdownTools } from "/_meru/client.js";
+import { createMindClient, applyHighlightRanges, computeHighlightRanges, loadMarkdownTools } from "/_meru/client.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -63,7 +63,11 @@ const VOCAB = {
 
     // Topbar & navigation
     toggleNav: "Toggle navigation",
-    searchPrompt: "Search visible realms...",
+    collapseSidebarTooltip: "Collapse sidebar (⌘\\)",
+    expandSidebarTooltip: "Expand sidebar (⌘\\)",
+    resizeSidebar: "Resize sidebar",
+    resizeSidebarTooltip: "Drag to resize sidebar · Double-click to reset",
+    searchPrompt: "Search entries, objects, realms...",
     newEntryTooltip: "New entry (C)",
     refreshTooltip: "Refresh (R)",
     showInspectorTooltip: "Show properties ([)",
@@ -306,10 +310,40 @@ const VOCAB = {
     authCliDescLocal: "Run this command in your terminal to open a single-use browser sign-in link:",
     copyLoginCmd: "Copy login command",
 
-    // Search Modal
-    searchModalPlaceholder: "Jump to objects, realms, or press Enter to search entries...",
+    // Search Modal & Workspace Search
+    searchModalPlaceholder: "Search entries, objects, realms...",
+    searchObjectsOnlyPlaceholder: "Quick find objects by name, alias, or type...",
     searchClose: "Close search",
-    searchHint: "Type to filter objects & realms immediately, or press Enter to search all entries.",
+    searchClear: "Clear search",
+    searchHint: "Type to search entries, objects, and realms live.",
+    searchShortQueryHint: "Type at least 2 characters, or press Enter to search now.",
+    searchObjectsOnlyHint: "Type to filter visible objects across all realms.",
+    searchScopeAll: "All visible",
+    searchScopeRealm: "Current realm",
+    searchScopeObject: "Current object",
+    searchScopeLabel: "Search scope",
+    searchKindLabel: "Entry kind filter",
+    searchObjectsOnlyChip: "Objects only",
+    searchObjectsOnlyDismiss: "Search all entries too",
+    searchToggleHistory: "Include superseded history",
+    searchToggleSeabed: "Include descendant raw archives",
+    searchPromoteCanvas: "View all in workspace",
+    searchKbdNav: "Navigate",
+    searchKbdOpen: "Open",
+    searchKbdWorkspace: "Workspace",
+    searchLoading: "Searching...",
+    searchLoadMore: "Load more",
+    searchResultsCount: (n, hasMore) =>
+      n + (hasMore ? "+" : "") + " " + (n === 1 && !hasMore ? "result" : "results"),
+    canvasSearchTitle: "Search results",
+    canvasSearchEditHint: "Edit query",
+    canvasSearchClose: "Close search results",
+    canvasSearchBackLabel: (q) => 'Search "' + q + '"',
+    sidebarQuickFindObjects: "Quick find objects",
+    objectStreamSearchTooltip: "Search this object's records",
+    objectStreamSearchPlaceholder: "Search records in this object...",
+    realmSearchPlaceholder: "Search entries in this realm...",
+    searchSubtreeNotice: (realm) => "Searching " + realm + " and child realms",
     searchNoResults: (q) => 'No matching entries for "' + q + '".',
     searchNoMatches: (q) => 'No matching objects, realms, or entries for "' + q + '".',
     searchObjectsHeading: "Objects",
@@ -347,6 +381,7 @@ const VOCAB = {
     scCompose: "Compose a new entry",
     scRefresh: "Refresh current realm",
     scInspector: "Toggle properties panel",
+    scSidebar: "Toggle sidebar",
     scSettings: "Open settings",
 
     // Relative time
@@ -571,7 +606,11 @@ const VOCAB = {
 
     // Topbar & navigation
     toggleNav: "切换导航栏",
-    searchPrompt: "搜索可见识界…",
+    collapseSidebarTooltip: "收起侧边栏 (⌘\\)",
+    expandSidebarTooltip: "展开侧边栏 (⌘\\)",
+    resizeSidebar: "调整侧边栏宽度",
+    resizeSidebarTooltip: "拖动调整侧边栏宽度 · 双击重置",
+    searchPrompt: "搜索记录、对象、识界…",
     newEntryTooltip: "新记录 (C)",
     refreshTooltip: "刷新 (R)",
     showInspectorTooltip: "显示属性栏 ([)",
@@ -814,10 +853,39 @@ const VOCAB = {
     authCliDescLocal: "在终端运行以下命令获取一次性浏览器登录链接：",
     copyLoginCmd: "复制登录命令",
 
-    // Search Modal
-    searchModalPlaceholder: "直达对象、识界，或按 Enter 搜索全部记录…",
+    // Search Modal & Workspace Search
+    searchModalPlaceholder: "搜索记录、对象、识界…",
+    searchObjectsOnlyPlaceholder: "按名称、别名或类型快速查找对象…",
     searchClose: "关闭搜索",
-    searchHint: "输入即筛可见对象与识界，按 Enter 搜索全部可见记录。",
+    searchClear: "清空搜索",
+    searchHint: "输入即可实时搜索记录、对象与识界。",
+    searchShortQueryHint: "至少输入 2 个字符自动搜索，或按 Enter 立即搜索。",
+    searchObjectsOnlyHint: "输入关键词快速查找所有可见对象。",
+    searchScopeAll: "全部可见",
+    searchScopeRealm: "当前识界",
+    searchScopeObject: "当前对象",
+    searchScopeLabel: "搜索范围",
+    searchKindLabel: "记录类型筛选",
+    searchObjectsOnlyChip: "仅对象",
+    searchObjectsOnlyDismiss: "同时搜索全部记录",
+    searchToggleHistory: "含历史版本",
+    searchToggleSeabed: "含下级原始归档",
+    searchPromoteCanvas: "在画布中查看全部",
+    searchKbdNav: "选择",
+    searchKbdOpen: "打开",
+    searchKbdWorkspace: "画布展开",
+    searchLoading: "搜索中…",
+    searchLoadMore: "加载更多",
+    searchResultsCount: (n, hasMore) => n + (hasMore ? "+" : "") + " 条结果",
+    canvasSearchTitle: "搜索结果",
+    canvasSearchEditHint: "修改搜索词",
+    canvasSearchClose: "关闭搜索结果",
+    canvasSearchBackLabel: (q) => "搜索“" + q + "”",
+    sidebarQuickFindObjects: "快速查找对象",
+    objectStreamSearchTooltip: "搜索该对象的记录",
+    objectStreamSearchPlaceholder: "搜索该对象下的记录…",
+    realmSearchPlaceholder: "搜索当前识界及子识界记录…",
+    searchSubtreeNotice: (realm) => "在 " + realm + " 及下级识界中搜索",
     searchNoResults: (q) => "未找到与“" + q + "”相关的记录。",
     searchNoMatches: (q) => "未找到与“" + q + "”相关的对象、识界或记录。",
     searchObjectsHeading: "对象",
@@ -855,6 +923,7 @@ const VOCAB = {
     scCompose: "撰写新记录",
     scRefresh: "刷新当前识界",
     scInspector: "显示 / 收起右侧属性栏",
+    scSidebar: "收起 / 展开左侧边栏",
     scSettings: "打开设置",
 
     // Relative time
@@ -1086,8 +1155,8 @@ function makeSvg(elements, size = 16, strokeWidth = 1.5) {
 
 const ICONS = {
   logo: () => makeMeruSubLogo(18),
-  realm: () => makeSvg(["M3 7.5A2 2 0 0 1 5 5.5h4.2l1.8 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-10Z"], 14),
-  inbox: () => makeSvg(["M22 12h-6l-2 3h-4l-2-3H2", "M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"], 14),
+  realm: (size = 14) => makeSvg(["M3 7.5A2 2 0 0 1 5 5.5h4.2l1.8 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-10Z"], size),
+  inbox: (size = 14) => makeSvg(["M22 12h-6l-2 3h-4l-2-3H2", "M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"], size),
   entries: () => makeSvg(["M5 7h14", "M5 12h14", "M5 17h9"], 14),
   objects: () => makeSvg(["M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z", "M12 12l8-4.5", "M12 12v9", "M12 12L4 7.5"], 14),
   rules: () => makeSvg(["M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3Z"], 14),
@@ -1125,9 +1194,16 @@ const ICONS = {
     "M22 21v-2a4 4 0 0 0-3-3.87",
     "M16 3.13a4 4 0 0 1 0 7.75",
   ], 13),
-  search: () => makeSvg(["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z", "M21 21l-4.35-4.35"], 15),
+  search: (size = 15) => makeSvg(["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z", "M21 21l-4.35-4.35"], size),
+  history: (size = 14) => makeSvg(["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M12 7v5l3 2"], size),
+  archive: (size = 14) => makeSvg([
+    { tag: "rect", attrs: { x: 3, y: 4, width: 18, height: 4, rx: 1 } },
+    "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8",
+    "M10 12h4",
+  ], size),
   plus: (size = 15) => makeSvg(["M12 5v14", "M5 12h14"], size),
   refresh: () => makeSvg(["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"], 15),
+  panelLeft: () => makeSvg(["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z", "M9 3v18"], 15),
   panelRight: () => makeSvg(["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z", "M15 3v18"], 15),
   settings: () => makeSvg([
     "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
@@ -1139,6 +1215,11 @@ const ICONS = {
   arrowRight: () => makeSvg(["M5 12h14", "M13 6l6 6-6 6"], 14),
   arrowLeft: () => makeSvg(["M19 12H5", "M11 18l-6-6 6-6"], 13),
   close: (size = 15) => makeSvg(["M18 6L6 18", "M6 6l12 12"], size),
+  circleX: (size = 14) => makeSvg([
+    { tag: "circle", attrs: { cx: 12, cy: 12, r: 9 } },
+    "M15 9l-6 6",
+    "M9 9l6 6",
+  ], size),
   circleSlash: (size = 14) => makeSvg([
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 9 } },
     "M5.64 5.64l12.72 12.72",
@@ -1147,8 +1228,8 @@ const ICONS = {
   logout: () => makeSvg(["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "M16 17l5-5-5-5", "M21 12H9"], 14),
   work: () => makeSvg(["M6 3v12", "M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 9a9 9 0 0 1-9 9"], 13),
   collision: () => makeSvg(["M16 3h5v5", "M4 20L21 3", "M21 16v5h-5", "M15 15l6 6", "M4 4l5 5"], 13),
-  chevronRight: () => makeSvg(["M9 6l6 6-6 6"], 12),
-  chevronDown: () => makeSvg(["M6 9l6 6 6-6"], 12),
+  chevronRight: (size = 12) => makeSvg(["M9 6l6 6-6 6"], size),
+  chevronDown: (size = 12) => makeSvg(["M6 9l6 6 6-6"], size),
   chevronUp: () => makeSvg(["M18 15l-6-6-6 6"], 14),
   link: () => makeSvg(["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"], 14),
   terminal: () => makeSvg(["M4 17l6-6-6-6", "M12 19h8"], 14),
@@ -1691,9 +1772,10 @@ function formatSearchScopeSummary(summary) {
   return st("searchScopeMixed", parts.join(state.lang === "zh-CN" ? "、" : ", "));
 }
 
-function renderSearchEntryResults(body, searchResults, onSelectEntry) {
+function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
   const items = searchResults?.items || [];
   if (items.length === 0) return false;
+  const isStale = Boolean(opts?.stale);
 
   const grpHead = document.createElement("div");
   grpHead.className = "search-group-heading";
@@ -1714,7 +1796,11 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry) {
     const km = kindMeta(item.extKind || item.kind);
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "search-result-row";
+    row.className = "search-result-row" + (isStale ? " is-stale-row" : "");
+    if (isStale) {
+      row.disabled = true;
+      row.setAttribute("aria-disabled", "true");
+    }
 
     const top = document.createElement("div");
     top.className = "search-result-top";
@@ -1772,11 +1858,121 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry) {
     }
 
     row.addEventListener("click", () => {
+      if (isStale) return;
       onSelectEntry(item.id);
     });
+    if (opts && typeof opts.onRowCreated === "function") {
+      opts.onRowCreated(row, item);
+    }
     body.appendChild(row);
   }
   return true;
+}
+
+function isMacPlatform() {
+  try {
+    const nav = typeof navigator !== "undefined" ? navigator : null;
+    const plat = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
+    return /Mac|iPhone|iPad|iPod/i.test(plat);
+  } catch {
+    return true;
+  }
+}
+
+const SEARCH_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function meetsAutoSearchMinQuery(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return false;
+  if (SEARCH_CJK_RE.test(trimmed)) return true;
+  const nonWs = trimmed.replace(/\s+/g, "");
+  return nonWs.length >= 2;
+}
+
+function renderHighlightedText(text, query, precomputedRanges = null) {
+  const str = String(text ?? "");
+  const ranges = Array.isArray(precomputedRanges) && precomputedRanges.length > 0
+    ? precomputedRanges
+    : (query && typeof computeHighlightRanges === "function" ? computeHighlightRanges(str, query) : []);
+  if (ranges.length > 0 && typeof applyHighlightRanges === "function") {
+    return applyHighlightRanges(str, ranges);
+  }
+  return document.createTextNode(str);
+}
+
+let globalImeComposing = false;
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("compositionstart", () => {
+    globalImeComposing = true;
+  }, true);
+  document.addEventListener("compositionend", () => {
+    globalImeComposing = false;
+  }, true);
+  document.addEventListener("blur", () => {
+    globalImeComposing = false;
+  }, true);
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("blur", () => {
+    globalImeComposing = false;
+  });
+}
+
+function isImeComposingEvent(ev, localFlag = false) {
+  return Boolean(localFlag || globalImeComposing || ev?.isComposing || ev?.keyCode === 229);
+}
+
+function createEmptySearchState() {
+  return {
+    q: "",
+    scope: "all", // "all" | "realm" | "object"
+    kind: "all", // "all" | "rule" | "decision" | "finding" | "proposal"
+    history: false,
+    seabed: false,
+    objectOnly: false,
+    targetObjectRef: null,
+    targetRealmPath: null,
+    scopedObjectRef: null,
+    items: [],
+    highlights: {},
+    scopeSummary: null,
+    nextCursor: null,
+    hasMore: false,
+    status: "idle", // "idle" | "loading" | "loading-more" | "done" | "error"
+    error: null,
+    seq: 0,
+    abortController: null,
+    loadMoreAbortController: null,
+    debounceTimer: null,
+    activeIndex: -1,
+    scrollTop: 0,
+    active: false,
+    pathAliasMatch: null,
+    executedQuery: "",
+    executedSignature: "",
+  };
+}
+
+function createInitialSearchState() {
+  return createEmptySearchState();
+}
+
+function createInitialScopedSearchState() {
+  return {
+    items: [],
+    highlights: {},
+    nextCursor: null,
+    hasMore: false,
+    status: "idle", // "idle" | "loading" | "loading-more" | "done" | "error"
+    error: null,
+    seq: 0,
+    abortController: null,
+    loadMoreAbortController: null,
+    debounceTimer: null,
+    executedQuery: "",
+    executedSignature: "",
+    targetKey: null,
+  };
 }
 
 function realtimeStatusLabel(status) {
@@ -2467,8 +2663,71 @@ function createChoiceGroup({ ariaLabel, options, activeKey, onChange, uiId }) {
 const app = document.getElementById("app");
 const client = createMindClient();
 
-const savedTheme = localStorage.getItem("meru-studio-theme") || "light";
+const savedTheme = (() => {
+  try {
+    return localStorage.getItem("meru-studio-theme") || "light";
+  } catch {
+    return "light";
+  }
+})();
 document.documentElement.dataset.theme = savedTheme;
+
+const SIDEBAR_WIDTH_STORAGE_KEY = "meru-studio-sidebar-w";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "meru-studio-sidebar-collapsed";
+const PRESENCE_COLLAPSED_STORAGE_KEY = "meru-studio-presence-collapsed";
+const SIDEBAR_DEFAULT_W = 272;
+const SIDEBAR_MIN_W = 232;
+const SIDEBAR_MAX_W = 420;
+const SUBTREE_LARGE_THRESHOLD = 80;
+const SUBTREE_FALLBACK_MS = 260;
+
+function clampSidebarWidth(w) {
+  const n = Number(w);
+  if (!Number.isFinite(n)) return SIDEBAR_DEFAULT_W;
+  return Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.round(n)));
+}
+
+function loadSavedSidebarWidth() {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (raw === null || raw === "") return SIDEBAR_DEFAULT_W;
+    return clampSidebarWidth(Number(raw));
+  } catch {
+    return SIDEBAR_DEFAULT_W;
+  }
+}
+
+function applySidebarWidthVar(px) {
+  const clamped = clampSidebarWidth(px);
+  document.documentElement.style.setProperty("--meru-sidebar-w", clamped + "px");
+  return clamped;
+}
+
+function loadSavedSidebarCollapsed() {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function persistSidebarCollapsed(collapsed) {
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, collapsed ? "true" : "false");
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadSavedPresenceCollapsed() {
+  try {
+    return localStorage.getItem(PRESENCE_COLLAPSED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+applySidebarWidthVar(loadSavedSidebarWidth());
 
 const ACTOR_SESSION_PAGE_SIZE = 5;
 
@@ -2486,6 +2745,7 @@ const state = {
   objectScopeCache: new Map(),
   objectAliasesCache: new Map(),
   expandedObjectKinds: new Set(),
+  expandedObjectKindsLoadedForOrgId: null,
   expandedObjectNodeIds: new Set(),
   collapsedRealmIds: new Set(),
   collapsedLoadedForOrgId: null,
@@ -2535,7 +2795,7 @@ const state = {
   unkeyedCount: 0,
   pulseListSeq: 0,
   selfPulseSessionId: null,
-  presenceCollapsed: false,
+  presenceCollapsed: loadSavedPresenceCollapsed(),
   presenceMode: "people", // "in-flight" | "people"
   presenceModeInitialized: false,
   presenceModeUserSet: false,
@@ -2581,6 +2841,11 @@ const state = {
   restoreListScrollPending: false,
   inspectorOpen: false, // Auto-collapsed by default when nothing is selected (clean 2-pane workspace)
   inspectorPinned: false, // Set when user explicitly opens/closes inspector via toggle button or [
+  sidebarCollapsed: loadSavedSidebarCollapsed(),
+  sidebarResizing: false,
+  sidebarAnimatingCount: 0,
+  pendingSidebarRefresh: false,
+  pendingScrollActiveObjectIntoView: false,
   mobileNavOpen: false,
   pumpStatus: "disconnected",
   pumpGeneration: null,
@@ -2588,6 +2853,12 @@ const state = {
   lastSyncedAt: null,
   modal: null, // null | "search" | "write" | "settings" | "create-object"
   settingsTab: "appearance",
+  search: createEmptySearchState(),
+  canvasSearch: createEmptySearchState(),
+  realmSearch: createInitialScopedSearchState(),
+  objectStreamSearchOpen: false,
+  objectStreamSearchQuery: "",
+  objectStreamSearch: createInitialScopedSearchState(),
   searchQuery: "",
   searchResults: null,
   searchPathAliasMatch: null,
@@ -2792,8 +3063,20 @@ function getModalLayer() {
   return layer;
 }
 
+let lastSearchOpenerEl = null;
+let activeSearchModalUpdater = null;
+let activeCanvasSearchUpdater = null;
+let activeRealmSearchUpdater = null;
+let activeObjectStreamSearchUpdater = null;
+let globalSearchDebounceTimer = null;
+let realmSearchDebounceTimer = null;
+let objectStreamSearchDebounceTimer = null;
+
 function currentModalKey() {
   if (!state.modal || !state.whoami) return "";
+  if (state.modal === "search") {
+    return "search|" + state.lang;
+  }
   return state.modal + "|" + state.lang + "|" + state.settingsTab + "|" + state.activeRealmPath;
 }
 
@@ -2803,18 +3086,1171 @@ function renderModalLayer(force = true) {
   if (!force && nextKey === renderedModalKey) {
     return;
   }
+  let searchCaret = null;
+  if (state.modal === "search") {
+    const prevInp = layer.querySelector("#studio-search-input");
+    const prevBody = layer.querySelector('[data-ui="search-modal-body"]');
+    if (prevBody) {
+      state.search.scrollTop = prevBody.scrollTop;
+    }
+    if (prevInp) {
+      searchCaret = {
+        focused: document.activeElement === prevInp,
+        start: typeof prevInp.selectionStart === "number" ? prevInp.selectionStart : null,
+        end: typeof prevInp.selectionEnd === "number" ? prevInp.selectionEnd : null,
+      };
+    }
+  }
+  activeSearchModalUpdater = null;
   clearEl(layer);
   renderedModalKey = nextKey;
   if (!nextKey) return;
   const modal = renderModal();
   if (modal) layer.appendChild(modal);
+  if (state.modal === "search") {
+    const nextBody = layer.querySelector('[data-ui="search-modal-body"]');
+    if (nextBody && typeof state.search.scrollTop === "number") {
+      nextBody.scrollTop = state.search.scrollTop;
+    }
+    if (searchCaret?.focused) {
+      const nextInp = layer.querySelector("#studio-search-input");
+      if (nextInp && typeof nextInp.focus === "function") {
+        nextInp.focus();
+        if (searchCaret.start !== null && searchCaret.end !== null && typeof nextInp.setSelectionRange === "function") {
+          try { nextInp.setSelectionRange(searchCaret.start, searchCaret.end); } catch {}
+        }
+      }
+    }
+  }
 }
 
-function closeModal() {
+function closeModal(opts = {}) {
+  const o = opts && !(opts instanceof Event) ? opts : {};
   if (!state.modal && !renderedModalKey) return;
+  const wasSearch = state.modal === "search";
+  if (wasSearch) {
+    const prevBody = document.querySelector('#meru-modal-layer [data-ui="search-modal-body"]');
+    if (prevBody) {
+      state.search.scrollTop = prevBody.scrollTop;
+    }
+    const hadPendingDebounce = Boolean(state.search.debounceTimer || globalSearchDebounceTimer);
+    cancelPendingSearchTimer(state.search);
+    if (hadPendingDebounce && !state.search.abortController) {
+      state.search.q = state.search.executedQuery || "";
+      state.search.status = state.search.items.length > 0 ? "done" : "idle";
+      state.search.error = null;
+      syncLegacySearchFields(state.search);
+    }
+  }
+  activeSearchModalUpdater = null;
   state.modal = null;
   renderedModalKey = "";
   renderModalLayer(true);
+  if (wasSearch && o.restoreFocus !== false && lastSearchOpenerEl && document.contains(lastSearchOpenerEl)) {
+    const target = lastSearchOpenerEl;
+    lastSearchOpenerEl = null;
+    if (typeof target.focus === "function") {
+      try { target.focus(); } catch {}
+    }
+  } else if (wasSearch) {
+    lastSearchOpenerEl = null;
+  }
+}
+
+/* ==================== Shared Studio Search Engine (Palette + Canvas + Scoped) ==================== */
+
+function syncLegacySearchFields(source = null) {
+  const s = source || (state.modal === "search" ? state.search : (state.canvasSearch?.active ? state.canvasSearch : state.search));
+  if (!s) return;
+  state.searchQuery = s.q;
+  state.searchPathAliasMatch = s.pathAliasMatch;
+  if (s.status === "done" || s.status === "loading-more" || s.items.length > 0) {
+    state.searchResults = {
+      query: s.executedQuery || String(s.q || "").trim(),
+      items: s.items,
+      highlights: s.highlights,
+      scopeSummary: s.scopeSummary,
+      nextCursor: s.nextCursor,
+    };
+  } else if (s.status === "idle") {
+    state.searchResults = null;
+  }
+}
+
+function getSearchTargetObjectRef(s = state.search, overrideContext = null) {
+  if (overrideContext && Object.prototype.hasOwnProperty.call(overrideContext, "objectRef")) {
+    return overrideContext.objectRef || null;
+  }
+  if (s === state.canvasSearch) {
+    return s?.targetObjectRef || s?.scopedObjectRef || state.selectedObject?.ref || state.previousObject?.ref || null;
+  }
+  return state.selectedObject?.ref || state.previousObject?.ref || s?.targetObjectRef || s?.scopedObjectRef || null;
+}
+
+function getSearchTargetRealmPath(s = state.search, overrideContext = null) {
+  if (overrideContext && Object.prototype.hasOwnProperty.call(overrideContext, "realmPath")) {
+    return overrideContext.realmPath || "/";
+  }
+  if (s === state.canvasSearch && s?.targetRealmPath) {
+    return s.targetRealmPath;
+  }
+  return state.activeRealmPath || s?.targetRealmPath || "/";
+}
+
+function getEffectiveSearchTarget(s = state.search, overrideContext = null) {
+  const targetObjectRef = getSearchTargetObjectRef(s, overrideContext);
+  const targetRealmPath = getSearchTargetRealmPath(s, overrideContext);
+  const effScope = s?.scope === "object"
+    ? (targetObjectRef ? "object" : "all")
+    : (s?.scope === "realm" ? "realm" : "all");
+  return {
+    scope: effScope,
+    targetObjectRef,
+    targetRealmPath,
+    targetRef: effScope === "object"
+      ? (targetObjectRef || "")
+      : (effScope === "realm" ? targetRealmPath : ""),
+  };
+}
+
+function getEffectiveSearchScope(s = state.search, overrideContext = null) {
+  return getEffectiveSearchTarget(s, overrideContext).scope;
+}
+
+function buildSearchApiParams(s = state.search, opts = {}) {
+  const target = getEffectiveSearchTarget(s, opts.overrideContext || null);
+  const params = {
+    limit: opts.limit || 20,
+  };
+  if (target.scope === "realm" && target.targetRealmPath) {
+    params.in = target.targetRealmPath;
+  } else if (target.scope === "object" && target.targetObjectRef) {
+    params.about = target.targetObjectRef;
+  }
+  if (s.kind && s.kind !== "all") {
+    params.kind = s.kind;
+  }
+  if (s.history) {
+    params.history = true;
+  }
+  if (s.seabed) {
+    params.includeDescendantSeabed = true;
+  }
+  if (opts.cursor) {
+    params.cursor = opts.cursor;
+  }
+  return params;
+}
+
+function buildSearchSignature(s = state.search, overrideContext = null) {
+  const target = getEffectiveSearchTarget(s, overrideContext);
+  return [
+    String(s?.q || "").trim(),
+    target.scope,
+    target.targetRef,
+    s?.kind || "all",
+    s?.history ? "1" : "0",
+    s?.seabed ? "1" : "0",
+  ].join("|");
+}
+
+function isSearchResultStale(s = state.search) {
+  if (!s || !Array.isArray(s.items) || s.items.length === 0) return false;
+  return s.executedSignature !== buildSearchSignature(s);
+}
+
+function matchVisibleObjectsForPalette(rawQuery, maxItems = 8) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return [];
+  const scored = [];
+  for (const obj of state.visibleObjects || []) {
+    const ref = String(obj.canonicalRef || "");
+    const refLow = ref.toLowerCase();
+    const nameLow = String(obj.name || "").toLowerCase();
+    const kindLow = String(obj.kind || "").toLowerCase();
+    const kindLblLow = String(objectKindLabel(obj.kind) || "").toLowerCase();
+    const scopeText = String(obj.scope || state.objectScopeCache.get(obj.id) || "");
+    const scopeLow = scopeText.toLowerCase();
+    const aliases = Array.isArray(obj.aliases) && obj.aliases.length > 0
+      ? obj.aliases
+      : (state.objectAliasesCache.get(obj.id) || []);
+    const aliasMatch = aliases.find((a) => String(a || "").toLowerCase().includes(q)) || "";
+
+    let score = 0;
+    if (refLow === q || nameLow === q || aliases.some((a) => String(a || "").toLowerCase() === q)) {
+      score = 100;
+    } else if (refLow.startsWith(q) || nameLow.startsWith(q)) {
+      score = 80;
+    } else if (refLow.includes(q) || nameLow.includes(q)) {
+      score = 60;
+    } else if (aliasMatch) {
+      score = 55;
+    } else if (kindLow === q || kindLblLow === q) {
+      score = 45;
+    } else if (scopeLow && scopeLow.includes(q)) {
+      score = 35;
+    }
+    if (score > 0) {
+      scored.push({ obj, ref, scopeText, aliasMatch, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref));
+  return scored.slice(0, maxItems);
+}
+
+function matchRealmsForPalette(rawQuery, maxItems = 4) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return [];
+  return (state.realms || [])
+    .filter((r) => {
+      const hay = [r.path, r.name, r.slug, r.scope].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    })
+    .slice(0, maxItems);
+}
+
+function cancelPendingSearchTimer(s) {
+  if (s === state.search && globalSearchDebounceTimer) {
+    clearTimeout(globalSearchDebounceTimer);
+    globalSearchDebounceTimer = null;
+  }
+  if (s && s.debounceTimer) {
+    clearTimeout(s.debounceTimer);
+    s.debounceTimer = null;
+  }
+}
+
+function cancelPendingGlobalSearchTimer() {
+  cancelPendingSearchTimer(state.search);
+}
+
+function abortInFlightSearch(s) {
+  if (!s) return;
+  if (s.abortController) {
+    try { s.abortController.abort(); } catch {}
+    s.abortController = null;
+  }
+  if (s.loadMoreAbortController) {
+    try { s.loadMoreAbortController.abort(); } catch {}
+    s.loadMoreAbortController = null;
+  }
+}
+
+function abortInFlightGlobalSearch() {
+  abortInFlightSearch(state.search);
+}
+
+function invalidateSearchGeneration(s) {
+  if (!s) return 0;
+  cancelPendingSearchTimer(s);
+  s.seq += 1;
+  abortInFlightSearch(s);
+  return s.seq;
+}
+
+function notifyPaletteSearchSurface(opts = {}) {
+  syncLegacySearchFields(state.search);
+  if (state.modal === "search" && typeof activeSearchModalUpdater === "function") {
+    activeSearchModalUpdater(opts);
+  }
+}
+
+function notifyCanvasSearchSurface(opts = {}) {
+  syncLegacySearchFields(state.canvasSearch);
+  if (state.canvasSearch.active && !state.openEntry) {
+    const updated = typeof activeCanvasSearchUpdater === "function"
+      ? activeCanvasSearchUpdater(opts)
+      : false;
+    if (!updated) {
+      render();
+    }
+  }
+}
+
+function resetSearchChannel(s, notifyFn, opts = {}) {
+  invalidateSearchGeneration(s);
+  s.items = [];
+  s.highlights = {};
+  s.scopeSummary = null;
+  s.nextCursor = null;
+  s.hasMore = false;
+  s.status = "idle";
+  s.error = null;
+  s.pathAliasMatch = null;
+  s.executedQuery = "";
+  s.executedSignature = "";
+  if (opts.resetActiveIndex !== false) {
+    s.activeIndex = -1;
+  }
+  if (!opts.silent) {
+    notifyFn();
+  } else {
+    syncLegacySearchFields(s);
+  }
+}
+
+function scheduleSearchChannel(s, notifyFn, opts = {}) {
+  const reqSeq = invalidateSearchGeneration(s);
+  const q = String(s.q || "").trim();
+  if (!q) {
+    resetSearchChannel(s, notifyFn, opts);
+    return;
+  }
+  if (s.objectOnly) {
+    resetSearchChannel(s, notifyFn, { ...opts, resetActiveIndex: false });
+    return;
+  }
+  if (!opts.allowSingleChar && !meetsAutoSearchMinQuery(q)) {
+    resetSearchChannel(s, notifyFn, { ...opts, resetActiveIndex: false });
+    return;
+  }
+
+  s.status = "loading";
+  s.error = null;
+  if (!opts.silent) {
+    notifyFn();
+  }
+
+  const execute = async () => {
+    if (reqSeq !== s.seq) return;
+    const curQ = String(s.q || "").trim();
+    if (!curQ || s.objectOnly) return;
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    s.abortController = ac;
+    const reqSig = buildSearchSignature(s);
+
+    try {
+      const params = buildSearchApiParams(s, {
+        limit: opts.limit || 20,
+      });
+      const shouldProbePathAlias =
+        curQ.startsWith("/") && !state.realms.some((r) => r.path === curQ);
+      const [searchRes, pathRes] = await Promise.all([
+        client.search(curQ, params, ac ? { signal: ac.signal } : {}),
+        shouldProbePathAlias ? client.show(curQ).catch(() => null) : Promise.resolve(null),
+      ]);
+      if (reqSeq !== s.seq || buildSearchSignature(s) !== reqSig) return;
+      if (s.abortController === ac) s.abortController = null;
+      s.items = Array.isArray(searchRes?.items) ? searchRes.items : [];
+      s.highlights = searchRes?.highlights && typeof searchRes.highlights === "object"
+        ? { ...searchRes.highlights }
+        : {};
+      s.scopeSummary = searchRes?.scopeSummary || null;
+      s.nextCursor = searchRes?.nextCursor || null;
+      s.hasMore = Boolean(s.nextCursor);
+      s.pathAliasMatch = pathRes?.refType === "object" && pathRes.card
+        ? { query: curQ, card: pathRes.card }
+        : null;
+      s.executedQuery = curQ;
+      s.executedSignature = reqSig;
+      s.status = "done";
+      s.error = null;
+      notifyFn();
+    } catch (err) {
+      if (err?.name === "AbortError" || reqSeq !== s.seq) return;
+      if (s.abortController === ac) s.abortController = null;
+      s.status = "error";
+      s.error = err?.message || st("searchFailed");
+      notifyFn();
+    }
+  };
+
+  if (opts.immediate) {
+    void execute();
+  } else {
+    const timer = setTimeout(() => {
+      if (s.debounceTimer === timer) s.debounceTimer = null;
+      if (s === state.search && globalSearchDebounceTimer === timer) globalSearchDebounceTimer = null;
+      void execute();
+    }, 220);
+    s.debounceTimer = timer;
+    if (s === state.search) globalSearchDebounceTimer = timer;
+  }
+}
+
+async function loadMoreSearchChannel(s, notifyFn, opts = {}) {
+  if (
+    !s ||
+    !s.hasMore ||
+    !s.nextCursor ||
+    s.status === "loading" ||
+    s.status === "loading-more" ||
+    isSearchResultStale(s)
+  ) {
+    return;
+  }
+  const q = String(s.executedQuery || s.q || "").trim();
+  if (!q) return;
+
+  const reqSeq = s.seq;
+  const reqSig = buildSearchSignature(s);
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  s.loadMoreAbortController = ac;
+  s.status = "loading-more";
+  s.error = null;
+  notifyFn({ preserveScroll: true });
+
+  try {
+    const params = buildSearchApiParams(s, {
+      limit: opts.limit || 20,
+      cursor: s.nextCursor,
+    });
+    const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
+    if (reqSeq !== s.seq || buildSearchSignature(s) !== reqSig) return;
+    if (s.loadMoreAbortController === ac) s.loadMoreAbortController = null;
+
+    const seenIds = new Set(s.items.map((x) => x.id));
+    const incoming = Array.isArray(res?.items) ? res.items : [];
+    for (const item of incoming) {
+      if (item && item.id && !seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        s.items.push(item);
+      }
+    }
+    if (res?.highlights && typeof res.highlights === "object") {
+      s.highlights = { ...s.highlights, ...res.highlights };
+    }
+    s.nextCursor = res?.nextCursor || null;
+    s.hasMore = Boolean(s.nextCursor);
+    s.status = "done";
+    s.error = null;
+    notifyFn({ preserveScroll: true });
+  } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== s.seq) return;
+    if (s.loadMoreAbortController === ac) s.loadMoreAbortController = null;
+    s.status = "done";
+    s.error = err?.message || st("loadMoreFailed");
+    notifyFn({ preserveScroll: true });
+  }
+}
+
+function resetGlobalSearchResults(opts = {}) {
+  resetSearchChannel(state.search, notifyPaletteSearchSurface, opts);
+}
+
+function scheduleGlobalSearch(opts = {}) {
+  scheduleSearchChannel(state.search, notifyPaletteSearchSurface, { limit: 20, ...opts });
+}
+
+function runGlobalSearch(opts = {}) {
+  scheduleGlobalSearch(opts);
+}
+
+async function loadMoreGlobalSearch() {
+  await loadMoreSearchChannel(state.search, notifyPaletteSearchSurface, { limit: 20 });
+}
+
+function resetCanvasSearchResults(opts = {}) {
+  resetSearchChannel(state.canvasSearch, notifyCanvasSearchSurface, opts);
+}
+
+function runCanvasSearch(opts = {}) {
+  scheduleSearchChannel(state.canvasSearch, notifyCanvasSearchSurface, { limit: 25, ...opts });
+}
+
+async function loadMoreCanvasSearch() {
+  await loadMoreSearchChannel(state.canvasSearch, notifyCanvasSearchSurface, { limit: 25 });
+}
+
+function promoteSearchToCanvas() {
+  const q = String(state.search.q || "").trim();
+  if (!q) return;
+  invalidateSearchGeneration(state.canvasSearch);
+  state.search.objectOnly = false;
+  const effScope = getEffectiveSearchScope(state.search);
+  const targetObjRef = getSearchTargetObjectRef(state.search);
+  const targetRealmPath = state.activeRealmPath || "/";
+
+  state.canvasSearch.q = q;
+  state.canvasSearch.scope = effScope;
+  state.canvasSearch.kind = state.search.kind || "all";
+  state.canvasSearch.history = Boolean(state.search.history);
+  state.canvasSearch.seabed = Boolean(state.search.seabed);
+  state.canvasSearch.objectOnly = false;
+  state.canvasSearch.targetObjectRef = effScope === "object"
+    ? targetObjRef
+    : (state.selectedObject?.ref || state.previousObject?.ref || null);
+  state.canvasSearch.scopedObjectRef = state.canvasSearch.targetObjectRef;
+  state.canvasSearch.targetRealmPath = targetRealmPath;
+  state.canvasSearch.active = true;
+
+  const wantSig = buildSearchSignature(state.canvasSearch);
+  if (state.search.status === "done" && state.search.executedSignature === wantSig) {
+    state.canvasSearch.items = Array.isArray(state.search.items) ? state.search.items.slice() : [];
+    state.canvasSearch.highlights = state.search.highlights ? { ...state.search.highlights } : {};
+    state.canvasSearch.scopeSummary = state.search.scopeSummary || null;
+    state.canvasSearch.nextCursor = state.search.nextCursor || null;
+    state.canvasSearch.hasMore = Boolean(state.search.hasMore);
+    state.canvasSearch.pathAliasMatch = state.search.pathAliasMatch || null;
+    state.canvasSearch.executedQuery = state.search.executedQuery || q;
+    state.canvasSearch.executedSignature = wantSig;
+    state.canvasSearch.status = "done";
+    state.canvasSearch.error = null;
+  } else {
+    state.canvasSearch.items = [];
+    state.canvasSearch.highlights = {};
+    state.canvasSearch.scopeSummary = null;
+    state.canvasSearch.nextCursor = null;
+    state.canvasSearch.hasMore = false;
+    state.canvasSearch.pathAliasMatch = null;
+    state.canvasSearch.executedQuery = "";
+    state.canvasSearch.executedSignature = "";
+    state.canvasSearch.status = "idle";
+    state.canvasSearch.error = null;
+  }
+
+  if (state.openEntry) {
+    teardownStudioReader();
+    state.openEntry = null;
+    state.focusedEntryId = null;
+    state.focusedEntry = null;
+    state.selectedChain = null;
+  }
+  closeModal({ restoreFocus: false });
+  syncUrlFromState(false);
+  if (state.canvasSearch.executedSignature !== wantSig || state.canvasSearch.status !== "done") {
+    runCanvasSearch({ immediate: true, allowSingleChar: true });
+  }
+  render();
+}
+
+function exitCanvasSearch(opts = {}) {
+  if (!state.canvasSearch.active) return;
+  invalidateSearchGeneration(state.canvasSearch);
+  state.canvasSearch.active = false;
+  activeCanvasSearchUpdater = null;
+  if (!opts.skipUrlSync) {
+    syncUrlFromState(Boolean(opts.replaceUrl));
+  }
+  if (!opts.skipRender) {
+    render();
+  }
+}
+
+function buildSearchFilterBar(opts = {}) {
+  const isCanvas = Boolean(opts.isCanvas);
+  const searchState = opts.searchState || (isCanvas ? state.canvasSearch : state.search);
+  const bar = document.createElement("div");
+  bar.className = "search-filter-bar" + (isCanvas ? " is-canvas" : "");
+  bar.dataset.ui = "search-filter-bar";
+
+  const onFilterChanged = () => {
+    if (!isCanvas) {
+      searchState.activeIndex = -1;
+    }
+    bar.update();
+    if (isCanvas) {
+      syncUrlFromState(true);
+    }
+    if (typeof opts.onChange === "function") {
+      opts.onChange();
+    }
+    const q = String(searchState.q || "").trim();
+    if (isCanvas) {
+      if (q) {
+        runCanvasSearch({ immediate: true, allowSingleChar: true });
+      } else {
+        notifyCanvasSearchSurface();
+      }
+    } else if (q && !searchState.objectOnly) {
+      scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
+    } else {
+      notifyPaletteSearchSurface();
+    }
+  };
+
+  const left = document.createElement("div");
+  left.className = "search-filter-left";
+
+  let objectsOnlyChip = null;
+  if (!isCanvas) {
+    objectsOnlyChip = document.createElement("button");
+    objectsOnlyChip.type = "button";
+    objectsOnlyChip.className = "search-objects-only-chip";
+    objectsOnlyChip.dataset.ui = "search-objects-only-chip";
+    objectsOnlyChip.title = st("searchObjectsOnlyDismiss");
+    const chipLbl = document.createElement("span");
+    chipLbl.textContent = st("searchObjectsOnlyChip");
+    objectsOnlyChip.appendChild(chipLbl);
+    objectsOnlyChip.appendChild(ICONS.close(12));
+    objectsOnlyChip.addEventListener("click", () => {
+      searchState.objectOnly = false;
+      onFilterChanged();
+      if (typeof opts.onFallbackFocus === "function") {
+        opts.onFallbackFocus();
+      }
+    });
+    left.appendChild(objectsOnlyChip);
+  }
+
+  const scopeGroup = document.createElement("div");
+  scopeGroup.className = "search-pill-group";
+  scopeGroup.dataset.ui = "search-scope-group";
+  scopeGroup.setAttribute("role", "group");
+  scopeGroup.setAttribute("aria-label", st("searchScopeLabel"));
+
+  const scopeDefs = [
+    { id: "all", label: st("searchScopeAll") },
+    { id: "realm", label: st("searchScopeRealm") },
+    { id: "object", label: st("searchScopeObject") },
+  ];
+  const scopeButtons = new Map();
+  for (const sc of scopeDefs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "search-pill-btn";
+    btn.dataset.searchScope = sc.id;
+    btn.textContent = sc.label;
+    btn.addEventListener("click", () => {
+      const liveObjRef = getSearchTargetObjectRef(searchState);
+      if (sc.id === "object" && !liveObjRef) return;
+      if (getEffectiveSearchScope(searchState) === sc.id && searchState.scope === sc.id) return;
+      searchState.scope = sc.id;
+      if (sc.id === "object") {
+        searchState.targetObjectRef = liveObjRef;
+        searchState.scopedObjectRef = liveObjRef;
+      }
+      onFilterChanged();
+    });
+    scopeButtons.set(sc.id, btn);
+    scopeGroup.appendChild(btn);
+  }
+  left.appendChild(scopeGroup);
+
+  const kindGroup = document.createElement("div");
+  kindGroup.className = "search-pill-group search-kind-group";
+  kindGroup.dataset.ui = "search-kind-group";
+  kindGroup.setAttribute("role", "group");
+  kindGroup.setAttribute("aria-label", st("searchKindLabel"));
+
+  const kindDefs = [
+    { id: "all", label: st("kindAll") },
+    { id: "rule", label: st("kindRule") },
+    { id: "decision", label: st("kindDecision") },
+    { id: "finding", label: st("kindFinding") },
+    { id: "proposal", label: st("kindProposal") },
+  ];
+  const kindButtons = new Map();
+  for (const kd of kindDefs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "search-pill-btn";
+    btn.dataset.searchKind = kd.id;
+    btn.textContent = kd.label;
+    btn.addEventListener("click", () => {
+      if (searchState.kind === kd.id) return;
+      searchState.kind = kd.id;
+      onFilterChanged();
+    });
+    kindButtons.set(kd.id, btn);
+    kindGroup.appendChild(btn);
+  }
+  left.appendChild(kindGroup);
+  bar.appendChild(left);
+
+  const right = document.createElement("div");
+  right.className = "search-toggle-group";
+
+  const histBtn = document.createElement("button");
+  histBtn.type = "button";
+  histBtn.className = "search-icon-toggle";
+  histBtn.dataset.ui = "search-toggle-history";
+  histBtn.title = st("searchToggleHistory");
+  histBtn.setAttribute("aria-label", st("searchToggleHistory"));
+  histBtn.appendChild(ICONS.history(14));
+  histBtn.addEventListener("click", () => {
+    searchState.history = !searchState.history;
+    onFilterChanged();
+  });
+  right.appendChild(histBtn);
+
+  const seabedBtn = document.createElement("button");
+  seabedBtn.type = "button";
+  seabedBtn.className = "search-icon-toggle";
+  seabedBtn.dataset.ui = "search-toggle-seabed";
+  seabedBtn.title = st("searchToggleSeabed");
+  seabedBtn.setAttribute("aria-label", st("searchToggleSeabed"));
+  seabedBtn.appendChild(ICONS.archive(14));
+  seabedBtn.addEventListener("click", () => {
+    searchState.seabed = !searchState.seabed;
+    onFilterChanged();
+  });
+  right.appendChild(seabedBtn);
+
+  bar.appendChild(right);
+
+  bar.update = () => {
+    const isObjOnly = !isCanvas && Boolean(searchState.objectOnly);
+    const activeObjRef = getSearchTargetObjectRef(searchState);
+    const targetRealmPath = getSearchTargetRealmPath(searchState);
+    const effScope = getEffectiveSearchScope(searchState);
+
+    if (objectsOnlyChip) {
+      objectsOnlyChip.hidden = !isObjOnly;
+    }
+    scopeGroup.hidden = isObjOnly;
+    kindGroup.hidden = isObjOnly;
+    right.hidden = isObjOnly;
+
+    for (const [id, btn] of scopeButtons.entries()) {
+      if (id === "object") {
+        btn.hidden = !activeObjRef;
+        btn.title = activeObjRef || st("searchScopeObject");
+      } else if (id === "realm") {
+        btn.hidden = false;
+        btn.title = targetRealmPath || "/";
+      } else {
+        btn.hidden = false;
+        btn.title = st("searchScopeAll");
+      }
+      const active = effScope === id;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+
+    for (const [id, btn] of kindButtons.entries()) {
+      const active = (searchState.kind || "all") === id;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+
+    histBtn.classList.toggle("active", Boolean(searchState.history));
+    histBtn.setAttribute("aria-pressed", String(Boolean(searchState.history)));
+    seabedBtn.classList.toggle("active", Boolean(searchState.seabed));
+    seabedBtn.setAttribute("aria-pressed", String(Boolean(searchState.seabed)));
+
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (activeEl && bar.contains(activeEl)) {
+      let node = activeEl;
+      let becameHidden = false;
+      while (node && node !== bar) {
+        if (node.hidden) {
+          becameHidden = true;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (becameHidden && typeof opts.onFallbackFocus === "function") {
+        opts.onFallbackFocus();
+      }
+    }
+  };
+
+  bar.update();
+  return bar;
+}
+
+/* ---- Scoped Server Search: Realm Entries Tab ---- */
+
+function buildRealmSearchSignature(realmPath = state.activeRealmPath) {
+  return [
+    String(state.entrySearchFilter || "").trim(),
+    realmPath || "/",
+    state.entryKindFilter || "all",
+    state.showLedgerHistory ? "1" : "0",
+  ].join("|");
+}
+
+function isRealmSearchStale(realmPath = state.activeRealmPath) {
+  const rs = state.realmSearch;
+  if (!rs || !Array.isArray(rs.items) || rs.items.length === 0) return false;
+  return rs.executedSignature !== buildRealmSearchSignature(realmPath);
+}
+
+function cancelPendingRealmSearchTimer() {
+  if (realmSearchDebounceTimer) {
+    clearTimeout(realmSearchDebounceTimer);
+    realmSearchDebounceTimer = null;
+  }
+  if (state.realmSearch.debounceTimer) {
+    clearTimeout(state.realmSearch.debounceTimer);
+    state.realmSearch.debounceTimer = null;
+  }
+}
+
+function abortInFlightRealmSearch() {
+  if (state.realmSearch.abortController) {
+    try { state.realmSearch.abortController.abort(); } catch {}
+    state.realmSearch.abortController = null;
+  }
+  if (state.realmSearch.loadMoreAbortController) {
+    try { state.realmSearch.loadMoreAbortController.abort(); } catch {}
+    state.realmSearch.loadMoreAbortController = null;
+  }
+}
+
+function resetRealmSearch(opts = {}) {
+  cancelPendingRealmSearchTimer();
+  state.realmSearch.seq += 1;
+  abortInFlightRealmSearch();
+  state.realmSearch.items = [];
+  state.realmSearch.highlights = {};
+  state.realmSearch.nextCursor = null;
+  state.realmSearch.hasMore = false;
+  state.realmSearch.status = "idle";
+  state.realmSearch.error = null;
+  state.realmSearch.executedQuery = "";
+  state.realmSearch.executedSignature = "";
+  state.realmSearch.targetKey = null;
+  if (!opts.silent && typeof activeRealmSearchUpdater === "function") {
+    activeRealmSearchUpdater();
+  }
+}
+
+function scheduleRealmSearch(opts = {}) {
+  cancelPendingRealmSearchTimer();
+  const reqSeq = ++state.realmSearch.seq;
+  abortInFlightRealmSearch();
+
+  const q = String(state.entrySearchFilter || "").trim();
+  const realmPath = state.activeRealmPath;
+  if (!q) {
+    resetRealmSearch();
+    return;
+  }
+  if (!opts.allowSingleChar && !meetsAutoSearchMinQuery(q)) {
+    resetRealmSearch();
+    return;
+  }
+
+  state.realmSearch.status = "loading";
+  state.realmSearch.error = null;
+  state.realmSearch.targetKey = realmPath;
+  if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
+
+  const execute = async () => {
+    if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
+    const curQ = String(state.entrySearchFilter || "").trim();
+    if (!curQ) return;
+    const reqSig = buildRealmSearchSignature(realmPath);
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.realmSearch.abortController = ac;
+
+    try {
+      const params = {
+        in: realmPath,
+        kind: state.entryKindFilter && state.entryKindFilter !== "all" ? state.entryKindFilter : undefined,
+        history: state.showLedgerHistory ? true : undefined,
+        limit: 25,
+      };
+      const res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
+      if (
+        reqSeq !== state.realmSearch.seq ||
+        state.activeRealmPath !== realmPath ||
+        buildRealmSearchSignature(realmPath) !== reqSig
+      ) {
+        return;
+      }
+      if (state.realmSearch.abortController === ac) state.realmSearch.abortController = null;
+      state.realmSearch.items = Array.isArray(res?.items) ? res.items : [];
+      state.realmSearch.highlights = res?.highlights && typeof res.highlights === "object"
+        ? { ...res.highlights }
+        : {};
+      state.realmSearch.nextCursor = res?.nextCursor || null;
+      state.realmSearch.hasMore = Boolean(state.realmSearch.nextCursor);
+      state.realmSearch.executedQuery = curQ;
+      state.realmSearch.executedSignature = reqSig;
+      state.realmSearch.status = "done";
+      state.realmSearch.error = null;
+      if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
+    } catch (err) {
+      if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
+      if (state.realmSearch.abortController === ac) state.realmSearch.abortController = null;
+      state.realmSearch.status = "error";
+      state.realmSearch.error = err?.message || st("searchFailed");
+      if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
+    }
+  };
+
+  if (opts.immediate) {
+    void execute();
+  } else {
+    const timer = setTimeout(() => {
+      if (realmSearchDebounceTimer === timer) realmSearchDebounceTimer = null;
+      if (state.realmSearch.debounceTimer === timer) state.realmSearch.debounceTimer = null;
+      void execute();
+    }, 220);
+    realmSearchDebounceTimer = timer;
+    state.realmSearch.debounceTimer = timer;
+  }
+}
+
+function runRealmEntriesSearch(opts = {}) {
+  scheduleRealmSearch(opts);
+}
+
+async function loadMoreRealmEntriesSearch() {
+  const realmPath = state.activeRealmPath;
+  if (
+    !state.realmSearch.hasMore ||
+    !state.realmSearch.nextCursor ||
+    state.realmSearch.status === "loading" ||
+    state.realmSearch.status === "loading-more" ||
+    isRealmSearchStale(realmPath)
+  ) {
+    return;
+  }
+  const q = String(state.realmSearch.executedQuery || state.entrySearchFilter || "").trim();
+  if (!q) return;
+
+  const reqSeq = state.realmSearch.seq;
+  const reqSig = buildRealmSearchSignature(realmPath);
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.realmSearch.loadMoreAbortController = ac;
+  state.realmSearch.status = "loading-more";
+  state.realmSearch.error = null;
+  if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater({ preserveScroll: true });
+
+  try {
+    const params = {
+      in: realmPath,
+      kind: state.entryKindFilter && state.entryKindFilter !== "all" ? state.entryKindFilter : undefined,
+      history: state.showLedgerHistory ? true : undefined,
+      limit: 25,
+      cursor: state.realmSearch.nextCursor,
+    };
+    const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
+    if (
+      reqSeq !== state.realmSearch.seq ||
+      state.activeRealmPath !== realmPath ||
+      buildRealmSearchSignature(realmPath) !== reqSig
+    ) {
+      return;
+    }
+    if (state.realmSearch.loadMoreAbortController === ac) state.realmSearch.loadMoreAbortController = null;
+
+    const seenIds = new Set(state.realmSearch.items.map((x) => x.id));
+    for (const item of res?.items || []) {
+      if (item && item.id && !seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        state.realmSearch.items.push(item);
+      }
+    }
+    if (res?.highlights && typeof res.highlights === "object") {
+      state.realmSearch.highlights = { ...state.realmSearch.highlights, ...res.highlights };
+    }
+    state.realmSearch.nextCursor = res?.nextCursor || null;
+    state.realmSearch.hasMore = Boolean(state.realmSearch.nextCursor);
+    state.realmSearch.status = "done";
+    state.realmSearch.error = null;
+    if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater({ preserveScroll: true });
+  } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
+    if (state.realmSearch.loadMoreAbortController === ac) state.realmSearch.loadMoreAbortController = null;
+    state.realmSearch.status = "done";
+    state.realmSearch.error = err?.message || st("loadMoreFailed");
+    if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater({ preserveScroll: true });
+  }
+}
+
+/* ---- Scoped Server Search: Object Page Record Stream ---- */
+
+function buildObjectStreamSearchSignature(objRef) {
+  return [
+    String(state.objectStreamSearchQuery || "").trim(),
+    objRef || "",
+    state.objectEntryKindFilter || "all",
+    state.objectShowHistory ? "1" : "0",
+  ].join("|");
+}
+
+function isObjectStreamSearchStale(objRef) {
+  const os = state.objectStreamSearch;
+  if (!os || !Array.isArray(os.items) || os.items.length === 0) return false;
+  return os.executedSignature !== buildObjectStreamSearchSignature(objRef);
+}
+
+function cancelPendingObjectStreamSearchTimer() {
+  if (objectStreamSearchDebounceTimer) {
+    clearTimeout(objectStreamSearchDebounceTimer);
+    objectStreamSearchDebounceTimer = null;
+  }
+  if (state.objectStreamSearch.debounceTimer) {
+    clearTimeout(state.objectStreamSearch.debounceTimer);
+    state.objectStreamSearch.debounceTimer = null;
+  }
+}
+
+function abortInFlightObjectStreamSearch() {
+  if (state.objectStreamSearch.abortController) {
+    try { state.objectStreamSearch.abortController.abort(); } catch {}
+    state.objectStreamSearch.abortController = null;
+  }
+  if (state.objectStreamSearch.loadMoreAbortController) {
+    try { state.objectStreamSearch.loadMoreAbortController.abort(); } catch {}
+    state.objectStreamSearch.loadMoreAbortController = null;
+  }
+}
+
+function resetObjectStreamSearch(opts = {}) {
+  cancelPendingObjectStreamSearchTimer();
+  state.objectStreamSearch.seq += 1;
+  abortInFlightObjectStreamSearch();
+  if (opts.closeInput) {
+    state.objectStreamSearchOpen = false;
+    state.objectStreamSearchQuery = "";
+  }
+  state.objectStreamSearch.items = [];
+  state.objectStreamSearch.highlights = {};
+  state.objectStreamSearch.nextCursor = null;
+  state.objectStreamSearch.hasMore = false;
+  state.objectStreamSearch.status = "idle";
+  state.objectStreamSearch.error = null;
+  state.objectStreamSearch.executedQuery = "";
+  state.objectStreamSearch.executedSignature = "";
+  state.objectStreamSearch.targetKey = null;
+  if (!opts.silent && typeof activeObjectStreamSearchUpdater === "function") {
+    activeObjectStreamSearchUpdater();
+  }
+}
+
+function scheduleObjectStreamSearch(objRef, opts = {}) {
+  cancelPendingObjectStreamSearchTimer();
+  const reqSeq = ++state.objectStreamSearch.seq;
+  abortInFlightObjectStreamSearch();
+
+  const q = String(state.objectStreamSearchQuery || "").trim();
+  if (!q || !objRef) {
+    resetObjectStreamSearch();
+    return;
+  }
+  if (!opts.allowSingleChar && !meetsAutoSearchMinQuery(q)) {
+    resetObjectStreamSearch();
+    return;
+  }
+
+  state.objectStreamSearch.status = "loading";
+  state.objectStreamSearch.error = null;
+  state.objectStreamSearch.targetKey = objRef;
+  if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
+
+  const execute = async () => {
+    if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
+    const curQ = String(state.objectStreamSearchQuery || "").trim();
+    if (!curQ) return;
+    const reqSig = buildObjectStreamSearchSignature(objRef);
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.objectStreamSearch.abortController = ac;
+
+    try {
+      const params = {
+        about: objRef,
+        kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
+          ? state.objectEntryKindFilter
+          : undefined,
+        history: state.objectShowHistory ? true : undefined,
+        limit: 25,
+      };
+      const res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
+      if (
+        reqSeq !== state.objectStreamSearch.seq ||
+        state.selectedObject?.ref !== objRef ||
+        buildObjectStreamSearchSignature(objRef) !== reqSig
+      ) {
+        return;
+      }
+      if (state.objectStreamSearch.abortController === ac) state.objectStreamSearch.abortController = null;
+      state.objectStreamSearch.items = Array.isArray(res?.items) ? res.items : [];
+      state.objectStreamSearch.highlights = res?.highlights && typeof res.highlights === "object"
+        ? { ...res.highlights }
+        : {};
+      state.objectStreamSearch.nextCursor = res?.nextCursor || null;
+      state.objectStreamSearch.hasMore = Boolean(state.objectStreamSearch.nextCursor);
+      state.objectStreamSearch.executedQuery = curQ;
+      state.objectStreamSearch.executedSignature = reqSig;
+      state.objectStreamSearch.status = "done";
+      state.objectStreamSearch.error = null;
+      if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
+    } catch (err) {
+      if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
+      if (state.objectStreamSearch.abortController === ac) state.objectStreamSearch.abortController = null;
+      state.objectStreamSearch.status = "error";
+      state.objectStreamSearch.error = err?.message || st("searchFailed");
+      if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
+    }
+  };
+
+  if (opts.immediate) {
+    void execute();
+  } else {
+    const timer = setTimeout(() => {
+      if (objectStreamSearchDebounceTimer === timer) objectStreamSearchDebounceTimer = null;
+      if (state.objectStreamSearch.debounceTimer === timer) state.objectStreamSearch.debounceTimer = null;
+      void execute();
+    }, 220);
+    objectStreamSearchDebounceTimer = timer;
+    state.objectStreamSearch.debounceTimer = timer;
+  }
+}
+
+function runObjectStreamSearch(objRef, opts = {}) {
+  scheduleObjectStreamSearch(objRef, opts);
+}
+
+async function loadMoreObjectStreamSearch(objRef) {
+  if (
+    !objRef ||
+    !state.objectStreamSearch.hasMore ||
+    !state.objectStreamSearch.nextCursor ||
+    state.objectStreamSearch.status === "loading" ||
+    state.objectStreamSearch.status === "loading-more" ||
+    isObjectStreamSearchStale(objRef)
+  ) {
+    return;
+  }
+  const q = String(state.objectStreamSearch.executedQuery || state.objectStreamSearchQuery || "").trim();
+  if (!q) return;
+
+  const reqSeq = state.objectStreamSearch.seq;
+  const reqSig = buildObjectStreamSearchSignature(objRef);
+  const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.objectStreamSearch.loadMoreAbortController = ac;
+  state.objectStreamSearch.status = "loading-more";
+  state.objectStreamSearch.error = null;
+  if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater({ preserveScroll: true });
+
+  try {
+    const params = {
+      about: objRef,
+      kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
+        ? state.objectEntryKindFilter
+        : undefined,
+      history: state.objectShowHistory ? true : undefined,
+      limit: 25,
+      cursor: state.objectStreamSearch.nextCursor,
+    };
+    const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
+    if (
+      reqSeq !== state.objectStreamSearch.seq ||
+      state.selectedObject?.ref !== objRef ||
+      buildObjectStreamSearchSignature(objRef) !== reqSig
+    ) {
+      return;
+    }
+    if (state.objectStreamSearch.loadMoreAbortController === ac) state.objectStreamSearch.loadMoreAbortController = null;
+
+    const seenIds = new Set(state.objectStreamSearch.items.map((x) => x.id));
+    for (const item of res?.items || []) {
+      if (item && item.id && !seenIds.has(item.id)) {
+        seenIds.add(item.id);
+        state.objectStreamSearch.items.push(item);
+      }
+    }
+    if (res?.highlights && typeof res.highlights === "object") {
+      state.objectStreamSearch.highlights = { ...state.objectStreamSearch.highlights, ...res.highlights };
+    }
+    state.objectStreamSearch.nextCursor = res?.nextCursor || null;
+    state.objectStreamSearch.hasMore = Boolean(state.objectStreamSearch.nextCursor);
+    state.objectStreamSearch.status = "done";
+    state.objectStreamSearch.error = null;
+    if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater({ preserveScroll: true });
+  } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
+    if (state.objectStreamSearch.loadMoreAbortController === ac) state.objectStreamSearch.loadMoreAbortController = null;
+    state.objectStreamSearch.status = "done";
+    state.objectStreamSearch.error = err?.message || st("loadMoreFailed");
+    if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater({ preserveScroll: true });
+  }
 }
 
 function getOrgId() {
@@ -2862,6 +4298,43 @@ function persistCollapsedRealms() {
   }
 }
 
+function expandedObjectKindsStorageKey(orgId) {
+  return "meru-studio-expanded-object-kinds:" + String(orgId || "default");
+}
+
+function ensureExpandedObjectKindsLoaded() {
+  const orgId = getOrgId();
+  if (state.expandedObjectKindsLoadedForOrgId === orgId) return;
+  state.expandedObjectKindsLoadedForOrgId = orgId;
+  const next = new Set();
+  try {
+    const raw = localStorage.getItem(expandedObjectKindsStorageKey(orgId));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const k of parsed) {
+          if (typeof k === "string" && k.trim()) next.add(k.trim().toLowerCase());
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt localStorage entry
+  }
+  state.expandedObjectKinds = next;
+}
+
+function persistExpandedObjectKinds() {
+  const orgId = getOrgId();
+  try {
+    localStorage.setItem(
+      expandedObjectKindsStorageKey(orgId),
+      JSON.stringify(Array.from(state.expandedObjectKinds)),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function toggleRealmCollapsed(realmId) {
   if (!realmId) return;
   ensureCollapsedRealmsLoaded();
@@ -2871,7 +4344,43 @@ function toggleRealmCollapsed(realmId) {
     state.collapsedRealmIds.add(realmId);
   }
   persistCollapsedRealms();
-  render();
+  const isCollapsed = state.collapsedRealmIds.has(realmId);
+  const itemEl = document.querySelector(
+    '.studio-sidebar [data-realm-item="' + CSS.escape(realmId) + '"]',
+  );
+  const found = findRealmTreeNodeById(realmId);
+  if (!itemEl || !found) {
+    replaceSidebarInPlace();
+    return;
+  }
+  const activeRealmSet = getActiveRealmPathSet();
+  const rowEl = itemEl.querySelector(":scope > .realm-row");
+  if (rowEl) {
+    const chev = rowEl.querySelector('[data-ui="realm-chevron"]');
+    if (chev) {
+      chev.setAttribute("aria-expanded", String(!isCollapsed));
+      const chevLabel = (isCollapsed ? st("expandRealm") : st("collapseRealm")) + ": " + found.node.realm.path;
+      chev.title = chevLabel;
+      chev.setAttribute("aria-label", chevLabel);
+    }
+    const selectBtn = rowEl.querySelector(".realm-select-btn");
+    if (selectBtn) {
+      populateRealmRowRightMeta(selectBtn, found.node, isCollapsed, activeRealmSet);
+    }
+  }
+  patchSubtree(
+    itemEl,
+    "realm:" + realmId,
+    !isCollapsed,
+    () => {
+      const frag = document.createDocumentFragment();
+      for (const child of found.node.children || []) {
+        frag.appendChild(buildRealmTreeItem(child, found.effectiveDepth + 1, activeRealmSet));
+      }
+      return frag;
+    },
+    countRealmDescendants(found.node) > SUBTREE_LARGE_THRESHOLD,
+  );
 }
 
 function getEffectiveRealmTree() {
@@ -3118,14 +4627,95 @@ function groupObjectForestByKind() {
   return groups;
 }
 
+function revealObjectInSidebar(card, opts = {}) {
+  if (!card) return;
+  ensureExpandedObjectKindsLoaded();
+  const targetId = card.object?.id || null;
+  const targetRef = card.ref || null;
+  const fallbackKind = card.object?.kind ? String(card.object.kind).toLowerCase() : null;
+
+  let matchedRootKind = null;
+  const ancestorIds = [];
+
+  function walk(nodes, chain, rootKind) {
+    for (const node of nodes || []) {
+      if (!node || !node.object) continue;
+      const rk = rootKind || String(node.object.kind || "object").toLowerCase();
+      const canonicalRef = getCanonicalRefForObject(node.object);
+      if (
+        (targetId && node.object.id === targetId) ||
+        (targetRef && canonicalRef === targetRef)
+      ) {
+        matchedRootKind = rk;
+        for (const aid of chain) ancestorIds.push(aid);
+        return true;
+      }
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        if (walk(node.children, [...chain, node.object.id], rk)) return true;
+      }
+    }
+    return false;
+  }
+
+  walk(state.objectTree || [], [], null);
+
+  let kindsChanged = false;
+  if (matchedRootKind && !state.expandedObjectKinds.has(matchedRootKind)) {
+    state.expandedObjectKinds.add(matchedRootKind);
+    kindsChanged = true;
+  } else if (!matchedRootKind && fallbackKind && !state.expandedObjectKinds.has(fallbackKind)) {
+    state.expandedObjectKinds.add(fallbackKind);
+    kindsChanged = true;
+  }
+  if (kindsChanged) {
+    persistExpandedObjectKinds();
+  }
+  for (const aid of ancestorIds) {
+    state.expandedObjectNodeIds.add(aid);
+  }
+  if (opts.scrollIntoView !== false) {
+    state.pendingScrollActiveObjectIntoView = true;
+  }
+}
+
 function toggleObjectKindExpanded(kind) {
+  ensureExpandedObjectKindsLoaded();
   const k = String(kind || "").toLowerCase();
   if (state.expandedObjectKinds.has(k)) {
     state.expandedObjectKinds.delete(k);
   } else {
     state.expandedObjectKinds.add(k);
   }
-  replaceSidebarInPlace();
+  persistExpandedObjectKinds();
+  const isExpanded = state.expandedObjectKinds.has(k);
+  const groupEl = document.querySelector(
+    '.studio-sidebar [data-object-kind-group="' + CSS.escape(k) + '"]',
+  );
+  const grp = groupObjectForestByKind().find((g) => g.kind === k);
+  if (!groupEl || !grp) {
+    replaceSidebarInPlace();
+    return;
+  }
+  const grpBtn = groupEl.querySelector(':scope > [data-ui="sidebar-object-kind"]');
+  if (grpBtn) {
+    grpBtn.classList.toggle("expanded", isExpanded);
+    grpBtn.setAttribute("aria-expanded", String(isExpanded));
+    const grpLabel = objectKindLabel(grp.kind);
+    const grpTitle =
+      (isExpanded ? st("collapseObjectKind") : st("expandObjectKind")) +
+      ": " +
+      grpLabel +
+      (grpLabel.toLowerCase() !== grp.kind ? (" (" + grp.kind + ")") : "");
+    grpBtn.title = grpTitle;
+  }
+  const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+  patchSubtree(
+    groupEl,
+    "kind:" + k,
+    isExpanded,
+    () => buildObjectKindSubtreeInner(grp, activeObjRef),
+    grp.totalCount > SUBTREE_LARGE_THRESHOLD,
+  );
 }
 
 function toggleObjectNodeExpanded(objectId) {
@@ -3135,7 +4725,51 @@ function toggleObjectNodeExpanded(objectId) {
   } else {
     state.expandedObjectNodeIds.add(objectId);
   }
-  replaceSidebarInPlace();
+  const isExpanded = state.expandedObjectNodeIds.has(objectId);
+  const itemEl = document.querySelector(
+    '.studio-sidebar [data-object-item="' + CSS.escape(objectId) + '"]',
+  );
+  const found = findObjectTreeNodeById(objectId);
+  if (!itemEl || !found) {
+    replaceSidebarInPlace();
+    return;
+  }
+  const rowEl = itemEl.querySelector(":scope > .obj-forest-row");
+  const children = Array.isArray(found.node.children) ? found.node.children : [];
+  if (rowEl) {
+    const chev = rowEl.querySelector('[data-ui="object-node-chevron"]');
+    if (chev) {
+      chev.setAttribute("aria-expanded", String(isExpanded));
+      const canonicalRef = getCanonicalRefForObject(found.node.object);
+      const chevLbl =
+        (isExpanded ? st("collapseObjectChildren") : st("expandObjectChildren")) +
+        ": " +
+        canonicalRef;
+      chev.title = chevLbl;
+      chev.setAttribute("aria-label", chevLbl);
+    }
+    const selectBtn = rowEl.querySelector(".obj-forest-select-btn");
+    if (selectBtn) {
+      populateObjectRowRightMeta(selectBtn, children.length > 0, isExpanded, children.length);
+    }
+  }
+  const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+  patchSubtree(
+    itemEl,
+    "obj:" + objectId,
+    isExpanded,
+    () => {
+      const frag = document.createDocumentFragment();
+      const sortedKids = children.slice().sort((a, b) =>
+        String(a.object?.name || "").localeCompare(String(b.object?.name || ""), undefined, { sensitivity: "base" }),
+      );
+      for (const ch of sortedKids) {
+        frag.appendChild(buildObjectForestItem(ch, found.effectiveDepth + 1, activeObjRef));
+      }
+      return frag;
+    },
+    countObjectSubtree(found.node) - 1 > SUBTREE_LARGE_THRESHOLD,
+  );
 }
 
 function cacheObjectScopesFromBriefAndRealm() {
@@ -3181,7 +4815,27 @@ function parseUrlState() {
   const objectRef = sp.get("object") || null;
   const rawView = sp.get("view") || "";
   const view = (rawView === "md" || rawView === "raw" || rawView === "html") ? rawView : null;
-  return { realmPath, tab, entryId, objectRef, view };
+  const searchQuery = sp.get("q") || "";
+  const rawSearchScope = sp.get("searchScope") || "all";
+  const searchScope = (rawSearchScope === "realm" || rawSearchScope === "object") ? rawSearchScope : "all";
+  const rawSearchKind = sp.get("searchKind") || "all";
+  const searchKind = ["rule", "decision", "finding", "proposal"].includes(rawSearchKind)
+    ? rawSearchKind
+    : "all";
+  const searchHistory = sp.get("searchHistory") === "1" || sp.get("searchHistory") === "true";
+  const searchSeabed = sp.get("searchSeabed") === "1" || sp.get("searchSeabed") === "true";
+  return {
+    realmPath,
+    tab,
+    entryId,
+    objectRef,
+    view,
+    searchQuery,
+    searchScope,
+    searchKind,
+    searchHistory,
+    searchSeabed,
+  };
 }
 
 function buildUrlFromState() {
@@ -3191,15 +4845,39 @@ function buildUrlFromState() {
   if (onShell && state.activeRealmPath && state.activeRealmPath !== "/") {
     sp.set("realm", state.activeRealmPath);
   }
-  const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+  const activeObjRef =
+    (state.canvasSearch?.active && state.canvasSearch.scope === "object"
+      ? (state.canvasSearch.targetObjectRef || state.canvasSearch.scopedObjectRef || null)
+      : null) ||
+    state.selectedObject?.ref ||
+    state.previousObject?.ref ||
+    null;
   const defaultTab = state.activeRealmPath === "/inbox" ? "inbox" : "entries";
-  if (!activeObjRef && state.unfiledTriageOpen) {
-    sp.set("tab", "unfiled");
-  } else if (!activeObjRef && state.activeTab && state.activeTab !== defaultTab) {
-    sp.set("tab", state.activeTab);
+  if (!state.canvasSearch?.active) {
+    if (!activeObjRef && state.unfiledTriageOpen) {
+      sp.set("tab", "unfiled");
+    } else if (!activeObjRef && state.activeTab && state.activeTab !== defaultTab) {
+      sp.set("tab", state.activeTab);
+    }
   }
   if (activeObjRef) {
     sp.set("object", activeObjRef);
+  }
+  if (state.canvasSearch?.active && String(state.canvasSearch.q || "").trim()) {
+    sp.set("q", String(state.canvasSearch.q || "").trim());
+    const effScope = getEffectiveSearchScope(state.canvasSearch);
+    if (effScope !== "all") {
+      sp.set("searchScope", effScope);
+    }
+    if (state.canvasSearch.kind && state.canvasSearch.kind !== "all") {
+      sp.set("searchKind", state.canvasSearch.kind);
+    }
+    if (state.canvasSearch.history) {
+      sp.set("searchHistory", "1");
+    }
+    if (state.canvasSearch.seabed) {
+      sp.set("searchSeabed", "1");
+    }
   }
   if (state.openEntry?.id) {
     sp.set("entry", state.openEntry.id);
@@ -3246,7 +4924,13 @@ function getFilteredRealmEntries() {
 }
 
 function getVisibleListEntries() {
+  if (state.canvasSearch?.active) {
+    return state.canvasSearch.items || [];
+  }
   if (state.selectedObject || state.previousObject) {
+    if (state.objectStreamSearchQuery.trim() && state.objectStreamSearch.items.length > 0) {
+      return state.objectStreamSearch.items;
+    }
     return state.objectEntries || [];
   }
   if (state.unfiledTriageOpen) {
@@ -3255,6 +4939,9 @@ function getVisibleListEntries() {
       : [];
   }
   if (state.activeTab === "entries") {
+    if (state.entrySearchFilter.trim() && state.realmSearch.items.length > 0) {
+      return state.realmSearch.items;
+    }
     return getFilteredRealmEntries();
   }
   if (state.activeTab === "rules") {
@@ -3395,12 +5082,18 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
   if (!isBg) {
     state.mobileNavOpen = false;
     closePopover();
+    if (!opts.keepSearch) {
+      invalidateSearchGeneration(state.canvasSearch);
+      state.canvasSearch.active = false;
+      activeCanvasSearchUpdater = null;
+    }
   }
   if (prevRealm !== realmPath) {
     state.objectFilter = "";
     state.objectKindFilter = "all";
     state.entryKindFilter = "all";
     state.entrySearchFilter = "";
+    resetRealmSearch({ silent: true });
     state.rulesBannerExpanded = false;
     state.realmEntriesTotal = null;
     state.realmEntriesLoadingMore = false;
@@ -3441,6 +5134,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.objectEntriesCursor = null;
       state.objectEntriesLoadingMore = false;
       state.objectEntryKindFilter = "all";
+      resetObjectStreamSearch({ closeInput: true, silent: true });
       if (prevRealm !== realmPath) {
         state.savedListScrollTop = 0;
       }
@@ -3642,6 +5336,9 @@ async function openUnfiledTriageView(opts = {}) {
   state.focusedObjectRef = null;
   state.selectedChain = null;
   state.railCliCommand = null;
+  invalidateSearchGeneration(state.canvasSearch);
+  state.canvasSearch.active = false;
+  activeCanvasSearchUpdater = null;
   state.unfiledTriageOpen = true;
   if (state.unfiledEntriesRealmPath !== state.activeRealmPath) {
     state.unfiledEntries = [];
@@ -3962,6 +5659,9 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
 
 async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
   const mySeq = ++state.selectObjectSeq;
+  const isStaleNav = () =>
+    mySeq !== state.selectObjectSeq ||
+    (opts.expectedHydrateSeq !== undefined && opts.expectedHydrateSeq !== urlHydrateSeq);
   const prevRef = state.selectedObject?.ref || null;
   const isSameObject = Boolean(prevRef && prevRef === objRef);
   try {
@@ -3972,9 +5672,14 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         clearOnFailure: !isSameObject,
       }),
     ]);
-    if (mySeq !== state.selectObjectSeq) return false;
+    if (isStaleNav()) return false;
     if (res?.refType === "object" && res.card) {
       const canonicalChanged = !prevRef || prevRef !== res.card.ref;
+      if (!opts.keepSearch) {
+        invalidateSearchGeneration(state.canvasSearch);
+        state.canvasSearch.active = false;
+        activeCanvasSearchUpdater = null;
+      }
       if (!opts.keepReader) {
         teardownStudioReader();
         state.openEntry = null;
@@ -3990,6 +5695,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       state.selectedObjectActivePeers = Array.isArray(res.activePeers) ? res.activePeers : [];
       state.focusedObjectRef = res.card.ref || objRef;
       state.railCliCommand = null;
+      revealObjectInSidebar(res.card, { scrollIntoView: canonicalChanged || !opts.silent });
       if (res.card.object?.id) {
         if (res.card.object.scope) {
           state.objectScopeCache.set(res.card.object.id, String(res.card.object.scope));
@@ -4010,6 +5716,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.objectEntriesLoadingMore = false;
         state.objectShowHistory = false;
         state.objectEntryKindFilter = "all";
+        resetObjectStreamSearch({ closeInput: true, silent: true });
         state.objectMentionsExpanded = false;
         state.objectMentionsLoading = false;
         state.objectMentionsItems = [];
@@ -4030,7 +5737,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       // If initial loadObjectEntries failed or used a non-canonical ref and returned empty while counts.total > 0, retry with canonical ref
       if (streamRes && !streamRes.ok && res.card.ref && res.card.ref !== objRef) {
         await loadObjectEntries(res.card.ref, true, { clearOnFailure: true });
-        if (mySeq !== state.selectObjectSeq) return false;
+        if (isStaleNav()) return false;
       }
       if (openInspector) {
         state.inspectorOpen = true;
@@ -4042,7 +5749,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       return true;
     }
   } catch (err) {
-    if (mySeq === state.selectObjectSeq && !opts.silent) {
+    if (!isStaleNav() && !opts.silent) {
       showToast(err?.message || st("loadObjectFailed"));
     }
   }
@@ -4339,6 +6046,7 @@ async function selectEntryById(entryId, _openInspector = true, fromObject = fals
 async function refreshAll(opts = {}) {
   const startSeq = state.selectRealmSeq;
   ensureCollapsedRealmsLoaded();
+  ensureExpandedObjectKindsLoaded();
   const pulseReqSeq = ++state.pulseListSeq;
   const [treeRes, pulseRes] = await Promise.all([
     client.tree({ ref: "/", depth: "all", objects: true }),
@@ -4517,13 +6225,18 @@ function buildStudioEntryRow(item, opts = {}) {
   const sm = statusMeta(item.status, isRedacted);
   const isSelected = state.focusedEntryId === item.id;
 
+  const isDisabled = Boolean(opts.disabled);
   const row = document.createElement("div");
   row.setAttribute("role", "button");
-  row.tabIndex = 0;
+  row.tabIndex = isDisabled ? -1 : 0;
   row.className = "studio-entry-row" +
     (isSelected ? " selected" : "") +
     (isRedacted ? " redacted" : "") +
-    (opts.compact ? " compact" : "");
+    (opts.compact ? " compact" : "") +
+    (isDisabled ? " is-stale-row" : "");
+  if (isDisabled) {
+    row.setAttribute("aria-disabled", "true");
+  }
   row.dataset.listEntryId = item.id;
   row.dataset.ui = "studio-entry-row";
 
@@ -4542,7 +6255,11 @@ function buildStudioEntryRow(item, opts = {}) {
 
   const titleEl = document.createElement("span");
   titleEl.className = "studio-entry-title";
-  titleEl.textContent = isRedacted ? st("redactedTitle") : String(item.title || st("kindEntry"));
+  if (!isRedacted && opts.highlights?.titleRanges?.length) {
+    titleEl.appendChild(applyHighlightRanges(String(item.title || st("kindEntry")), opts.highlights.titleRanges));
+  } else {
+    titleEl.textContent = isRedacted ? st("redactedTitle") : String(item.title || st("kindEntry"));
+  }
   headLine.appendChild(titleEl);
 
   if (sm.notable) {
@@ -4559,7 +6276,11 @@ function buildStudioEntryRow(item, opts = {}) {
   if (excerptRaw) {
     const excerpt = document.createElement("p");
     excerpt.className = "studio-entry-excerpt";
-    excerpt.textContent = excerptRaw;
+    if (!isRedacted && opts.highlights?.snippetRanges?.length && item.snippet) {
+      excerpt.appendChild(applyHighlightRanges(String(item.snippet), opts.highlights.snippetRanges));
+    } else {
+      excerpt.textContent = excerptRaw;
+    }
     mainCol.appendChild(excerpt);
   }
 
@@ -4569,6 +6290,19 @@ function buildStudioEntryRow(item, opts = {}) {
   const kindText = document.createElement("span");
   kindText.textContent = km.label;
   metaLine.appendChild(kindText);
+
+  if (opts.showRealmTag && item.realmPath) {
+    const sepRealm = document.createElement("span");
+    sepRealm.className = "meta-sep";
+    sepRealm.setAttribute("aria-hidden", "true");
+    sepRealm.textContent = "·";
+    const realmTag = document.createElement("span");
+    realmTag.className = "entry-realm-tag";
+    realmTag.dataset.ui = "entry-realm-tag";
+    realmTag.textContent = String(item.realmPath);
+    metaLine.appendChild(sepRealm);
+    metaLine.appendChild(realmTag);
+  }
 
   const authorName = formatAuthorName(item);
   if (authorName) {
@@ -4621,12 +6355,14 @@ function buildStudioEntryRow(item, opts = {}) {
   row.appendChild(mainCol);
 
   const openRow = () => {
+    if (isDisabled) return;
     const sel = typeof window !== "undefined" && window.getSelection ? window.getSelection() : null;
     if (sel && String(sel).trim().length > 0) return;
     void openEntryInCenter(item.id, { fromObject: Boolean(opts.fromObject) });
   };
   row.addEventListener("click", openRow);
   row.addEventListener("keydown", (ev) => {
+    if (isDisabled) return;
     if (ev.target !== row) return;
     if (ev.key === "Enter" || ev.key === " ") {
       ev.preventDefault();
@@ -4709,13 +6445,23 @@ function renderAuthScreen() {
 }
 
 function buildPresencePane() {
-  recomputeLocalPulseFreshness(Date.now());
-  const inFlight = state.inFlight || [];
-  const sortedPulses = (state.pulses || []).slice().sort(comparePulsesByActionTime);
-  const unkeyedPulses = sortedPulses.filter((p) => !p.keys || p.keys.length === 0);
-  const actorGroups = groupPulsesByActor(sortedPulses);
-  const actorGroupById = new Map(actorGroups.map((g) => [g.actorId, g]));
-  const allBucketCounts = countSessionClientBuckets(sortedPulses);
+  let inFlight = [];
+  let sortedPulses = [];
+  let unkeyedPulses = [];
+  let actorGroups = [];
+  let actorGroupById = new Map();
+  let allBucketCounts = new Map();
+
+  function recomputePresenceData() {
+    recomputeLocalPulseFreshness(Date.now());
+    inFlight = state.inFlight || [];
+    sortedPulses = (state.pulses || []).slice().sort(comparePulsesByActionTime);
+    unkeyedPulses = sortedPulses.filter((p) => !p.keys || p.keys.length === 0);
+    actorGroups = groupPulsesByActor(sortedPulses);
+    actorGroupById = new Map(actorGroups.map((g) => [g.actorId, g]));
+    allBucketCounts = countSessionClientBuckets(sortedPulses);
+  }
+  recomputePresenceData();
 
   const presencePane = document.createElement("section");
   presencePane.className = "presence-pane" + (state.presenceCollapsed ? " collapsed" : "");
@@ -4740,24 +6486,33 @@ function buildPresencePane() {
   toggleSectionBtn.className = "presence-collapse-btn";
   toggleSectionBtn.dataset.ui = "presence-section-toggle";
   toggleSectionBtn.setAttribute("aria-expanded", String(!state.presenceCollapsed));
-  toggleSectionBtn.appendChild(state.presenceCollapsed ? ICONS.chevronRight() : ICONS.chevronDown());
+  toggleSectionBtn.appendChild(ICONS.chevronRight(14));
   const pLbl = document.createElement("span");
   pLbl.textContent = st("presence");
   toggleSectionBtn.appendChild(pLbl);
-  if (state.pulses.length > 0) {
-    const totalCnt = document.createElement("span");
+  let totalCnt = null;
+  if (state.pulses.length > 0 || state.presenceCollapsed) {
+    totalCnt = document.createElement("span");
     totalCnt.className = "realm-count-muted";
+    totalCnt.dataset.ui = "presence-total-count";
     totalCnt.textContent = String(state.pulses.length);
     toggleSectionBtn.appendChild(totalCnt);
   }
   toggleSectionBtn.addEventListener("click", () => {
     state.presenceCollapsed = !state.presenceCollapsed;
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("meru-studio-presence-collapsed", state.presenceCollapsed ? "true" : "false");
+      }
+    } catch {
+      // ignore storage errors
+    }
     closePopover();
     updatePresencePanel();
   });
   presenceHeader.appendChild(toggleSectionBtn);
 
-  const pScroll = !state.presenceCollapsed ? document.createElement("div") : null;
+  let pScroll = !state.presenceCollapsed ? document.createElement("div") : null;
   if (pScroll) {
     pScroll.className = "presence-scroll";
     pScroll.dataset.ui = "presence-scroll";
@@ -5034,7 +6789,7 @@ function buildPresencePane() {
           chev.setAttribute("aria-expanded", String(!isActorCollapsed));
           chev.title = (isActorCollapsed ? st("expandActor") : st("collapseActor")) + " " + actorLabel;
           chev.setAttribute("aria-label", chev.title);
-          chev.appendChild(isActorCollapsed ? ICONS.chevronRight() : ICONS.chevronDown());
+          chev.appendChild(ICONS.chevronRight(14));
           chev.addEventListener("click", (ev) => {
             ev.stopPropagation();
             state.presenceScrollTop = pScroll.scrollTop;
@@ -5196,8 +6951,12 @@ function buildPresencePane() {
     }
   }
 
-  if (!state.presenceCollapsed) {
-    const seg = createIconSwitch({
+  let segEl = null;
+  let segLang = state.lang;
+  let segMode = state.presenceMode;
+
+  function buildModeSwitchEl() {
+    return createIconSwitch({
       uiId: "presence-mode-switch",
       ariaLabel: st("presenceGrouping"),
       options: [
@@ -5211,6 +6970,7 @@ function buildPresencePane() {
         state.presenceModeInitialized = true;
         state.presenceModeUserSet = true;
         state.presenceScrollTop = 0;
+        segMode = mKey;
         closePopover();
         if (presencePane.isConnected) {
           populatePresenceScroll(true);
@@ -5218,7 +6978,11 @@ function buildPresencePane() {
         }
       },
     });
-    presenceHeader.appendChild(seg);
+  }
+
+  if (!state.presenceCollapsed) {
+    segEl = buildModeSwitchEl();
+    presenceHeader.appendChild(segEl);
   }
   presencePane.appendChild(presenceHeader);
 
@@ -5230,12 +6994,67 @@ function buildPresencePane() {
     }
   }
 
+  presencePane._syncPresence = function syncPresenceInPlace() {
+    if (pScroll) {
+      state.presenceScrollTop = pScroll.scrollTop || 0;
+    }
+    recomputePresenceData();
+    presencePane.className = "presence-pane" + (state.presenceCollapsed ? " collapsed" : "");
+    toggleSectionBtn.setAttribute("aria-expanded", String(!state.presenceCollapsed));
+    pLbl.textContent = st("presence");
+
+    const showCount = state.pulses.length > 0 || state.presenceCollapsed;
+    if (showCount) {
+      if (!totalCnt) {
+        totalCnt = document.createElement("span");
+        totalCnt.className = "realm-count-muted";
+        totalCnt.dataset.ui = "presence-total-count";
+        toggleSectionBtn.appendChild(totalCnt);
+      }
+      totalCnt.textContent = String(state.pulses.length);
+    } else if (totalCnt) {
+      if (typeof totalCnt.remove === "function") totalCnt.remove();
+      totalCnt = null;
+    }
+
+    if (state.presenceCollapsed) {
+      if (segEl && typeof segEl.remove === "function") segEl.remove();
+      segEl = null;
+      if (pScroll && typeof pScroll.remove === "function") pScroll.remove();
+      pScroll = null;
+      scrollLoadBound = false;
+    } else {
+      if (!segEl || segLang !== state.lang || segMode !== state.presenceMode) {
+        if (segEl && typeof segEl.remove === "function") segEl.remove();
+        segLang = state.lang;
+        segMode = state.presenceMode;
+        segEl = buildModeSwitchEl();
+        presenceHeader.appendChild(segEl);
+      }
+      if (!pScroll) {
+        pScroll = document.createElement("div");
+        pScroll.className = "presence-scroll";
+        pScroll.dataset.ui = "presence-scroll";
+        scrollLoadBound = false;
+        presencePane.appendChild(pScroll);
+      }
+      populatePresenceScroll(false);
+      if (state.presenceScrollTop > 0) {
+        pScroll.scrollTop = state.presenceScrollTop;
+      }
+    }
+  };
+
   return presencePane;
 }
 
 function updatePresencePanel() {
   const existing = document.querySelector('[data-ui="presence-pane"]');
   if (!existing) return;
+  if (typeof existing._syncPresence === "function") {
+    existing._syncPresence();
+    return;
+  }
   const prevScroll = existing.querySelector(".presence-scroll")?.scrollTop || 0;
   state.presenceScrollTop = prevScroll;
   const next = buildPresencePane();
@@ -5244,9 +7063,498 @@ function updatePresencePanel() {
   if (nextScroll && prevScroll > 0) nextScroll.scrollTop = prevScroll;
 }
 
+const activeSubtreeAnims = new Map();
+
+function cancelAllSubtreeAnimations() {
+  for (const anim of activeSubtreeAnims.values()) {
+    try {
+      anim.cancel();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  activeSubtreeAnims.clear();
+  state.sidebarAnimatingCount = 0;
+  state.pendingSidebarRefresh = false;
+}
+
+function flushPendingSidebarRefresh() {
+  if (!state.pendingSidebarRefresh) return;
+  if (state.sidebarAnimatingCount > 0 || state.sidebarResizing) return;
+  state.pendingSidebarRefresh = false;
+  replaceSidebarInPlace();
+}
+
+function buildSubtreeWrapper(subtreeKey, contentEl, opts = {}) {
+  const sub = document.createElement("div");
+  sub.className =
+    "nav-subtree" +
+    (opts.isLarge ? " is-large" : "") +
+    (opts.open ? " is-open" : "") +
+    (opts.noAnim ? " no-anim" : "");
+  sub.dataset.subtreeKey = subtreeKey;
+  const inner = document.createElement("div");
+  inner.className = "nav-subtree-inner";
+  if (contentEl) inner.appendChild(contentEl);
+  sub.appendChild(inner);
+  return sub;
+}
+
+function patchSubtree(hostEl, subtreeKey, shouldOpen, buildContentFn, isLarge = false) {
+  if (!hostEl) return;
+  const prevAnim = activeSubtreeAnims.get(subtreeKey);
+  if (prevAnim) {
+    prevAnim.cancel();
+  }
+
+  const reducedMotion = Boolean(
+    typeof window !== "undefined" &&
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  const existing = hostEl.querySelector(
+    ':scope > .nav-subtree[data-subtree-key="' + CSS.escape(subtreeKey) + '"]',
+  );
+
+  if (shouldOpen) {
+    const sub = existing || buildSubtreeWrapper(subtreeKey, buildContentFn(), {
+      open: reducedMotion,
+      noAnim: reducedMotion,
+      isLarge,
+    });
+    if (!existing) {
+      hostEl.appendChild(sub);
+    } else {
+      sub.classList.remove("no-anim");
+    }
+    if (reducedMotion) {
+      sub.classList.add("is-open");
+      return;
+    }
+
+    let settled = false;
+    let fallbackTimer = 0;
+    const expectedProp = sub.classList.contains("is-large") ? "opacity" : "grid-template-rows";
+    const finalize = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      sub.removeEventListener("transitionend", onEnd);
+      activeSubtreeAnims.delete(subtreeKey);
+      state.sidebarAnimatingCount = Math.max(0, state.sidebarAnimatingCount - 1);
+      flushPendingSidebarRefresh();
+    };
+    const onEnd = (ev) => {
+      if (ev.target !== sub || ev.propertyName !== expectedProp) return;
+      finalize();
+    };
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      sub.removeEventListener("transitionend", onEnd);
+      activeSubtreeAnims.delete(subtreeKey);
+      state.sidebarAnimatingCount = Math.max(0, state.sidebarAnimatingCount - 1);
+    };
+
+    void sub.offsetHeight;
+    state.sidebarAnimatingCount += 1;
+    activeSubtreeAnims.set(subtreeKey, { cancel });
+    sub.addEventListener("transitionend", onEnd);
+    fallbackTimer = setTimeout(finalize, SUBTREE_FALLBACK_MS);
+    sub.classList.add("is-open");
+    return;
+  }
+
+  if (!existing) return;
+  if (reducedMotion) {
+    existing.remove();
+    return;
+  }
+
+  let settled = false;
+  let fallbackTimer = 0;
+  const expectedProp = existing.classList.contains("is-large") ? "opacity" : "grid-template-rows";
+  const finalize = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(fallbackTimer);
+    existing.removeEventListener("transitionend", onEnd);
+    activeSubtreeAnims.delete(subtreeKey);
+    existing.remove();
+    state.sidebarAnimatingCount = Math.max(0, state.sidebarAnimatingCount - 1);
+    flushPendingSidebarRefresh();
+  };
+  const onEnd = (ev) => {
+    if (ev.target !== existing || ev.propertyName !== expectedProp) return;
+    finalize();
+  };
+  const cancel = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(fallbackTimer);
+    existing.removeEventListener("transitionend", onEnd);
+    activeSubtreeAnims.delete(subtreeKey);
+    state.sidebarAnimatingCount = Math.max(0, state.sidebarAnimatingCount - 1);
+  };
+
+  existing.classList.remove("no-anim");
+  void existing.offsetHeight;
+  state.sidebarAnimatingCount += 1;
+  activeSubtreeAnims.set(subtreeKey, { cancel });
+  existing.addEventListener("transitionend", onEnd);
+  fallbackTimer = setTimeout(finalize, SUBTREE_FALLBACK_MS);
+  existing.classList.remove("is-open");
+}
+
+function getActiveRealmPathSet() {
+  const activeRealmSet = new Set();
+  for (const p of state.pulses || []) {
+    if (!p.active || p.sessionId === state.selfPulseSessionId) continue;
+    if (p.realmPath) activeRealmSet.add(p.realmPath);
+  }
+  return activeRealmSet;
+}
+
+function countRealmDescendants(node) {
+  if (!node || !Array.isArray(node.children)) return 0;
+  let total = 0;
+  for (const child of node.children) {
+    total += 1 + countRealmDescendants(child);
+  }
+  return total;
+}
+
+function findRealmTreeNodeById(realmId, nodes = getEffectiveRealmTree(), depth = 0) {
+  for (const node of nodes || []) {
+    if (!node || !node.realm) continue;
+    const effectiveDepth = node.realm.path === "/inbox" ? 0 : Math.min(depth, 5);
+    if (node.realm.id === realmId) {
+      return { node, effectiveDepth };
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const hit = findRealmTreeNodeById(realmId, node.children, effectiveDepth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function findObjectTreeNodeById(objectId, nodes = state.objectTree, depth = 0) {
+  for (const node of nodes || []) {
+    if (!node || !node.object) continue;
+    const effectiveDepth = Math.min(depth, 4);
+    if (node.object.id === objectId) {
+      return { node, effectiveDepth };
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const hit = findObjectTreeNodeById(objectId, node.children, effectiveDepth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function populateRealmRowRightMeta(selectBtn, node, isCollapsed, activeRealmSet) {
+  const r = node.realm;
+  const prevRight = selectBtn.querySelector(":scope > .realm-row-right");
+  if (prevRight) prevRight.remove();
+
+  const rightMeta = document.createElement("span");
+  rightMeta.className = "realm-row-right";
+  const directActive = activeRealmSet.has(r.path);
+  const activeDescendants = isCollapsed
+    ? collectActiveDescendantPaths(node, activeRealmSet)
+    : [];
+  if (directActive || activeDescendants.length > 0) {
+    const liveDot = document.createElement("span");
+    liveDot.className = "status-dot realm-live-dot";
+    liveDot.dataset.ui = "realm-live-dot";
+    if (!directActive && activeDescendants.length > 0) {
+      liveDot.dataset.inherited = "true";
+      liveDot.title = st("activeInChildren") + ": " + activeDescendants.join(", ");
+    } else {
+      liveDot.title = st("activeHere");
+    }
+    rightMeta.appendChild(liveDot);
+  }
+
+  const rc = state.realmCounts[r.path] || node.counts;
+  if (r.path === "/inbox" && state.inboxEntries.length > 0) {
+    const cnt = document.createElement("span");
+    cnt.className = "queue-count";
+    cnt.textContent = String(state.inboxEntries.length);
+    rightMeta.appendChild(cnt);
+  } else if (rc && (rc.subtreeConclusions || rc.directConclusions)) {
+    const cnt = document.createElement("span");
+    cnt.className = "realm-count-muted";
+    cnt.textContent = fmtNum(
+      r.path === "/" || isCollapsed
+        ? (rc.subtreeConclusions || rc.directConclusions)
+        : (rc.directConclusions || rc.subtreeConclusions),
+    );
+    rightMeta.appendChild(cnt);
+  }
+  if (rightMeta.childNodes.length > 0) {
+    selectBtn.appendChild(rightMeta);
+  }
+}
+
+function buildRealmTreeItem(node, depth, activeRealmSet) {
+  const r = node.realm;
+  if (!r) return document.createDocumentFragment();
+  const children = Array.isArray(node.children) ? node.children : [];
+  const hasChildren = children.length > 0;
+  const isCollapsed = hasChildren && state.collapsedRealmIds.has(r.id);
+  const effectiveDepth = r.path === "/inbox" ? 0 : Math.min(depth, 5);
+
+  const item = document.createElement("div");
+  item.className = "nav-tree-item";
+  item.dataset.realmItem = r.id;
+
+  const row = document.createElement("div");
+  const isRealmActive = r.path === state.activeRealmPath && !state.selectedObject && !state.unfiledTriageOpen;
+  row.className = "realm-row realm-depth-" + effectiveDepth + (isRealmActive ? " active" : "");
+  row.dataset.realmPath = r.path;
+  row.dataset.realmId = r.id;
+
+  if (hasChildren) {
+    const chev = document.createElement("button");
+    chev.type = "button";
+    chev.className = "realm-chevron-btn";
+    chev.dataset.ui = "realm-chevron";
+    chev.dataset.realmId = r.id;
+    chev.dataset.realmPath = r.path;
+    chev.setAttribute("aria-expanded", String(!isCollapsed));
+    const chevLabel = (isCollapsed ? st("expandRealm") : st("collapseRealm")) + ": " + r.path;
+    chev.title = chevLabel;
+    chev.setAttribute("aria-label", chevLabel);
+    chev.appendChild(ICONS.chevronRight(14));
+    chev.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleRealmCollapsed(r.id);
+    });
+    row.appendChild(chev);
+  } else {
+    const spacer = document.createElement("span");
+    spacer.className = "realm-chevron-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    row.appendChild(spacer);
+  }
+
+  const selectBtn = document.createElement("button");
+  selectBtn.type = "button";
+  selectBtn.className = "realm-select-btn";
+  selectBtn.dataset.realmPath = r.path;
+
+  const left = document.createElement("span");
+  left.className = "realm-row-left";
+  const ico = document.createElement("span");
+  ico.className = "realm-icon";
+  ico.appendChild(r.path === "/inbox" ? ICONS.inbox(16) : ICONS.realm(16));
+  const name = document.createElement("span");
+  name.className = "realm-label";
+  if (r.path === "/") {
+    name.textContent = st("rootRealm") + " (/)";
+  } else if (r.path === "/inbox") {
+    name.textContent = st("tabInbox");
+  } else if (pathDepth(r.path) >= 2) {
+    name.textContent = r.slug || r.path.split("/").pop();
+  } else {
+    name.textContent = r.path;
+  }
+  name.title = r.path === "/inbox" ? st("inboxTooltip") : ((r.name || r.path) + " (" + r.path + ")");
+  if (r.path === "/inbox") {
+    selectBtn.title = st("inboxTooltip");
+  }
+  left.appendChild(ico);
+  left.appendChild(name);
+  selectBtn.appendChild(left);
+
+  populateRealmRowRightMeta(selectBtn, node, isCollapsed, activeRealmSet);
+
+  selectBtn.addEventListener("click", () => { void selectRealm(r.path); });
+  row.appendChild(selectBtn);
+  item.appendChild(row);
+
+  if (hasChildren && !isCollapsed) {
+    const kidsFrag = document.createDocumentFragment();
+    for (const child of children) {
+      kidsFrag.appendChild(buildRealmTreeItem(child, effectiveDepth + 1, activeRealmSet));
+    }
+    const sub = buildSubtreeWrapper("realm:" + r.id, kidsFrag, {
+      open: true,
+      noAnim: true,
+      isLarge: countRealmDescendants(node) > SUBTREE_LARGE_THRESHOLD,
+    });
+    item.appendChild(sub);
+  }
+  return item;
+}
+
+function populateObjectRowRightMeta(btn, hasChildren, nodeExpanded, childCount) {
+  const prevRight = btn.querySelector(":scope > .realm-row-right");
+  if (prevRight) prevRight.remove();
+  if (hasChildren && !nodeExpanded) {
+    const rightMeta = document.createElement("span");
+    rightMeta.className = "realm-row-right";
+    const cnt = document.createElement("span");
+    cnt.className = "realm-count-muted";
+    cnt.textContent = fmtNum(childCount);
+    rightMeta.appendChild(cnt);
+    btn.appendChild(rightMeta);
+  }
+}
+
+function buildObjectForestItem(node, depth, activeObjRef) {
+  const obj = node?.object;
+  if (!obj) return document.createDocumentFragment();
+  const children = Array.isArray(node.children) ? node.children : [];
+  const hasChildren = children.length > 0;
+  const nodeExpanded = hasChildren && state.expandedObjectNodeIds.has(obj.id);
+  const canonicalRef = getCanonicalRefForObject(obj);
+  const effDepth = Math.min(depth, 4);
+
+  const item = document.createElement("div");
+  item.className = "nav-tree-item";
+  item.dataset.objectItem = obj.id;
+
+  const row = document.createElement("div");
+  row.className = "obj-forest-row obj-depth-" + effDepth + (activeObjRef && activeObjRef === canonicalRef ? " active" : "");
+  row.dataset.ui = "sidebar-object-row";
+  row.dataset.objectId = obj.id;
+  row.dataset.objectRef = canonicalRef;
+
+  if (hasChildren) {
+    const chev = document.createElement("button");
+    chev.type = "button";
+    chev.className = "realm-chevron-btn";
+    chev.dataset.ui = "object-node-chevron";
+    chev.dataset.objectId = obj.id;
+    chev.setAttribute("aria-expanded", String(nodeExpanded));
+    const chevLbl = (nodeExpanded ? st("collapseObjectChildren") : st("expandObjectChildren")) + ": " + canonicalRef;
+    chev.title = chevLbl;
+    chev.setAttribute("aria-label", chevLbl);
+    chev.appendChild(ICONS.chevronRight(14));
+    chev.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleObjectNodeExpanded(obj.id);
+    });
+    row.appendChild(chev);
+  } else {
+    const spacer = document.createElement("span");
+    spacer.className = "realm-chevron-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    row.appendChild(spacer);
+  }
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "realm-select-btn obj-forest-select-btn";
+  btn.dataset.objectRef = canonicalRef;
+
+  const left = document.createElement("span");
+  left.className = "realm-row-left";
+  const objIco = document.createElement("span");
+  objIco.className = "realm-icon obj-forest-icon";
+  objIco.appendChild(iconForObjectKind(obj.kind, 16));
+  const nm = document.createElement("span");
+  nm.className = "realm-label";
+  nm.textContent = String(obj.name || canonicalRef);
+  nm.title = canonicalRef;
+  left.appendChild(objIco);
+  left.appendChild(nm);
+  btn.appendChild(left);
+
+  populateObjectRowRightMeta(btn, hasChildren, nodeExpanded, children.length);
+
+  btn.addEventListener("click", () => {
+    state.mobileNavOpen = false;
+    state.unfiledTriageOpen = false;
+    void selectObjectByRef(canonicalRef, false);
+  });
+  row.appendChild(btn);
+  item.appendChild(row);
+
+  if (hasChildren && nodeExpanded) {
+    const kidsFrag = document.createDocumentFragment();
+    const sortedKids = children.slice().sort((a, b) =>
+      String(a.object?.name || "").localeCompare(String(b.object?.name || ""), undefined, { sensitivity: "base" }),
+    );
+    for (const ch of sortedKids) {
+      kidsFrag.appendChild(buildObjectForestItem(ch, effDepth + 1, activeObjRef));
+    }
+    const sub = buildSubtreeWrapper("obj:" + obj.id, kidsFrag, {
+      open: true,
+      noAnim: true,
+      isLarge: countObjectSubtree(node) - 1 > SUBTREE_LARGE_THRESHOLD,
+    });
+    item.appendChild(sub);
+  }
+
+  return item;
+}
+
+function buildObjectKindSubtreeInner(grp, activeObjRef) {
+  const listWrap = document.createElement("div");
+  listWrap.className = "obj-kind-children";
+  listWrap.dataset.ui = "sidebar-object-kind-children";
+  listWrap.dataset.objectKind = grp.kind;
+  for (const rootObjNode of grp.roots) {
+    listWrap.appendChild(buildObjectForestItem(rootObjNode, 0, activeObjRef));
+  }
+  return listWrap;
+}
+
+function captureSidebarFocusKey(sidebarEl) {
+  const active = document.activeElement;
+  if (!active || !(active instanceof HTMLElement) || !sidebarEl.contains(active)) {
+    return null;
+  }
+  return {
+    ui: active.dataset.ui || "",
+    realmId: active.dataset.realmId || "",
+    realmPath: active.dataset.realmPath || "",
+    objectKind: active.dataset.objectKind || "",
+    objectId: active.dataset.objectId || "",
+    objectRef: active.dataset.objectRef || "",
+    actorId: active.dataset.actorId || "",
+    sessionId: active.dataset.sessionId || "",
+    workKey: active.dataset.workKey || "",
+  };
+}
+
+function restoreSidebarFocusKey(sidebarEl, snap) {
+  if (!snap || !sidebarEl) return;
+  const parts = [];
+  if (snap.ui) parts.push('[data-ui="' + CSS.escape(snap.ui) + '"]');
+  if (snap.realmId) parts.push('[data-realm-id="' + CSS.escape(snap.realmId) + '"]');
+  else if (snap.realmPath) parts.push('[data-realm-path="' + CSS.escape(snap.realmPath) + '"]');
+  if (snap.objectKind) parts.push('[data-object-kind="' + CSS.escape(snap.objectKind) + '"]');
+  if (snap.objectId) parts.push('[data-object-id="' + CSS.escape(snap.objectId) + '"]');
+  else if (snap.objectRef) parts.push('[data-object-ref="' + CSS.escape(snap.objectRef) + '"]');
+  if (snap.sessionId) parts.push('[data-session-id="' + CSS.escape(snap.sessionId) + '"]');
+  else if (snap.actorId) parts.push('[data-actor-id="' + CSS.escape(snap.actorId) + '"]');
+  if (snap.workKey) parts.push('[data-work-key="' + CSS.escape(snap.workKey) + '"]');
+  if (parts.length === 0) return;
+  const target = sidebarEl.querySelector(parts.join(""));
+  if (target && typeof target.focus === "function") {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+  }
+}
+
 function replaceSidebarInPlace() {
+  if (state.sidebarAnimatingCount > 0 || state.sidebarResizing) {
+    state.pendingSidebarRefresh = true;
+    return;
+  }
   const existing = document.querySelector(".studio-sidebar");
   if (!existing) return;
+  const focusSnap = captureSidebarFocusKey(existing);
   const realmTop = existing.querySelector(".sidebar-scroll")?.scrollTop || 0;
   const presenceTop = existing.querySelector(".presence-scroll")?.scrollTop || 0;
   state.presenceScrollTop = presenceTop;
@@ -5256,6 +7564,183 @@ function replaceSidebarInPlace() {
   if (nextRealmScroll) nextRealmScroll.scrollTop = realmTop;
   const nextPresenceScroll = next.querySelector(".presence-scroll");
   if (nextPresenceScroll) nextPresenceScroll.scrollTop = presenceTop;
+  syncSidebarAccessibility();
+  restoreSidebarFocusKey(next, focusSnap);
+}
+
+function buildSidebarResizeHandle(shell) {
+  const handle = document.createElement("div");
+  handle.className = "sidebar-resize-handle";
+  handle.dataset.ui = "sidebar-resize-handle";
+  handle.setAttribute("role", "separator");
+  handle.setAttribute("aria-orientation", "vertical");
+  handle.setAttribute("aria-label", st("resizeSidebar"));
+  handle.title = st("resizeSidebarTooltip");
+
+  let activePointerId = null;
+  let startX = 0;
+  let startWidth = SIDEBAR_DEFAULT_W;
+  let pendingWidth = SIDEBAR_DEFAULT_W;
+  let rafId = 0;
+
+  const flushWidth = () => {
+    rafId = 0;
+    applySidebarWidthVar(pendingWidth);
+  };
+
+  const finishResize = (ev, persist) => {
+    if (activePointerId === null || (ev && ev.pointerId !== activePointerId)) return;
+    const pid = activePointerId;
+    activePointerId = null;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    const finalW = applySidebarWidthVar(pendingWidth);
+    handle.classList.remove("is-dragging");
+    shell.classList.remove("is-resizing");
+    state.sidebarResizing = false;
+    try {
+      if (handle.hasPointerCapture && handle.hasPointerCapture(pid)) {
+        handle.releasePointerCapture(pid);
+      }
+    } catch {
+      // ignore pointer capture errors
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(finalW));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    flushPendingSidebarRefresh();
+  };
+
+  handle.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || window.innerWidth <= 780 || state.sidebarCollapsed) return;
+    ev.preventDefault();
+    activePointerId = ev.pointerId;
+    startX = ev.clientX;
+    const asideEl = shell.querySelector(".studio-sidebar");
+    const measured = asideEl ? asideEl.getBoundingClientRect().width : 0;
+    startWidth = clampSidebarWidth(measured || loadSavedSidebarWidth());
+    pendingWidth = startWidth;
+    state.sidebarResizing = true;
+    handle.classList.add("is-dragging");
+    shell.classList.add("is-resizing");
+    try {
+      handle.setPointerCapture(ev.pointerId);
+    } catch {
+      // ignore pointer capture errors
+    }
+  });
+
+  handle.addEventListener("pointermove", (ev) => {
+    if (activePointerId === null || ev.pointerId !== activePointerId) return;
+    pendingWidth = clampSidebarWidth(startWidth + (ev.clientX - startX));
+    if (!rafId) {
+      rafId = requestAnimationFrame(flushWidth);
+    }
+  });
+
+  handle.addEventListener("pointerup", (ev) => finishResize(ev, true));
+  handle.addEventListener("pointercancel", (ev) => finishResize(ev, true));
+  handle.addEventListener("lostpointercapture", (ev) => finishResize(ev, true));
+
+  handle.addEventListener("dblclick", (ev) => {
+    ev.preventDefault();
+    applySidebarWidthVar(SIDEBAR_DEFAULT_W);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(SIDEBAR_DEFAULT_W));
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  return handle;
+}
+
+function syncSidebarAccessibility(shellEl = null, opts = {}) {
+  const root = shellEl || (typeof document !== "undefined" ? document.querySelector(".studio-shell") : null);
+  if (!root) return;
+  const isMobile = typeof window !== "undefined" && window.innerWidth <= 780;
+  const isVisible = isMobile ? Boolean(state.mobileNavOpen) : !state.sidebarCollapsed;
+  const aside = root.querySelector(".studio-sidebar");
+  const toggleBtn = root.querySelector('[data-ui="sidebar-toggle-btn"]');
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  const focusInsideAside = Boolean(aside && activeEl && typeof aside.contains === "function" && aside.contains(activeEl));
+
+  if (aside) {
+    aside.inert = !isVisible;
+    aside.setAttribute("aria-hidden", String(!isVisible));
+  }
+  if (toggleBtn) {
+    const tip = isVisible ? st("collapseSidebarTooltip") : st("expandSidebarTooltip");
+    toggleBtn.title = tip;
+    toggleBtn.setAttribute("aria-label", tip);
+    toggleBtn.setAttribute("aria-expanded", String(isVisible));
+  }
+  if (
+    !isVisible &&
+    (opts.returnFocus ||
+      focusInsideAside ||
+      (opts.wasMobileDrawer && (!activeEl || activeEl === document.body)))
+  ) {
+    if (toggleBtn && typeof toggleBtn.focus === "function") {
+      try { toggleBtn.focus(); } catch {}
+    }
+  }
+}
+
+function closeMobileNav(opts = {}) {
+  if (!state.mobileNavOpen) return false;
+  const shell = typeof document !== "undefined" ? document.querySelector(".studio-shell") : null;
+  const aside = shell ? shell.querySelector(".studio-sidebar") : null;
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  const focusWasInAsideOrBody = Boolean(
+    !activeEl ||
+      activeEl === document.body ||
+      (aside && typeof aside.contains === "function" && aside.contains(activeEl)),
+  );
+  state.mobileNavOpen = false;
+  if (shell) {
+    shell.classList.remove("mobile-nav-open");
+    syncSidebarAccessibility(shell, {
+      returnFocus: opts.returnFocus !== false && focusWasInAsideOrBody,
+      wasMobileDrawer: true,
+    });
+  }
+  return true;
+}
+
+function toggleSidebarCollapsed() {
+  if (!state.whoami) return;
+  if (window.innerWidth <= 780) {
+    if (state.mobileNavOpen) {
+      closeMobileNav({ returnFocus: true });
+      return;
+    }
+    state.mobileNavOpen = true;
+    const shell = document.querySelector(".studio-shell");
+    if (shell) {
+      shell.classList.add("mobile-nav-open");
+      syncSidebarAccessibility(shell);
+      return;
+    }
+    render();
+    return;
+  }
+  state.sidebarCollapsed = !state.sidebarCollapsed;
+  persistSidebarCollapsed(state.sidebarCollapsed);
+  closePopover();
+  const shell = document.querySelector(".studio-shell");
+  if (shell) {
+    shell.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    syncSidebarAccessibility(shell);
+    return;
+  }
+  render();
 }
 
 function buildSidebar() {
@@ -5287,142 +7772,32 @@ function buildSidebar() {
   const scroll = document.createElement("div");
   scroll.className = "sidebar-scroll sidebar-realms-scroll";
 
+  ensureCollapsedRealmsLoaded();
+  ensureExpandedObjectKindsLoaded();
+  const activeRealmSet = getActiveRealmPathSet();
+
+  const realmsSection = document.createElement("div");
+  realmsSection.className = "sidebar-nav-section";
+
   const realmLabel = document.createElement("div");
   realmLabel.className = "nav-group-label";
   realmLabel.textContent = st("realms");
-  scroll.appendChild(realmLabel);
+  realmsSection.appendChild(realmLabel);
 
-  ensureCollapsedRealmsLoaded();
-  const activeRealmSet = new Set();
-  for (const p of state.pulses || []) {
-    if (!p.active || p.sessionId === state.selfPulseSessionId) continue;
-    if (p.realmPath) activeRealmSet.add(p.realmPath);
-  }
-
-  function appendRealmTreeNode(node, depth) {
-    const r = node.realm;
-    if (!r) return;
-    const children = Array.isArray(node.children) ? node.children : [];
-    const hasChildren = children.length > 0;
-    const isCollapsed = hasChildren && state.collapsedRealmIds.has(r.id);
-    const effectiveDepth = r.path === "/inbox" ? 0 : Math.min(depth, 5);
-
-    const row = document.createElement("div");
-    const isRealmActive = r.path === state.activeRealmPath && !state.selectedObject && !state.unfiledTriageOpen;
-    row.className = "realm-row realm-depth-" + effectiveDepth + (isRealmActive ? " active" : "");
-    row.dataset.realmPath = r.path;
-    row.dataset.realmId = r.id;
-
-    if (hasChildren) {
-      const chev = document.createElement("button");
-      chev.type = "button";
-      chev.className = "realm-chevron-btn";
-      chev.dataset.ui = "realm-chevron";
-      chev.dataset.realmId = r.id;
-      chev.dataset.realmPath = r.path;
-      chev.setAttribute("aria-expanded", String(!isCollapsed));
-      const chevLabel = (isCollapsed ? st("expandRealm") : st("collapseRealm")) + ": " + r.path;
-      chev.title = chevLabel;
-      chev.setAttribute("aria-label", chevLabel);
-      chev.appendChild(isCollapsed ? ICONS.chevronRight() : ICONS.chevronDown());
-      chev.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        toggleRealmCollapsed(r.id);
-      });
-      row.appendChild(chev);
-    } else {
-      const spacer = document.createElement("span");
-      spacer.className = "realm-chevron-spacer";
-      spacer.setAttribute("aria-hidden", "true");
-      row.appendChild(spacer);
-    }
-
-    const selectBtn = document.createElement("button");
-    selectBtn.type = "button";
-    selectBtn.className = "realm-select-btn";
-    selectBtn.dataset.realmPath = r.path;
-
-    const left = document.createElement("span");
-    left.className = "realm-row-left";
-    const ico = document.createElement("span");
-    ico.className = "realm-icon";
-    ico.appendChild(r.path === "/inbox" ? ICONS.inbox() : ICONS.realm());
-    const name = document.createElement("span");
-    name.className = "realm-label";
-    if (r.path === "/") {
-      name.textContent = st("rootRealm") + " (/)";
-    } else if (r.path === "/inbox") {
-      name.textContent = st("tabInbox");
-    } else if (pathDepth(r.path) >= 2) {
-      name.textContent = r.slug || r.path.split("/").pop();
-    } else {
-      name.textContent = r.path;
-    }
-    name.title = r.path === "/inbox" ? st("inboxTooltip") : ((r.name || r.path) + " (" + r.path + ")");
-    if (r.path === "/inbox") {
-      selectBtn.title = st("inboxTooltip");
-    }
-    left.appendChild(ico);
-    left.appendChild(name);
-    selectBtn.appendChild(left);
-
-    const rightMeta = document.createElement("span");
-    rightMeta.className = "realm-row-right";
-    const directActive = activeRealmSet.has(r.path);
-    const activeDescendants = isCollapsed
-      ? collectActiveDescendantPaths(node, activeRealmSet)
-      : [];
-    if (directActive || activeDescendants.length > 0) {
-      const liveDot = document.createElement("span");
-      liveDot.className = "status-dot realm-live-dot";
-      liveDot.dataset.ui = "realm-live-dot";
-      if (!directActive && activeDescendants.length > 0) {
-        liveDot.dataset.inherited = "true";
-        liveDot.title = st("activeInChildren") + ": " + activeDescendants.join(", ");
-      } else {
-        liveDot.title = st("activeHere");
-      }
-      rightMeta.appendChild(liveDot);
-    }
-
-    const rc = state.realmCounts[r.path] || node.counts;
-    if (r.path === "/inbox" && state.inboxEntries.length > 0) {
-      const cnt = document.createElement("span");
-      cnt.className = "queue-count";
-      cnt.textContent = String(state.inboxEntries.length);
-      rightMeta.appendChild(cnt);
-    } else if (rc && (rc.subtreeConclusions || rc.directConclusions)) {
-      const cnt = document.createElement("span");
-      cnt.className = "realm-count-muted";
-      cnt.textContent = fmtNum(
-        r.path === "/" || isCollapsed
-          ? (rc.subtreeConclusions || rc.directConclusions)
-          : (rc.directConclusions || rc.subtreeConclusions),
-      );
-      rightMeta.appendChild(cnt);
-    }
-    if (rightMeta.childNodes.length > 0) {
-      selectBtn.appendChild(rightMeta);
-    }
-
-    selectBtn.addEventListener("click", () => { void selectRealm(r.path); });
-    row.appendChild(selectBtn);
-    scroll.appendChild(row);
-
-    if (hasChildren && !isCollapsed) {
-      for (const child of children) {
-        appendRealmTreeNode(child, effectiveDepth + 1);
-      }
-    }
-  }
-
+  const realmList = document.createElement("div");
+  realmList.className = "sidebar-realm-list";
   for (const rootNode of getEffectiveRealmTree()) {
-    appendRealmTreeNode(rootNode, 0);
+    realmList.appendChild(buildRealmTreeItem(rootNode, 0, activeRealmSet));
   }
+  realmsSection.appendChild(realmList);
+  scroll.appendChild(realmsSection);
 
   // Collapsible Root-kind Object Forest (populated strictly from tree.objectTree; default collapsed, lazy-rendered)
   const objectKindGroups = groupObjectForestByKind();
   if (objectKindGroups.length > 0) {
+    const objectsSection = document.createElement("div");
+    objectsSection.className = "sidebar-nav-section sidebar-objects-section";
+
     const objLabelRow = document.createElement("div");
     objLabelRow.className = "nav-group-label-row nav-group-label-objects";
     const objLabel = document.createElement("div");
@@ -5430,6 +7805,18 @@ function buildSidebar() {
     objLabel.dataset.ui = "sidebar-object-forest-label";
     objLabel.textContent = st("objectsForest");
     objLabelRow.appendChild(objLabel);
+    const objActions = document.createElement("div");
+    objActions.className = "nav-group-actions";
+
+    const searchObjBtn = makeIconBtn(
+      ICONS.search(13),
+      st("sidebarQuickFindObjects"),
+      () => openSearchModal({ objectOnly: true, openerEl: searchObjBtn }),
+      "nav-group-add-btn nav-group-search-btn",
+    );
+    searchObjBtn.dataset.ui = "sidebar-search-objects-btn";
+    objActions.appendChild(searchObjBtn);
+
     const addObjBtn = makeIconBtn(
       ICONS.plus(),
       st("newObjectTooltip"),
@@ -5437,102 +7824,23 @@ function buildSidebar() {
       "nav-group-add-btn",
     );
     addObjBtn.dataset.ui = "sidebar-new-object-btn";
-    objLabelRow.appendChild(addObjBtn);
-    scroll.appendChild(objLabelRow);
+    objActions.appendChild(addObjBtn);
+    objLabelRow.appendChild(objActions);
+    objectsSection.appendChild(objLabelRow);
 
     const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
-
-    const appendObjectForestNode = (container, node, depth) => {
-      const obj = node?.object;
-      if (!obj) return;
-      const children = Array.isArray(node.children) ? node.children : [];
-      const hasChildren = children.length > 0;
-      const nodeExpanded = hasChildren && state.expandedObjectNodeIds.has(obj.id);
-      const canonicalRef = getCanonicalRefForObject(obj);
-      const effDepth = Math.min(depth, 4);
-
-      const row = document.createElement("div");
-      row.className = "obj-forest-row obj-depth-" + effDepth + (activeObjRef && activeObjRef === canonicalRef ? " active" : "");
-      row.dataset.ui = "sidebar-object-row";
-      row.dataset.objectId = obj.id;
-      row.dataset.objectRef = canonicalRef;
-
-      if (hasChildren) {
-        const chev = document.createElement("button");
-        chev.type = "button";
-        chev.className = "realm-chevron-btn";
-        chev.dataset.ui = "object-node-chevron";
-        chev.dataset.objectId = obj.id;
-        chev.setAttribute("aria-expanded", String(nodeExpanded));
-        const chevLbl = (nodeExpanded ? st("collapseObjectChildren") : st("expandObjectChildren")) + ": " + canonicalRef;
-        chev.title = chevLbl;
-        chev.setAttribute("aria-label", chevLbl);
-        chev.appendChild(nodeExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
-        chev.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          toggleObjectNodeExpanded(obj.id);
-        });
-        row.appendChild(chev);
-      } else {
-        const spacer = document.createElement("span");
-        spacer.className = "realm-chevron-spacer";
-        spacer.setAttribute("aria-hidden", "true");
-        row.appendChild(spacer);
-      }
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "realm-select-btn obj-forest-select-btn";
-      btn.dataset.objectRef = canonicalRef;
-
-      const left = document.createElement("span");
-      left.className = "realm-row-left";
-      const objIco = document.createElement("span");
-      objIco.className = "realm-icon obj-forest-icon";
-      objIco.appendChild(iconForObjectKind(obj.kind, 13));
-      const nm = document.createElement("span");
-      nm.className = "realm-label";
-      nm.textContent = String(obj.name || canonicalRef);
-      nm.title = canonicalRef;
-      left.appendChild(objIco);
-      left.appendChild(nm);
-      btn.appendChild(left);
-
-      if (hasChildren && !nodeExpanded) {
-        const rightMeta = document.createElement("span");
-        rightMeta.className = "realm-row-right";
-        const cnt = document.createElement("span");
-        cnt.className = "realm-count-muted";
-        cnt.textContent = fmtNum(children.length);
-        rightMeta.appendChild(cnt);
-        btn.appendChild(rightMeta);
-      }
-
-      btn.addEventListener("click", () => {
-        state.mobileNavOpen = false;
-        state.unfiledTriageOpen = false;
-        void selectObjectByRef(canonicalRef, false);
-      });
-      row.appendChild(btn);
-      container.appendChild(row);
-
-      if (hasChildren && nodeExpanded) {
-        const sortedKids = children.slice().sort((a, b) =>
-          String(a.object?.name || "").localeCompare(String(b.object?.name || ""), undefined, { sensitivity: "base" }),
-        );
-        for (const ch of sortedKids) {
-          appendObjectForestNode(container, ch, effDepth + 1);
-        }
-      }
-    };
 
     const forestWrap = document.createElement("div");
     forestWrap.className = "sidebar-object-forest";
     forestWrap.dataset.ui = "sidebar-object-forest";
-    scroll.appendChild(forestWrap);
+    objectsSection.appendChild(forestWrap);
 
     for (const grp of objectKindGroups) {
       const isExpanded = state.expandedObjectKinds.has(grp.kind);
+      const groupWrap = document.createElement("div");
+      groupWrap.className = "obj-kind-group";
+      groupWrap.dataset.objectKindGroup = grp.kind;
+
       const grpRow = document.createElement("button");
       grpRow.type = "button";
       grpRow.className = "obj-kind-group-btn" + (isExpanded ? " expanded" : "");
@@ -5545,11 +7853,11 @@ function buildSidebar() {
 
       const chevSpan = document.createElement("span");
       chevSpan.className = "obj-kind-chev";
-      chevSpan.appendChild(isExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+      chevSpan.appendChild(ICONS.chevronRight(14));
 
       const icoSpan = document.createElement("span");
       icoSpan.className = "realm-icon";
-      icoSpan.appendChild(iconForObjectKind(grp.kind, 14));
+      icoSpan.appendChild(iconForObjectKind(grp.kind, 16));
 
       const lblSpan = document.createElement("span");
       lblSpan.className = "obj-kind-label";
@@ -5566,20 +7874,21 @@ function buildSidebar() {
       grpRow.addEventListener("click", () => {
         toggleObjectKindExpanded(grp.kind);
       });
-      forestWrap.appendChild(grpRow);
+      groupWrap.appendChild(grpRow);
 
       // Lazy render: child object rows are mounted ONLY when this root-kind group is expanded
       if (isExpanded) {
-        const listWrap = document.createElement("div");
-        listWrap.className = "obj-kind-children";
-        listWrap.dataset.ui = "sidebar-object-kind-children";
-        listWrap.dataset.objectKind = grp.kind;
-        for (const rootObjNode of grp.roots) {
-          appendObjectForestNode(listWrap, rootObjNode, 0);
-        }
-        forestWrap.appendChild(listWrap);
+        const listWrap = buildObjectKindSubtreeInner(grp, activeObjRef);
+        const sub = buildSubtreeWrapper("kind:" + grp.kind, listWrap, {
+          open: true,
+          noAnim: true,
+          isLarge: grp.totalCount > SUBTREE_LARGE_THRESHOLD,
+        });
+        groupWrap.appendChild(sub);
       }
+      forestWrap.appendChild(groupWrap);
     }
+    scroll.appendChild(objectsSection);
   }
 
   aside.appendChild(scroll);
@@ -5603,7 +7912,7 @@ function buildSidebar() {
     uLeft.className = "realm-row-left";
     const uIco = document.createElement("span");
     uIco.className = "realm-icon";
-    uIco.appendChild(ICONS.unfiledTray(14));
+    uIco.appendChild(ICONS.unfiledTray(16));
     const uLbl = document.createElement("span");
     uLbl.className = "realm-label";
     uLbl.textContent = st("unfiledNav");
@@ -5679,10 +7988,14 @@ function buildTopbar() {
   const left = document.createElement("div");
   left.className = "topbar-left";
 
-  const menuBtn = makeIconBtn(ICONS.menu(), st("toggleNav"), () => {
-    state.mobileNavOpen = !state.mobileNavOpen;
-    render();
+  const isMobileViewport = typeof window !== "undefined" && window.innerWidth <= 780;
+  const sidebarIsVisible = isMobileViewport ? Boolean(state.mobileNavOpen) : !state.sidebarCollapsed;
+  const sidebarToggleTip = sidebarIsVisible ? st("collapseSidebarTooltip") : st("expandSidebarTooltip");
+  const menuBtn = makeIconBtn(ICONS.panelLeft(), sidebarToggleTip, () => {
+    toggleSidebarCollapsed();
   }, "mobile-menu-btn");
+  menuBtn.dataset.ui = "sidebar-toggle-btn";
+  menuBtn.setAttribute("aria-expanded", String(sidebarIsVisible));
   left.appendChild(menuBtn);
 
   const crumb = document.createElement("span");
@@ -5694,18 +8007,24 @@ function buildTopbar() {
   searchBtn.type = "button";
   searchBtn.className = "search-trigger";
   searchBtn.dataset.ui = "global-search-trigger";
+  const shortcutLabel = isMacPlatform() ? "⌘K" : "Ctrl K";
+  searchBtn.title = st("searchPrompt") + " (" + shortcutLabel + ")";
+  searchBtn.setAttribute("aria-label", st("searchPrompt"));
+  searchBtn.setAttribute("aria-keyshortcuts", "Meta+K Control+K");
   const sLeft = document.createElement("span");
   sLeft.className = "search-trigger-left";
-  sLeft.appendChild(ICONS.search());
+  sLeft.appendChild(ICONS.search(15));
   const sText = document.createElement("span");
   sText.textContent = st("searchPrompt");
   sLeft.appendChild(sText);
   const kbd = document.createElement("span");
   kbd.className = "kbd-hint";
-  kbd.textContent = "⌘K";
+  kbd.textContent = shortcutLabel;
   searchBtn.appendChild(sLeft);
   searchBtn.appendChild(kbd);
-  searchBtn.addEventListener("click", openSearchModal);
+  searchBtn.addEventListener("click", () => {
+    openSearchModal({ openerEl: searchBtn });
+  });
 
   const actions = document.createElement("div");
   actions.className = "topbar-actions";
@@ -6356,10 +8675,13 @@ function buildEntriesSection(rules, rc) {
   }
 
   const allNonRuleEntries = state.realmEntries.filter((x) => x.kind !== "rule");
+  const subtreeConclusions = rc.subtreeConclusions ?? 0;
+  const childRealmsCount = rc.childRealmsCount ?? 0;
   const hasAnyEntries = allNonRuleEntries.length > 0;
+  const hasSubtreeEntries = subtreeConclusions > 0;
   const hasActiveFilter = state.entryKindFilter !== "all" || Boolean(state.entrySearchFilter.trim()) || state.showLedgerHistory;
 
-  if (!hasAnyEntries && !hasActiveFilter) {
+  if (!hasAnyEntries && !hasActiveFilter && !hasSubtreeEntries) {
     const empty = document.createElement("div");
     empty.className = "teaching-empty";
     empty.dataset.ui = "empty-entries";
@@ -6369,13 +8691,9 @@ function buildEntriesSection(rules, rc) {
     ico.appendChild(ICONS.entries());
     empty.appendChild(ico);
 
-    const subtreeConclusions = rc.subtreeConclusions ?? 0;
-    const childRealmsCount = rc.childRealmsCount ?? 0;
     const desc = document.createElement("p");
     desc.className = "teaching-empty-desc";
-    desc.textContent = (subtreeConclusions > 0 && childRealmsCount > 0)
-      ? st("emptyEntriesSubtree", fmtNum(subtreeConclusions), childRealmsCount)
-      : st("emptyEntriesDesc");
+    desc.textContent = st("emptyEntriesDesc");
     empty.appendChild(desc);
 
     const actions = document.createElement("div");
@@ -6396,10 +8714,153 @@ function buildEntriesSection(rules, rc) {
     return sec;
   }
 
+  const realmLoadingBar = document.createElement("div");
+  realmLoadingBar.className = "search-loading-bar" + (state.realmSearch?.status === "loading" ? " is-loading" : "");
+  realmLoadingBar.dataset.ui = "realm-search-loading-bar";
+  realmLoadingBar.setAttribute("aria-hidden", "true");
+
   const listWrap = document.createElement("div");
 
-  function renderEntriesList(restoreFocus = false) {
+  function renderEntriesList(restoreFocus = false, opts = {}) {
+    const wsScroll = opts.preserveScroll ? document.querySelector(".workspace-scroll") : null;
+    const prevScrollTop = wsScroll ? wsScroll.scrollTop : null;
     clearEl(listWrap);
+    const activeQuery = String(state.entrySearchFilter || "").trim();
+    const rs = state.realmSearch || { status: "idle", items: [], highlights: {} };
+    const isStale = Boolean(activeQuery) && isRealmSearchStale(state.activeRealmPath);
+    const showLoadingVisual = Boolean(activeQuery) && (rs.status === "loading" || isStale);
+    realmLoadingBar.classList.toggle("is-loading", showLoadingVisual);
+
+    if (activeQuery) {
+      const isLoading = rs.status === "loading";
+
+      if (rs.error) {
+        const errBox = document.createElement("div");
+        errBox.className = "search-inline-error";
+        errBox.dataset.ui = "realm-search-error";
+        errBox.setAttribute("role", "alert");
+        errBox.textContent = rs.error;
+        listWrap.appendChild(errBox);
+      }
+
+      if (!meetsAutoSearchMinQuery(activeQuery) && rs.status === "idle") {
+        const shortHint = document.createElement("div");
+        shortHint.className = "search-short-hint";
+        shortHint.textContent = st("searchShortQueryHint");
+        listWrap.appendChild(shortHint);
+        return;
+      }
+
+      const items = rs.items || [];
+      if (items.length === 0) {
+        if (isLoading) {
+          const loadingEl = document.createElement("div");
+          loadingEl.className = "empty-state";
+          loadingEl.textContent = st("searchLoading");
+          listWrap.appendChild(loadingEl);
+          return;
+        }
+        if (!rs.error) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state empty-filter-row";
+          const txt = document.createElement("span");
+          txt.textContent = st("searchNoResults", activeQuery);
+          empty.appendChild(txt);
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "meru-btn";
+          clearBtn.textContent = st("clearFilter");
+          clearBtn.addEventListener("click", () => {
+            state.entryKindFilter = "all";
+            state.entrySearchFilter = "";
+            resetRealmSearch({ silent: true });
+            render();
+          });
+          empty.appendChild(clearBtn);
+          listWrap.appendChild(empty);
+        }
+        return;
+      }
+
+      const statusLine = document.createElement("div");
+      statusLine.className = "scoped-search-status";
+      statusLine.dataset.ui = "realm-search-status";
+      statusLine.textContent =
+        st("searchResultsCount", items.length, rs.hasMore) +
+        (hasSubtreeEntries ? (" · " + st("searchSubtreeNotice", state.activeRealmPath)) : "");
+      listWrap.appendChild(statusLine);
+
+      const list = document.createElement("div");
+      list.className = "entry-list" + (showLoadingVisual ? " is-stale-loading" : "");
+      if (isStale) {
+        list.setAttribute("aria-busy", "true");
+      }
+      for (const item of items) {
+        list.appendChild(
+          buildStudioEntryRow(item, {
+            highlights: rs.highlights?.[item.id] || null,
+            showRealmTag: Boolean(item.realmPath && item.realmPath !== state.activeRealmPath),
+            disabled: isStale,
+          }),
+        );
+      }
+      listWrap.appendChild(list);
+
+      if (rs.hasMore) {
+        const foot = document.createElement("div");
+        foot.className = "entries-pagination-footer";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "load-more-pill";
+        btn.dataset.ui = "realm-search-load-more";
+        btn.disabled = rs.status === "loading-more" || isLoading || isStale;
+        btn.textContent = rs.status === "loading-more"
+          ? st("loadingMoreEntries")
+          : st("searchLoadMore");
+        btn.addEventListener("click", () => {
+          void loadMoreRealmEntriesSearch();
+        });
+        foot.appendChild(btn);
+        listWrap.appendChild(foot);
+      }
+
+      if (wsScroll && prevScrollTop !== null) {
+        wsScroll.scrollTop = prevScrollTop;
+      }
+      return;
+    }
+
+    if (!hasAnyEntries && !hasActiveFilter && hasSubtreeEntries) {
+      const empty = document.createElement("div");
+      empty.className = "teaching-empty";
+      empty.dataset.ui = "empty-entries";
+      const ico = document.createElement("div");
+      ico.className = "teaching-empty-icon";
+      ico.appendChild(ICONS.entries());
+      empty.appendChild(ico);
+      const desc = document.createElement("p");
+      desc.className = "teaching-empty-desc";
+      desc.textContent = childRealmsCount > 0
+        ? st("emptyEntriesSubtree", fmtNum(subtreeConclusions), childRealmsCount)
+        : st("emptyEntriesDesc");
+      empty.appendChild(desc);
+      const actions = document.createElement("div");
+      actions.className = "teaching-empty-actions";
+      const createBtn = document.createElement("button");
+      createBtn.type = "button";
+      createBtn.className = "meru-btn primary";
+      createBtn.dataset.ui = "empty-new-entry-btn";
+      createBtn.appendChild(ICONS.plus());
+      const createLbl = document.createElement("span");
+      createLbl.textContent = st("newEntryBtn");
+      createBtn.appendChild(createLbl);
+      createBtn.addEventListener("click", () => openWriteModal());
+      actions.appendChild(createBtn);
+      empty.appendChild(actions);
+      listWrap.appendChild(empty);
+      return;
+    }
+
     const items = getFilteredRealmEntries();
 
     if (items.length === 0) {
@@ -6416,6 +8877,7 @@ function buildEntriesSection(rules, rc) {
         clearBtn.addEventListener("click", () => {
           state.entryKindFilter = "all";
           state.entrySearchFilter = "";
+          resetRealmSearch({ silent: true });
           render();
         });
         empty.appendChild(clearBtn);
@@ -6496,7 +8958,7 @@ function buildEntriesSection(rules, rc) {
     }
   }
 
-  // Clean filter/kind toolbar shown ONLY when entries exist (or filters active)
+  // Clean filter/kind toolbar shown when entries or subtree entries exist (or filters active)
   const toolbar = document.createElement("div");
   toolbar.className = "entries-toolbar";
   toolbar.dataset.ui = "entries-toolbar";
@@ -6520,6 +8982,9 @@ function buildEntriesSection(rules, rc) {
     allBtn.textContent = st("kindAll");
     allBtn.addEventListener("click", () => {
       state.entryKindFilter = "all";
+      if (state.entrySearchFilter.trim()) {
+        runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+      }
       render();
     });
     filterGroup.appendChild(allBtn);
@@ -6535,6 +9000,9 @@ function buildEntriesSection(rules, rc) {
       b.appendChild(lbl);
       b.addEventListener("click", () => {
         state.entryKindFilter = k;
+        if (state.entrySearchFilter.trim()) {
+          runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+        }
         render();
       });
       filterGroup.appendChild(b);
@@ -6542,17 +9010,77 @@ function buildEntriesSection(rules, rc) {
     leftTools.appendChild(filterGroup);
   }
 
-  if (allNonRuleEntries.length > 4 || state.entrySearchFilter) {
+  if (allNonRuleEntries.length > 0 || hasSubtreeEntries || state.entrySearchFilter) {
+    const searchBox = document.createElement("div");
+    searchBox.className = "scoped-search-box";
+
     const searchInp = document.createElement("input");
     searchInp.type = "search";
     searchInp.className = "entries-search-input";
-    searchInp.placeholder = st("filterEntriesPlaceholder");
+    searchInp.dataset.ui = "realm-entries-search-input";
+    searchInp.placeholder = st("realmSearchPlaceholder");
     searchInp.value = state.entrySearchFilter;
-    searchInp.addEventListener("input", () => {
+
+    const clearInpBtn = makeIconBtn(
+      ICONS.close(12),
+      st("searchClear"),
+      () => {
+        searchInp.value = "";
+        state.entrySearchFilter = "";
+        clearInpBtn.hidden = true;
+        resetRealmSearch();
+        searchInp.focus();
+      },
+      "scoped-search-clear-btn",
+    );
+    clearInpBtn.dataset.ui = "realm-search-clear-btn";
+    clearInpBtn.hidden = searchInp.value.length === 0;
+
+    let isComposing = false;
+    searchInp.addEventListener("compositionstart", () => {
+      isComposing = true;
+      cancelPendingRealmSearchTimer();
+    });
+    searchInp.addEventListener("compositionend", () => {
+      isComposing = false;
       state.entrySearchFilter = searchInp.value;
+      clearInpBtn.hidden = searchInp.value.length === 0;
+      runRealmEntriesSearch({ immediate: false });
       renderEntriesList();
     });
-    leftTools.appendChild(searchInp);
+    searchInp.addEventListener("input", () => {
+      state.entrySearchFilter = searchInp.value;
+      clearInpBtn.hidden = searchInp.value.length === 0;
+      if (isComposing) return;
+      if (!searchInp.value.trim()) {
+        resetRealmSearch();
+      } else {
+        runRealmEntriesSearch({ immediate: false });
+      }
+      renderEntriesList();
+    });
+    searchInp.addEventListener("keydown", (ev) => {
+      if (isImeComposingEvent(ev, isComposing)) return;
+      if (ev.key === "Enter") {
+        const q = searchInp.value.trim();
+        if (q) {
+          ev.preventDefault();
+          state.entrySearchFilter = searchInp.value;
+          runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+        }
+      } else if (ev.key === "Escape" && searchInp.value) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        searchInp.value = "";
+        state.entrySearchFilter = "";
+        clearInpBtn.hidden = true;
+        resetRealmSearch();
+      }
+    });
+
+    searchBox.appendChild(searchInp);
+    searchBox.appendChild(clearInpBtn);
+    leftTools.appendChild(searchBox);
   }
 
   toolbar.appendChild(leftTools);
@@ -6565,6 +9093,9 @@ function buildEntriesSection(rules, rc) {
   cb.checked = state.showLedgerHistory;
   cb.addEventListener("change", async () => {
     state.showLedgerHistory = cb.checked;
+    if (state.entrySearchFilter.trim()) {
+      runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+    }
     await loadRealmEntries(state.activeRealmPath, true);
     render();
   });
@@ -6574,7 +9105,13 @@ function buildEntriesSection(rules, rc) {
   histToggle.appendChild(histLbl);
   toolbar.appendChild(histToggle);
 
+  activeRealmSearchUpdater = (opts = {}) => {
+    if (!document.contains(sec)) return;
+    renderEntriesList(false, opts);
+  };
+
   sec.appendChild(toolbar);
+  sec.appendChild(realmLoadingBar);
   renderEntriesList();
   sec.appendChild(listWrap);
 
@@ -6669,9 +9206,11 @@ function buildDocumentReader() {
   backBtn.title = st("backToList") + " (Esc)";
   backBtn.appendChild(ICONS.arrowLeft());
   const backLbl = document.createElement("span");
-  backLbl.textContent = state.previousObject
-    ? state.previousObject.ref
-    : (e.realmPath || state.activeRealmPath || "/");
+  backLbl.textContent = state.canvasSearch?.active
+    ? st("canvasSearchBackLabel", String(state.canvasSearch?.q || "").trim())
+    : (state.previousObject
+      ? state.previousObject.ref
+      : (e.realmPath || state.activeRealmPath || "/"));
   backBtn.appendChild(backLbl);
   backBtn.addEventListener("click", () => {
     closeReaderToList();
@@ -7602,6 +10141,9 @@ function buildObjectPage() {
 
   const filterObjectStreamToProposals = async () => {
     state.objectEntryKindFilter = "proposal";
+    if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
+      runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+    }
     await loadObjectEntries(card.ref, true);
     render();
     requestAnimationFrame(() => {
@@ -7973,12 +10515,132 @@ function buildObjectPage() {
     filterChip.appendChild(ICONS.close());
     filterChip.addEventListener("click", async () => {
       state.objectEntryKindFilter = "all";
+      if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
+        runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+      }
       await loadObjectEntries(card.ref, true);
       render();
     });
     streamHeadLeft.appendChild(filterChip);
   }
   streamHead.appendChild(streamHeadLeft);
+
+  const initialObjStreamQuery = String(state.objectStreamSearchQuery || "");
+  const initialObjStreamOpen = Boolean(state.objectStreamSearchOpen);
+
+  const streamControls = document.createElement("div");
+  streamControls.className = "object-stream-controls";
+
+  const streamSearchBar = document.createElement("div");
+  streamSearchBar.className = "object-stream-search-bar";
+  streamSearchBar.hidden = !initialObjStreamOpen && !initialObjStreamQuery;
+
+  const streamSearchBox = document.createElement("div");
+  streamSearchBox.className = "scoped-search-box object-stream-search-box";
+
+  const streamSearchInp = document.createElement("input");
+  streamSearchInp.type = "search";
+  streamSearchInp.className = "entries-search-input object-stream-search-input";
+  streamSearchInp.dataset.ui = "object-stream-search-input";
+  streamSearchInp.placeholder = st("objectStreamSearchPlaceholder");
+  streamSearchInp.value = initialObjStreamQuery;
+
+  const streamClearBtn = makeIconBtn(
+    ICONS.close(12),
+    st("searchClear"),
+    () => {
+      streamSearchInp.value = "";
+      state.objectStreamSearchQuery = "";
+      streamClearBtn.hidden = true;
+      if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+      streamSearchInp.focus();
+    },
+    "scoped-search-clear-btn",
+  );
+  streamClearBtn.dataset.ui = "object-stream-search-clear";
+  streamClearBtn.hidden = initialObjStreamQuery.length === 0;
+
+  let streamComposing = false;
+  streamSearchInp.addEventListener("compositionstart", () => {
+    streamComposing = true;
+    if (typeof cancelPendingObjectStreamSearchTimer === "function") cancelPendingObjectStreamSearchTimer();
+  });
+  streamSearchInp.addEventListener("compositionend", () => {
+    streamComposing = false;
+    state.objectStreamSearchQuery = streamSearchInp.value;
+    streamClearBtn.hidden = String(streamSearchInp.value || "").length === 0;
+    if (typeof runObjectStreamSearch === "function") runObjectStreamSearch(card.ref, { immediate: false });
+    renderObjectStreamList(false);
+  });
+  streamSearchInp.addEventListener("input", () => {
+    state.objectStreamSearchQuery = streamSearchInp.value;
+    const val = String(streamSearchInp.value || "");
+    streamClearBtn.hidden = val.length === 0;
+    if (streamComposing) return;
+    if (!val.trim()) {
+      if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+    } else if (typeof runObjectStreamSearch === "function") {
+      runObjectStreamSearch(card.ref, { immediate: false });
+    }
+    renderObjectStreamList(false);
+  });
+  streamSearchInp.addEventListener("keydown", (ev) => {
+    if (isImeComposingEvent(ev, streamComposing)) return;
+    if (ev.key === "Enter") {
+      const q = String(streamSearchInp.value || "").trim();
+      if (q) {
+        ev.preventDefault();
+        state.objectStreamSearchQuery = streamSearchInp.value;
+        if (typeof runObjectStreamSearch === "function") {
+          runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+        }
+      }
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (streamSearchInp.value) {
+        streamSearchInp.value = "";
+        state.objectStreamSearchQuery = "";
+        streamClearBtn.hidden = true;
+        if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+      } else {
+        state.objectStreamSearchOpen = false;
+        streamSearchBar.hidden = true;
+        streamSearchToggle.classList.remove("active");
+        streamSearchToggle.setAttribute("aria-expanded", "false");
+        streamSearchToggle.focus();
+      }
+    }
+  });
+
+  streamSearchBox.appendChild(streamSearchInp);
+  streamSearchBox.appendChild(streamClearBtn);
+  streamSearchBar.appendChild(streamSearchBox);
+
+  const streamSearchToggle = makeIconBtn(
+    ICONS.search(14),
+    st("objectStreamSearchTooltip"),
+    () => {
+      const nextOpen = !Boolean(state.objectStreamSearchOpen);
+      state.objectStreamSearchOpen = nextOpen;
+      streamSearchToggle.classList.toggle("active", nextOpen || Boolean(String(state.objectStreamSearchQuery || "").trim()));
+      streamSearchToggle.setAttribute("aria-expanded", String(nextOpen));
+      if (nextOpen) {
+        streamSearchBar.hidden = false;
+        streamSearchInp.focus();
+      } else {
+        streamSearchInp.value = "";
+        state.objectStreamSearchQuery = "";
+        streamClearBtn.hidden = true;
+        streamSearchBar.hidden = true;
+        if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+      }
+    },
+    "object-stream-search-toggle" + (initialObjStreamOpen || initialObjStreamQuery ? " active" : ""),
+  );
+  streamSearchToggle.dataset.ui = "object-stream-search-toggle";
+  streamSearchToggle.setAttribute("aria-expanded", String(initialObjStreamOpen));
+  streamControls.appendChild(streamSearchToggle);
 
   const histToggle = document.createElement("label");
   histToggle.className = "history-toggle";
@@ -7988,6 +10650,9 @@ function buildObjectPage() {
   histCb.checked = state.objectShowHistory;
   histCb.addEventListener("change", async () => {
     state.objectShowHistory = histCb.checked;
+    if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
+      runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+    }
     await loadObjectEntries(card.ref, true);
     renderObjectStreamList(false);
   });
@@ -7995,15 +10660,128 @@ function buildObjectPage() {
   histLbl.textContent = st("showHistory");
   histToggle.appendChild(histCb);
   histToggle.appendChild(histLbl);
-  streamHead.appendChild(histToggle);
+  streamControls.appendChild(histToggle);
+
+  streamHead.appendChild(streamControls);
   streamSec.appendChild(streamHead);
+  streamSec.appendChild(streamSearchBar);
+
+  const streamLoadingBar = document.createElement("div");
+  streamLoadingBar.className = "search-loading-bar" + (state.objectStreamSearch?.status === "loading" ? " is-loading" : "");
+  streamLoadingBar.dataset.ui = "object-stream-loading-bar";
+  streamLoadingBar.setAttribute("aria-hidden", "true");
+  streamSec.appendChild(streamLoadingBar);
 
   const streamWrap = document.createElement("div");
   streamWrap.dataset.ui = "object-stream-wrap";
 
-  function renderObjectStreamList(restoreFocus = false) {
+  function renderObjectStreamList(restoreFocus = false, opts = {}) {
     const prevScrollTop = scroll.scrollTop;
     clearEl(streamWrap);
+    const activeQuery = String(state.objectStreamSearchQuery || "").trim();
+    const os = state.objectStreamSearch || { status: "idle", items: [], highlights: {} };
+    const isStale = Boolean(activeQuery) && isObjectStreamSearchStale(card.ref);
+    const showLoadingVisual = Boolean(activeQuery) && (os.status === "loading" || isStale);
+    streamLoadingBar.classList.toggle("is-loading", showLoadingVisual);
+
+    if (activeQuery) {
+      const isLoading = os.status === "loading";
+
+      if (os.error) {
+        const errBox = document.createElement("div");
+        errBox.className = "search-inline-error";
+        errBox.dataset.ui = "object-search-error";
+        errBox.setAttribute("role", "alert");
+        errBox.textContent = os.error;
+        streamWrap.appendChild(errBox);
+      }
+
+      if (!meetsAutoSearchMinQuery(activeQuery) && os.status === "idle") {
+        const shortHint = document.createElement("div");
+        shortHint.className = "search-short-hint";
+        shortHint.textContent = st("searchShortQueryHint");
+        streamWrap.appendChild(shortHint);
+        return;
+      }
+
+      const items = os.items || [];
+      if (items.length === 0) {
+        if (isLoading) {
+          const loadingEl = document.createElement("div");
+          loadingEl.className = "empty-state";
+          loadingEl.textContent = st("searchLoading");
+          streamWrap.appendChild(loadingEl);
+          return;
+        }
+        if (!os.error) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state empty-filter-row";
+          empty.dataset.ui = "object-empty-stream";
+          const msg = document.createElement("span");
+          msg.textContent = st("searchNoResults", activeQuery);
+          empty.appendChild(msg);
+          const clr = document.createElement("button");
+          clr.type = "button";
+          clr.className = "object-proposals-link-btn";
+          clr.textContent = st("clearFilter");
+          clr.addEventListener("click", () => {
+            streamSearchInp.value = "";
+            state.objectStreamSearchQuery = "";
+            streamClearBtn.hidden = true;
+            resetObjectStreamSearch();
+          });
+          empty.appendChild(clr);
+          streamWrap.appendChild(empty);
+        }
+        return;
+      }
+
+      const statusLine = document.createElement("div");
+      statusLine.className = "scoped-search-status";
+      statusLine.dataset.ui = "object-search-status";
+      statusLine.textContent = st("searchResultsCount", items.length, os.hasMore);
+      streamWrap.appendChild(statusLine);
+
+      const list = document.createElement("div");
+      list.className = "entry-list" + (showLoadingVisual ? " is-stale-loading" : "");
+      if (isStale) {
+        list.setAttribute("aria-busy", "true");
+      }
+      for (const item of items) {
+        list.appendChild(
+          buildStudioEntryRow(item, {
+            fromObject: true,
+            currentObjectRef: card.ref,
+            highlights: os.highlights?.[item.id] || null,
+            disabled: isStale,
+          }),
+        );
+      }
+      streamWrap.appendChild(list);
+
+      if (os.hasMore) {
+        const foot = document.createElement("div");
+        foot.className = "entries-pagination-footer";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "load-more-pill";
+        btn.dataset.ui = "object-search-load-more";
+        btn.disabled = os.status === "loading-more" || isLoading || isStale;
+        btn.textContent = os.status === "loading-more"
+          ? st("loadingMoreEntries")
+          : st("searchLoadMore");
+        btn.addEventListener("click", () => {
+          void loadMoreObjectStreamSearch(card.ref);
+        });
+        foot.appendChild(btn);
+        streamWrap.appendChild(foot);
+      }
+      if (restoreFocus || opts.preserveScroll) {
+        scroll.scrollTop = prevScrollTop;
+      }
+      return;
+    }
+
     const items = state.objectEntries || [];
 
     if (items.length === 0) {
@@ -8097,6 +10875,11 @@ function buildObjectPage() {
       scroll.scrollTop = prevScrollTop;
     }
   }
+
+  activeObjectStreamSearchUpdater = (opts = {}) => {
+    if (!document.contains(streamSec)) return;
+    renderObjectStreamList(false, opts);
+  };
 
   renderObjectStreamList(false);
   streamSec.appendChild(streamWrap);
@@ -8623,11 +11406,334 @@ function buildUnfiledTriageView() {
   return main;
 }
 
+/* ==================== Canvas Full Search Results Mode (?q=...) ==================== */
+
+function buildCanvasSearchView() {
+  const cs = state.canvasSearch;
+  const main = document.createElement("main");
+  main.className = "workspace-col canvas-search-col";
+  main.dataset.ui = "canvas-search-view";
+
+  const head = document.createElement("div");
+  head.className = "workspace-header canvas-search-header";
+
+  const topRow = document.createElement("div");
+  topRow.className = "canvas-search-head-row";
+
+  const chipBtn = document.createElement("button");
+  chipBtn.type = "button";
+  chipBtn.className = "canvas-search-query-chip";
+  chipBtn.dataset.ui = "canvas-search-query-chip";
+  chipBtn.title = st("canvasSearchEditHint");
+  chipBtn.appendChild(ICONS.search(14));
+  const chipText = document.createElement("span");
+  chipText.className = "canvas-search-query-text";
+  chipText.textContent = String(cs.q || "").trim();
+  chipBtn.appendChild(chipText);
+  chipBtn.addEventListener("click", () => {
+    openSearchModal({ fromCanvas: true, openerEl: chipBtn });
+  });
+  topRow.appendChild(chipBtn);
+
+  const rightMeta = document.createElement("div");
+  rightMeta.className = "canvas-search-head-right";
+
+  const countEl = document.createElement("span");
+  countEl.className = "canvas-search-count";
+  countEl.dataset.ui = "canvas-search-count";
+  rightMeta.appendChild(countEl);
+
+  const closeBtn = makeIconBtn(
+    ICONS.close(15),
+    st("canvasSearchClose"),
+    () => exitCanvasSearch(),
+    "canvas-search-close-btn",
+  );
+  closeBtn.dataset.ui = "canvas-search-close";
+  rightMeta.appendChild(closeBtn);
+
+  topRow.appendChild(rightMeta);
+  head.appendChild(topRow);
+
+  const filterSlot = document.createElement("div");
+  filterSlot.className = "canvas-search-filter-slot";
+  const filterBar = buildSearchFilterBar({
+    searchState: cs,
+    isCanvas: true,
+    onFallbackFocus: () => {
+      if (typeof chipBtn.focus === "function") chipBtn.focus();
+    },
+    onChange: () => {
+      syncHeaderAndFilters();
+    },
+  });
+  filterSlot.appendChild(filterBar);
+  head.appendChild(filterSlot);
+
+  const loadingBar = document.createElement("div");
+  loadingBar.className = "search-loading-bar" + (cs.status === "loading" ? " is-loading" : "");
+  loadingBar.dataset.ui = "canvas-search-loading-bar";
+  loadingBar.setAttribute("aria-hidden", "true");
+  head.appendChild(loadingBar);
+
+  const scroll = document.createElement("div");
+  scroll.className = "workspace-scroll canvas-search-scroll";
+
+  const body = document.createElement("div");
+  body.className = "canvas-search-body";
+  body.dataset.ui = "canvas-search-body";
+  scroll.appendChild(body);
+
+  const syncHeaderAndFilters = () => {
+    const q = String(cs.q || "").trim();
+    const isStale = isSearchResultStale(cs);
+    const showLoading = cs.status === "loading" || isStale;
+    chipText.textContent = q;
+    loadingBar.classList.toggle("is-loading", showLoading);
+    if (showLoading) {
+      countEl.textContent = st("searchLoading");
+    } else if (cs.status === "done" || cs.status === "loading-more") {
+      const effScopeForCount = getEffectiveSearchScope(cs);
+      const entityTotal = effScopeForCount === "all" && q
+        ? (matchVisibleObjectsForPalette(q, 8).length + matchRealmsForPalette(q, 4).length)
+        : 0;
+      const totalHits = cs.items.length + (cs.items.length === 0 ? entityTotal : 0);
+      countEl.textContent = st("searchResultsCount", totalHits, cs.hasMore);
+    } else {
+      countEl.textContent = "";
+    }
+    filterBar.update();
+  };
+
+  const renderCanvasBody = (opts = {}) => {
+    if (!opts.initial && !document.contains(main)) return false;
+    const prevTop = opts.preserveScroll ? scroll.scrollTop : null;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const focusWasInBody = Boolean(activeEl && body.contains(activeEl));
+    const focusWasLoadMore = Boolean(
+      focusWasInBody && activeEl.dataset?.ui === "canvas-search-load-more",
+    );
+
+    syncHeaderAndFilters();
+    clearEl(body);
+
+    const q = String(cs.q || "").trim();
+    const effScope = getEffectiveSearchScope(cs);
+    const items = cs.items || [];
+    const isStale = isSearchResultStale(cs);
+    const isLoading = cs.status === "loading";
+    const showLoadingVisual = isLoading || isStale;
+
+    if (cs.error) {
+      const errBox = document.createElement("div");
+      errBox.className = "search-inline-error";
+      errBox.dataset.ui = "canvas-search-error";
+      errBox.setAttribute("role", "alert");
+      errBox.textContent = cs.error;
+      body.appendChild(errBox);
+    }
+
+    let renderedAny = false;
+
+    // Matching visible Objects & Realms strip when scope === "all"
+    if (effScope === "all" && q) {
+      const objMatches = matchVisibleObjectsForPalette(q, 8);
+      const pathAliasObj = cs.pathAliasMatch && cs.pathAliasMatch.query === q
+        ? cs.pathAliasMatch.card
+        : null;
+      const combinedObjects = objMatches.slice();
+      if (pathAliasObj && !combinedObjects.some((m) => m.ref === pathAliasObj.ref)) {
+        combinedObjects.unshift({
+          obj: {
+            kind: pathAliasObj.kind,
+            name: pathAliasObj.name,
+            realmPath: pathAliasObj.realmPath || "/",
+          },
+          ref: pathAliasObj.ref,
+          scopeText: pathAliasObj.object?.scope || "",
+          aliasMatch: q,
+          isPathAlias: true,
+        });
+      }
+      const realmMatches = matchRealmsForPalette(q, 4);
+
+      if (combinedObjects.length > 0 || realmMatches.length > 0) {
+        renderedAny = true;
+        const quickStrip = document.createElement("div");
+        quickStrip.className = "canvas-search-quick-strip";
+        quickStrip.dataset.ui = "canvas-search-quick-strip";
+
+        if (combinedObjects.length > 0) {
+          const grp = document.createElement("div");
+          grp.className = "canvas-search-strip-group";
+          const lbl = document.createElement("div");
+          lbl.className = "search-group-heading";
+          lbl.textContent = st("searchObjectsHeading");
+          grp.appendChild(lbl);
+          const chips = document.createElement("div");
+          chips.className = "canvas-search-strip-chips";
+          for (const m of combinedObjects) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "canvas-search-entity-chip";
+            btn.dataset.ui = "canvas-search-object-chip";
+            btn.dataset.objectRef = m.ref;
+            btn.title = [m.ref, m.scopeText, m.obj.realmPath].filter(Boolean).join(" · ");
+            btn.appendChild(iconForObjectKind(m.obj.kind, 13));
+            const t = document.createElement("span");
+            t.appendChild(renderHighlightedText(m.ref, q));
+            btn.appendChild(t);
+            btn.addEventListener("click", () => {
+              invalidateSearchGeneration(state.canvasSearch);
+              state.canvasSearch.active = false;
+              activeCanvasSearchUpdater = null;
+              state.unfiledTriageOpen = false;
+              void selectObjectByRef(m.ref, false);
+            });
+            chips.appendChild(btn);
+          }
+          grp.appendChild(chips);
+          quickStrip.appendChild(grp);
+        }
+
+        if (realmMatches.length > 0) {
+          const grp = document.createElement("div");
+          grp.className = "canvas-search-strip-group";
+          const lbl = document.createElement("div");
+          lbl.className = "search-group-heading";
+          lbl.textContent = st("searchRealmsHeading");
+          grp.appendChild(lbl);
+          const chips = document.createElement("div");
+          chips.className = "canvas-search-strip-chips";
+          for (const r of realmMatches) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "canvas-search-entity-chip";
+            btn.dataset.ui = "canvas-search-realm-chip";
+            btn.dataset.realmPath = r.path;
+            btn.title = [r.path, realmDisplayName(r), r.scope].filter(Boolean).join(" · ");
+            btn.appendChild(ICONS.realm(13));
+            const t = document.createElement("span");
+            t.appendChild(renderHighlightedText(r.path, q));
+            btn.appendChild(t);
+            btn.addEventListener("click", () => {
+              invalidateSearchGeneration(state.canvasSearch);
+              state.canvasSearch.active = false;
+              activeCanvasSearchUpdater = null;
+              void selectRealm(r.path);
+            });
+            chips.appendChild(btn);
+          }
+          grp.appendChild(chips);
+          quickStrip.appendChild(grp);
+        }
+
+        body.appendChild(quickStrip);
+      }
+    }
+
+    if (items.length > 0) {
+      const entriesWrap = document.createElement("div");
+      entriesWrap.className = "canvas-search-entries" + (showLoadingVisual ? " is-stale-loading" : "");
+      if (isStale) {
+        entriesWrap.setAttribute("aria-busy", "true");
+      }
+      const payload = {
+        query: cs.executedQuery || q,
+        items,
+        highlights: cs.highlights,
+        scopeSummary: cs.scopeSummary,
+      };
+      const didRender = renderSearchEntryResults(
+        entriesWrap,
+        payload,
+        (entryId) => {
+          if (isSearchResultStale(cs)) return;
+          void openEntryInCenter(entryId, { fromSearch: true });
+        },
+        { stale: isStale },
+      );
+      if (didRender) {
+        renderedAny = true;
+        body.appendChild(entriesWrap);
+        if (cs.hasMore) {
+          const foot = document.createElement("div");
+          foot.className = "entries-pagination-footer";
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "load-more-pill";
+          moreBtn.dataset.ui = "canvas-search-load-more";
+          moreBtn.disabled = cs.status === "loading-more" || isLoading || isStale;
+          moreBtn.textContent = cs.status === "loading-more"
+            ? st("loadingMoreEntries")
+            : st("searchLoadMore");
+          moreBtn.addEventListener("click", () => {
+            void loadMoreCanvasSearch();
+          });
+          foot.appendChild(moreBtn);
+          body.appendChild(foot);
+        }
+      }
+    }
+
+    if (renderedAny && items.length === 0 && !isLoading && cs.status === "done" && q && !cs.error) {
+      const noEntries = document.createElement("div");
+      noEntries.className = "empty-state";
+      noEntries.dataset.ui = "canvas-search-no-entries";
+      noEntries.textContent = st("searchNoResults", q);
+      body.appendChild(noEntries);
+    }
+
+    if (!renderedAny) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      if (isLoading) {
+        empty.textContent = st("searchLoading");
+      } else if (!cs.error) {
+        empty.textContent = st("searchNoMatches", q);
+      }
+      if (empty.textContent) body.appendChild(empty);
+    }
+
+    if (prevTop !== null) {
+      scroll.scrollTop = prevTop;
+    }
+
+    if (focusWasInBody) {
+      if (focusWasLoadMore) {
+        const nextMore = body.querySelector('[data-ui="canvas-search-load-more"]:not([disabled])');
+        if (nextMore && typeof nextMore.focus === "function") {
+          nextMore.focus({ preventScroll: true });
+        } else if (typeof chipBtn.focus === "function") {
+          chipBtn.focus({ preventScroll: true });
+        }
+      } else if (typeof chipBtn.focus === "function") {
+        chipBtn.focus({ preventScroll: true });
+      }
+    }
+
+    return true;
+  };
+
+  activeCanvasSearchUpdater = renderCanvasBody;
+  renderCanvasBody({ initial: true });
+
+  main.appendChild(head);
+  main.appendChild(scroll);
+  return main;
+}
+
 /* ==================== Main Workspace ==================== */
 
 function buildWorkspace() {
+  activeCanvasSearchUpdater = null;
+  activeRealmSearchUpdater = null;
+  activeObjectStreamSearchUpdater = null;
   if (state.openEntry) {
     return buildDocumentReader();
+  }
+  if (state.canvasSearch.active) {
+    return buildCanvasSearchView();
   }
   if (state.selectedObject) {
     return buildObjectPage();
@@ -9554,6 +12660,7 @@ function renderPopover() {
       renderOptions();
     });
     filterInp.addEventListener("keydown", (ev) => {
+      if (isImeComposingEvent(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -9708,6 +12815,7 @@ function renderPopover() {
       renderPickerBody();
     });
     filterInp.addEventListener("keydown", (ev) => {
+      if (isImeComposingEvent(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -10098,12 +13206,94 @@ function renderPopover() {
   return null;
 }
 
-function openSearchModal() {
+function openSearchModal(opts = {}) {
+  const o = opts && !(opts instanceof Event) ? opts : {};
+  lastSearchOpenerEl =
+    o.openerEl ||
+    (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null);
   closePopover();
+
+  let shouldRefreshDraft = false;
+  if (o.fromCanvas === true && state.canvasSearch?.active) {
+    invalidateSearchGeneration(state.search);
+    const cs = state.canvasSearch;
+    state.search.q = cs.q || "";
+    state.search.scope = cs.scope || "all";
+    state.search.kind = cs.kind || "all";
+    state.search.history = Boolean(cs.history);
+    state.search.seabed = Boolean(cs.seabed);
+    state.search.objectOnly = false;
+    state.search.targetObjectRef = cs.targetObjectRef || state.selectedObject?.ref || state.previousObject?.ref || null;
+    state.search.scopedObjectRef = state.search.targetObjectRef;
+    state.search.targetRealmPath = cs.targetRealmPath || state.activeRealmPath || "/";
+    state.search.items = Array.isArray(cs.items) ? cs.items.slice() : [];
+    state.search.highlights = cs.highlights ? { ...cs.highlights } : {};
+    state.search.scopeSummary = cs.scopeSummary || null;
+    state.search.nextCursor = cs.nextCursor || null;
+    state.search.hasMore = Boolean(cs.hasMore);
+    state.search.pathAliasMatch = cs.pathAliasMatch || null;
+    state.search.executedQuery = cs.executedQuery || "";
+    state.search.executedSignature = cs.executedSignature || "";
+    state.search.status = cs.status === "loading" || cs.status === "loading-more" ? "idle" : cs.status;
+    state.search.error = cs.error || null;
+    state.search.activeIndex = -1;
+    state.search.scrollTop = 0;
+    const wantSig = buildSearchSignature(state.search);
+    if (String(state.search.q || "").trim() && (state.search.executedSignature !== wantSig || state.search.status === "idle")) {
+      shouldRefreshDraft = true;
+    }
+  } else if (o.objectOnly === true) {
+    invalidateSearchGeneration(state.search);
+    state.search.objectOnly = true;
+    state.search.scope = "all";
+    state.search.activeIndex = -1;
+    state.search.items = [];
+    state.search.highlights = {};
+    state.search.scopeSummary = null;
+    state.search.nextCursor = null;
+    state.search.hasMore = false;
+    state.search.status = "idle";
+    state.search.error = null;
+    state.search.executedQuery = "";
+    state.search.executedSignature = "";
+  } else {
+    state.search.objectOnly = false;
+    state.search.targetObjectRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+    state.search.scopedObjectRef = state.search.targetObjectRef;
+    state.search.targetRealmPath = state.activeRealmPath || "/";
+    if (o.scope === "all" || o.scope === "realm" || o.scope === "object") {
+      state.search.scope = o.scope;
+    } else if (state.search.scope === "object" && !state.search.targetObjectRef) {
+      state.search.scope = "all";
+    }
+    const qTrim = String(state.search.q || "").trim();
+    if (
+      qTrim &&
+      state.search.status === "done" &&
+      isSearchResultStale(state.search)
+    ) {
+      shouldRefreshDraft = true;
+    }
+  }
+
   state.modal = "search";
-  renderModalLayer();
+  renderModalLayer(true);
   const inp = document.getElementById("studio-search-input");
-  if (inp) inp.focus();
+  if (inp) {
+    inp.focus();
+    if (typeof inp.select === "function" && inp.value) {
+      try { inp.select(); } catch {}
+    }
+  }
+  const bodyEl = document.querySelector('#meru-modal-layer [data-ui="search-modal-body"]');
+  if (bodyEl && typeof state.search.scrollTop === "number") {
+    bodyEl.scrollTop = state.search.scrollTop;
+  }
+  if (shouldRefreshDraft) {
+    scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
+  }
 }
 
 function composerTitlePlaceholderForKind(kind) {
@@ -10215,80 +13405,239 @@ function renderModal() {
   panel.setAttribute("aria-modal", "true");
 
   if (state.modal === "search") {
+    panel.classList.add("search-modal-panel");
+    panel.dataset.ui = "search-modal-panel";
+
     const head = document.createElement("div");
     head.className = "search-header";
-    head.appendChild(ICONS.search());
+    head.appendChild(ICONS.search(15));
+
+    const inp = document.createElement("input");
+    inp.id = "studio-search-input";
+    inp.className = "search-input";
+    inp.type = "search";
+    inp.setAttribute("role", "combobox");
+    inp.setAttribute("aria-expanded", "true");
+    inp.setAttribute("aria-controls", "studio-search-listbox");
+    inp.setAttribute("aria-autocomplete", "list");
+    inp.autocomplete = "off";
+    inp.spellcheck = false;
+    inp.placeholder = state.search.objectOnly
+      ? st("searchObjectsOnlyPlaceholder")
+      : st("searchModalPlaceholder");
+    inp.value = state.search.q;
+
+    const clearBtn = makeIconBtn(
+      ICONS.circleX(14),
+      st("searchClear"),
+      () => {
+        inp.value = "";
+        state.search.q = "";
+        resetGlobalSearchResults();
+        syncClearBtn();
+        inp.focus();
+      },
+      "search-clear-btn",
+    );
+    clearBtn.dataset.ui = "search-clear-btn";
+
+    const clearDivider = document.createElement("span");
+    clearDivider.className = "search-header-divider";
+    clearDivider.setAttribute("aria-hidden", "true");
+
+    const syncClearBtn = () => {
+      const empty = inp.value.length === 0;
+      clearBtn.hidden = empty;
+      clearDivider.hidden = empty;
+    };
+    syncClearBtn();
+
+    const closeBtn = makeIconBtn(ICONS.close(15), st("searchClose"), () => {
+      closeModal({ restoreFocus: true });
+    });
+
+    head.appendChild(inp);
+    head.appendChild(clearBtn);
+    head.appendChild(clearDivider);
+    head.appendChild(closeBtn);
+    panel.appendChild(head);
+
+    const loadingBar = document.createElement("div");
+    loadingBar.className = "search-loading-bar" + (state.search.status === "loading" ? " is-loading" : "");
+    loadingBar.dataset.ui = "search-loading-bar";
+    loadingBar.setAttribute("aria-hidden", "true");
+    panel.appendChild(loadingBar);
+
+    const filterSlot = document.createElement("div");
+    filterSlot.className = "search-filter-slot";
+    const filterBar = buildSearchFilterBar({
+      searchState: state.search,
+      isCanvas: false,
+      onFallbackFocus: () => {
+        if (typeof inp.focus === "function") inp.focus();
+      },
+      onChange: () => {
+        syncFilterBar();
+        syncSearchModalFooter();
+      },
+    });
+    filterSlot.appendChild(filterBar);
+    panel.appendChild(filterSlot);
 
     const body = document.createElement("div");
-    body.className = "modal-body";
+    body.id = "studio-search-listbox";
+    body.className = "modal-body search-modal-body";
     body.dataset.ui = "search-modal-body";
+    body.setAttribute("role", "listbox");
+    body.addEventListener("scroll", () => {
+      state.search.scrollTop = body.scrollTop;
+    });
 
-    const matchVisibleObjectsForPalette = (rawQuery) => {
-      const q = String(rawQuery || "").trim().toLowerCase();
-      if (!q) return [];
-      const scored = [];
-      for (const obj of state.visibleObjects || []) {
-        const ref = String(obj.canonicalRef || "");
-        const refLow = ref.toLowerCase();
-        const nameLow = String(obj.name || "").toLowerCase();
-        const kindLow = String(obj.kind || "").toLowerCase();
-        const kindLblLow = String(objectKindLabel(obj.kind) || "").toLowerCase();
-        const scopeText = String(obj.scope || state.objectScopeCache.get(obj.id) || "");
-        const scopeLow = scopeText.toLowerCase();
-        const aliases = Array.isArray(obj.aliases) && obj.aliases.length > 0
-          ? obj.aliases
-          : (state.objectAliasesCache.get(obj.id) || []);
-        const aliasMatch = aliases.find((a) => String(a || "").toLowerCase().includes(q)) || "";
+    const footer = document.createElement("div");
+    footer.className = "search-modal-footer";
+    footer.dataset.ui = "search-modal-footer";
 
-        let score = 0;
-        if (refLow === q || nameLow === q || aliases.some((a) => String(a || "").toLowerCase() === q)) {
-          score = 100;
-        } else if (refLow.startsWith(q) || nameLow.startsWith(q)) {
-          score = 80;
-        } else if (refLow.includes(q) || nameLow.includes(q)) {
-          score = 60;
-        } else if (aliasMatch) {
-          score = 55;
-        } else if (kindLow === q || kindLblLow === q) {
-          score = 45;
-        } else if (scopeLow && scopeLow.includes(q)) {
-          score = 35;
-        }
-        if (score > 0) {
-          scored.push({ obj, ref, scopeText, aliasMatch, score });
-        }
+    const hints = document.createElement("div");
+    hints.className = "search-footer-hints";
+    const mac = isMacPlatform();
+    const makeFooterHint = (kbdText, labelText) => {
+      const item = document.createElement("span");
+      item.className = "search-footer-hint";
+      const k = document.createElement("kbd");
+      k.className = "search-footer-kbd";
+      k.textContent = kbdText;
+      const l = document.createElement("span");
+      l.textContent = labelText;
+      item.appendChild(k);
+      item.appendChild(l);
+      return item;
+    };
+    hints.appendChild(makeFooterHint("↑↓", st("searchKbdNav")));
+    hints.appendChild(makeFooterHint("↩", st("searchKbdOpen")));
+    const workspaceHintItem = makeFooterHint(mac ? "⌘↩" : "Ctrl+↩", st("searchKbdWorkspace"));
+    hints.appendChild(workspaceHintItem);
+    footer.appendChild(hints);
+
+    const promoteBtn = document.createElement("button");
+    promoteBtn.type = "button";
+    promoteBtn.className = "search-promote-btn";
+    promoteBtn.dataset.ui = "search-promote-canvas-btn";
+    const promoteLbl = document.createElement("span");
+    promoteLbl.textContent = st("searchPromoteCanvas");
+    promoteBtn.appendChild(promoteLbl);
+    promoteBtn.appendChild(ICONS.arrowRight());
+    promoteBtn.addEventListener("click", () => {
+      promoteSearchToCanvas();
+    });
+    footer.appendChild(promoteBtn);
+
+    let selectableOptions = [];
+    let isComposing = false;
+
+    const syncActiveOptionVisual = (scrollIntoView = false) => {
+      if (selectableOptions.length === 0) {
+        state.search.activeIndex = -1;
+        inp.removeAttribute("aria-activedescendant");
+        return;
       }
-      scored.sort((a, b) => b.score - a.score || a.ref.localeCompare(b.ref));
-      return scored.slice(0, 8);
+      if (state.search.activeIndex >= selectableOptions.length) {
+        state.search.activeIndex = selectableOptions.length - 1;
+      }
+      selectableOptions.forEach((opt, idx) => {
+        const active = idx === state.search.activeIndex;
+        opt.el.classList.toggle("is-active", active);
+        opt.el.setAttribute("aria-selected", String(active));
+      });
+      const cur = state.search.activeIndex >= 0 ? selectableOptions[state.search.activeIndex] : null;
+      if (cur) {
+        inp.setAttribute("aria-activedescendant", cur.el.id);
+        if (scrollIntoView && typeof cur.el.scrollIntoView === "function") {
+          cur.el.scrollIntoView({ block: "nearest" });
+        }
+      } else {
+        inp.removeAttribute("aria-activedescendant");
+      }
     };
 
-    const matchRealmsForPalette = (rawQuery) => {
-      const q = String(rawQuery || "").trim().toLowerCase();
-      if (!q) return [];
-      return (state.realms || [])
-        .filter((r) => {
-          const hay = [r.path, r.name, r.slug, r.scope].filter(Boolean).join(" ").toLowerCase();
-          return hay.includes(q);
-        })
-        .slice(0, 4);
+    const registerOption = (el, activate) => {
+      const idx = selectableOptions.length;
+      el.setAttribute("role", "option");
+      el.id = "studio-search-opt-" + idx;
+      el.setAttribute("aria-selected", String(idx === state.search.activeIndex));
+      if (idx === state.search.activeIndex) {
+        el.classList.add("is-active");
+      }
+      selectableOptions.push({ el, activate });
     };
 
-    const renderSearchModalBody = () => {
+    const syncFilterBar = () => {
+      inp.placeholder = state.search.objectOnly
+        ? st("searchObjectsOnlyPlaceholder")
+        : st("searchModalPlaceholder");
+      filterBar.update();
+    };
+
+    const syncSearchModalFooter = () => {
+      workspaceHintItem.hidden = Boolean(state.search.objectOnly);
+      const qTrim = String(state.search.q || "").trim();
+      const hidePromote = !(qTrim.length > 0 && !state.search.objectOnly);
+      promoteBtn.hidden = hidePromote;
+      if (hidePromote && document.activeElement === promoteBtn && typeof inp.focus === "function") {
+        inp.focus({ preventScroll: true });
+      }
+    };
+
+    const renderSearchModalBody = (opts = {}) => {
+      const prevScroll = opts.preserveScroll ? body.scrollTop : null;
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const focusWasInBody = Boolean(activeEl && body.contains(activeEl));
+      const focusWasLoadMore = Boolean(
+        focusWasInBody && activeEl.dataset?.ui === "search-modal-load-more",
+      );
+
       clearEl(body);
-      const q = String(state.searchQuery || "").trim();
-      const objMatches = matchVisibleObjectsForPalette(q);
-      const realmMatches = matchRealmsForPalette(q);
-      const pathAliasObj = state.searchPathAliasMatch && state.searchPathAliasMatch.query === q
-        ? state.searchPathAliasMatch.card
-        : null;
-      const items = state.searchResults?.items || [];
+      selectableOptions = [];
+      const q = String(state.search.q || "").trim();
+      const effScope = getEffectiveSearchScope(state.search);
+      const isObjectOnly = Boolean(state.search.objectOnly);
+      const isStale = !isObjectOnly && isSearchResultStale(state.search);
+      const isLoading = !isObjectOnly && state.search.status === "loading";
+      const showLoadingVisual = isLoading || isStale;
+      loadingBar.classList.toggle("is-loading", showLoadingVisual);
+      syncClearBtn();
 
-      if (!q && !state.searchResults) {
+      const showInstantGroups = isObjectOnly || effScope === "all";
+      const objMatches = showInstantGroups
+        ? matchVisibleObjectsForPalette(q, isObjectOnly ? 24 : 8)
+        : [];
+      const realmMatches = showInstantGroups && !isObjectOnly
+        ? matchRealmsForPalette(q, 4)
+        : [];
+      const pathAliasObj = !isObjectOnly && state.search.pathAliasMatch && state.search.pathAliasMatch.query === q
+        ? state.search.pathAliasMatch.card
+        : null;
+      const items = !isObjectOnly ? (state.search.items || []) : [];
+
+      if (!q && items.length === 0) {
         const hint = document.createElement("div");
         hint.className = "empty-state";
-        hint.textContent = st("searchHint");
+        hint.textContent = isObjectOnly ? st("searchObjectsOnlyHint") : st("searchHint");
         body.appendChild(hint);
+        syncActiveOptionVisual(false);
+        syncSearchModalFooter();
+        if (focusWasInBody && typeof inp.focus === "function") {
+          inp.focus({ preventScroll: true });
+        }
         return;
+      }
+
+      if (state.search.error) {
+        const errBox = document.createElement("div");
+        errBox.className = "search-inline-error";
+        errBox.dataset.ui = "search-inline-error";
+        errBox.setAttribute("role", "alert");
+        errBox.textContent = state.search.error;
+        body.appendChild(errBox);
       }
 
       let renderedAny = false;
@@ -10331,7 +13680,7 @@ function renderModal() {
           leftTitle.appendChild(iconForObjectKind(m.obj.kind, 14));
           const tEl = document.createElement("span");
           tEl.className = "search-result-title";
-          tEl.textContent = m.ref;
+          tEl.appendChild(renderHighlightedText(m.ref, q));
           leftTitle.appendChild(tEl);
 
           const tag = document.createElement("span");
@@ -10346,15 +13695,21 @@ function renderModal() {
           if (m.scopeText || m.aliasMatch) {
             const sn = document.createElement("p");
             sn.className = "search-result-snippet";
-            sn.textContent = m.scopeText || (st("propAliases") + ": " + m.aliasMatch);
+            const snippetStr = m.scopeText || (st("propAliases") + ": " + m.aliasMatch);
+            sn.appendChild(renderHighlightedText(snippetStr, q));
             row.appendChild(sn);
           }
 
-          row.addEventListener("click", () => {
-            closeModal();
+          const activate = () => {
+            closeModal({ restoreFocus: false });
             state.unfiledTriageOpen = false;
+            invalidateSearchGeneration(state.canvasSearch);
+            state.canvasSearch.active = false;
+            activeCanvasSearchUpdater = null;
             void selectObjectByRef(m.ref, false);
-          });
+          };
+          row.addEventListener("click", activate);
+          registerOption(row, activate);
           body.appendChild(row);
         }
       }
@@ -10381,11 +13736,11 @@ function renderModal() {
           leftTitle.appendChild(ICONS.realm());
           const tEl = document.createElement("span");
           tEl.className = "search-result-title";
-          tEl.textContent = r.path;
+          tEl.appendChild(renderHighlightedText(r.path, q));
           leftTitle.appendChild(tEl);
           const tag = document.createElement("span");
           tag.className = "origin-tag";
-          tag.textContent = realmDisplayName(r);
+          tag.appendChild(renderHighlightedText(realmDisplayName(r), q));
           top.appendChild(leftTitle);
           top.appendChild(tag);
           row.appendChild(top);
@@ -10393,83 +13748,222 @@ function renderModal() {
           if (r.scope) {
             const sn = document.createElement("p");
             sn.className = "search-result-snippet";
-            sn.textContent = r.scope;
+            sn.appendChild(renderHighlightedText(r.scope, q));
             row.appendChild(sn);
           }
 
-          row.addEventListener("click", () => {
-            closeModal();
+          const activate = () => {
+            closeModal({ restoreFocus: false });
+            invalidateSearchGeneration(state.canvasSearch);
+            state.canvasSearch.active = false;
+            activeCanvasSearchUpdater = null;
             void selectRealm(r.path);
-          });
+          };
+          row.addEventListener("click", activate);
+          registerOption(row, activate);
           body.appendChild(row);
         }
       }
 
-      // 3. Full-text Record Search Results (populated on Enter)
-      if (items.length > 0) {
-        renderedAny =
-          renderSearchEntryResults(body, state.searchResults, (entryId) => {
-            closeModal();
-            void openEntryInCenter(entryId);
-          }) || renderedAny;
+      // 3. Full-text Live Record Search Results
+      if (!isObjectOnly && items.length > 0) {
+        const entriesContainer = document.createElement("div");
+        entriesContainer.className = "search-entries-block" + (showLoadingVisual ? " is-stale-loading" : "");
+        if (isStale) {
+          entriesContainer.setAttribute("aria-busy", "true");
+        }
+        const searchPayload = {
+          query: state.search.executedQuery || q,
+          items,
+          highlights: state.search.highlights,
+          scopeSummary: state.search.scopeSummary,
+        };
+        const openPaletteEntry = (entryId) => {
+          if (isSearchResultStale(state.search)) return;
+          closeModal({ restoreFocus: false });
+          if (
+            state.canvasSearch.active &&
+            state.search.executedSignature !== state.canvasSearch.executedSignature
+          ) {
+            invalidateSearchGeneration(state.canvasSearch);
+            state.canvasSearch.active = false;
+            activeCanvasSearchUpdater = null;
+          }
+          void openEntryInCenter(entryId);
+        };
+        const didRender = renderSearchEntryResults(
+          entriesContainer,
+          searchPayload,
+          openPaletteEntry,
+          {
+            stale: isStale,
+            onRowCreated: (row, item) => {
+              if (!isStale) {
+                registerOption(row, () => openPaletteEntry(item.id));
+              }
+            },
+          },
+        );
+        if (didRender) {
+          renderedAny = true;
+          body.appendChild(entriesContainer);
+          if (state.search.hasMore) {
+            const foot = document.createElement("div");
+            foot.className = "entries-pagination-footer search-modal-pagination";
+            const moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "load-more-pill";
+            moreBtn.dataset.ui = "search-modal-load-more";
+            moreBtn.disabled = state.search.status === "loading-more" || isLoading || isStale;
+            moreBtn.textContent = state.search.status === "loading-more"
+              ? st("loadingMoreEntries")
+              : st("searchLoadMore");
+            moreBtn.addEventListener("click", () => {
+              void loadMoreGlobalSearch();
+            });
+            foot.appendChild(moreBtn);
+            body.appendChild(foot);
+          }
+        }
       }
 
-      if (!renderedAny) {
+      if (!isObjectOnly && q && !meetsAutoSearchMinQuery(q) && state.search.status === "idle") {
+        const shortHint = document.createElement("div");
+        shortHint.className = "search-short-hint";
+        shortHint.dataset.ui = "search-short-query-hint";
+        shortHint.textContent = st("searchShortQueryHint");
+        body.appendChild(shortHint);
+      } else if (!renderedAny) {
         const none = document.createElement("div");
         none.className = "empty-state";
-        none.textContent = state.searchResults
-          ? st("searchNoMatches", q)
-          : st("searchHint");
-        body.appendChild(none);
+        if (isLoading) {
+          none.textContent = st("searchLoading");
+        } else if (state.search.error) {
+          // error alert already rendered above
+        } else {
+          none.textContent = isObjectOnly
+            ? st("emptyObjectsFiltered", q)
+            : st("searchNoMatches", q);
+        }
+        if (none.textContent) body.appendChild(none);
+      }
+
+      syncActiveOptionVisual(false);
+      syncSearchModalFooter();
+      if (prevScroll !== null) {
+        body.scrollTop = prevScroll;
+      }
+
+      if (focusWasInBody) {
+        if (focusWasLoadMore) {
+          const nextMore = body.querySelector('[data-ui="search-modal-load-more"]:not([disabled])');
+          if (nextMore && typeof nextMore.focus === "function") {
+            nextMore.focus({ preventScroll: true });
+          } else if (typeof inp.focus === "function") {
+            inp.focus({ preventScroll: true });
+          }
+        } else if (typeof inp.focus === "function") {
+          inp.focus({ preventScroll: true });
+        }
       }
     };
 
-    const inp = document.createElement("input");
-    inp.id = "studio-search-input";
-    inp.className = "search-input";
-    inp.type = "search";
-    inp.placeholder = st("searchModalPlaceholder");
-    inp.value = state.searchQuery;
-    inp.addEventListener("input", () => {
-      state.searchQuery = inp.value;
-      state.searchResults = null;
-      state.searchPathAliasMatch = null;
-      renderSearchModalBody();
+    inp.addEventListener("compositionstart", () => {
+      isComposing = true;
+      cancelPendingGlobalSearchTimer();
     });
-    inp.addEventListener("keydown", async (ev) => {
+    inp.addEventListener("compositionend", () => {
+      isComposing = false;
+      state.search.q = inp.value;
+      state.search.activeIndex = -1;
+      syncClearBtn();
+      scheduleGlobalSearch({ immediate: false });
+    });
+    inp.addEventListener("input", () => {
+      state.search.q = inp.value;
+      state.search.activeIndex = -1;
+      syncClearBtn();
+      if (isComposing) return;
+      scheduleGlobalSearch({ immediate: false });
+    });
+
+    panel.addEventListener("keydown", (ev) => {
+      if (isImeComposingEvent(ev, isComposing)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        closeModal();
-      } else if (ev.key === "Enter") {
-        const q = inp.value.trim();
-        state.searchQuery = q;
-        if (!q) return;
-        try {
-          const shouldProbePathAlias = q.startsWith("/") && !state.realms.some((r) => r.path === q);
-          const [searchRes, pathRes] = await Promise.all([
-            client.search(q, { limit: 15 }),
-            shouldProbePathAlias ? client.show(q).catch(() => null) : Promise.resolve(null),
-          ]);
-          if (state.searchQuery !== q) return;
-          state.searchResults = searchRes;
-          state.searchPathAliasMatch = pathRes?.refType === "object" && pathRes.card
-            ? { query: q, card: pathRes.card }
-            : null;
-          renderSearchModalBody();
-        } catch (err) {
-          showToast(err?.message || st("searchFailed"));
+        closeModal({ restoreFocus: true });
+        return;
+      }
+      if (ev.key === "Tab") {
+        const focusables = Array.from(
+          panel.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+        ).filter((el) => !el.hidden && el.offsetParent !== null);
+        if (focusables.length > 0) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (ev.shiftKey && document.activeElement === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && document.activeElement === last) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
+      if (ev.key === "ArrowDown") {
+        if (selectableOptions.length > 0) {
+          ev.preventDefault();
+          state.search.activeIndex =
+            state.search.activeIndex < 0
+              ? 0
+              : (state.search.activeIndex + 1) % selectableOptions.length;
+          syncActiveOptionVisual(true);
+        }
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        if (selectableOptions.length > 0) {
+          ev.preventDefault();
+          state.search.activeIndex =
+            state.search.activeIndex <= 0
+              ? selectableOptions.length - 1
+              : state.search.activeIndex - 1;
+          syncActiveOptionVisual(true);
+        }
+        return;
+      }
+      if (ev.key === "Enter") {
+        const q = String(inp.value || "").trim();
+        if ((ev.metaKey || ev.ctrlKey) && q.length > 0 && !state.search.objectOnly) {
+          ev.preventDefault();
+          state.search.q = inp.value;
+          promoteSearchToCanvas();
+          return;
+        }
+        if (document.activeElement === inp) {
+          if (state.search.activeIndex >= 0 && selectableOptions[state.search.activeIndex]) {
+            ev.preventDefault();
+            selectableOptions[state.search.activeIndex].activate();
+          } else if (q.length > 0 && !state.search.objectOnly) {
+            ev.preventDefault();
+            state.search.q = inp.value;
+            scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
+          }
         }
       }
     });
-    head.appendChild(inp);
-    head.appendChild(makeIconBtn(ICONS.close(), st("searchClose"), () => {
-      closeModal();
-    }));
-    panel.appendChild(head);
 
+    activeSearchModalUpdater = (opts) => {
+      syncFilterBar();
+      renderSearchModalBody(opts);
+    };
+
+    syncFilterBar();
     renderSearchModalBody();
     panel.appendChild(body);
+    panel.appendChild(footer);
   } else if (state.modal === "write") {
     panel.dataset.ui = "composer-modal";
     const composerRealm = state.writeTargetRealmPath || state.activeRealmPath;
@@ -10657,6 +14151,7 @@ function renderModal() {
     panel.appendChild(foot);
 
     panel.addEventListener("keydown", (ev) => {
+      if (isImeComposingEvent(ev)) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
         ev.preventDefault();
         void submitComposer();
@@ -10908,6 +14403,7 @@ function renderModal() {
       updateKindPreviewAndCli();
     });
     panel.addEventListener("keydown", (ev) => {
+      if (isImeComposingEvent(ev)) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && canWriteRealm) {
         ev.preventDefault();
         void submitCreateObject();
@@ -11020,6 +14516,7 @@ function renderModal() {
         ["Esc", st("scEsc")],
         ["R", st("scRefresh")],
         ["[", st("scInspector")],
+        ["⌘\\", st("scSidebar")],
         ["⌘,", st("scSettings")],
       ]) {
         const keycap = document.createElement("span");
@@ -11039,7 +14536,23 @@ function renderModal() {
 
 /* ==================== Root Render ==================== */
 
+function getRenderViewKey() {
+  return (
+    (state.activeRealmPath || "/") +
+    "|" +
+    (state.canvasSearch?.active
+      ? ("search:" + String(state.canvasSearch.q || "").trim())
+      : (state.unfiledTriageOpen ? "unfiled" : (state.activeTab || "entries"))) +
+    "|" +
+    (state.openEntry?.id || "") +
+    "|" +
+    (state.selectedObject?.ref || "")
+  );
+}
+
 function render() {
+  cancelAllSubtreeAnimations();
+  state.sidebarResizing = false;
   if (!state.whoami) {
     closePopover();
     closeModal();
@@ -11060,27 +14573,35 @@ function render() {
     if (el) scrollSnapshot[sel] = el.scrollTop;
   }
   const prevViewKey = state.lastWorkspaceViewKey;
-  const nextViewKey =
-    (state.activeRealmPath || "/") +
-    "|" +
-    (state.unfiledTriageOpen ? "unfiled" : (state.activeTab || "entries")) +
-    "|" +
-    (state.openEntry?.id || "") +
-    "|" +
-    (state.selectedObject?.ref || "");
+  const nextViewKey = getRenderViewKey();
   const viewKeyChanged = prevViewKey !== nextViewKey;
   state.lastWorkspaceViewKey = nextViewKey;
+
+  const activeScopedInput =
+    typeof document !== "undefined" &&
+    document.activeElement &&
+    document.activeElement.tagName === "INPUT" &&
+    (document.activeElement.dataset?.ui === "realm-entries-search-input" ||
+      document.activeElement.dataset?.ui === "object-stream-search-input")
+      ? {
+          ui: document.activeElement.dataset.ui,
+          start: document.activeElement.selectionStart,
+          end: document.activeElement.selectionEnd,
+        }
+      : null;
 
   clearEl(app);
 
   const shell = document.createElement("div");
-  shell.className = "studio-shell" + (state.mobileNavOpen ? " mobile-nav-open" : "");
+  shell.className =
+    "studio-shell" +
+    (state.mobileNavOpen ? " mobile-nav-open" : "") +
+    (state.sidebarCollapsed ? " sidebar-collapsed" : "");
 
   const scrim = document.createElement("div");
   scrim.className = "sidebar-scrim";
   scrim.addEventListener("click", () => {
-    state.mobileNavOpen = false;
-    render();
+    closeMobileNav({ returnFocus: true });
   });
 
   const sheet = document.createElement("div");
@@ -11091,10 +14612,12 @@ function render() {
   }
 
   shell.appendChild(buildSidebar());
+  shell.appendChild(buildSidebarResizeHandle(shell));
   shell.appendChild(scrim);
   shell.appendChild(buildTopbar());
   shell.appendChild(sheet);
   app.appendChild(shell);
+  syncSidebarAccessibility(shell);
 
   for (const sel of scrollSelectors) {
     const el = shell.querySelector(sel);
@@ -11115,6 +14638,28 @@ function render() {
     }
   }
 
+  if (state.pendingScrollActiveObjectIntoView) {
+    state.pendingScrollActiveObjectIntoView = false;
+    const activeObjRow = shell.querySelector('[data-ui="sidebar-object-row"].active');
+    if (activeObjRow && typeof activeObjRow.scrollIntoView === "function") {
+      activeObjRow.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  if (activeScopedInput) {
+    const restored = shell.querySelector('input[data-ui="' + activeScopedInput.ui + '"]');
+    if (restored && typeof restored.focus === "function") {
+      restored.focus({ preventScroll: true });
+      if (
+        typeof activeScopedInput.start === "number" &&
+        typeof activeScopedInput.end === "number" &&
+        typeof restored.setSelectionRange === "function"
+      ) {
+        try { restored.setSelectionRange(activeScopedInput.start, activeScopedInput.end); } catch {}
+      }
+    }
+  }
+
   renderPopoverLayer(false);
   renderModalLayer(false);
 }
@@ -11127,6 +14672,12 @@ document.addEventListener("click", () => {
 
 window.addEventListener("resize", () => {
   if (state.popover) closePopover();
+  if (window.innerWidth > 780 && state.mobileNavOpen) {
+    state.mobileNavOpen = false;
+    const shell = document.querySelector(".studio-shell");
+    if (shell) shell.classList.remove("mobile-nav-open");
+  }
+  syncSidebarAccessibility();
 });
 
 document.addEventListener(
@@ -11142,6 +14693,7 @@ document.addEventListener(
 );
 
 window.addEventListener("keydown", (ev) => {
+  if (isImeComposingEvent(ev)) return;
   const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
   const inInput = tag === "input" || tag === "textarea" || Boolean(ev.target && ev.target.isContentEditable);
 
@@ -11161,6 +14713,11 @@ window.addEventListener("keydown", (ev) => {
     renderModalLayer();
     return;
   }
+  if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key === "\\" || ev.code === "Backslash")) {
+    ev.preventDefault();
+    toggleSidebarCollapsed();
+    return;
+  }
   if (ev.key === "Escape") {
     if (state.modal) {
       // Closing composer via Esc preserves state.writeTitle / state.writeBody draft
@@ -11168,8 +14725,12 @@ window.addEventListener("keydown", (ev) => {
       closePopover();
     } else if (state.popover) {
       closePopover();
+    } else if (state.mobileNavOpen) {
+      closeMobileNav({ returnFocus: true });
     } else if (state.openEntry) {
       closeReaderToList();
+    } else if (state.canvasSearch.active) {
+      exitCanvasSearch();
     } else if (state.unfiledTriageOpen) {
       state.unfiledTriageOpen = false;
       syncUrlFromState(true);
@@ -11228,42 +14789,136 @@ window.addEventListener("keydown", (ev) => {
   }
 });
 
+let urlHydrateSeq = 0;
+
 window.addEventListener("popstate", () => {
   if (!state.whoami) return;
   void applyUrlStateFromLocation();
 });
 
+function hydrateCanvasSearchFromUrl(parsed, resolvedContext = null) {
+  const q = String(parsed?.searchQuery || "").trim();
+  if (!q) {
+    if (state.canvasSearch.active) {
+      invalidateSearchGeneration(state.canvasSearch);
+      state.canvasSearch.active = false;
+      activeCanvasSearchUpdater = null;
+      return true;
+    }
+    return false;
+  }
+  const wasActive = Boolean(state.canvasSearch.active);
+  const targetRealmPath = resolvedContext?.realmPath || parsed.realmPath || state.activeRealmPath || "/";
+  const targetObjectRef =
+    resolvedContext && Object.prototype.hasOwnProperty.call(resolvedContext, "objectRef")
+      ? (resolvedContext.objectRef || null)
+      : (parsed.objectRef || null);
+
+  state.canvasSearch.q = q;
+  state.canvasSearch.scope = parsed.searchScope || "all";
+  state.canvasSearch.kind = parsed.searchKind || "all";
+  state.canvasSearch.history = Boolean(parsed.searchHistory);
+  state.canvasSearch.seabed = Boolean(parsed.searchSeabed);
+  state.canvasSearch.objectOnly = false;
+  state.canvasSearch.targetRealmPath = targetRealmPath;
+  state.canvasSearch.targetObjectRef = targetObjectRef;
+  state.canvasSearch.scopedObjectRef = targetObjectRef;
+  state.canvasSearch.active = true;
+
+  const sig = buildSearchSignature(state.canvasSearch);
+  if (!wasActive || state.canvasSearch.executedSignature !== sig || state.canvasSearch.status === "idle") {
+    runCanvasSearch({ immediate: true, allowSingleChar: true });
+  }
+  return true;
+}
+
+function hydrateSearchFromUrl(parsed, resolvedContext = null) {
+  return hydrateCanvasSearchFromUrl(parsed, resolvedContext);
+}
+
 async function applyUrlStateFromLocation() {
+  const myHydrateSeq = ++urlHydrateSeq;
+  state.selectObjectSeq += 1;
   const parsed = parseUrlState();
+  const hasUrlSearch = Boolean(String(parsed.searchQuery || "").trim());
   const targetRealm = state.realms.some((r) => r.path === parsed.realmPath)
     ? parsed.realmPath
     : (state.realms[0]?.path || "/");
   if (
     targetRealm !== state.activeRealmPath ||
-    (!parsed.objectRef && parsed.tab === "unfiled" && !state.unfiledTriageOpen) ||
-    (!parsed.objectRef && parsed.tab !== "unfiled" && state.unfiledTriageOpen) ||
-    (!parsed.objectRef && parsed.tab && parsed.tab !== state.activeTab)
+    (!parsed.objectRef && !hasUrlSearch && parsed.tab === "unfiled" && !state.unfiledTriageOpen) ||
+    (!parsed.objectRef && !hasUrlSearch && parsed.tab !== "unfiled" && state.unfiledTriageOpen) ||
+    (!parsed.objectRef && !hasUrlSearch && parsed.tab && parsed.tab !== state.activeTab)
   ) {
     await selectRealm(targetRealm, parsed.tab || undefined, {
       keepReader: Boolean(parsed.entryId),
       keepObject: Boolean(parsed.objectRef),
+      keepSearch: hasUrlSearch,
       skipUrlSync: true,
     });
+    if (myHydrateSeq !== urlHydrateSeq) return;
   }
+
+  // Resolve destination object scope BEFORE hydrating and running Canvas search
+  if (hasUrlSearch) {
+    if (parsed.objectRef) {
+      const alreadyMatchedObj = parsed.entryId
+        ? (state.selectedObject?.ref === parsed.objectRef || state.previousObject?.ref === parsed.objectRef)
+        : (state.selectedObject?.ref === parsed.objectRef);
+      if (!alreadyMatchedObj) {
+        await selectObjectByRef(parsed.objectRef, false, {
+          keepSearch: true,
+          keepReader: Boolean(parsed.entryId),
+          skipUrlSync: true,
+          skipRender: true,
+          silent: true,
+          expectedHydrateSeq: myHydrateSeq,
+        });
+        if (myHydrateSeq !== urlHydrateSeq) return;
+      }
+    } else if (state.selectedObject || state.previousObject) {
+      teardownObjectNarrativeMarkdown();
+      state.selectedObject = null;
+      state.selectedObjectActivePeers = [];
+      state.previousObject = null;
+      state.focusedObjectRef = null;
+    }
+  }
+
+  const resolvedObjRef = parsed.objectRef
+    ? (state.selectedObject?.ref === parsed.objectRef
+      ? state.selectedObject.ref
+      : (state.previousObject?.ref === parsed.objectRef ? state.previousObject.ref : parsed.objectRef))
+    : null;
+  const searchChanged = hydrateCanvasSearchFromUrl(parsed, {
+    realmPath: state.activeRealmPath || targetRealm,
+    objectRef: resolvedObjRef,
+  });
+
   if (parsed.entryId) {
-    if (parsed.objectRef && state.previousObject?.ref !== parsed.objectRef && state.selectedObject?.ref !== parsed.objectRef) {
+    if (!hasUrlSearch && parsed.objectRef && state.previousObject?.ref !== parsed.objectRef && state.selectedObject?.ref !== parsed.objectRef) {
       await selectObjectByRef(parsed.objectRef, false, {
+        keepSearch: false,
         skipUrlSync: true,
         skipRender: true,
         silent: true,
+        expectedHydrateSeq: myHydrateSeq,
       });
+      if (myHydrateSeq !== urlHydrateSeq) return;
     }
     if (state.openEntry?.id !== parsed.entryId || (parsed.view && parsed.view !== state.readerView)) {
       await openEntryInCenter(parsed.entryId, {
         fromObject: Boolean(parsed.objectRef),
+        fromSearch: hasUrlSearch,
         requestedView: parsed.view,
         skipUrlSync: true,
       });
+    }
+  } else if (hasUrlSearch) {
+    if (state.openEntry) {
+      closeReaderToList({ skipUrlSync: true });
+    } else {
+      render();
     }
   } else if (parsed.objectRef) {
     if (state.openEntry && state.previousObject?.ref === parsed.objectRef) {
@@ -11272,7 +14927,10 @@ async function applyUrlStateFromLocation() {
       if (!state.inspectorPinned) state.inspectorOpen = false;
       render();
     } else {
-      await selectObjectByRef(parsed.objectRef, false, { skipUrlSync: true });
+      await selectObjectByRef(parsed.objectRef, false, {
+        skipUrlSync: true,
+        expectedHydrateSeq: myHydrateSeq,
+      });
     }
   } else if (state.openEntry) {
     closeReaderToList({ skipUrlSync: true, ignorePreviousObject: true });
@@ -11283,6 +14941,8 @@ async function applyUrlStateFromLocation() {
     state.previousObject = null;
     state.focusedObjectRef = null;
     if (!state.inspectorPinned) state.inspectorOpen = false;
+    render();
+  } else if (searchChanged) {
     render();
   }
 }
@@ -11375,13 +15035,38 @@ async function boot() {
     }
     state.whoami = await client.whoami();
     const initialUrl = parseUrlState();
+    const hasInitialSearch = Boolean(String(initialUrl.searchQuery || "").trim());
     await refreshAll({
       realmPath: initialUrl.realmPath,
       tab: initialUrl.tab || undefined,
       keepReader: Boolean(initialUrl.entryId),
       skipUrlSync: true,
     });
-    if (initialUrl.entryId) {
+    if (hasInitialSearch) {
+      if (initialUrl.objectRef) {
+        await selectObjectByRef(initialUrl.objectRef, false, {
+          keepSearch: true,
+          skipUrlSync: true,
+          skipRender: true,
+          silent: true,
+        });
+      }
+      hydrateCanvasSearchFromUrl(initialUrl, {
+        realmPath: state.activeRealmPath || initialUrl.realmPath || "/",
+        objectRef: initialUrl.objectRef ? (state.selectedObject?.ref || initialUrl.objectRef) : null,
+      });
+      if (initialUrl.entryId) {
+        await openEntryInCenter(initialUrl.entryId, {
+          fromObject: Boolean(initialUrl.objectRef),
+          fromSearch: true,
+          requestedView: initialUrl.view,
+          replaceUrl: true,
+        });
+      } else {
+        syncUrlFromState(true);
+        render();
+      }
+    } else if (initialUrl.entryId) {
       if (initialUrl.objectRef) {
         await selectObjectByRef(initialUrl.objectRef, false, {
           skipUrlSync: true,

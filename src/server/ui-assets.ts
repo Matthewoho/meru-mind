@@ -382,8 +382,24 @@ export function createMindClient(options = {}) {
     show: (ref, params = {}) => apiRequest("GET", "/v1/show", { query: { ref, ...params } }),
     brief: (realmPath = "/") => apiRequest("GET", "/v1/show", { query: { ref: realmPath } }),
     chain: (entryId) => apiRequest("GET", "/v1/entry/" + encodeURIComponent(entryId) + "/chain"),
-    async search(query, params = {}) {
-      const res = await apiRequest("GET", "/v1/search", { query: { query, ...params } });
+    async search(query, params = {}, opts = {}) {
+      const raw = params && typeof params === "object" ? { ...params } : {};
+      const reqQuery = { query, ...raw };
+      if (raw.includeDescendantSeabed !== undefined && raw.includeDescendantSeabed !== null) {
+        reqQuery.include_descendant_seabed =
+          raw.includeDescendantSeabed === true || raw.includeDescendantSeabed === "true"
+            ? "true"
+            : "false";
+        delete reqQuery.includeDescendantSeabed;
+      } else if (raw.include_descendant_seabed !== undefined && raw.include_descendant_seabed !== null) {
+        reqQuery.include_descendant_seabed =
+          raw.include_descendant_seabed === true || raw.include_descendant_seabed === "true"
+            ? "true"
+            : "false";
+      }
+      if ("signal" in reqQuery) delete reqQuery.signal;
+      const signal = opts && typeof opts === "object" ? opts.signal : undefined;
+      const res = await apiRequest("GET", "/v1/search", { query: reqQuery, signal });
       const highlights = {};
       for (const item of res.items || []) {
         highlights[item.id] = {
