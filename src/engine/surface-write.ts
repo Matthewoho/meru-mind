@@ -53,6 +53,7 @@ import {
   computeDuplicateObjectKeys,
   formatAboutCommandTryHint,
   formatCanonicalObjectRef,
+  formatCreateObjectHint,
   formatShellSafeArg,
   formatShellSafeObjectRef,
   parseRefSyntax,
@@ -65,6 +66,8 @@ import {
   type ResolveAboutRefsForWriteResult,
   type WriteRetryContext,
 } from "./refs.js";
+
+export { formatCreateObjectHint };
 import type { SeaEngine } from "./sea.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
 import {
@@ -151,15 +154,6 @@ export function parseStrictAboutEnv(
   if (typeof raw !== "string") return false;
   const norm = raw.trim().toLowerCase();
   return norm === "1" || norm === "true" || norm === "yes";
-}
-
-/**
- * Canonical create-object hint shared across all 4 create hint surfaces (`surface-write.ts`,
- * `cli.ts`, `surface-local.ts`). Always includes literal `--in <realm>` so callers must choose
- * an intentional owning realm rather than silently anchoring domain objects on root.
- */
-export function formatCreateObjectHint(kind: string, name: string): string {
-  return `meru-mind object create --in <realm> --kind ${formatShellSafeArg(kind)} --name ${formatShellSafeArg(name)}`;
 }
 
 /**

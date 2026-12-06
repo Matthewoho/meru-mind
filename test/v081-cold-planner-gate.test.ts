@@ -294,7 +294,7 @@ async function buildColdSingleOrgFixture(): Promise<{
       setupEngine.objects.createObject({
         actor: humanAlice,
         viewerRealmId: targetRealm.id,
-        realmId: targetRealm.id,
+        targetRealmRef: targetRealm.path,
         kind: "service",
         name: `svc-${i}`,
       }),
@@ -1085,21 +1085,21 @@ describe("v0.8.1 Cold-Planner Performance Gate (Zero ANALYZE, Single-Org)", () =
     const visObjApi = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: realmVis.id,
-      realmId: realmVis.id,
+      targetRealmRef: realmVis.path,
       kind: "service",
       name: "API",
     });
     const visObjRoot = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
-      realmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "project",
       name: "AlphaCore",
     });
     const hiddenObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: realmHidden.id,
-      realmId: realmHidden.id,
+      targetRealmRef: realmHidden.path,
       kind: "service",
       name: "HiddenCore",
     });

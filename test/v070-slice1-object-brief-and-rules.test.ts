@@ -543,6 +543,7 @@ describe("v0.7.0 Commit 2: Slice 1 object brief, scoped rules, --with merge, I3 
     const rootCacheObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "service",
       name: "cache",
     });

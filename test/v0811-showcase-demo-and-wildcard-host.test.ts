@@ -880,10 +880,10 @@ describe("v0.8.11 — Northstar Showcase Demo, Guardrail, Env Vars & Wildcard Ho
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.8.13");
-    expect(MERU_MIND_VERSION).toBe("0.8.13");
+    expect(pkg.version).toBe("0.8.14");
+    expect(MERU_MIND_VERSION).toBe("0.8.14");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.8.13"',
+      'return "0.8.14"',
     );
 
     // Schema v17, 31 tables, 37 indexes, 0 sqlite_stat%

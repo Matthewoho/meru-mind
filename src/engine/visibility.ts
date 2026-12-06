@@ -62,23 +62,54 @@ export function sanitizeRealmsForScope(
     }
   }
 
-  // Deterministic slug-collision disambiguation using strictly each realm's own slug + short ID suffix
-  const slugCounts = new Map<string, number>();
-  for (const r of hiddenAncestorRealms) {
-    const key = r.slug.toLowerCase();
-    slugCounts.set(key, (slugCounts.get(key) ?? 0) + 1);
+  // Deterministic, provably collision-free `@mounted/<alias>` assignment using strictly each realm's
+  // own slug + ID. Starts at bare `slug` and widens colliding realms across tiers (`slug-shortId`,
+  // `slug-suffix`, `slug-id`, `slug-id-<n>`) in a fixed-point loop until every mounted alias is
+  // case-insensitively unique across the entire mounted set.
+  const sortedHidden = [...hiddenAncestorRealms].sort(
+    (a, b) =>
+      a.slug.toLowerCase().localeCompare(b.slug.toLowerCase()) ||
+      a.id.localeCompare(b.id),
+  );
+  const aliasForTier = (r: Realm, tier: number): string => {
+    if (tier === 0) return r.slug;
+    const suffix = r.id.replace(/^realm_/, "");
+    if (tier === 1) return `${r.slug}-${suffix.slice(0, 6)}`;
+    if (tier === 2) return `${r.slug}-${suffix}`;
+    if (tier === 3) return `${r.slug}-${r.id}`;
+    return `${r.slug}-${r.id}-${tier - 2}`;
+  };
+  const tiers = new Map<string, number>();
+  for (const r of sortedHidden) {
+    tiers.set(r.id, 0);
   }
-
-  for (const r of hiddenAncestorRealms) {
-    const key = r.slug.toLowerCase();
-    const hasCollision = (slugCounts.get(key) ?? 0) > 1;
-    const shortId = r.id.replace(/^realm_/, "").slice(0, 6);
-    const alias = hasCollision ? `${r.slug}-${shortId}` : r.slug;
-    cleanMap.set(r.id, {
-      ...r,
-      parentId: null,
-      path: `@mounted/${alias}`,
-    });
+  for (;;) {
+    const counts = new Map<string, number>();
+    const current = new Map<string, string>();
+    for (const r of sortedHidden) {
+      const alias = aliasForTier(r, tiers.get(r.id)!);
+      current.set(r.id, alias);
+      const lower = alias.toLowerCase();
+      counts.set(lower, (counts.get(lower) ?? 0) + 1);
+    }
+    let collided = false;
+    for (const r of sortedHidden) {
+      const lower = current.get(r.id)!.toLowerCase();
+      if ((counts.get(lower) ?? 0) > 1) {
+        tiers.set(r.id, tiers.get(r.id)! + 1);
+        collided = true;
+      }
+    }
+    if (!collided) {
+      for (const r of sortedHidden) {
+        cleanMap.set(r.id, {
+          ...r,
+          parentId: null,
+          path: `@mounted/${current.get(r.id)!}`,
+        });
+      }
+      break;
+    }
   }
 
   return cleanMap;
@@ -389,7 +420,7 @@ export function createVisibilityHelpers(params: {
     const missingParents: string[] = [];
     const evidenceIds: string[] = [];
     for (const o of objects) {
-      if (o.parentObjectId && !byId.has(o.parentObjectId)) {
+      if (o.parentObjectId !== null && !byId.has(o.parentObjectId)) {
         missingParents.push(o.parentObjectId);
       }
       if (o.stateEvidenceId) {
@@ -407,7 +438,7 @@ export function createVisibilityHelpers(params: {
     const fullReadableLedger = new Set(scope.readableLedgerIds);
     return objects.map((o) => {
       const next: MindObject = { ...o };
-      if (next.parentObjectId) {
+      if (next.parentObjectId !== null) {
         const parent = byId.get(next.parentObjectId);
         if (
           !parent ||

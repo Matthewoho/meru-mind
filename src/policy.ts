@@ -649,9 +649,14 @@ export function assertWritePermission(params: {
   category: WriteCategory;
   /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
   orgAdmin?: boolean;
+  /** Optional effective visibility scope (after `scopeCeiling` intersection) to prevent masked realm ID leaks. */
+  scope?: AccessScope;
 }): void {
   const actual = resolveWriteAccess(params);
   if (actual !== "write") {
+    const canShowTargetId =
+      params.scope === undefined ||
+      params.scope.readableLedgerIds.includes(params.targetRealmId);
     if (params.assetKind === "rule" && params.actor.kind !== "human") {
       throw new MindError(
         "RULE_REQUIRES_HUMAN",
@@ -659,16 +664,25 @@ export function assertWritePermission(params: {
         {
           actorId: params.actor.id,
           actorKind: params.actor.kind,
-          targetRealmId: params.targetRealmId,
+          ...(canShowTargetId ? { targetRealmId: params.targetRealmId } : {}),
         },
       );
     }
+    const canShowViewerId =
+      params.scope === undefined ||
+      params.scope.readableLedgerIds.includes(params.viewerRealmId);
+    const targetPhrase = canShowTargetId
+      ? ` in realm "${params.targetRealmId}"`
+      : "";
+    const viewerPhrase = canShowViewerId
+      ? ` from viewer "${params.viewerRealmId}"`
+      : "";
     throw new MindError(
       "ACCESS_DENIED",
-      `Write access denied for ${params.assetKind} (${params.category}) in realm "${params.targetRealmId}" from viewer "${params.viewerRealmId}".`,
+      `Write access denied for ${params.assetKind} (${params.category})${targetPhrase}${viewerPhrase}.`,
       {
-        viewerRealmId: params.viewerRealmId,
-        targetRealmId: params.targetRealmId,
+        ...(canShowViewerId ? { viewerRealmId: params.viewerRealmId } : {}),
+        ...(canShowTargetId ? { targetRealmId: params.targetRealmId } : {}),
         assetKind: params.assetKind,
         category: params.category,
         writeScope: normalizeWriteScope(params.writeScope),
@@ -694,6 +708,8 @@ export function assertWriteAccess(params: {
   category: WriteCategory;
   /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
   orgAdmin?: boolean;
+  /** Optional effective visibility scope (after `scopeCeiling` intersection) to prevent masked-ancestor path leaks. */
+  scope?: AccessScope;
 }): void {
   assertWritePermission(params);
 
@@ -705,12 +721,25 @@ export function assertWriteAccess(params: {
     const realmsById = new Map(params.realms.map((r) => [r.id, r]));
     const viewerAncestors = getAncestorIds(realmsById, params.viewerRealmId);
     const archivedAncestors = getAncestorIds(realmsById, archivedSource.id);
+    const hasHiddenArchiveLineage =
+      params.scope !== undefined &&
+      (!params.scope.readableLedgerIds.includes(archivedSource.id) ||
+        archivedAncestors.some(
+          (ancId) => !params.scope!.readableLedgerIds.includes(ancId),
+        ));
     const canShowArchivePath =
-      params.orgPolicy === "open" ||
-      archivedSource.id === params.targetRealmId ||
-      archivedSource.id === params.viewerRealmId ||
-      viewerAncestors.includes(archivedSource.id) ||
-      archivedAncestors.includes(params.viewerRealmId);
+      !hasHiddenArchiveLineage &&
+      (params.orgPolicy === "open" ||
+        archivedSource.id === params.targetRealmId ||
+        archivedSource.id === params.viewerRealmId ||
+        viewerAncestors.includes(archivedSource.id) ||
+        archivedAncestors.includes(params.viewerRealmId));
+    const canShowTargetId =
+      params.scope === undefined ||
+      params.scope.readableLedgerIds.includes(params.targetRealmId);
+    const canShowArchiveId =
+      params.scope === undefined ||
+      params.scope.readableLedgerIds.includes(archivedSource.id);
     const tryHint = canShowArchivePath
       ? `meru-mind realm unarchive ${archivedSource.path} --as-human`
       : "meru-mind realm unarchive <realm> --as-human";
@@ -721,8 +750,8 @@ export function assertWriteAccess(params: {
         : `Target realm is archived and frozen for writes.`,
       {
         reason: "realm_archived",
-        targetRealmId: params.targetRealmId,
-        archivedRealmId: archivedSource.id,
+        ...(canShowTargetId ? { targetRealmId: params.targetRealmId } : {}),
+        ...(canShowArchiveId ? { archivedRealmId: archivedSource.id } : {}),
         try: tryHint,
       },
     );
@@ -788,4 +817,29 @@ export function assertContentOrOrgAdminWrite(params: {
       orgAdmin: params.orgAdmin,
     });
   }
+}
+
+/**
+ * Lists direct child realms of `targetRealm` that are visible in `scope`, not effectively
+ * archived, and not the automatic `open`-policy `/inbox` triage realm.
+ *
+ * Intentionally ignores mount edges (mounts are read-only) and caller writability
+ * (so `tree`-mode `/` and `self`-scoped parent tokens still see visible children and require
+ * explicit intent rather than silently treating parent scopes as leaves), while remaining
+ * strictly zero-oracle with respect to hidden realms outside `scope.readableLedgerIds`.
+ */
+export function listVisibleActiveNonInboxChildRealms(params: {
+  realms: Realm[];
+  targetRealm: Realm;
+  scope: AccessScope;
+  orgPolicy?: OrgPolicy;
+}): Realm[] {
+  return params.realms.filter(
+    (r) =>
+      r.orgId === params.targetRealm.orgId &&
+      r.parentId === params.targetRealm.id &&
+      params.scope.readableLedgerIds.includes(r.id) &&
+      !findEffectiveArchivedRealm(params.realms, r.id) &&
+      !(params.orgPolicy === "open" && r.path === "/inbox"),
+  );
 }

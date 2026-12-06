@@ -123,21 +123,21 @@ describe("v0.8.10 P0 — Active objects must never emit inactive badges & fast-p
     const apiGateway = engine.objects.createObject({
       actor: humanAdmin,
       viewerRealmId: opsRealm.id,
-      realmId: opsRealm.id,
+      targetRealmRef: opsRealm.path,
       kind: "service",
       name: "api-gateway",
     });
     const billingApi = engine.objects.createObject({
       actor: humanAdmin,
       viewerRealmId: opsSubRealm.id,
-      realmId: opsSubRealm.id,
+      targetRealmRef: opsSubRealm.path,
       kind: "service",
       name: "billing-api",
     });
     const legacyGateway = engine.objects.createObject({
       actor: humanAdmin,
       viewerRealmId: opsRealm.id,
-      realmId: opsRealm.id,
+      targetRealmRef: opsRealm.path,
       kind: "service",
       name: "legacy-gateway",
     });

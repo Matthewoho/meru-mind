@@ -18,7 +18,13 @@ import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
-const ARCHIVE_SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage"]);
+const ARCHIVE_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "coverage",
+  ".pnpm-store",
+]);
 const ARCHIVE_SKIP_FILE_RE = /(?:^|\/)\.DS_Store$|\.sqlite(?:-wal|-shm)?$/i;
 
 function walkArchiveFiles(dir, relPrefix = "", out = []) {

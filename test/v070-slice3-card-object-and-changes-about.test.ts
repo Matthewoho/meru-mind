@@ -650,6 +650,7 @@ describe("v0.7.0 Slice 3: card_object, V3 Freshness, L5 Closure, POST /v1/settle
     const parentObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "system",
       name: "core-platform",
     });

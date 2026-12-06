@@ -140,24 +140,28 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
     const gwObj = engine.objects.createObject({
       actor: humanLead,
       viewerRealmId: engRealm.id,
+      targetRealmRef: engRealm.path,
       kind: "service",
       name: "gateway",
     });
     const legacyObj = engine.objects.createObject({
       actor: humanLead,
       viewerRealmId: engRealm.id,
+      targetRealmRef: engRealm.path,
       kind: "service",
       name: "legacy",
     });
     const cleanObj = engine.objects.createObject({
       actor: humanLead,
       viewerRealmId: engRealm.id,
+      targetRealmRef: engRealm.path,
       kind: "service",
       name: "clean",
     });
     const busyObj = engine.objects.createObject({
       actor: humanLead,
       viewerRealmId: engRealm.id,
+      targetRealmRef: engRealm.path,
       kind: "service",
       name: "busy",
     });

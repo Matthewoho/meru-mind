@@ -43,6 +43,7 @@ import {
   MindError,
   OPAQUE_OBJECT_NOT_FOUND,
   OPAQUE_REALM_NOT_FOUND,
+  validateObjectCreateBaseInputs,
   parseRefSyntax,
   parseStrictAboutEnv,
   resolveAboutRefsForWrite,
@@ -211,7 +212,11 @@ const REMOVED_FLAG_HINTS: Record<string, string> = {
   refs: "Use repeatable --because <ref>",
 };
 
-function parseArgs(argv: string[]): ParsedArgs {
+function parseArgs(
+  argv: string[],
+  options?: { tolerant?: boolean },
+): ParsedArgs {
+  const tolerant = options?.tolerant === true;
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
   const multiFlags: Record<string, string[]> = {};
@@ -235,7 +240,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (i + 1 < argv.length) {
         recordFlag("depth", argv[i + 1]!);
         i += 1;
-      } else {
+      } else if (!tolerant) {
         throw new MindError("INVALID_INPUT", "Flag -L requires a value", {
           try: "meru-mind tree / -L 2",
         });
@@ -259,7 +264,7 @@ function parseArgs(argv: string[]): ParsedArgs {
         if (i + 1 < argv.length) {
           recordFlag(key, argv[i + 1]!);
           i += 1;
-        } else {
+        } else if (!tolerant) {
           throw new MindError(
             "INVALID_INPUT",
             `Flag --${key} requires a value`,
@@ -268,9 +273,11 @@ function parseArgs(argv: string[]): ParsedArgs {
         }
       }
     } else if (token.startsWith("-") && token.length > 1) {
-      throw new MindError("UNKNOWN_FLAG", `Unknown short flag "${token}"`, {
-        try: "meru-mind --help",
-      });
+      if (!tolerant) {
+        throw new MindError("UNKNOWN_FLAG", `Unknown short flag "${token}"`, {
+          try: "meru-mind --help",
+        });
+      }
     } else {
       positionals.push(token);
     }
@@ -593,7 +600,7 @@ Examples:
   object: `Risk: write (object delete & object set --scope are human-only)
 When to use: Create, reparent, delete, link, unlink, set lifecycle state or scope, or manage aliases on structured objects (kind "file" is reserved).
 Usage:
-  meru-mind object create [--in <realm>] --kind <kind> --name <name> [--parent <objRef>] [--if-not-exists]
+  meru-mind object create --in <realm> --kind <kind> --name <name> [--parent <objRef>] [--if-not-exists]  (--in optional only on leaf realms)
   meru-mind object move <objRef> --parent <parentObjRef|none>
   meru-mind object delete <objRef> [--as-human]
   meru-mind object link <entryId> (<objRef> | --to <objRef|none>)
@@ -1544,6 +1551,20 @@ async function main(): Promise<void> {
       process.once("SIGTERM", shutdown);
     });
     return;
+  }
+
+  if (cmd === "object" && sub === "create") {
+    assertAllowedFlags(
+      flags,
+      ["in", "kind", "name", "parent", "if-not-exists"],
+      "object create",
+    );
+    validateObjectCreateBaseInputs({
+      kind: requireFlag(flags, "kind", "object create"),
+      name: requireFlag(flags, "name", "object create"),
+      targetRealmRef: flagStr(flags, "in") ?? third,
+      ifNotExists: flagBool(flags, "if-not-exists"),
+    });
   }
 
   // Remote HTTP mode (--url / MERU_MIND_URL): route through RemoteMindSurface and never touch local SQLite.
@@ -3103,6 +3124,16 @@ async function main(): Promise<void> {
           ["in", "kind", "name", "parent", "if-not-exists"],
           "object create",
         );
+        const rawIn = flagStr(flags, "in") ?? third;
+        const kind = requireFlag(flags, "kind", "object create");
+        const name = requireFlag(flags, "name", "object create");
+        const ifNotExists = flagBool(flags, "if-not-exists");
+        validateObjectCreateBaseInputs({
+          kind,
+          name,
+          targetRealmRef: rawIn,
+          ifNotExists,
+        });
         const ctx = resolveSessionContext({ engine, flags });
         const parentRaw = flagStr(flags, "parent");
         const parentObjectId = parentRaw
@@ -3113,14 +3144,13 @@ async function main(): Promise<void> {
               rawRef: parentRaw,
             })
           : undefined;
-        const ifNotExists = flagBool(flags, "if-not-exists");
         const createdRes = engine.objects.createObjectWithStatus({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
-          targetRealmRef: flagStr(flags, "in") ?? third,
+          targetRealmRef: rawIn,
           parentObjectId,
-          kind: requireFlag(flags, "kind", "object create"),
-          name: requireFlag(flags, "name", "object create"),
+          kind,
+          name,
           ifNotExists,
         });
         const outObj = ifNotExists
@@ -4069,10 +4099,13 @@ async function main(): Promise<void> {
   }
 }
 
-const wantsJsonErrors = process.argv.includes("--json");
-const isRemoteCliInvocation =
-  Boolean(process.env.MERU_MIND_URL?.trim()) ||
-  process.argv.some((a) => a === "--url" || a.startsWith("--url="));
+const errorFormatFlags = parseArgs(process.argv.slice(2), {
+  tolerant: true,
+}).flags;
+const wantsJsonErrors = flagBool(errorFormatFlags, "json");
+const isRemoteCliInvocation = Boolean(
+  (flagStr(errorFormatFlags, "url") ?? process.env.MERU_MIND_URL?.trim())?.trim(),
+);
 
 main().catch((err: unknown) => {
   const payload = toSurfaceError(err, {

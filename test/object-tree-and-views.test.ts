@@ -430,12 +430,14 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
     const objInfra = engine.objects.createObject({
       actor: agentBot,
       viewerRealmId: alpha.id,
+      targetRealmRef: alpha.path,
       kind: "system",
       name: "Infra",
     });
     const objPipeline = engine.objects.createObject({
       actor: agentBot,
       viewerRealmId: alpha.id,
+      targetRealmRef: alpha.path,
       parentObjectId: objInfra.id,
       kind: "service",
       name: "Deployer",
@@ -1336,6 +1338,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
     const objInB = engine.objects.createObject({
       actor: agentBot,
       viewerRealmId: realmB.id,
+      targetRealmRef: realmB.path,
       kind: "service",
       name: "CoreSvc",
     });

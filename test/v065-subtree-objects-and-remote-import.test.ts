@@ -816,12 +816,14 @@ describe("Meru Mind v0.6.5 — Subtree WriteScope, Remote Objects & Unified Impo
     const infraObj = srv.engine.objects.createObject({
       actor: rootAdmin,
       viewerRealmId: opsInfraId,
+      targetRealmRef: opsInfraId,
       kind: "service",
       name: "infra-gw",
     });
     const opsObj = srv.engine.objects.createObject({
       actor: rootAdmin,
       viewerRealmId: opsId,
+      targetRealmRef: opsId,
       kind: "service",
       name: "ops-root-svc",
     });

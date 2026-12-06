@@ -631,6 +631,42 @@ export function toSurfaceError(
           safeDetails.suggestedObjects = safeSuggested;
         }
       }
+    } else if (err.details?.reason === "explicit_realm_required") {
+      safeDetails.reason = "explicit_realm_required";
+      if (
+        typeof err.details.boundRealmPath === "string" &&
+        err.details.boundRealmPath.trim().length > 0
+      ) {
+        safeDetails.boundRealmPath = err.details.boundRealmPath.trim();
+      }
+      if (Array.isArray(err.details.childRealms)) {
+        const safeChildren = err.details.childRealms.filter(
+          (c): c is string => typeof c === "string" && c.trim().length > 0,
+        );
+        if (safeChildren.length > 0) {
+          safeDetails.childRealms = safeChildren;
+        }
+      }
+      if (
+        typeof err.details.totalChildRealms === "number" &&
+        Number.isInteger(err.details.totalChildRealms) &&
+        err.details.totalChildRealms >= 0
+      ) {
+        safeDetails.totalChildRealms = err.details.totalChildRealms;
+      }
+    } else if (err.details?.reason === "object_exists_in_other_realm") {
+      safeDetails.reason = "object_exists_in_other_realm";
+      if (typeof err.details.existingObjectId === "string") {
+        safeDetails.existingObjectId = err.details.existingObjectId;
+      }
+      if (
+        typeof err.details.existingRealmPath === "string" &&
+        err.details.existingRealmPath.trim().length > 0
+      ) {
+        safeDetails.existingRealmPath = err.details.existingRealmPath.trim();
+      }
+    } else if (err.details?.reason === "empty_realm_ref") {
+      safeDetails.reason = "empty_realm_ref";
     } else if (
       err.code === "NOT_FOUND" &&
       surface !== "mcp" &&
@@ -662,6 +698,33 @@ export function formatSurfaceErrorText(payload: SurfaceErrorPayload): string {
   ];
   if (payload.candidates && payload.candidates.length > 0) {
     lines.push(`candidates: ${payload.candidates.join(", ")}`);
+  }
+  if (payload.details?.reason === "explicit_realm_required") {
+    lines.push("reason: explicit_realm_required");
+    if (
+      typeof payload.details.boundRealmPath === "string" &&
+      payload.details.boundRealmPath.trim().length > 0
+    ) {
+      lines.push(`boundRealm: ${payload.details.boundRealmPath.trim()}`);
+    }
+    if (Array.isArray(payload.details.childRealms)) {
+      const childPaths = payload.details.childRealms.filter(
+        (c): c is string => typeof c === "string" && c.trim().length > 0,
+      );
+      if (childPaths.length > 0) {
+        const total =
+          typeof payload.details.totalChildRealms === "number" &&
+          Number.isInteger(payload.details.totalChildRealms) &&
+          payload.details.totalChildRealms >= childPaths.length
+            ? payload.details.totalChildRealms
+            : childPaths.length;
+        lines.push(`childRealms (${childPaths.length}/${total}): ${childPaths.join(", ")}`);
+      }
+    }
+  } else if (payload.details?.reason === "empty_realm_ref") {
+    lines.push("reason: empty_realm_ref");
+  } else if (payload.details?.reason === "object_exists_in_other_realm") {
+    lines.push("reason: object_exists_in_other_realm");
   }
   if (
     payload.details?.reason === "ABOUT_REQUIRED" &&

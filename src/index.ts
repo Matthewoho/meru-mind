@@ -476,6 +476,7 @@ export {
   resolveVisibleRealm,
   assertNoObjectCycle,
   getDescendantObjectIds,
+  validateObjectCreateBaseInputs,
   OPAQUE_REALM_NOT_FOUND,
   OPAQUE_OBJECT_NOT_FOUND,
   OPAQUE_ENTRY_NOT_FOUND,

@@ -11,6 +11,7 @@ import {
   OPAQUE_ENTRY_NOT_FOUND,
   OPAQUE_OBJECT_NOT_FOUND,
   resolveVisibleRealm,
+  validateObjectCreateBaseInputs,
 } from "./engine/objects.js";
 import {
   formatShellSafeArg,
@@ -1481,6 +1482,12 @@ export class LocalMindSurface implements MindSurface {
   async createObject(
     params: SurfaceCreateObjectInput,
   ): Promise<CreateObjectResult> {
+    validateObjectCreateBaseInputs({
+      kind: params.kind,
+      name: params.name,
+      targetRealmRef: params.in,
+      ifNotExists: params.ifNotExists,
+    });
     const ctx = this.resolveScopeContext(false);
     const parentObjectId = params.parentRef?.trim()
       ? this.resolveObjectIdForSurface(params.parentRef.trim(), ctx)

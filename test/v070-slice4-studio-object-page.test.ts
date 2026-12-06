@@ -153,12 +153,14 @@ describe("v0.7.0 Commit 4: Studio Center Object Page, Linear SVG Signal Bar, L3 
     const parentObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "project",
       name: "platform",
     });
     const apiObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "service",
       name: "api",
       parentObjectId: parentObj.id,

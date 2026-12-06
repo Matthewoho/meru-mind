@@ -2,8 +2,11 @@ import crypto from "node:crypto";
 import { assertSafeIdentifier } from "../adapters/local-drive.js";
 import {
   assertValidObjectRefParts,
+  formatCreateObjectHint,
+  formatImmutableObjectIdRef,
   formatRealmQualifiedObjectRef,
   formatShellSafeObjectRef,
+  isStandardObjectIdRef,
 } from "./refs.js";
 import {
   compileAliasMatcher,
@@ -22,6 +25,7 @@ import {
   assertWriteAccess,
   getAncestorIds,
   intersectAccessScopes,
+  listVisibleActiveNonInboxChildRealms,
   normalizeWriteScope,
   resolveAccess,
   resolveAccessScope,
@@ -185,7 +189,7 @@ export function assertNoObjectCycle(
 ): void {
   let curId = candidateParentId;
   const visited = new Set<string>([objectId]);
-  while (curId) {
+  while (curId !== null) {
     if (visited.has(curId)) {
       throw new MindError(
         "INVALID_INPUT",
@@ -205,7 +209,7 @@ export function getDescendantObjectIds(
 ): string[] {
   const childrenByParent = new Map<string, string[]>();
   for (const obj of objects) {
-    if (!obj.parentObjectId) continue;
+    if (obj.parentObjectId === null) continue;
     const list = childrenByParent.get(obj.parentObjectId) ?? [];
     list.push(obj.id);
     childrenByParent.set(obj.parentObjectId, list);
@@ -222,6 +226,48 @@ export function getDescendantObjectIds(
     if (kids) queue.push(...kids);
   }
   return result;
+}
+
+export function validateObjectCreateBaseInputs(params: {
+  kind: string;
+  name: string;
+  targetRealmRef?: string;
+  ifNotExists?: boolean;
+}): { kind: string; name: string; explicitRealmRef: string | undefined } {
+  const kind = params.kind.trim().toLowerCase();
+  if (!kind) {
+    throw new MindError("INVALID_INPUT", "Object kind cannot be empty");
+  }
+  if (kind === "file") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Object kind "file" is reserved for file:<path> references',
+    );
+  }
+  const name = params.name.trim().normalize("NFC");
+  if (!name) {
+    throw new MindError("INVALID_INPUT", "Object name cannot be empty");
+  }
+  assertValidObjectRefParts(kind, name);
+
+  let explicitRealmRef: string | undefined;
+  if (params.targetRealmRef !== undefined) {
+    const trimmedRef = params.targetRealmRef.trim();
+    if (!trimmedRef) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Explicit --in <realm> cannot be empty.",
+        {
+          reason: "empty_realm_ref",
+          try: formatCreateObjectHint(kind, name, {
+            ifNotExists: params.ifNotExists,
+          }),
+        },
+      );
+    }
+    explicitRealmRef = trimmedRef;
+  }
+  return { kind, name, explicitRealmRef };
 }
 
 export class ObjectEngine {
@@ -295,24 +341,16 @@ export class ObjectEngine {
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
   }): CreateObjectResult {
-    const kind = params.kind.trim().toLowerCase();
-    if (!kind) {
-      throw new MindError("INVALID_INPUT", "Object kind cannot be empty");
-    }
-    if (kind === "file") {
-      throw new MindError(
-        "INVALID_INPUT",
-        'Object kind "file" is reserved for file:<path> references',
-      );
-    }
-    const name = params.name.trim().normalize("NFC");
-    if (!name) {
-      throw new MindError("INVALID_INPUT", "Object name cannot be empty");
-    }
-    assertValidObjectRefParts(kind, name);
+    const { kind, name, explicitRealmRef } = validateObjectCreateBaseInputs({
+      kind: params.kind,
+      name: params.name,
+      targetRealmRef: params.targetRealmRef,
+      ifNotExists: params.ifNotExists,
+    });
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
     }
+    const hasExplicitIn = explicitRealmRef !== undefined;
 
     return this.db.transaction(() => {
       const { viewerRealm, orgPolicy, realms, scope } = this.resolveScope({
@@ -321,14 +359,18 @@ export class ObjectEngine {
       });
       const mounts = this.db.listMounts();
 
-      const targetRealm = params.targetRealmRef
+      const targetRealm = explicitRealmRef
         ? resolveVisibleRealm({
             realms,
             orgId: viewerRealm.orgId,
-            ref: params.targetRealmRef,
+            ref: explicitRealmRef,
             scope,
           })
         : viewerRealm;
+
+      if (!scope.readableLedgerIds.includes(targetRealm.id)) {
+        throw new MindError("NOT_FOUND", OPAQUE_REALM_NOT_FOUND);
+      }
 
       assertWriteAccess({
         realms,
@@ -340,13 +382,15 @@ export class ObjectEngine {
         orgPolicy,
         writeScope: params.writeScope ?? "self",
         category: "content",
+        scope,
       });
 
-      const id = params.id?.trim() || makeId("obj");
-      assertSafeIdentifier(id, "objectId");
-
-      const parentObjectId = params.parentObjectId?.trim() || null;
-      if (parentObjectId) {
+      const parentObjectId =
+        params.parentObjectId !== undefined && params.parentObjectId !== null
+          ? params.parentObjectId
+          : null;
+      let resolvedParentObj: MindObject | null = null;
+      if (parentObjectId !== null) {
         const parent = this.db.getObject(parentObjectId);
         if (
           !parent ||
@@ -355,6 +399,24 @@ export class ObjectEngine {
         ) {
           throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
         }
+        resolvedParentObj = parent;
+      }
+
+      let id: string;
+      if (params.id !== undefined) {
+        if (!isStandardObjectIdRef(params.id)) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Invalid objectId "${params.id}". Object IDs must start with "obj_" and contain only letters, digits, "_", or "-".`,
+          );
+        }
+        assertSafeIdentifier(params.id, "objectId");
+        id = params.id;
+      } else {
+        id = makeId("obj");
+      }
+
+      if (parentObjectId !== null) {
         const orgObjects = this.db.listObjects({ orgId: viewerRealm.orgId });
         const objectsById = new Map(orgObjects.map((o) => [o.id, o]));
         assertNoObjectCycle(objectsById, id, parentObjectId);
@@ -402,8 +464,6 @@ export class ObjectEngine {
             a.obj.id.localeCompare(b.obj.id),
         );
 
-      const hasExplicitIn = Boolean(params.targetRealmRef?.trim());
-
       if (sameRealmMatch) {
         if (params.ifNotExists) {
           const sanitizedExisting = vis.sanitizeObject(sameRealmMatch);
@@ -425,9 +485,10 @@ export class ObjectEngine {
             ...(drift ? { drift } : {}),
           };
         }
+        const safeTargetPath = vis.sanitizeRealm(targetRealm).path;
         throw new MindError(
           "CONFLICT",
-          `Object "${kind}:${name}" already exists in realm "${targetRealm.path}".`,
+          `Object "${kind}:${name}" already exists in realm "${safeTargetPath}".`,
           {
             reason: "object_already_exists",
             existingObjectId: sameRealmMatch.id,
@@ -452,6 +513,45 @@ export class ObjectEngine {
           candidates,
           try: `meru-mind show ${firstSafe}`,
         });
+      }
+
+      if (!hasExplicitIn) {
+        const visibleChildren = listVisibleActiveNonInboxChildRealms({
+          realms,
+          targetRealm,
+          scope,
+          orgPolicy,
+        });
+        if (visibleChildren.length > 0) {
+          const boundRealmPath = vis.sanitizeRealm(targetRealm).path;
+          const sortedChildPaths = visibleChildren
+            .map((r) => vis.sanitizeRealm(r).path)
+            .sort((a, b) => a.localeCompare(b));
+          const MAX_CHILD_REALMS = 20;
+          const childRealms = sortedChildPaths.slice(0, MAX_CHILD_REALMS);
+          const totalChildRealms = sortedChildPaths.length;
+          const PREVIEW_LIMIT = 5;
+          const shown = childRealms.slice(0, PREVIEW_LIMIT).join(", ");
+          const remaining = totalChildRealms - Math.min(totalChildRealms, PREVIEW_LIMIT);
+          const more = remaining > 0 ? `, +${remaining} more` : "";
+          const parentRefForHint = resolvedParentObj
+            ? (formatImmutableObjectIdRef(resolvedParentObj.id) ?? "<parentObjRef>")
+            : null;
+          throw new MindError(
+            "INVALID_INPUT",
+            `object create needs an explicit --in <realm>: "${boundRealmPath}" has child realms (${shown}${more}). Choose the owning realm; use --in ${boundRealmPath} only for objects that belong to the whole scope.`,
+            {
+              reason: "explicit_realm_required",
+              boundRealmPath,
+              childRealms,
+              totalChildRealms,
+              try: formatCreateObjectHint(kind, name, {
+                parentObjectId: parentRefForHint,
+                ifNotExists: params.ifNotExists,
+              }),
+            },
+          );
+        }
       }
 
       const now = new Date().toISOString();
@@ -546,7 +646,10 @@ export class ObjectEngine {
         orgAdmin: params.orgAdmin,
       });
 
-      const nextParentId = params.parentObjectId?.trim() || null;
+      const nextParentId =
+        params.parentObjectId !== undefined && params.parentObjectId !== null
+          ? params.parentObjectId
+          : null;
       if (nextParentId) {
         const parent = this.db.getObject(nextParentId);
         if (

@@ -195,12 +195,14 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
     const hiddenParentObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: B1.id,
+      targetRealmRef: B1.path,
       kind: "service",
       name: "B1HiddenParentObj",
     });
     const c1Obj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: C1.id,
+      targetRealmRef: C1.path,
       parentObjectId: hiddenParentObj.id,
       kind: "service",
       name: "C1MountedObj",

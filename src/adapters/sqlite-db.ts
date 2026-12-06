@@ -4,6 +4,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import * as sqliteVec from "sqlite-vec";
 import { normalizeAlias } from "../format/inactive-badges.js";
 import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
+import { isStandardObjectIdRef } from "../engine/refs.js";
 import { buildRecordFtsBody } from "../format/snippet.js";
 import {
   buildDateLiteralFtsExpr,
@@ -4012,6 +4013,12 @@ export class SqliteDb implements DbPort {
   // ---- Objects, Entry-Object Links & Resource Tags (Migration v3) ----
 
   insertObject(obj: MindObject): void {
+    if (!isStandardObjectIdRef(obj.id)) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid objectId "${obj.id}". Object IDs must start with "obj_" and contain only letters, digits, "_", or "-".`,
+      );
+    }
     this.transaction(() => {
       const state = obj.state ?? "active";
       this.db
@@ -4053,7 +4060,9 @@ export class SqliteDb implements DbPort {
   }
 
   getObjectsByIds(ids: string[]): MindObject[] {
-    const unique = Array.from(new Set(ids.filter(Boolean)));
+    const unique = Array.from(
+      new Set(ids.filter((id): id is string => typeof id === "string")),
+    );
     if (unique.length === 0) return [];
     const results: MindObject[] = [];
     const CHUNK = 500;
@@ -4423,9 +4432,10 @@ export class SqliteDb implements DbPort {
     const obj: MindObject = {
       id: String(row.id),
       orgId: String(row.org_id),
-      parentObjectId: row.parent_object_id
-        ? String(row.parent_object_id)
-        : null,
+      parentObjectId:
+        row.parent_object_id !== null && row.parent_object_id !== undefined
+          ? String(row.parent_object_id)
+          : null,
       realmId: String(row.realm_id),
       kind: String(row.kind),
       name: String(row.name),

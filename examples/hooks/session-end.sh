@@ -23,10 +23,14 @@ const sanitizeId = (v) =>
     ? v.trim().replace(/[^A-Za-z0-9._:@/-]/g, "").slice(0, 64)
     : "";
 
-function readHookStdin() {
+async function readHookStdin() {
   if (process.stdin.isTTY) return "";
   try {
-    return fs.readFileSync(0, "utf8");
+    const chunks = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    }
+    return Buffer.concat(chunks).toString("utf8");
   } catch {
     return "";
   }
@@ -41,7 +45,7 @@ function resolveHookStateDir() {
 async function main() {
   let d = {};
   try {
-    const rawStdin = readHookStdin();
+    const rawStdin = await readHookStdin();
     if (rawStdin.trim()) {
       const obj = JSON.parse(rawStdin);
       if (obj && typeof obj === "object" && !Array.isArray(obj)) {

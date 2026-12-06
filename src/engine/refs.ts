@@ -29,6 +29,29 @@ export const OPAQUE_FILE_NOT_FOUND = "File not found in visible scope";
 
 const ENTRY_ID_RE = /^(rec|sea|dist)_[A-Za-z0-9_-]+$/;
 const OBJECT_ID_RE = /^obj_[A-Za-z0-9_-]+$/;
+
+export function isStandardObjectIdRef(value: string): boolean {
+  return OBJECT_ID_RE.test(value);
+}
+
+/**
+ * Formats an immutable object-ID reference for copy-and-run CLI hints.
+ * Canonical `obj_*` IDs stay bare (`obj_...`); pre-v0.8.14 legacy non-`obj_` IDs
+ * use percent-encoded `@obj/<encoded-id>` immutable ID syntax so ANY valid UTF-8
+ * legacy ID (including spaces, `/`, `%`, control chars) round-trips bijectively
+ * and stays pinned to the exact object ID across mount changes or custom realm IDs.
+ */
+export function formatImmutableObjectIdRef(objectId: string): string | null {
+  if (OBJECT_ID_RE.test(objectId)) {
+    return objectId;
+  }
+  try {
+    return `@obj/${encodeURIComponent(objectId)}`;
+  } catch {
+    return null;
+  }
+}
+
 const REALM_ID_RE = /^realm_[A-Za-z0-9_-]+$/;
 const OBJECT_TAG_RE = /^([a-z][a-z0-9_-]*):([^\s]+)$/i;
 const OBJECT_KIND_RE = /^[a-z][a-z0-9_-]*$/;
@@ -100,7 +123,8 @@ export function formatShellSafeArg(value: string): string {
  * - Clean safe tokens stay bare (`my-key-1`).
  * - Printable strings with spaces/punctuation use standard POSIX single quotes (`'k --as-human v'`).
  * - Strings containing tabs/newlines/control chars use ANSI-C quoting (`$'key\nline2'`) so only
- *   printable ASCII is printed while bash/zsh and MCP hint parsing round-trip the exact string.
+ *   printable ASCII is printed while bash/zsh (ANSI-C quoting shells; not legacy dash `/bin/sh`)
+ *   and MCP hint parsing round-trip the exact string.
  */
 export function formatLosslessShellArg(value: string): string {
   if (SAFE_SHELL_ARG_RE.test(value)) {
@@ -175,6 +199,29 @@ export function isRoundTrippableObjectRef(kind: string, name: string): boolean {
   }
 }
 
+export function formatCreateObjectHint(
+  kind: string,
+  name: string,
+  options?: { parentObjectId?: string | null; ifNotExists?: boolean },
+): string {
+  const formatFlag = (flag: string, value: string): string => {
+    const quoted = formatShellSafeArg(value);
+    return value.startsWith("-") ? `${flag}=${quoted}` : `${flag} ${quoted}`;
+  };
+  let cmd = `meru-mind object create --in <realm> ${formatFlag("--kind", kind)} ${formatFlag("--name", name)}`;
+  const parent = options?.parentObjectId?.trim();
+  if (parent) {
+    cmd +=
+      parent === "<parentObjRef>"
+        ? " --parent <parentObjRef>"
+        : ` ${formatFlag("--parent", parent)}`;
+  }
+  if (options?.ifNotExists) {
+    cmd += " --if-not-exists";
+  }
+  return cmd;
+}
+
 export function assertValidObjectRefParts(kind: string, name: string): void {
   if (!OBJECT_KIND_RE.test(kind) || kind === "file") {
     const safeKind = escapeControlCharsForError(kind);
@@ -182,7 +229,7 @@ export function assertValidObjectRefParts(kind: string, name: string): void {
       "INVALID_INPUT",
       `Invalid object kind "${safeKind}". Kind must match /^[a-z][a-z0-9_-]*$/ and cannot be reserved "file".`,
       {
-        try: 'meru-mind object create --in /ops --kind service --name api-gateway',
+        try: formatCreateObjectHint("service", "api-gateway"),
       },
     );
   }
@@ -192,7 +239,7 @@ export function assertValidObjectRefParts(kind: string, name: string): void {
       "INVALID_INPUT",
       `Invalid object name "${safeName}" for kind "${kind}". Names cannot contain whitespace, control characters, "//", trailing "/", or collide with reserved ref prefixes.`,
       {
-        try: `meru-mind object create --in /ops --kind ${kind} --name example-name`,
+        try: formatCreateObjectHint(kind, "example-name"),
       },
     );
   }
@@ -301,9 +348,30 @@ export function parseRefSyntax(rawInput: string): ParsedRef {
     return { kind: "entry", raw, entryId: raw };
   }
 
-  // Exact object IDs
+  // Exact object IDs (`obj_...`) and explicit immutable legacy object IDs (`@obj/<id>`)
   if (OBJECT_ID_RE.test(raw)) {
     return { kind: "object", raw, objectId: raw };
+  }
+  if (/^@obj\//i.test(raw)) {
+    const encodedId = raw.slice(5);
+    if (encodedId.includes("/") || CONTROL_CHAR_RE.test(encodedId)) {
+      throw new MindError(
+        "INVALID_REF",
+        `Invalid object reference "${raw}". Expected obj_... or @obj/<id>.`,
+        { try: "meru-mind ls --only objects" },
+      );
+    }
+    let legacyId: string;
+    try {
+      legacyId = decodeURIComponent(encodedId);
+    } catch {
+      throw new MindError(
+        "INVALID_REF",
+        `Invalid percent-encoding in object reference "${raw}".`,
+        { try: "meru-mind ls --only objects" },
+      );
+    }
+    return { kind: "object", raw, objectId: legacyId };
   }
 
   // Exact realm IDs
@@ -700,8 +768,8 @@ export function resolveUnifiedObjectRead(params: {
     return Array.from(visible);
   };
 
-  // Case 1: Exact obj_... ID
-  if (parsed.objectId) {
+  // Case 1: Exact obj_... or @obj/<encoded-id> ID
+  if (parsed.objectId !== undefined) {
     const obj = allVisibleObjects.find((o) => o.id === parsed.objectId) ?? null;
     if (!obj) {
       throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
@@ -788,7 +856,9 @@ export function resolveUnifiedObjectRead(params: {
     }
   }
 
-  const matchedObject = matchingObjects[0] ?? null;
+  // Prefer exact-case match when SQLite ASCII-only lower() allowed Unicode case variants (e.g. `ä` vs `Ä`)
+  const exactCaseMatch = matchingObjects.find((o) => o.name === objectName);
+  const matchedObject = exactCaseMatch ?? matchingObjects[0] ?? null;
 
   // 1. Entries via entry_objects (visible object + visible descendants), filtered strictly to caller's visible scope
   let objectEntryIds: string[] = [];

@@ -18,6 +18,8 @@ import {
   type MindServerHandle,
 } from "../src/index.js";
 
+import { BASH_SHELL, REPLAY_SHELLS } from "./helpers/shells.js";
+
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve("dist/cli.js");
 
@@ -1304,9 +1306,9 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.13");
-    expect(MERU_MIND_VERSION).toBe("0.8.13");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.8.13"');
+    expect(pkg.version).toBe("0.8.14");
+    expect(MERU_MIND_VERSION).toBe("0.8.14");
+    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.8.14"');
 
     const topHelp = await runCli(["--help"]);
     expect(topHelp.exitCode).toBe(0);
@@ -2989,7 +2991,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         .replace(/^meru-mind\b/, `${JSON.stringify(process.execPath)} --no-warnings ${JSON.stringify(distCli)}`)
         .replace('"<title>"', JSON.stringify(title))
         .replace('"<body>"', JSON.stringify(body)) + " --json";
-      const { stdout } = await execFileAsync("/bin/bash", ["-c", cmd], {
+      const { stdout } = await execFileAsync(BASH_SHELL, ["-c", cmd], {
         env: {
           ...process.env,
           MERU_MIND_URL: srv.url,
@@ -3185,7 +3187,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(unicodeMatching.payload.candidates).toEqual(["service:metric-١٢-٣٤-primary"]);
 
     // E. R8 blind-audit regressions: escaped apostrophe + `--as-human`, literal override phrase,
-    //    and UTF-8 C1/bidi control chars (`\u0085`, `\u202e`) across BOTH `/bin/bash` & `/bin/zsh` + HTTP MCP!
+    //    and UTF-8 C1/bidi control chars (`\u0085`, `\u202e`) across all available replay shells + HTTP MCP!
     const runEmittedWithShell = async (
       shellPath: string,
       hint: string,
@@ -3225,7 +3227,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       const ruleTitle = `R8 rule key #${idx}`;
       const ruleBody = `R8 rule body #${idx}`;
 
-      // 1. Remote CLI `write` about-repair -> replay in /bin/bash and /bin/zsh + original key -> SAME ID!
+      // 1. Remote CLI `write` about-repair -> replay across REPLAY_SHELLS + original key -> SAME ID!
       const wErrRes = await runCli(
         [
           "write",
@@ -3245,20 +3247,17 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       );
       expect(wErrRes.exitCode).not.toBe(0);
       const wErr = JSON.parse(wErrRes.stderr || wErrRes.stdout) as { try?: string };
-      const bashRec = await runEmittedWithShell(
-        "/bin/bash",
-        wErr.try!,
-        title,
-        body,
-        strictSubtreeTok.token,
-      );
-      const zshRec = await runEmittedWithShell(
-        "/bin/zsh",
-        wErr.try!,
-        title,
-        body,
-        strictSubtreeTok.token,
-      );
+      const replayedWriteIds: string[] = [];
+      for (const shellPath of REPLAY_SHELLS) {
+        const rec = await runEmittedWithShell(
+          shellPath,
+          wErr.try!,
+          title,
+          body,
+          strictSubtreeTok.token,
+        );
+        replayedWriteIds.push(rec.id);
+      }
       const origRes = await runCli(
         [
           "write",
@@ -3277,10 +3276,12 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: strictSubtreeTok.token },
       );
       expect(origRes.exitCode).toBe(0);
-      expect(zshRec.id).toBe(bashRec.id);
-      expect((JSON.parse(origRes.stdout) as { id: string }).id).toBe(bashRec.id);
+      const origWriteId = (JSON.parse(origRes.stdout) as { id: string }).id;
+      for (const id of replayedWriteIds) {
+        expect(id).toBe(origWriteId);
+      }
 
-      // 2. Remote CLI `rule add` about-repair -> strips trailing `--as-human` cleanly, keeps key exact in bash & zsh!
+      // 2. Remote CLI `rule add` about-repair -> strips trailing `--as-human` cleanly, keeps key exact across REPLAY_SHELLS!
       const rErrRes = await runCli(
         [
           "rule",
@@ -3302,21 +3303,20 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       expect(rErrRes.exitCode).not.toBe(0);
       const rErr = JSON.parse(rErrRes.stderr || rErrRes.stdout) as { try?: string };
       expect(rErr.try?.endsWith("--as-human")).toBe(false);
-      const rBash = await runEmittedWithShell(
-        "/bin/bash",
-        rErr.try!,
-        ruleTitle,
-        ruleBody,
-        strictHumanAlphaTok.token,
-      );
-      const rZsh = await runEmittedWithShell(
-        "/bin/zsh",
-        rErr.try!,
-        ruleTitle,
-        ruleBody,
-        strictHumanAlphaTok.token,
-      );
-      expect(rZsh.id).toBe(rBash.id);
+      const replayedRuleIds: string[] = [];
+      for (const shellPath of REPLAY_SHELLS) {
+        const rec = await runEmittedWithShell(
+          shellPath,
+          rErr.try!,
+          ruleTitle,
+          ruleBody,
+          strictHumanAlphaTok.token,
+        );
+        replayedRuleIds.push(rec.id);
+      }
+      for (const id of replayedRuleIds) {
+        expect(id).toBe(replayedRuleIds[0]);
+      }
 
       // 3. HTTP MCP preserves exact Unicode key in JSON!
       const mcpErr = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
@@ -3739,7 +3739,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         )
         .replace('"<title>"', JSON.stringify("Local human repair"))
         .replace('"<body>"', JSON.stringify("Replayed in bash.")) + " --json";
-    const { stdout: localHumanOut } = await execFileAsync("/bin/bash", ["-c", localHumanCmd], {
+    const { stdout: localHumanOut } = await execFileAsync(BASH_SHELL, ["-c", localHumanCmd], {
       env: {
         ...process.env,
         MERU_MIND_HOME: localHumanHome,
@@ -4012,7 +4012,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         )
         .replace('"<title>"', JSON.stringify("Superseded OrgTwo Rule"))
         .replace('"<body>"', JSON.stringify("Replayed rule add via bash.")) + " --json";
-    const { stdout: wToRuleOut } = await execFileAsync("/bin/bash", ["-c", wToRuleCmd], {
+    const { stdout: wToRuleOut } = await execFileAsync(BASH_SHELL, ["-c", wToRuleCmd], {
       env: { ...process.env, MERU_MIND_ENABLE_VECTOR: "0" },
     });
     const wToRuleRec = JSON.parse(wToRuleOut) as {
@@ -4067,7 +4067,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         )
         .replace('"<title>"', JSON.stringify("Superseded OrgTwo Finding"))
         .replace('"<body>"', JSON.stringify("Replayed write via bash.")) + " --json";
-    const { stdout: ruleToWOut } = await execFileAsync("/bin/bash", ["-c", ruleToWCmd], {
+    const { stdout: ruleToWOut } = await execFileAsync(BASH_SHELL, ["-c", ruleToWCmd], {
       env: { ...process.env, MERU_MIND_ENABLE_VECTOR: "0" },
     });
     const ruleToWRec = JSON.parse(ruleToWOut) as {
@@ -4144,7 +4144,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         )
         .replace('"<title>"', JSON.stringify("Supersede decision with loose tag"))
         .replace('"<body>"', JSON.stringify("Replayed under MERU_MIND_STRICT_ABOUT=1.")) + " --json";
-    const { stdout: strictFalseOut } = await execFileAsync("/bin/bash", ["-c", strictFalseCmd], {
+    const { stdout: strictFalseOut } = await execFileAsync(BASH_SHELL, ["-c", strictFalseCmd], {
       env: { ...process.env, MERU_MIND_ENABLE_VECTOR: "0", MERU_MIND_STRICT_ABOUT: "1" },
     });
     const strictFalseRec = JSON.parse(strictFalseOut) as {
@@ -4247,7 +4247,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         )
         .replace('"<title>"', JSON.stringify("Superseded Trailing Space Rule"))
         .replace('"<body>"', JSON.stringify("Replayed rule add with trailing space home.")) + " --json";
-    const { stdout: wToRuleOut } = await execFileAsync("/bin/bash", ["-c", wToRuleCmd], {
+    const { stdout: wToRuleOut } = await execFileAsync(BASH_SHELL, ["-c", wToRuleCmd], {
       env: { ...process.env, MERU_MIND_ENABLE_VECTOR: "0", MERU_MIND_STRICT_ABOUT: "1" },
     });
     const wToRuleRec = JSON.parse(wToRuleOut) as {

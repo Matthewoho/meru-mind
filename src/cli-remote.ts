@@ -21,6 +21,7 @@ import {
   RemoteMindSurface,
   runRealmDoctor,
   validateExplicitWriteAbout,
+  validateObjectCreateBaseInputs,
   type ActorRole,
   type DefaultAboutHint,
   type DistillationLayer,
@@ -117,6 +118,14 @@ export async function runRemoteCliCommand(
   }
 
   const [cmd, sub, third, fourth] = positionals;
+  if (cmd === "object" && sub === "create") {
+    validateObjectCreateBaseInputs({
+      kind: reqStr(flags, "kind", "object create"),
+      name: reqStr(flags, "name", "object create"),
+      targetRealmRef: str(flags, "in") ?? third,
+      ifNotExists: bool(flags, "if-not-exists"),
+    });
+  }
   const surface = await RemoteMindSurface.connect({
     baseUrl,
     token,

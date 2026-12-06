@@ -105,7 +105,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     const objInRoot = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
-      realmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "service",
       name: "gateway",
     });
@@ -758,7 +758,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
-      realmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "service",
       name: "empty-svc",
     });
@@ -810,7 +810,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     const tagObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
-      realmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "service",
       name: "bulk-svc",
     });
@@ -861,7 +861,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
-      realmId: rootRealm.id,
+      targetRealmRef: rootRealm.path,
       kind: "service",
       name: "api",
     });
