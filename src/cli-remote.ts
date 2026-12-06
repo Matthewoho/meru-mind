@@ -867,8 +867,13 @@ export async function runRemoteCliCommand(
         output(res, formatGenericMarkdown("Object Aliases Updated", res));
         return;
       }
+      const subLower = (sub ?? "").trim().toLowerCase();
+      const tryHint =
+        subLower === "ls" || subLower === "list"
+          ? "meru-mind ls <realm> --only objects"
+          : "meru-mind object --help";
       throw new MindError("UNKNOWN_COMMAND", `Unknown object subcommand "${sub ?? ""}"`, {
-        try: "meru-mind object --help",
+        try: tryHint,
       });
     }
 

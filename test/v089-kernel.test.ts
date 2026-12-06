@@ -2655,6 +2655,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
     eng.objects.createObject({
       actor: humanAdmin,
       viewerRealmId: ambB.id,
+      targetRealmRef: ambB.path,
       kind: "service",
       name: "dup-env",
     });

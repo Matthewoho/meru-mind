@@ -36,12 +36,80 @@ export interface SurfaceErrorOptions {
   remote?: boolean;
 }
 
+const STATIC_REMOTE_TRY_REWRITES = new Map<string, string>([
+  [
+    "Remove the redacted content before writing again (or pass --as-human on CLI to explicitly override)",
+    "Remove the redacted content before writing again (use a human Bearer token)",
+  ],
+  [
+    "Rules can only be superseded by rules and cannot be combined with non-rule predecessors; supersede rules separately with 'meru-mind rule add --as-human'",
+    "Rules can only be superseded by rules and cannot be combined with non-rule predecessors; supersede rules separately with 'meru-mind rule add'",
+  ],
+]);
+
 function sanitizeRemoteTryHint(hint: string): string {
-  return hint
-    .replace(/\s+--as-human\b/g, "")
-    .replace(/--as-human\s+/g, "")
-    .replace(/\(or pass --as-human on CLI to explicitly override\)/g, "(use a human Bearer token)")
-    .trim();
+  const exactRewrite = STATIC_REMOTE_TRY_REWRITES.get(hint);
+  if (exactRewrite !== undefined) {
+    return exactRewrite;
+  }
+
+  let out = "";
+  let i = 0;
+  const n = hint.length;
+  while (i < n) {
+    const ch = hint[i]!;
+    if (ch === "$" && i + 1 < n && hint[i + 1] === "'") {
+      let j = i + 2;
+      while (j < n && hint[j] !== "'") {
+        j += hint[j] === "\\" && j + 1 < n ? 2 : 1;
+      }
+      if (j < n && hint[j] === "'") j++;
+      out += hint.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < n && hint[j] !== "'") j++;
+      if (j < n && hint[j] === "'") j++;
+      out += hint.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < n && hint[j] !== '"') {
+        j += hint[j] === "\\" && j + 1 < n ? 2 : 1;
+      }
+      if (j < n && hint[j] === '"') j++;
+      out += hint.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < n) {
+      out += hint.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (hint.startsWith("--as-human", i)) {
+      const prevOk = i === 0 || /\s/.test(hint[i - 1]!);
+      const afterIdx = i + "--as-human".length;
+      const nextOk = afterIdx === n || /\s/.test(hint[afterIdx]!);
+      if (prevOk && nextOk) {
+        if (out.endsWith(" ")) {
+          out = out.slice(0, -1);
+        } else if (afterIdx < n && hint[afterIdx] === " ") {
+          i = afterIdx + 1;
+          continue;
+        }
+        i = afterIdx;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out.trim();
 }
 
 function safeMcpRealmRef(options?: SurfaceErrorOptions): string {
@@ -56,6 +124,251 @@ function safeMcpWriteRealmRef(options?: SurfaceErrorOptions): string {
   return options?.orgPolicy === "tree" ? "<bound-realm>" : "/ops";
 }
 
+function unquoteSimplePosixToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/'\\''/g, "'");
+  }
+  return trimmed;
+}
+
+const CLI_VALUE_FLAGS = new Set([
+  "--in",
+  "--kind",
+  "--sensitivity",
+  "--title",
+  "--body",
+  "--about",
+  "--supersedes",
+  "--because",
+  "--occurred-at",
+  "--idempotency-key",
+  "--only",
+  "--actor",
+  "--actor-kind",
+  "--family",
+  "--org",
+  "--home",
+]);
+
+function tokenizeSimpleCliArgs(cmd: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  const n = cmd.length;
+  while (i < n) {
+    while (i < n && /\s/.test(cmd[i]!)) i++;
+    if (i >= n) break;
+    let token = "";
+    while (i < n && !/\s/.test(cmd[i]!)) {
+      const ch = cmd[i]!;
+      if (ch === "$" && i + 1 < n && cmd[i + 1] === "'") {
+        i += 2;
+        const hexBytes: number[] = [];
+        const flushHexBytes = () => {
+          if (hexBytes.length > 0) {
+            token += Buffer.from(hexBytes).toString("utf8");
+            hexBytes.length = 0;
+          }
+        };
+        while (i < n && cmd[i] !== "'") {
+          if (cmd[i] === "\\" && i + 1 < n) {
+            const esc = cmd[i + 1]!;
+            if (
+              esc === "x" &&
+              i + 3 < n &&
+              /^[0-9a-fA-F]{2}$/.test(cmd.slice(i + 2, i + 4))
+            ) {
+              hexBytes.push(parseInt(cmd.slice(i + 2, i + 4), 16));
+              i += 4;
+            } else {
+              flushHexBytes();
+              if (esc === "n") {
+                token += "\n";
+                i += 2;
+              } else if (esc === "r") {
+                token += "\r";
+                i += 2;
+              } else if (esc === "t") {
+                token += "\t";
+                i += 2;
+              } else if (esc === "\\" || esc === "'") {
+                token += esc;
+                i += 2;
+              } else if (
+                esc === "u" &&
+                i + 5 < n &&
+                /^[0-9a-fA-F]{4}$/.test(cmd.slice(i + 2, i + 6))
+              ) {
+                token += String.fromCharCode(
+                  parseInt(cmd.slice(i + 2, i + 6), 16),
+                );
+                i += 6;
+              } else {
+                token += esc;
+                i += 2;
+              }
+            }
+          } else {
+            flushHexBytes();
+            token += cmd[i]!;
+            i++;
+          }
+        }
+        flushHexBytes();
+        if (i < n && cmd[i] === "'") i++;
+      } else if (ch === "'") {
+        i++;
+        while (i < n && cmd[i] !== "'") {
+          token += cmd[i]!;
+          i++;
+        }
+        if (i < n && cmd[i] === "'") i++;
+      } else if (ch === '"') {
+        i++;
+        while (i < n && cmd[i] !== '"') {
+          if (cmd[i] === "\\" && i + 1 < n) {
+            token += cmd[i + 1]!;
+            i += 2;
+          } else {
+            token += cmd[i]!;
+            i++;
+          }
+        }
+        if (i < n && cmd[i] === '"') i++;
+      } else if (ch === "\\" && i + 1 < n) {
+        token += cmd[i + 1]!;
+        i += 2;
+      } else {
+        token += ch;
+        i++;
+      }
+    }
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+function extractAllCliFlagTokens(cmd: string, flag: string): string[] {
+  const tokens = tokenizeSimpleCliArgs(cmd);
+  const values: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === flag) {
+      if (i + 1 < tokens.length) {
+        values.push(tokens[i + 1]!);
+        i++;
+      }
+    } else if (CLI_VALUE_FLAGS.has(tok)) {
+      i++;
+    }
+  }
+  return values;
+}
+
+function extractCliFlagToken(cmd: string, flag: string): string | null {
+  return extractAllCliFlagTokens(cmd, flag)[0] ?? null;
+}
+
+function formatMcpStringArray(values: string[]): string {
+  return `[${values.map((v) => JSON.stringify(v)).join(", ")}]`;
+}
+
+function buildMcpWriteCallFromCliHint(params: {
+  explicitTry?: string;
+  options?: SurfaceErrorOptions;
+  /** `null` explicitly omits `in`; string uses exact value; `undefined` derives from explicitTry/options. */
+  inOverride?: string | null;
+  aboutOverride?: string[];
+  defaultKindWhenEmpty?: string;
+  /** When true, places `about` before `title`/`body` if `supersedes` is present (supersede retry order). */
+  supersedeFieldOrder?: boolean;
+}): string {
+  const explicitTry = params.explicitTry ?? "";
+  const { options } = params;
+  const fields: string[] = [];
+
+  if (params.inOverride !== null) {
+    if (params.inOverride !== undefined) {
+      fields.push(`in: ${JSON.stringify(params.inOverride)}`);
+    } else {
+      const explicitIn = explicitTry
+        ? extractCliFlagToken(explicitTry, "--in")
+        : null;
+      if (explicitIn && explicitIn !== "<realm>") {
+        fields.push(`in: ${JSON.stringify(explicitIn)}`);
+      } else if (options?.orgPolicy === "tree") {
+        fields.push(`in: ${JSON.stringify(safeMcpWriteRealmRef(options))}`);
+      }
+    }
+  }
+
+  const kindVal = explicitTry ? extractCliFlagToken(explicitTry, "--kind") : null;
+  const sensVal = explicitTry
+    ? extractCliFlagToken(explicitTry, "--sensitivity")
+    : null;
+  const supVals = explicitTry
+    ? extractAllCliFlagTokens(explicitTry, "--supersedes")
+    : [];
+  const becauseVals = explicitTry
+    ? extractAllCliFlagTokens(explicitTry, "--because")
+    : [];
+  const occurredAtVal = explicitTry
+    ? extractCliFlagToken(explicitTry, "--occurred-at")
+    : null;
+  const idempotencyKeyVal = explicitTry
+    ? extractCliFlagToken(explicitTry, "--idempotency-key")
+    : null;
+  const aboutVals =
+    params.aboutOverride ??
+    (explicitTry ? extractAllCliFlagTokens(explicitTry, "--about") : []);
+
+  if (params.supersedeFieldOrder && supVals.length > 0) {
+    fields.push(`kind: ${JSON.stringify(kindVal ?? "finding")}`);
+  } else if (kindVal) {
+    fields.push(`kind: ${JSON.stringify(kindVal)}`);
+  } else if (
+    supVals.length === 0 &&
+    aboutVals.length === 0 &&
+    params.defaultKindWhenEmpty
+  ) {
+    fields.push(`kind: ${JSON.stringify(params.defaultKindWhenEmpty)}`);
+  }
+
+  if (sensVal) {
+    fields.push(`sensitivity: ${JSON.stringify(sensVal)}`);
+  }
+  if (supVals.length > 0) {
+    fields.push(`supersedes: ${formatMcpStringArray(supVals)}`);
+  }
+  if (becauseVals.length > 0) {
+    fields.push(`because: ${formatMcpStringArray(becauseVals)}`);
+  }
+  if (occurredAtVal) {
+    fields.push(
+      occurredAtVal.toLowerCase() === "none"
+        ? "occurred_at: null"
+        : `occurred_at: ${JSON.stringify(occurredAtVal)}`,
+    );
+  }
+  if (idempotencyKeyVal) {
+    fields.push(`idempotency_key: ${JSON.stringify(idempotencyKeyVal)}`);
+  }
+
+  if (params.supersedeFieldOrder && supVals.length > 0) {
+    if (aboutVals.length > 0) {
+      fields.push(`about: ${formatMcpStringArray(aboutVals)}`);
+    }
+    fields.push('title: "<title>"', 'body: "<body>"');
+  } else {
+    fields.push('title: "<title>"', 'body: "<body>"');
+    if (aboutVals.length > 0) {
+      fields.push(`about: ${formatMcpStringArray(aboutVals)}`);
+    }
+  }
+
+  return `mind_write({ ${fields.join(", ")} })`;
+}
+
 function adaptTryHintForMcp(
   code: MindErrorCode,
   explicitTry: string | undefined,
@@ -64,13 +377,8 @@ function adaptTryHintForMcp(
   details?: Record<string, unknown>,
 ): string | undefined {
   const realmRef = safeMcpRealmRef(options);
-  const writeRealmRef = safeMcpWriteRealmRef(options);
 
   if (code === "INVALID_INPUT" && details?.reason === "ABOUT_REQUIRED") {
-    const inPart =
-      options?.orgPolicy === "tree"
-        ? `in: ${JSON.stringify(writeRealmRef)}, `
-        : "";
     const rawSuggested = Array.isArray(details.suggestedObjects)
       ? details.suggestedObjects
       : [];
@@ -81,22 +389,42 @@ function adaptTryHintForMcp(
       typeof (rawSuggested[0] as Record<string, unknown>).ref === "string"
         ? String((rawSuggested[0] as Record<string, unknown>).ref)
         : null;
-    if (topRef) {
-      return `mind_write({ ${inPart}title: "<title>", body: "<body>", about: [${JSON.stringify(topRef)}] }) (or about: ["none"])`;
-    }
-    return `mind_write({ ${inPart}title: "<title>", body: "<body>", about: ["<kind>:<name>"] }) (or about: ["none"])`;
+    const aboutTarget = topRef ? [topRef] : ["<kind>:<name>"];
+    const call = buildMcpWriteCallFromCliHint({
+      explicitTry,
+      options,
+      aboutOverride: aboutTarget,
+    });
+    return `${call} (or about: ["none"])`;
   }
 
   if (code === "RULE_REQUIRES_HUMAN") {
-    return "Rules are human-only and cannot be written over MCP; ask a human to run 'meru-mind rule add --as-human' on CLI";
+    return "Rules are human-only and cannot be written over MCP; ask a human to run 'meru-mind rule add' on CLI";
   }
 
   if (code === "AMBIGUOUS_REF" && candidates.length > 0) {
     const first = candidates[0]!;
     if (explicitTry && explicitTry.includes("meru-mind write")) {
-      return options?.orgPolicy === "tree"
-        ? `mind_write({ in: ${JSON.stringify(writeRealmRef)}, title: "<title>", body: "<body>", about: [${JSON.stringify(first)}] })`
-        : `mind_write({ title: "<title>", body: "<body>", about: [${JSON.stringify(first)}] })`;
+      const cliAboutVals = extractAllCliFlagTokens(explicitTry, "--about");
+      const hasPlaceholderCandidate = cliAboutVals.includes("<candidate>");
+      const aboutOverride = hasPlaceholderCandidate
+        ? cliAboutVals
+        : cliAboutVals.length <= 1
+          ? [first]
+          : cliAboutVals;
+      const explicitIn = extractCliFlagToken(explicitTry, "--in");
+      const inOverride =
+        explicitIn && explicitIn !== "<realm>"
+          ? explicitIn
+          : hasPlaceholderCandidate
+            ? null
+            : undefined;
+      return buildMcpWriteCallFromCliHint({
+        explicitTry,
+        options,
+        inOverride,
+        aboutOverride,
+      });
     }
     return `mind_show({ ref: ${JSON.stringify(first)} })`;
   }
@@ -105,7 +433,7 @@ function adaptTryHintForMcp(
     const m = explicitTry?.match(/^meru-mind show\s+(.+)$/);
     const target = m?.[1]?.trim();
     return target
-      ? `mind_show({ ref: ${JSON.stringify(target)} })`
+      ? `mind_show({ ref: ${JSON.stringify(unquoteSimplePosixToken(target))} })`
       : `mind_show({ ref: "<ref>" })`;
   }
 
@@ -125,14 +453,47 @@ function adaptTryHintForMcp(
     return undefined;
   }
 
+  if (explicitTry.startsWith("Rules can only be superseded by rules;")) {
+    const runPrefix = "Rules can only be superseded by rules; ask a human to run: ";
+    if (explicitTry.startsWith(runPrefix)) {
+      const humanCmd = sanitizeRemoteTryHint(
+        explicitTry.slice(runPrefix.length).trim(),
+      );
+      return `Rules can only be superseded by rules and cannot be written over MCP; ask a human to run '${humanCmd}' on CLI`;
+    }
+    return "Rules can only be superseded by rules and cannot be combined with non-rule predecessors; rules are human-only and cannot be written over MCP";
+  }
+
+  if (explicitTry.startsWith("Rules can only supersede other rules;")) {
+    return "Rules are human-only and can only supersede other rules; cannot be written over MCP";
+  }
+
+  if (explicitTry.startsWith("Thing records cannot be superseded via everyday write;")) {
+    const refIds = extractAllCliFlagTokens(explicitTry, "--because");
+    return refIds.length > 0
+      ? `Thing records cannot be superseded via mind_write; omit supersedes (optionally pass because: ${formatMcpStringArray(refIds)})`
+      : "Thing records cannot be superseded via mind_write; omit supersedes";
+  }
+
   if (explicitTry.startsWith("meru-mind tree")) {
     return `mind_tree({ ref: ${JSON.stringify(realmRef)} })`;
   }
   if (explicitTry.startsWith("meru-mind ls")) {
-    if (explicitTry.includes("--only files")) {
+    if (/(?:^|\s)--only\s+objects(?:\s|$)/.test(explicitTry)) {
+      const mLs = explicitTry.match(
+        /^meru-mind ls\s+('(?:[^']|'\\'')*'|\S+)/,
+      );
+      const rawTarget = mLs?.[1] ? unquoteSimplePosixToken(mLs[1]) : null;
+      const lsRef =
+        rawTarget && rawTarget !== "<realm>" && !rawTarget.startsWith("--")
+          ? rawTarget
+          : realmRef;
+      return `mind_ls({ ref: ${JSON.stringify(lsRef)}, only: "objects" })`;
+    }
+    if (/(?:^|\s)--only\s+files(?:\s|$)/.test(explicitTry)) {
       return `mind_ls({ ref: ${JSON.stringify(realmRef)}, only: "files" })`;
     }
-    if (explicitTry.includes("--about")) {
+    if (extractCliFlagToken(explicitTry, "--about")) {
       return `mind_ls({ ref: ${JSON.stringify(realmRef)}, about: "service:api" })`;
     }
     return `mind_ls({ ref: ${JSON.stringify(realmRef)} })`;
@@ -140,29 +501,37 @@ function adaptTryHintForMcp(
   if (explicitTry.startsWith("meru-mind show ")) {
     let ref = explicitTry.slice("meru-mind show ".length).trim();
     if (ref.endsWith(" --include-descendant-seabed")) {
-      const bareRef = ref.slice(0, -" --include-descendant-seabed".length).trim();
+      const bareRef = unquoteSimplePosixToken(
+        ref.slice(0, -" --include-descendant-seabed".length).trim(),
+      );
       return `mind_show({ ref: ${JSON.stringify(bareRef)}, include_descendant_seabed: true })`;
     }
+    ref = unquoteSimplePosixToken(ref);
     if (options?.orgPolicy === "tree" && ref === "file:/readme.md" && realmRef !== "/") {
       ref = `file:${realmRef}/readme.md`;
     }
     return `mind_show({ ref: ${JSON.stringify(ref)} })`;
   }
   if (explicitTry.startsWith("meru-mind search")) {
-    if (explicitTry.includes("--about")) {
+    if (extractCliFlagToken(explicitTry, "--about")) {
       return `mind_search({ query: "keyword", in: ${JSON.stringify(realmRef)}, about: "service:api" })`;
     }
     return `mind_search({ query: "keyword", in: ${JSON.stringify(realmRef)} })`;
   }
   if (explicitTry.startsWith("meru-mind write")) {
-    const inPart =
-      options?.orgPolicy === "tree"
-        ? `in: ${JSON.stringify(writeRealmRef)}, `
-        : "";
-    if (explicitTry.includes("--about")) {
-      return `mind_write({ ${inPart}title: "<title>", body: "<body>", about: ["service:api"] })`;
-    }
-    return `mind_write({ ${inPart}kind: "finding", title: "<title>", body: "<body>" })`;
+    const supVals = extractAllCliFlagTokens(explicitTry, "--supersedes");
+    const aboutVals = extractAllCliFlagTokens(explicitTry, "--about");
+    const aboutOverride =
+      code === "NOT_FOUND" && candidates.length > 0 && aboutVals.length <= 1
+        ? [candidates[0]!]
+        : undefined;
+    return buildMcpWriteCallFromCliHint({
+      explicitTry,
+      options,
+      aboutOverride,
+      defaultKindWhenEmpty: "finding",
+      supersedeFieldOrder: code === "INVALID_INPUT" && supVals.length > 0,
+    });
   }
 
   return explicitTry;
@@ -180,7 +549,7 @@ function defaultTryHint(
         ? options?.remote
           ? `meru-mind rule add --in ${realmRef} --title "<title>" --body "<body>"`
           : `meru-mind rule add --in ${realmRef} --title "<title>" --body "<body>" --as-human`
-        : "Rules are human-only and cannot be written over MCP; ask a human to add the rule with a human token or CLI --as-human";
+        : "Rules are human-only and cannot be written over MCP; ask a human to run 'meru-mind rule add' on CLI";
     case "NOT_BOUND":
       return "MERU_MIND_VIEWER_REALM_ID=/team/project meru-mind whoami";
     case "INVALID_REF":
@@ -262,6 +631,13 @@ export function toSurfaceError(
           safeDetails.suggestedObjects = safeSuggested;
         }
       }
+    } else if (
+      err.code === "NOT_FOUND" &&
+      surface !== "mcp" &&
+      typeof err.details?.createObjectHint === "string" &&
+      err.details.createObjectHint.trim().length > 0
+    ) {
+      safeDetails.createObjectHint = err.details.createObjectHint.trim();
     }
 
     return {
@@ -305,6 +681,12 @@ export function formatSurfaceErrorText(payload: SurfaceErrorPayload): string {
   }
   if (payload.try) {
     lines.push(`try: ${payload.try}`);
+  }
+  if (
+    typeof payload.details?.createObjectHint === "string" &&
+    payload.details.createObjectHint.trim().length > 0
+  ) {
+    lines.push(`create: ${payload.details.createObjectHint.trim()}`);
   }
   return lines.join("\n");
 }

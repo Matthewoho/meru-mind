@@ -633,10 +633,11 @@ export function resolveWriteAccess(params: {
 }
 
 /**
- * Single choke-point write assertion combining `resolveWriteAccess()` and archive-freeze enforcement.
- * Checks visibility/write permissions strictly BEFORE archive state so invisible realms never leak archive state.
+ * Permission-only write assertion (WITHOUT archive-freeze enforcement).
+ * Used for pre-routing explicit `--in` validation so unwritable realms (e.g. read-only `@mount`)
+ * fail immediately with `ACCESS_DENIED` while keeping archived-realm idempotent replay intact.
  */
-export function assertWriteAccess(params: {
+export function assertWritePermission(params: {
   realms: Realm[];
   mounts: RealmMount[];
   actor: Actor;
@@ -675,6 +676,26 @@ export function assertWriteAccess(params: {
       },
     );
   }
+}
+
+/**
+ * Single choke-point write assertion combining `assertWritePermission()` and archive-freeze enforcement.
+ * Checks visibility/write permissions strictly BEFORE archive state so invisible realms never leak archive state.
+ */
+export function assertWriteAccess(params: {
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  targetRealmId: string;
+  assetKind: AssetKind;
+  orgPolicy?: OrgPolicy;
+  writeScope?: TokenWriteScope;
+  category: WriteCategory;
+  /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
+  orgAdmin?: boolean;
+}): void {
+  assertWritePermission(params);
 
   const archivedSource = findEffectiveArchivedRealm(
     params.realms,

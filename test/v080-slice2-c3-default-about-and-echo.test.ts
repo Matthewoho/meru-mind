@@ -998,7 +998,7 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
     expect(tagOnlyRes.aboutSource).toBe("explicit");
     expect(tagOnlyRes.unfiled).toBe(true);
     expect(tagOnlyRes.createObjectHint).toBe(
-      "meru-mind object create --kind service --name uncreated-thing",
+      "meru-mind object create --in <realm> --kind service --name uncreated-thing",
     );
     expect(tagOnlyRes.suggestedObjects?.map((s) => s.id)).toContain(titleSvc.id);
 
@@ -1370,7 +1370,7 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
       idempotencyKey: "p12-tag-inject",
     });
     expect(tagInjectWrite.createObjectHint).toBe(
-      "meru-mind object create --kind service --name 'x;whoami$(id)'",
+      "meru-mind object create --in <realm> --kind service --name 'x;whoami$(id)'",
     );
 
     // Tag with single quote inside -> properly escaped as '\''
@@ -1382,7 +1382,7 @@ describe("v0.8.0 Slice 2 C3: Default about (MERU_MIND_DEFAULT_ABOUT & .meru-mind
       idempotencyKey: "p12-tag-quote",
     });
     expect(tagQuoteWrite.createObjectHint).toBe(
-      "meru-mind object create --kind service --name 'a'\\''b;id'",
+      "meru-mind object create --in <realm> --kind service --name 'a'\\''b;id'",
     );
 
     // 5. Audit R2 P1 structural invariant: Markdown output (`formatShowMarkdown` & `formatLsMarkdown`)

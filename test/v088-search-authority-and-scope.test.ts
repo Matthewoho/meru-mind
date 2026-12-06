@@ -847,6 +847,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     const visObjASub = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: teamASub.id,
+      targetRealmRef: teamASub.path,
       kind: "service",
       name: "gateway",
     });

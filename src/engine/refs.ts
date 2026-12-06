@@ -95,6 +95,44 @@ export function formatShellSafeArg(value: string): string {
 }
 
 /**
+ * Formats a caller-supplied opaque value (such as an explicit `--idempotency-key`) for
+ * copy-and-run CLI hints without silently altering newlines, tabs, or control characters:
+ * - Clean safe tokens stay bare (`my-key-1`).
+ * - Printable strings with spaces/punctuation use standard POSIX single quotes (`'k --as-human v'`).
+ * - Strings containing tabs/newlines/control chars use ANSI-C quoting (`$'key\nline2'`) so only
+ *   printable ASCII is printed while bash/zsh and MCP hint parsing round-trip the exact string.
+ */
+export function formatLosslessShellArg(value: string): string {
+  if (SAFE_SHELL_ARG_RE.test(value)) {
+    return value;
+  }
+  if (!CONTROL_CHAR_RE.test(value) && !/[\t\n\r]/.test(value)) {
+    return `'${value.replace(/'/g, "'\\''")}'`;
+  }
+  let escaped = "";
+  for (const ch of value) {
+    if (ch === "\\") {
+      escaped += "\\\\";
+    } else if (ch === "'") {
+      escaped += "\\'";
+    } else if (ch === "\n") {
+      escaped += "\\n";
+    } else if (ch === "\r") {
+      escaped += "\\r";
+    } else if (ch === "\t") {
+      escaped += "\\t";
+    } else if (CONTROL_CHAR_RE.test(ch)) {
+      for (const byte of Buffer.from(ch, "utf8")) {
+        escaped += `\\x${byte.toString(16).padStart(2, "0")}`;
+      }
+    } else {
+      escaped += ch;
+    }
+  }
+  return `$'${escaped}'`;
+}
+
+/**
  * Returns true iff `<kind>:<name>` (and `/<realm>/<kind>:<name>`) cleanly round-trips
  * through `parseRefSyntax` without whitespace, control characters, slash collapsing,
  * or reserved prefix collision (`file:`, `drive://`).
@@ -911,11 +949,31 @@ export interface AboutAliasResolutionItem {
   inactiveBadge?: string;
 }
 
+export interface ExplicitInRealm {
+  id: string;
+  path: string;
+}
+
 export interface AboutAmbiguousAliasCandidate {
   id: string;
   ref: string;
   kind: string;
   name: string;
+  realmId: string;
+}
+
+export function compareAmbiguousObjectCandidates(
+  a: { id: string; ref: string; realmId: string; inactive: boolean },
+  b: { id: string; ref: string; realmId: string; inactive: boolean },
+  explicitInRealmId?: string | null,
+): number {
+  if (explicitInRealmId) {
+    const aMatch = a.realmId === explicitInRealmId;
+    const bMatch = b.realmId === explicitInRealmId;
+    if (aMatch !== bMatch) return aMatch ? -1 : 1;
+  }
+  if (a.inactive !== b.inactive) return a.inactive ? 1 : -1;
+  return a.ref.localeCompare(b.ref) || a.id.localeCompare(b.id);
 }
 
 export interface AboutAmbiguousAliasItem {
@@ -940,6 +998,10 @@ export interface ResolveAboutRefsForWriteResult {
   resolvedViaAlias: AboutAliasResolutionItem[];
   ambiguousAliases: AboutAmbiguousAliasItem[];
   unresolvedRefs: AboutUnresolvedRefItem[];
+  /** Exact trimmed `--about` inputs that resolved cleanly (object, thing, or unique alias). */
+  resolvedRawInputs?: Set<string>;
+  /** Map from exact trimmed `--about` input to bound visible `MindObject.id`. */
+  resolvedObjectIdsByRaw?: Map<string, string>;
 }
 
 /**
@@ -955,6 +1017,212 @@ export interface ResolveAboutRefsForWriteResult {
  * 5. Valid `<type>:<name>` with no object row -> `resourceTags` + `unresolvedRefs`
  * 6. `file:` prefix -> `INVALID_INPUT`; invalid format -> `INVALID_REF`
  */
+export type AboutWriteCommand = "write" | "rule";
+
+export interface LocalActorRetryFlags {
+  asHuman?: boolean;
+  actorId?: string;
+  actorKind?: "agent" | "system";
+  actorFamily?: string;
+  /** Local CLI explicit `--org <orgId>`; never set on remote HTTP/MCP. */
+  orgId?: string;
+  /** Local CLI explicit `--home <dir>`; never set on remote HTTP/MCP. */
+  home?: string;
+}
+
+export interface WriteRetryContext {
+  command?: AboutWriteCommand;
+  kind?: string;
+  sensitivity?: string;
+  supersedes?: string[];
+  because?: string[];
+  occurredAt?: string | null;
+  /** Caller-supplied explicit idempotency key (NEVER auto-generated keys). */
+  idempotencyKey?: string;
+  /** Caller `--strict-about` setting (`true` -> `--strict-about`, explicit `false` -> `--strict-about=false`, `undefined` -> omit). */
+  strictAbout?: boolean;
+  /** Local CLI explicit actor/scope flags (`--home`, `--org`, `--as-human`, `--actor`, `--actor-kind`, `--family`); never set on remote HTTP/MCP. */
+  localActor?: LocalActorRetryFlags;
+  /** Caller's original `--about` list so repairing one ref keeps all other refs intact. */
+  about?: string[];
+}
+
+export function formatLocalRetryFlagParts(
+  localActor: LocalActorRetryFlags | undefined,
+  command: AboutWriteCommand,
+): string[] {
+  const parts: string[] = [];
+  if (localActor?.home) {
+    parts.push(`--home ${formatLosslessShellArg(localActor.home)}`);
+  }
+  if (localActor?.orgId) {
+    parts.push(`--org ${formatLosslessShellArg(localActor.orgId)}`);
+  }
+  if (localActor?.actorId) {
+    parts.push(`--actor ${formatLosslessShellArg(localActor.actorId)}`);
+  }
+  if (localActor?.actorFamily) {
+    parts.push(`--family ${formatLosslessShellArg(localActor.actorFamily)}`);
+  }
+  if (command === "rule" || localActor?.asHuman === true) {
+    parts.push("--as-human");
+  } else if (localActor?.actorKind) {
+    parts.push(`--actor-kind ${localActor.actorKind}`);
+  }
+  return parts;
+}
+
+const VALID_RETRY_WRITE_KINDS = new Set([
+  "decision",
+  "finding",
+  "claim",
+  "proposal",
+  "verdict",
+]);
+const VALID_NON_DEFAULT_SENSITIVITIES = new Set([
+  "public",
+  "confidential",
+  "secret",
+]);
+
+/**
+ * Replaces ONLY the failing/ambiguous reference(s) in `originalAbout` with `replacementSafeArg`
+ * (already shell-formatted or raw placeholder like `<candidate>`), preserving all valid unrelated
+ * caller-supplied `--about` arguments losslessly (including case-distinct `thing:` tags and
+ * invisible Unicode characters) and avoiding duplicate emissions when the replacement target is
+ * already present in `originalAbout`.
+ */
+export function buildRepairedAboutArgs(params: {
+  originalAbout?: string[];
+  failedInput?: string;
+  /** Exact trimmed inputs confirmed failed by the resolver (never includes resolved siblings). */
+  failedInputs?: Set<string>;
+  /** Exact trimmed inputs confirmed resolved by the resolver. */
+  resolvedRawInputs?: Set<string>;
+  /** Exact trimmed inputs mapped to their resolved visible `MindObject.id`. */
+  resolvedObjectIdsByRaw?: Map<string, string>;
+  /** Raw canonical ref string for `replacementSafeArg` (omitted for placeholders like `<candidate>`). */
+  replacementRawRef?: string;
+  /** Target `MindObject.id` for `replacementSafeArg` (omitted for placeholders like `<candidate>`). */
+  replacementObjectId?: string;
+  replacementSafeArg: string;
+}): string[] {
+  const orig = (params.originalAbout ?? []).map((a) => a.trim()).filter(Boolean);
+  if (orig.length === 0 || !params.failedInput) {
+    return [params.replacementSafeArg];
+  }
+  const failedLower = params.failedInput.trim().toLowerCase();
+  const replacementRaw = params.replacementRawRef?.trim();
+  const replacementRawLower = replacementRaw?.toLowerCase();
+  const replacementObjId = params.replacementObjectId;
+  let emittedReplacement = false;
+  const out: string[] = [];
+  for (const item of orig) {
+    const isFailed = params.failedInputs
+      ? params.failedInputs.has(item)
+      : !params.resolvedRawInputs?.has(item) &&
+        item.toLowerCase() === failedLower;
+    const isExistingReplacement =
+      !isFailed &&
+      ((replacementRaw !== undefined && item === replacementRaw) ||
+        (replacementObjId !== undefined &&
+          (params.resolvedObjectIdsByRaw?.get(item) === replacementObjId ||
+            item === replacementObjId ||
+            (!params.failedInputs &&
+              replacementRawLower !== undefined &&
+              item.toLowerCase() === replacementRawLower))));
+    if (isFailed || isExistingReplacement) {
+      if (!emittedReplacement) {
+        out.push(params.replacementSafeArg);
+        emittedReplacement = true;
+      }
+    } else {
+      out.push(formatLosslessShellArg(item));
+    }
+  }
+  if (!emittedReplacement) {
+    out.push(params.replacementSafeArg);
+  }
+  return out;
+}
+
+/**
+ * Canonical builder for copy-and-run CLI retry hints on `write` and `rule add`.
+ * Preserves caller intent (`--kind`, `--sensitivity`, `--supersedes`, `--because`, `--occurred-at`,
+ * and all `--about` refs) so retrying a hint never silently alters record kind, downgrades sensitivity,
+ * or drops predecessors/links.
+ */
+export function formatAboutCommandTryHint(
+  command: AboutWriteCommand,
+  inArg: string,
+  aboutArgs: string | string[],
+  retryContext?: WriteRetryContext,
+): string {
+  const effectiveCmd: AboutWriteCommand = retryContext?.command ?? command;
+  const parts: string[] =
+    effectiveCmd === "rule"
+      ? ["meru-mind rule add", `--in ${inArg}`]
+      : ["meru-mind write", `--in ${inArg}`];
+
+  if (effectiveCmd === "write") {
+    const rawKind = (retryContext?.kind ?? "").trim().toLowerCase();
+    if (VALID_RETRY_WRITE_KINDS.has(rawKind) && rawKind !== "finding") {
+      parts.push(`--kind ${rawKind}`);
+    }
+  }
+
+  const rawSens = (retryContext?.sensitivity ?? "").trim().toLowerCase();
+  if (VALID_NON_DEFAULT_SENSITIVITIES.has(rawSens)) {
+    parts.push(`--sensitivity ${rawSens}`);
+  }
+
+  const supIds = Array.from(
+    new Set((retryContext?.supersedes ?? []).map((s) => s.trim()).filter(Boolean)),
+  );
+  for (const supId of supIds) {
+    parts.push(`--supersedes ${formatShellSafeArg(supId)}`);
+  }
+
+  const becauseIds = Array.from(
+    new Set((retryContext?.because ?? []).map((s) => s.trim()).filter(Boolean)),
+  );
+  for (const refId of becauseIds) {
+    parts.push(`--because ${formatShellSafeArg(refId)}`);
+  }
+
+  if (retryContext?.occurredAt === null) {
+    parts.push("--occurred-at none");
+  } else if (
+    typeof retryContext?.occurredAt === "string" &&
+    retryContext.occurredAt.trim()
+  ) {
+    parts.push(`--occurred-at ${formatShellSafeArg(retryContext.occurredAt.trim())}`);
+  }
+
+  const idemKey = retryContext?.idempotencyKey?.trim();
+  if (idemKey) {
+    parts.push(`--idempotency-key ${formatLosslessShellArg(idemKey)}`);
+  }
+
+  parts.push('--title "<title>"', '--body "<body>"');
+
+  const aboutList = Array.isArray(aboutArgs) ? aboutArgs : [aboutArgs];
+  for (const a of aboutList) {
+    if (!a) continue;
+    parts.push(`--about ${a}`);
+  }
+
+  if (retryContext?.strictAbout === true) {
+    parts.push("--strict-about");
+  } else if (retryContext?.strictAbout === false) {
+    parts.push("--strict-about=false");
+  }
+
+  parts.push(...formatLocalRetryFlagParts(retryContext?.localActor, effectiveCmd));
+
+  return parts.join(" ");
+}
+
 export function resolveAboutRefsForWrite(params: {
   db: DbPort;
   realms: Realm[];
@@ -964,15 +1232,30 @@ export function resolveAboutRefsForWrite(params: {
   vis: VisibilityHelpers;
   /** Default true. Must be false for long-lived default-about configs (.meru-mind-about / MERU_MIND_DEFAULT_ABOUT). */
   allowAliasResolution?: boolean;
+  /** Optional explicit `--in <realm>` resolved by the caller (NEVER populated from bound/fallback realm). */
+  explicitInRealm?: ExplicitInRealm | null;
+  /** Originating write surface command (`"write"` or `"rule"`); keeps retry hints on the right operation. */
+  command?: AboutWriteCommand;
+  /** Full write request intent preserved in repair retry hints (`kind`, `sensitivity`, `supersedes`, `because`, `occurredAt`, `about`). */
+  retryContext?: WriteRetryContext;
 }): ResolveAboutRefsForWriteResult {
-  const { db, realms, orgId, about, scope, vis } = params;
+  const { db, realms, orgId, about, scope, vis, explicitInRealm } = params;
   const allowAliasResolution = params.allowAliasResolution !== false;
+  const command: AboutWriteCommand =
+    params.retryContext?.command ?? params.command ?? "write";
+  const retryContext: WriteRetryContext = {
+    ...params.retryContext,
+    command,
+    about: params.retryContext?.about ?? about,
+  };
   const objectIds: string[] = [];
   const resourceTags: string[] = [];
   const resolvedViaAlias: AboutAliasResolutionItem[] = [];
   const seenAliasEcho = new Set<string>();
   const ambiguousAliases: AboutAmbiguousAliasItem[] = [];
   const unresolvedRefs: AboutUnresolvedRefItem[] = [];
+  const resolvedRawInputs = new Set<string>();
+  const resolvedObjectIdsByRaw = new Map<string, string>();
   let thingId: string | undefined;
 
   if (about.length === 0) {
@@ -982,6 +1265,8 @@ export function resolveAboutRefsForWrite(params: {
       resolvedViaAlias,
       ambiguousAliases,
       unresolvedRefs,
+      resolvedRawInputs,
+      resolvedObjectIdsByRaw,
     };
   }
 
@@ -1016,88 +1301,132 @@ export function resolveAboutRefsForWrite(params: {
     return cachedAliasesByObject;
   };
 
+  let firstExactAmbiguous: {
+    trimmed: string;
+    objectKind: string;
+    objectName: string;
+    candidates: string[];
+    inArg: string;
+    aboutArg: string;
+    replacementRawRef?: string;
+    replacementObjectId?: string;
+  } | null = null;
+  const exactAmbiguousInputs = new Set<string>();
+
   for (const raw of about) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
 
-    const parsed = parseRefSyntax(trimmed);
-    if (parsed.kind === "file") {
-      throw new MindError(
-        "INVALID_INPUT",
-        'Prefix "file:" is reserved for files and cannot be used with --about',
-        { try: 'meru-mind write --in /ops --title "..." --body "..." --about service:api' },
-      );
-    }
-    if (parsed.kind !== "object") {
-      throw new MindError(
-        "INVALID_REF",
-        `Invalid --about reference "${raw}": expected "<kind>:<name>", "/<realm>/<kind>:<name>", or "obj_..."`,
-        { try: 'meru-mind write --in /ops --title "..." --body "..." --about service:api' },
-      );
-    }
-
-    if (parsed.objectId) {
-      const obj = allVisibleObjects.find((o) => o.id === parsed.objectId);
-      if (!obj) {
-        throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
-      }
-      objectIds.push(obj.id);
-      continue;
-    }
-
-    const objectKind = parsed.objectKind!;
-    const objectName = parsed.objectName!;
-    const normalizedTag = normalizeResourceTag(`${objectKind}:${objectName}`);
-
-    let scopedRealm: Realm | null = null;
-    if (parsed.realmRef) {
-      scopedRealm = resolveVisibleRealm({
-        realms,
-        orgId,
-        ref: parsed.realmRef,
-        scope,
-      });
-    }
-
-    const matches = allVisibleObjects.filter((o) => {
-      if (scopedRealm && o.realmId !== scopedRealm.id) return false;
-      return (
-        o.kind.toLowerCase() === objectKind &&
-        o.name.toLowerCase() === objectName.toLowerCase()
-      );
-    });
-
-    if (!scopedRealm && matches.length >= 2) {
-      const distinctRealms = new Set(matches.map((m) => m.realmId));
-      if (distinctRealms.size >= 2) {
-        const candidatePairs = matches
-          .map((m) => ({
-            ref: formatRealmQualifiedObjectRef(
-              vis.getSanitizedRealmPath(m.realmId),
-              m.kind,
-              m.name,
-            ),
-            id: m.id,
-          }))
-          .sort((a, b) => a.ref.localeCompare(b.ref));
-        const candidates = candidatePairs.map((c) => c.ref);
-        const firstSafe = formatShellSafeObjectRef(
-          candidatePairs[0]!.ref,
-          candidatePairs[0]!.id,
-        );
+    try {
+      const parsed = parseRefSyntax(trimmed);
+      if (parsed.kind === "file") {
         throw new MindError(
-          "AMBIGUOUS_REF",
-          `Object "${objectKind}:${objectName}" exists in ${candidates.length} visible realms`,
-          {
-            candidates,
-            try: `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${firstSafe}`,
-          },
+          "INVALID_INPUT",
+          'Prefix "file:" is reserved for files and cannot be used with --about',
+          { try: formatAboutCommandTryHint(command, "/ops", "service:api") },
         );
       }
-    }
+      if (parsed.kind !== "object") {
+        throw new MindError(
+          "INVALID_REF",
+          `Invalid --about reference "${raw}": expected "<kind>:<name>", "/<realm>/<kind>:<name>", or "obj_..."`,
+          { try: formatAboutCommandTryHint(command, "/ops", "service:api") },
+        );
+      }
+
+      if (parsed.objectId) {
+        const obj = allVisibleObjects.find((o) => o.id === parsed.objectId);
+        if (!obj) {
+          throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+        }
+        objectIds.push(obj.id);
+        resolvedRawInputs.add(trimmed);
+        resolvedObjectIdsByRaw.set(trimmed, obj.id);
+        continue;
+      }
+
+      const objectKind = parsed.objectKind!;
+      const objectName = parsed.objectName!;
+      const normalizedTag = normalizeResourceTag(`${objectKind}:${objectName}`);
+
+      let scopedRealm: Realm | null = null;
+      if (parsed.realmRef) {
+        scopedRealm = resolveVisibleRealm({
+          realms,
+          orgId,
+          ref: parsed.realmRef,
+          scope,
+        });
+      }
+
+      const matches = allVisibleObjects.filter((o) => {
+        if (scopedRealm && o.realmId !== scopedRealm.id) return false;
+        return (
+          o.kind.toLowerCase() === objectKind &&
+          o.name.toLowerCase() === objectName.toLowerCase()
+        );
+      });
+
+      if (!scopedRealm && matches.length >= 2) {
+        const distinctRealms = new Set(matches.map((m) => m.realmId));
+        if (distinctRealms.size >= 2) {
+          if (!firstExactAmbiguous) {
+            const candidatePairs = matches
+              .map((m) => ({
+                ref: formatRealmQualifiedObjectRef(
+                  vis.getSanitizedRealmPath(m.realmId),
+                  m.kind,
+                  m.name,
+                ),
+                id: m.id,
+                realmId: m.realmId,
+                inactive: isObjectInactive(m),
+              }))
+              .sort((a, b) =>
+                compareAmbiguousObjectCandidates(a, b, explicitInRealm?.id),
+              );
+            const candidates = candidatePairs.map((c) => c.ref);
+            const explicitMatches = explicitInRealm
+              ? candidatePairs.filter((c) => c.realmId === explicitInRealm.id)
+              : [];
+            const hasUniqueExplicitMatch = explicitMatches.length === 1;
+            const inArg = explicitInRealm
+              ? formatShellSafeArg(explicitInRealm.path)
+              : "<realm>";
+            const aboutArg = hasUniqueExplicitMatch
+              ? formatShellSafeObjectRef(
+                  explicitMatches[0]!.ref,
+                  explicitMatches[0]!.id,
+                )
+              : "<candidate>";
+            firstExactAmbiguous = {
+              trimmed,
+              objectKind,
+              objectName,
+              candidates,
+              inArg,
+              aboutArg,
+              replacementRawRef: hasUniqueExplicitMatch
+                ? explicitMatches[0]!.ref
+                : undefined,
+              replacementObjectId: hasUniqueExplicitMatch
+                ? explicitMatches[0]!.id
+                : undefined,
+            };
+            exactAmbiguousInputs.add(trimmed);
+          } else if (
+            trimmed.toLowerCase() === firstExactAmbiguous.trimmed.toLowerCase()
+          ) {
+            exactAmbiguousInputs.add(trimmed);
+          }
+          continue;
+        }
+      }
 
     if (matches.length >= 1) {
       objectIds.push(matches[0]!.id);
+      resolvedRawInputs.add(trimmed);
+      resolvedObjectIdsByRaw.set(trimmed, matches[0]!.id);
       continue;
     }
 
@@ -1139,6 +1468,7 @@ export function resolveAboutRefsForWrite(params: {
         thingId = thingMatches[0]!.thingId ?? thingMatches[0]!.id;
       }
       resourceTags.push(normalizedTag);
+      resolvedRawInputs.add(trimmed);
       continue;
     }
 
@@ -1195,6 +1525,8 @@ export function resolveAboutRefsForWrite(params: {
               getDupKeys(),
             );
             objectIds.push(hit.obj.id);
+            resolvedRawInputs.add(trimmed);
+            resolvedObjectIdsByRaw.set(trimmed, hit.obj.id);
             const echoKey = `${trimmed}\0${hit.obj.id}`;
             if (!seenAliasEcho.has(echoKey)) {
               seenAliasEcho.add(echoKey);
@@ -1230,10 +1562,19 @@ export function resolveAboutRefsForWrite(params: {
                 ),
                 kind: m.obj.kind,
                 name: m.obj.name,
+                realmId: m.obj.realmId,
+                inactive: isObjectInactive(m.obj),
               }))
-              .sort(
-                (a, b) => a.ref.localeCompare(b.ref) || a.id.localeCompare(b.id),
-              );
+              .sort((a, b) =>
+                compareAmbiguousObjectCandidates(a, b, explicitInRealm?.id),
+              )
+              .map(({ id, ref, kind, name, realmId }) => ({
+                id,
+                ref,
+                kind,
+                name,
+                realmId,
+              }));
             ambiguousAliases.push({
               input: trimmed,
               objectKind,
@@ -1247,15 +1588,49 @@ export function resolveAboutRefsForWrite(params: {
       }
     }
 
-    // Otherwise attach valid <type>:<name> resource tag and record unresolved ref for suggestions / strict mode
-    unresolvedRefs.push({
-      input: trimmed,
-      objectKind,
-      objectName,
-      normalizedTag,
-      scopedRealmId: scopedRealm?.id ?? null,
+      // Otherwise attach valid <type>:<name> resource tag and record unresolved ref for suggestions / strict mode
+      unresolvedRefs.push({
+        input: trimmed,
+        objectKind,
+        objectName,
+        normalizedTag,
+        scopedRealmId: scopedRealm?.id ?? null,
+      });
+      resourceTags.push(normalizedTag);
+    } catch (err) {
+      if (firstExactAmbiguous) {
+        // Preserve exact-ambiguity error precedence for the first ambiguous ref;
+        // ignore syntax/not-found errors on later tokens while gathering resolved siblings.
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (firstExactAmbiguous) {
+    const repairedAboutArgs = buildRepairedAboutArgs({
+      originalAbout: retryContext.about,
+      failedInput: firstExactAmbiguous.trimmed,
+      failedInputs: exactAmbiguousInputs,
+      resolvedRawInputs,
+      resolvedObjectIdsByRaw,
+      replacementRawRef: firstExactAmbiguous.replacementRawRef,
+      replacementObjectId: firstExactAmbiguous.replacementObjectId,
+      replacementSafeArg: firstExactAmbiguous.aboutArg,
     });
-    resourceTags.push(normalizedTag);
+    throw new MindError(
+      "AMBIGUOUS_REF",
+      `Object "${firstExactAmbiguous.objectKind}:${firstExactAmbiguous.objectName}" exists in ${firstExactAmbiguous.candidates.length} visible realms`,
+      {
+        candidates: firstExactAmbiguous.candidates,
+        try: formatAboutCommandTryHint(
+          command,
+          firstExactAmbiguous.inArg,
+          repairedAboutArgs,
+          retryContext,
+        ),
+      },
+    );
   }
 
   return {
@@ -1265,6 +1640,8 @@ export function resolveAboutRefsForWrite(params: {
     resolvedViaAlias,
     ambiguousAliases,
     unresolvedRefs,
+    resolvedRawInputs,
+    resolvedObjectIdsByRaw,
   };
 }
 

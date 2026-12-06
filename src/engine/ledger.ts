@@ -4,6 +4,7 @@ import { buildRecordFtsBody } from "../format/snippet.js";
 import {
   assertAccess,
   assertWriteAccess,
+  assertWritePermission,
   findEffectiveArchivedRealm,
   intersectAccessScopes,
   resolveAccess,
@@ -40,6 +41,12 @@ import {
   type SupersedeChainResult,
   type TokenWriteScope,
 } from "../types.js";
+import {
+  formatLocalRetryFlagParts,
+  formatLosslessShellArg,
+  formatShellSafeArg,
+  type LocalActorRetryFlags,
+} from "./refs.js";
 import { normalizeScopeText } from "./scope-text.js";
 import { UNFILED_RECORD_KINDS_SET } from "./unfiled.js";
 import {
@@ -99,6 +106,29 @@ function validateSensitivity(raw?: Sensitivity): Sensitivity {
     );
   }
   return sensitivity;
+}
+
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+export function assertValidIdempotencyKeyChars(raw?: string): void {
+  if (typeof raw !== "string") return;
+  if (raw.includes("\0")) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "idempotencyKey cannot contain NUL bytes",
+    );
+  }
+  if (LONE_SURROGATE_RE.test(raw)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "idempotencyKey must be well-formed Unicode (no lone surrogates)",
+    );
+  }
+}
+
+function hasInvalidIdempotencyKeyChars(raw: string): boolean {
+  return raw.includes("\0") || LONE_SURROGATE_RE.test(raw);
 }
 
 function normalizeIdempotencyKey(raw?: string): string | null {
@@ -1232,6 +1262,23 @@ export class LedgerEngine {
       const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
       const orgPolicy = this.getOrgPolicy(viewerRealm?.orgId);
 
+      // 0. Enforce write permission BEFORE malformed idempotencyKey rejection so read-only mounts
+      //    and unwritable realms fail with ACCESS_DENIED regardless of key characters.
+      if (idempotencyKey && hasInvalidIdempotencyKeyChars(idempotencyKey)) {
+        assertWritePermission({
+          realms,
+          mounts,
+          actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId,
+          assetKind: "seabed",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: "content",
+        });
+        assertValidIdempotencyKeyChars(idempotencyKey);
+      }
+
       // 1. Idempotency check at the very start of BEGIN IMMEDIATE
       if (idempotencyKey && viewerRealm) {
         const existingKey = this.db.getIdempotencyKey(
@@ -1495,6 +1542,14 @@ export class LedgerEngine {
     objectIds?: string[];
     resourceTags?: string[];
     aboutExplicitNone?: boolean;
+    /** Optional caller `--about` refs (or `["none"]`) preserved in supersede retry hints. */
+    retryAboutRefs?: string[];
+    /** True when caller explicitly opted into `--strict-about` (preserved in CLI supersede retry hints). */
+    retryStrictAbout?: boolean;
+    /** Optional caller-supplied explicit idempotency key (NEVER auto-generated keys) preserved in supersede retry hints. */
+    retryIdempotencyKey?: string;
+    /** Local CLI explicit actor flags (`--as-human`, `--actor`, `--actor-kind`, `--family`). */
+    retryLocalActor?: LocalActorRetryFlags;
     supersedesId?: string | null;
     supersedesIds?: string[];
     initialStatus?: "active" | "superseded";
@@ -1600,6 +1655,23 @@ export class LedgerEngine {
       const mounts = this.db.listMounts();
       const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
       const orgPolicy = this.getOrgPolicy(viewerRealm?.orgId);
+
+      // 0. Enforce write permission BEFORE malformed idempotencyKey rejection so read-only mounts
+      //    and unwritable realms fail with ACCESS_DENIED regardless of key characters.
+      if (idempotencyKey && hasInvalidIdempotencyKeyChars(idempotencyKey)) {
+        assertWritePermission({
+          realms,
+          mounts,
+          actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId,
+          assetKind: params.kind === "rule" ? "rule" : "ledger",
+          orgPolicy,
+          writeScope: params.writeScope ?? "self",
+          category: params.kind === "rule" ? "admin" : "content",
+        });
+        assertValidIdempotencyKeyChars(idempotencyKey);
+      }
 
       // 1. Idempotency check at the very start of BEGIN IMMEDIATE
       if (idempotencyKey && viewerRealm) {
@@ -1781,6 +1853,9 @@ export class LedgerEngine {
       // 3. Validate all predecessors inside BEGIN IMMEDIATE (all-or-nothing multi-predecessor DAG CAS)
       // - open mode: allows same-org cross-realm supersedes (prevents dual-active heads across realms)
       // - tree mode: enforces strict same-realm supersedes
+      // Order: (a) existence & visibility for ALL IDs first (zero blind-ID oracle),
+      //        (b) active status check before kind hint generation (so stale predecessors never get unusable kind-change retries),
+      //        (c) kind compatibility check with full-intent retry hint.
       const oldRecords: LedgerRecord[] = [];
       for (const supId of supersedesList) {
         const oldRec = this.db.getRecord(supId);
@@ -1795,19 +1870,127 @@ export class LedgerEngine {
             `Entry not found in visible scope: ${supId}`,
           );
         }
-        if (!isAllowedSupersedeKind(params.kind, oldRec.kind)) {
-          throw new MindError(
-            "INVALID_INPUT",
-            `Superseding record kind "${params.kind}" cannot supersede record kind "${oldRec.kind}" (allowed: same kind; decision -> proposal/claim/finding; finding -> claim/proposal; rule <-> rule only)`,
-          );
-        }
+        oldRecords.push(oldRec);
+      }
+
+      for (const oldRec of oldRecords) {
         if (oldRec.status !== "active" || oldRec.supersededById !== null) {
           throw new MindError(
             "CONFLICT",
             `Record "${oldRec.id}" is already ${oldRec.status} (supersededBy=${oldRec.supersededById ?? "none"})`,
           );
         }
-        oldRecords.push(oldRec);
+      }
+
+      const incompatible = oldRecords.find(
+        (r) => !isAllowedSupersedeKind(params.kind, r.kind),
+      );
+      if (incompatible) {
+        const realmSafe = formatShellSafeArg(targetRealm.path);
+        const allSupFlags = oldRecords
+          .map((r) => `--supersedes ${formatShellSafeArg(r.id)}`)
+          .join(" ");
+        const extraContextParts: string[] = [];
+        if (sensitivity !== "internal") {
+          extraContextParts.push(`--sensitivity ${sensitivity}`);
+        }
+        for (const refId of refs) {
+          extraContextParts.push(`--because ${formatShellSafeArg(refId)}`);
+        }
+        if (hasExplicitNullOccurredAt) {
+          extraContextParts.push("--occurred-at none");
+        } else if (explicitOccurredAt) {
+          extraContextParts.push(
+            `--occurred-at ${formatShellSafeArg(explicitOccurredAt)}`,
+          );
+        }
+        const retryIdemKey = params.retryIdempotencyKey?.trim();
+        if (retryIdemKey) {
+          extraContextParts.push(
+            `--idempotency-key ${formatLosslessShellArg(retryIdemKey)}`,
+          );
+        }
+        const extraContextSuffix =
+          extraContextParts.length > 0 ? ` ${extraContextParts.join(" ")}` : "";
+        const strictSuffix =
+          params.retryStrictAbout === true
+            ? " --strict-about"
+            : params.retryStrictAbout === false
+              ? " --strict-about=false"
+              : "";
+        const writeLocalParts = formatLocalRetryFlagParts(
+          params.retryLocalActor,
+          "write",
+        );
+        const writeLocalSuffix =
+          writeLocalParts.length > 0 ? ` ${writeLocalParts.join(" ")}` : "";
+        const ruleLocalParts = formatLocalRetryFlagParts(
+          params.retryLocalActor,
+          "rule",
+        );
+        const ruleLocalSuffix =
+          ruleLocalParts.length > 0 ? ` ${ruleLocalParts.join(" ")}` : "";
+        const rawAboutArgs =
+          params.retryAboutRefs && params.retryAboutRefs.length > 0
+            ? params.retryAboutRefs
+            : aboutExplicitNone
+              ? ["none"]
+              : [...objectIds, ...resourceTags];
+        const writeAboutSuffix =
+          rawAboutArgs.length > 0
+            ? ` ${rawAboutArgs.map((a) => `--about ${formatLosslessShellArg(a)}`).join(" ")}`
+            : "";
+        const ruleAboutArgs = rawAboutArgs.filter(
+          (a) => a.trim().toLowerCase() !== "none",
+        );
+        const ruleAboutSuffix =
+          ruleAboutArgs.length > 0
+            ? ` ${ruleAboutArgs.map((a) => `--about ${formatLosslessShellArg(a)}`).join(" ")}`
+            : "";
+
+        const EVERYDAY_SUPERSEDE_ORDER: RecordKind[] = [
+          "finding",
+          "claim",
+          "proposal",
+          "decision",
+          "verdict",
+        ];
+        const sharedEverydayKind =
+          EVERYDAY_SUPERSEDE_ORDER.find((candidateKind) =>
+            oldRecords.every((r) => isAllowedSupersedeKind(candidateKind, r.kind)),
+          ) ?? null;
+        const allRules = oldRecords.every((r) => r.kind === "rule");
+        const hasRule = oldRecords.some((r) => r.kind === "rule");
+        const hasThing = oldRecords.some((r) => r.kind === "thing");
+        const entryWord = oldRecords.length === 1 ? "entry" : "entries";
+
+        let tryHint: string;
+        if (allRules) {
+          tryHint = `Rules can only be superseded by rules; ask a human to run: meru-mind rule add --in ${realmSafe} ${allSupFlags}${extraContextSuffix}${ruleAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${ruleLocalSuffix}`;
+        } else if (hasRule) {
+          tryHint =
+            "Rules can only be superseded by rules and cannot be combined with non-rule predecessors; supersede rules separately with 'meru-mind rule add --as-human'";
+        } else if (params.kind === "rule") {
+          tryHint = sharedEverydayKind
+            ? `Rules can only supersede other rules; drop --supersedes to add a new rule, or supersede the existing ${entryWord} with: meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind} ${allSupFlags}${extraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`
+            : "Rules can only supersede other rules; drop --supersedes to add a new rule";
+        } else if (hasThing) {
+          const becauseFlags = oldRecords
+            .filter((r) => r.kind === "thing")
+            .map((r) => `--because ${formatShellSafeArg(r.id)}`)
+            .join(" ");
+          tryHint = `Thing records cannot be superseded via everyday write; drop --supersedes (optionally cite it with ${becauseFlags})`;
+        } else if (sharedEverydayKind) {
+          tryHint = `meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind} ${allSupFlags}${extraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`;
+        } else {
+          tryHint =
+            "These predecessors have incompatible kinds and cannot be superseded in one write; supersede them separately with matching --kind values";
+        }
+        throw new MindError(
+          "INVALID_INPUT",
+          `Superseding record kind "${params.kind}" cannot supersede record kind "${incompatible.kind}" (allowed: same kind; decision -> proposal/claim/finding; finding -> claim/proposal; rule <-> rule only)`,
+          { try: tryHint },
+        );
       }
 
       const id = makeId("rec");
@@ -1941,6 +2124,14 @@ export class LedgerEngine {
     objectIds?: string[];
     resourceTags?: string[];
     aboutExplicitNone?: boolean;
+    /** Optional caller `--about` refs (or `["none"]`) preserved in supersede retry hints. */
+    retryAboutRefs?: string[];
+    /** True when caller explicitly opted into `--strict-about` (preserved in CLI supersede retry hints). */
+    retryStrictAbout?: boolean;
+    /** Optional caller-supplied explicit idempotency key (NEVER auto-generated keys) preserved in supersede retry hints. */
+    retryIdempotencyKey?: string;
+    /** Local CLI explicit actor flags (`--as-human`, `--actor`, `--actor-kind`, `--family`). */
+    retryLocalActor?: LocalActorRetryFlags;
     supersedesId?: string | null;
     supersedesIds?: string[];
     initialStatus?: "active" | "superseded";

@@ -593,6 +593,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
     engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: eng.id,
+      targetRealmRef: eng.path,
       kind: "service",
       name: "api",
     });

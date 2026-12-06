@@ -6,6 +6,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   assertAccess,
+  assertValidIdempotencyKeyChars,
+  assertWritePermission,
   buildWriteEcho,
   createMindEngine,
   discoverProcessDefaultAbout,
@@ -239,25 +241,19 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
         'Parameter "in" cannot be blank when provided (omit "in" to auto-route, or pass "/ops" / realm ID)',
       );
     }
-    if (
-      trimmed.startsWith("/") ||
-      trimmed.toLowerCase().startsWith("@mounted/")
-    ) {
-      try {
-        return resolveVisibleRealm({
-          realms: ctx.realms,
-          orgId: boundOrgId,
-          ref: trimmed,
-          scope: ctx.boundScope,
-        }).id;
-      } catch {
-        throw new MindError(
-          "ACCESS_DENIED",
-          `Target realm "${trimmed}" is outside bound scope`,
-        );
-      }
+    try {
+      return resolveVisibleRealm({
+        realms: ctx.realms,
+        orgId: boundOrgId,
+        ref: trimmed,
+        scope: ctx.boundScope,
+      }).id;
+    } catch {
+      throw new MindError(
+        "ACCESS_DENIED",
+        `Target realm "${trimmed}" is outside bound scope`,
+      );
     }
-    return trimmed;
   };
 
   const assertMcpWrite = (
@@ -517,6 +513,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
       sensitivity: z
         .enum(["public", "internal", "confidential", "secret"])
         .optional(),
+      idempotency_key: z.string().optional(),
     },
     async (args) => {
       try {
@@ -524,28 +521,56 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
         const isExplicitlyBound =
           boundSource === "MERU_MIND_VIEWER_REALM_ID" ||
           boundSource === "options.viewerRealmId";
-        const aboutRes = resolveEffectiveWriteAbout({
-          db: engine.db,
-          realms: ctx.realms,
-          orgId: boundOrgId,
-          scope: ctx.boundScope,
-          explicitAbout: args.about,
-          defaultAboutHint: options?.defaultAboutHint ?? null,
-          defaultAboutEnvError: options?.defaultAboutEnvError,
-        });
         let targetRealmId: string;
         let targetRealmPath: string;
         let routedBy: "explicit" | "bound" | "workspace_marker" | "about" | "inbox";
         let writeRealms = ctx.realms;
         let writeScope = ctx.boundScope;
+        let aboutRes: ReturnType<typeof resolveEffectiveWriteAbout>;
 
         if (args.in !== undefined && args.in.trim() !== "") {
           targetRealmId = resolveWriteTargetRealmId(ctx, args.in);
+          assertWritePermission({
+            realms: ctx.realms,
+            mounts: ctx.mounts,
+            actor: boundActor,
+            viewerRealmId: boundViewerRealmId,
+            targetRealmId,
+            assetKind: "ledger",
+            orgPolicy: ctx.org.policy,
+            writeScope: "self",
+            category: "content",
+          });
+          assertValidIdempotencyKeyChars(args.idempotency_key);
+          aboutRes = resolveEffectiveWriteAbout({
+            db: engine.db,
+            realms: ctx.realms,
+            orgId: boundOrgId,
+            scope: ctx.boundScope,
+            explicitAbout: args.about,
+            defaultAboutHint: options?.defaultAboutHint ?? null,
+            defaultAboutEnvError: options?.defaultAboutEnvError,
+          });
           assertMcpWrite(ctx, targetRealmId, "ledger");
-          const targetRealm = ctx.realms.find((r) => r.id === targetRealmId);
-          targetRealmPath = targetRealm?.path ?? args.in.trim();
+          const sanitizedTarget = resolveVisibleRealm({
+            realms: ctx.realms,
+            orgId: boundOrgId,
+            ref: targetRealmId,
+            scope: ctx.boundScope,
+          });
+          targetRealmPath = sanitizedTarget.path;
           routedBy = "explicit";
         } else {
+          assertValidIdempotencyKeyChars(args.idempotency_key);
+          aboutRes = resolveEffectiveWriteAbout({
+            db: engine.db,
+            realms: ctx.realms,
+            orgId: boundOrgId,
+            scope: ctx.boundScope,
+            explicitAbout: args.about,
+            defaultAboutHint: options?.defaultAboutHint ?? null,
+            defaultAboutEnvError: options?.defaultAboutEnvError,
+          });
           if (
             !isExplicitlyBound &&
             ctx.org.policy === "open" &&
@@ -567,6 +592,16 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             explicitIn: undefined,
             workspaceMarkerRef: options?.workspaceMarkerRef ?? null,
             about: aboutRes.effectiveAbout,
+            retryContext: {
+              command: "write",
+              kind: args.kind,
+              sensitivity: args.sensitivity,
+              supersedes: args.supersedes,
+              because: args.because,
+              occurredAt: args.occurred_at,
+              idempotencyKey: args.idempotency_key?.trim() || undefined,
+              about: aboutRes.effectiveAbout,
+            },
           });
           targetRealmId = routed.realm.id;
           targetRealmPath = routed.realm.path;
@@ -608,11 +643,16 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           body: args.body,
           kind: args.kind,
           about: aboutRes.effectiveAbout,
+          explicitInRealm:
+            routedBy === "explicit"
+              ? { id: targetRealmId, path: targetRealmPath }
+              : null,
           aboutExplicitNone,
           supersedes: args.supersedes,
           because: args.because,
           occurredAt: args.occurred_at,
           sensitivity: args.sensitivity,
+          explicitIdempotencyKey: args.idempotency_key,
           allowRedactedReingest: false,
         });
         const echo = await buildWriteEcho({

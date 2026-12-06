@@ -1021,10 +1021,16 @@ describe("v0.8.2 Track 2 Commit C7: Optional strict mode (--strict-about / stric
     expect(cliReject.exitCode).not.toBe(0);
     const cliErrPayload = JSON.parse(
       cliReject.stderr || cliReject.stdout,
-    ) as { error: string; message: string; try?: string };
+    ) as {
+      error: string;
+      message: string;
+      try?: string;
+      details?: { createObjectHint?: string };
+    };
     expect(cliErrPayload.error).toBe("not_found");
-    expect(cliErrPayload.try).toBe(
-      "meru-mind object create --kind service --name does-not-exist",
+    expect(cliErrPayload.try).toBe("meru-mind ls <realm> --only objects");
+    expect(cliErrPayload.details?.createObjectHint).toBe(
+      "meru-mind object create --in <realm> --kind service --name does-not-exist",
     );
 
     const afterLocal = snapshotCoreRowCounts(localHome);
@@ -1075,10 +1081,12 @@ describe("v0.8.2 Track 2 Commit C7: Optional strict mode (--strict-about / stric
       error: string;
       message: string;
       try?: string;
+      details?: { createObjectHint?: string };
     };
     expect(httpErr.error).toBe("not_found");
-    expect(httpErr.try).toBe(
-      "meru-mind object create --kind service --name missing-http-svc",
+    expect(httpErr.try).toBe("meru-mind ls <realm> --only objects");
+    expect(httpErr.details?.createObjectHint).toBe(
+      "meru-mind object create --in <realm> --kind service --name missing-http-svc",
     );
 
     const afterHttp = snapshotCoreRowCounts(httpHome);

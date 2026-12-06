@@ -139,7 +139,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.8.12`）
+### 已知局限（`v0.8.13`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -168,7 +168,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.8.12`）
+## 已交付能力演进（`v0.2.0` → `v0.8.13`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -199,6 +199,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.8.10`**：零迁移 P0 热修——单一真源 `isObjectInactive()` 谓词、徽章解析入口守卫与 Node 22 CI 兼容（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——在 `src/types.ts` 引入唯一对象失活谓词 `isObjectInactive()` 并在 `createInactiveBadgeResolver` 入口统一过滤 `preloadedInactiveObjects`、全仓统一对象状态读取点（`sea.ts`、`markdown.ts`、`surface-write.ts`、`refs.ts`、`live-pulse.ts`），彻底消除多识界 `search`/`ls` 中活跃对象（`state === undefined`）误报 `⚠ ... inactive` 徽章并恢复零别名查询快路径，同时补充 CI 源码扫描防回归门禁并合并 Node 22 `--no-warnings` CLI 测试修复以保障 Node 22/24 CI 与多架构 GHCR 镜像发布全绿。
 - **`v0.8.11`**：零迁移 Northstar 展示型 Demo、防误伤隔离护栏与通配绑定/Docker 体验打通（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——将默认 `serve --demo` 升级为干净真实的 **Northstar** 展示数据集（含 `/engineering/api` 嵌套识界、5 条不同人工规矩、2 个带定位范围的 `service:*` 对象、`decision -> decision` 取代链、活跃提议与 `/inbox` 待分拣条目），并将对抗夹具（`RULE-TAIL-SENTINEL`、XSS 探针、撤回墓碑与未知 `extKind`）拆分到 `serve --demo --fixtures`（`seedAdversarialFixtures`）；新增固定 `DEMO_ORG_ID` 真实库防误伤护栏、未指定目录时自动分配临时目录防占坑以及重跑 `--demo` 自动补发 `Demo 60s Login URL`；在 `serve` 中读取并严格校验 `MERU_MIND_HOST` / `MERU_MIND_PORT`，并通过 `browserUrl` 单点归一化通配地址（`0.0.0.0`/`::` -> `localhost`）同步修通登录 URL、CLI 输出与 Mermaid 沙箱 CSP，且不放宽 `isOriginAllowed` 同源安全边界。
 - **`v0.8.12`**：零迁移 Studio 侧边栏精细打磨与全功能实时搜索（`⌘K` 实时检索面板、画布 `?q=...` 搜索结果视图与三处原位作用域搜索）（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——全面升级侧边栏排版与动效（默认 `272px` 可拖动调整 `232–420px`、`⌘\` 桌面收起、侧边栏与在线区字号 `>= 12px`、CSS 箭头旋转与非破坏性 `.nav-subtree` 展开/收起、吸顶分组标题、在线面板折叠持久化与 `revealObjectInSidebar()` 自动定位），并将 Studio 搜索升级为共享引擎（支持 `AbortController` + 单调 `seq` 防并发乱序与 IME 组字安全防误触发），打通 `⌘K` 实时防抖检索（范围/类型/历史/下级原始归档筛选、无框平铺结果行、单色调 `mark.meru-hl`、`aria-activedescendant` 键盘导航与游标分页）、URL 同步的画布 `?q=...` 结果模式、识界记录流与对象记录流服务端原位搜索以及侧边栏对象快速查找图标。
+- **`v0.8.13`**：零迁移对象影子重名守卫、显式 `--in` 歧义排序与非破坏性 `try:` 提示升级（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——省略 `--in` 的 `object create` 在其他可见识界已存在同名对象时直接返回 `CONFLICT`（附 `candidates` 与 `meru-mind show` 提示，零隐藏域存在性神谕，显式 `--in` 多团队同名对象原样保留）；`AMBIGUOUS_REF` 按显式 `--in`（不回落绑定域）与活跃态优先排序，无唯一命中时 `try:` 使用字面量 `<candidate>` 不替调用方盲选；`strict-about` `NOT_FOUND` 新增零神谕同 kind 近名匹配（词元子集与 `>=4` 码点去空格 / `>=2` 汉字 CJK 子串并拦截编号数字冲突，避免 `OPS-55` 误推 `OPS-56`），将 `try:` 改为非破坏性复用或 `ls <realm> --only objects`（原生适配 MCP），并将统一带字面量 `--in <realm>` 的 `createObjectHint` 移入 CLI/HTTP `details`（文本输出 `create:` 行、MCP 省略）；同时补齐 `object ls|list` 指路提示与 `supersedes` 类型不匹配跨 CLI/MCP 的可执行 `try:` 提示。
 
 ## 开源协议
 

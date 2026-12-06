@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import {
   assertStrictAboutResolved,
+  assertValidIdempotencyKeyChars,
+  assertWriteAccess,
+  assertWritePermission,
   buildWriteEcho,
   buildWriteRecordPayload,
   createAuthToken,
@@ -14,6 +17,7 @@ import {
   ejectDefaultUiShell,
   exportRecordsAsMarkdown,
   formatChangesMarkdown,
+  formatCreateObjectHint,
   formatDoctorMarkdown,
   formatExportMdMarkdown,
   formatGenericMarkdown,
@@ -63,6 +67,8 @@ import {
   type Actor,
   type ActorKind,
   type ActorRole,
+  type ExplicitInRealm,
+  type LocalActorRetryFlags,
   type DistillationLayer,
   type ImportMappingConfig,
   type ImportTargetLayer,
@@ -596,6 +602,7 @@ Usage:
   meru-mind object set <objRef> --state active
   meru-mind object set <objRef> --scope "<single-line scope, or empty string to clear>" --as-human
   meru-mind object alias <objRef> [--add <text>]... [--remove <text>]...
+  List objects: meru-mind ls <realm> --only objects
 Examples:
   meru-mind object create --in /ops --kind service --name payment-api --if-not-exists
   meru-mind object set service:payment-api --scope "Billing & payment webhook gateway" --as-human
@@ -1001,7 +1008,7 @@ function resolveSingleObjectIdForManage(params: {
   });
   if (!resolved.object) {
     throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND, {
-      try: `meru-mind object create --kind ${formatShellSafeArg(resolved.objectKind)} --name ${formatShellSafeArg(resolved.objectName)}`,
+      try: formatCreateObjectHint(resolved.objectKind, resolved.objectName),
     });
   }
   return resolved.object.id;
@@ -1854,6 +1861,36 @@ async function main(): Promise<void> {
       ) {
         throw workspaceMarkerError;
       }
+      let explicitInRealm: ExplicitInRealm | null = null;
+      if (explicitIn?.trim()) {
+        let resolvedIn: Realm | null = null;
+        try {
+          resolvedIn = resolveVisibleRealm({
+            realms: ctx.realms,
+            orgId: ctx.org.id,
+            ref: explicitIn.trim(),
+            scope: ctx.boundScope,
+          });
+        } catch {
+          resolvedIn = null;
+        }
+        if (resolvedIn) {
+          assertWritePermission({
+            realms: ctx.realms,
+            mounts,
+            actor,
+            viewerRealmId: ctx.boundViewerRealmId,
+            targetRealmId: resolvedIn.id,
+            assetKind: "ledger",
+            orgPolicy: ctx.org.policy,
+            writeScope: "self",
+            category: "content",
+          });
+          explicitInRealm = { id: resolvedIn.id, path: resolvedIn.path };
+        }
+      }
+      const rawWriteIdemKey = flagStr(flags, "idempotency-key");
+      assertValidIdempotencyKeyChars(rawWriteIdemKey);
       const hasExplicitAboutFlag = "about" in flags;
       const explicitAbout = hasExplicitAboutFlag
         ? (multiFlags["about"] ?? []).slice()
@@ -1868,10 +1905,60 @@ async function main(): Promise<void> {
         defaultAboutEnvError: defaultAboutDiscovered.envError,
       });
       const allowAliasResolution = aboutRes.aboutSource === "explicit";
-      const strictAbout =
-        "strict-about" in flags
-          ? flagBool(flags, "strict-about")
-          : parseStrictAboutEnv();
+      const hasExplicitStrictAbout = "strict-about" in flags;
+      const strictAbout = hasExplicitStrictAbout
+        ? flagBool(flags, "strict-about")
+        : parseStrictAboutEnv();
+      const retryStrictAbout: boolean | undefined = hasExplicitStrictAbout
+        ? strictAbout
+        : strictAbout
+          ? true
+          : undefined;
+      const writeSupersedes = flagMulti(multiFlags, "supersedes");
+      const writeBecause = flagMulti(multiFlags, "because");
+      const writeOccurredAt = parseOccurredAtFlag(flags);
+      const writeKind = flagStr(flags, "kind");
+      const writeSensitivity = flagStr(flags, "sensitivity") as
+        | Sensitivity
+        | undefined;
+      const rawActorFlag = flagStr(flags, "actor");
+      const rawActorKindFlag = flagStr(flags, "actor-kind");
+      const rawFamilyFlag = flagStr(flags, "family");
+      const rawOrgFlag = flagStr(flags, "org")?.trim();
+      const rawHomeFlag = flagStr(flags, "home");
+      const localActorRetry: LocalActorRetryFlags | undefined =
+        flagBool(flags, "as-human") ||
+        rawActorFlag ||
+        rawActorKindFlag ||
+        rawFamilyFlag ||
+        rawOrgFlag ||
+        (rawHomeFlag !== undefined && rawHomeFlag.length > 0)
+          ? {
+              ...(flagBool(flags, "as-human") ? { asHuman: true } : {}),
+              ...(rawActorFlag ? { actorId: rawActorFlag } : {}),
+              ...(!flagBool(flags, "as-human") &&
+              (rawActorKindFlag === "agent" || rawActorKindFlag === "system")
+                ? { actorKind: rawActorKindFlag as "agent" | "system" }
+                : {}),
+              ...(rawFamilyFlag ? { actorFamily: rawFamilyFlag } : {}),
+              ...(rawOrgFlag ? { orgId: rawOrgFlag } : {}),
+              ...(rawHomeFlag !== undefined && rawHomeFlag.length > 0
+                ? { home: rawHomeFlag }
+                : {}),
+            }
+          : undefined;
+      const writeRetryContext = {
+        command: "write" as const,
+        kind: writeKind,
+        sensitivity: writeSensitivity,
+        supersedes: writeSupersedes,
+        because: writeBecause,
+        occurredAt: writeOccurredAt,
+        idempotencyKey: rawWriteIdemKey?.trim() || undefined,
+        strictAbout: retryStrictAbout,
+        localActor: localActorRetry,
+        about: aboutRes.effectiveAbout,
+      };
       // Pre-routing zero-side-effect strict `--about` validation (v0.8.2 C7):
       // MUST run strictly BEFORE resolveWriteTargetRealm so open-mode Tier 4 never lazily creates `/inbox`.
       assertStrictAboutResolved({
@@ -1885,6 +1972,8 @@ async function main(): Promise<void> {
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
         strictAbout,
+        explicitInRealm,
+        retryContext: writeRetryContext,
       });
       const routed = resolveWriteTargetRealm({
         db: engine.db,
@@ -1901,6 +1990,7 @@ async function main(): Promise<void> {
         workspaceMarkerRef,
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
+        retryContext: writeRetryContext,
       });
       const effectiveScope =
         routed.routedBy === "inbox"
@@ -1933,6 +2023,9 @@ async function main(): Promise<void> {
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
         strictAbout,
+        retryStrictAbout,
+        retryLocalActor: localActorRetry,
+        explicitInRealm,
         aboutExplicitNone,
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
@@ -3344,10 +3437,15 @@ async function main(): Promise<void> {
         output(res, formatGenericMarkdown("Object Aliases Updated", res));
         return;
       }
+      const subLower = (sub ?? "").trim().toLowerCase();
+      const tryHint =
+        subLower === "ls" || subLower === "list"
+          ? "meru-mind ls <realm> --only objects"
+          : "meru-mind object --help";
       throw new MindError(
         "UNKNOWN_COMMAND",
         `Unknown object subcommand "${sub ?? ""}"`,
-        { try: "meru-mind object --help" },
+        { try: tryHint },
       );
     }
 
@@ -3413,6 +3511,7 @@ async function main(): Promise<void> {
             "title",
             "body",
             "about",
+            "strict-about",
             "supersedes",
             "because",
             "occurred-at",
@@ -3425,6 +3524,13 @@ async function main(): Promise<void> {
         const inRef = requireFlag(flags, "in", "rule add");
         const title = requireFlag(flags, "title", "rule add");
         const body = requireFlag(flags, "body", "rule add");
+        const hasExplicitRuleStrict = "strict-about" in flags;
+        const ruleStrictAbout = hasExplicitRuleStrict
+          ? flagBool(flags, "strict-about")
+          : parseStrictAboutEnv();
+        const ruleRetryStrictAbout: boolean | undefined = hasExplicitRuleStrict
+          ? ruleStrictAbout
+          : undefined;
         const surface = new LocalMindSurface({
           engine,
           principal: {
@@ -3434,10 +3540,24 @@ async function main(): Promise<void> {
             boundRealmId: ctx.boundViewerRealmId,
             boundSource: ctx.boundSource,
             authKind: "local",
+            strictAbout: ruleStrictAbout,
           },
           ownsEngine: false,
         });
         try {
+          const ruleActorFlag = flagStr(flags, "actor");
+          const ruleFamilyFlag = flagStr(flags, "family");
+          const ruleOrgFlag = flagStr(flags, "org")?.trim();
+          const ruleHomeFlag = flagStr(flags, "home");
+          const ruleLocalActorRetry: LocalActorRetryFlags = {
+            ...(flagBool(flags, "as-human") ? { asHuman: true } : {}),
+            ...(ruleActorFlag ? { actorId: ruleActorFlag } : {}),
+            ...(ruleFamilyFlag ? { actorFamily: ruleFamilyFlag } : {}),
+            ...(ruleOrgFlag ? { orgId: ruleOrgFlag } : {}),
+            ...(ruleHomeFlag !== undefined && ruleHomeFlag.length > 0
+              ? { home: ruleHomeFlag }
+              : {}),
+          };
           const rec = await surface.addRule({
             in: inRef,
             title,
@@ -3453,6 +3573,8 @@ async function main(): Promise<void> {
               | Sensitivity
               | undefined,
             idempotencyKey: flagStr(flags, "idempotency-key"),
+            retryStrictAbout: ruleRetryStrictAbout,
+            retryLocalActor: ruleLocalActorRetry,
           });
           output(rec, formatGenericMarkdown("Rule Added", rec));
           return;
@@ -3489,6 +3611,40 @@ async function main(): Promise<void> {
         const mounts = engine.db.listMounts();
         const explicitIn = flagStr(flags, "in");
         const isExplicitlyBound = ctx.boundSource === "MERU_MIND_VIEWER_REALM_ID";
+        if (explicitIn?.trim()) {
+          let resolvedIn: Realm | null = null;
+          try {
+            resolvedIn = resolveVisibleRealm({
+              realms: ctx.realms,
+              orgId: ctx.org.id,
+              ref: explicitIn.trim(),
+              scope: ctx.boundScope,
+            });
+          } catch {
+            resolvedIn = null;
+          }
+          if (resolvedIn) {
+            assertWritePermission({
+              realms: ctx.realms,
+              mounts,
+              actor,
+              viewerRealmId: ctx.boundViewerRealmId,
+              targetRealmId: resolvedIn.id,
+              assetKind: "seabed",
+              orgPolicy: ctx.org.policy,
+              writeScope: "self",
+              category: "content",
+            });
+          }
+        }
+        const rawIdemKey = flagStr(flags, "idempotency-key");
+        if (rawIdemKey !== undefined && !rawIdemKey.trim()) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "idempotencyKey cannot be empty when provided",
+          );
+        }
+        assertValidIdempotencyKeyChars(rawIdemKey);
         if (
           !explicitIn &&
           !isExplicitlyBound &&

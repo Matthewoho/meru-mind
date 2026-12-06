@@ -310,6 +310,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
     const b1L9Obj = engine.objects.createObject({
       actor: agentB1,
       viewerRealmId: b1.id,
+      targetRealmRef: b1.path,
       kind: "service",
       name: "l9-shared-api",
     });
@@ -349,6 +350,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
     const b1LowerObj = engine.objects.createObject({
       actor: agentB1,
       viewerRealmId: b1.id,
+      targetRealmRef: b1.path,
       kind: "service",
       name: "l9-mixedcase",
     });
@@ -778,6 +780,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
     const targetObj = engine.objects.createObject({
       actor: humanRoot,
       viewerRealmId: mountedChild.id,
+      targetRealmRef: mountedChild.path,
       kind: "service",
       name: "api",
     });

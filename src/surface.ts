@@ -1,4 +1,7 @@
-import type { AboutAliasResolutionItem } from "./engine/refs.js";
+import type {
+  AboutAliasResolutionItem,
+  LocalActorRetryFlags,
+} from "./engine/refs.js";
 import type {
   BoundRuleEcho,
   IgnoredDefaultAboutEntry,
@@ -194,6 +197,10 @@ export interface SurfaceAddRuleInput {
   occurredAt?: string | null;
   sensitivity?: Sensitivity;
   idempotencyKey?: string;
+  /** Local CLI explicit `--strict-about` / `--strict-about=false` flag for retries; never set on remote HTTP/MCP. */
+  retryStrictAbout?: boolean;
+  /** Local CLI explicit actor/scope flags (`--home`, `--org`, `--as-human`, `--actor`, `--family`); never set on remote HTTP/MCP. */
+  retryLocalActor?: LocalActorRetryFlags;
 }
 
 export interface SurfaceRedactInput {

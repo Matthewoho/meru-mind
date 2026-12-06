@@ -1,5 +1,6 @@
 import {
   assertWriteAccess,
+  assertWritePermission,
   effectiveWriteScope as resolveEffectiveWriteScope,
   getDescendantIds,
   resolveAccessScope,
@@ -16,16 +17,21 @@ import {
   parseRefSyntax,
   resolveAboutRefsForWrite,
   resolveUnifiedObjectRead,
+  type ExplicitInRealm,
+  type LocalActorRetryFlags,
+  type WriteRetryContext,
 } from "./engine/refs.js";
 import {
   createVisibilityHelpers,
   filterVisibleChangeFrames,
 } from "./engine/visibility.js";
+import { assertValidIdempotencyKeyChars } from "./engine/ledger.js";
 import { assertNoAccidentalSecret } from "./engine/secret-guard.js";
 import {
   assertRequireAboutDeclared,
   assertStrictAboutResolved,
   buildWriteEcho,
+  formatCreateObjectHint,
   resolveEffectiveWriteAbout,
   resolveWriteTargetRealm,
   validateDefaultAboutHint,
@@ -310,7 +316,7 @@ export class LocalMindSurface implements MindSurface {
     });
     if (!resolved.object) {
       throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND, {
-        try: `meru-mind object create --kind ${formatShellSafeArg(resolved.objectKind)} --name ${formatShellSafeArg(resolved.objectName)}`,
+        try: formatCreateObjectHint(resolved.objectKind, resolved.objectName),
       });
     }
     return resolved.object.id;
@@ -501,7 +507,44 @@ export class LocalMindSurface implements MindSurface {
       }
     }
 
+    let preferredRealmId = this.principal.boundRealmId;
+    let explicitInRealm: ExplicitInRealm | null = null;
+    if (params.in?.trim()) {
+      let resolvedIn: Realm | null = null;
+      try {
+        resolvedIn = resolveVisibleRealm({
+          realms: ctx.realms,
+          orgId: ctx.org.id,
+          ref: params.in.trim(),
+          scope: ctx.scope,
+        });
+      } catch {
+        resolvedIn = null;
+      }
+      if (resolvedIn) {
+        assertWritePermission({
+          realms: ctx.realms,
+          mounts: ctx.mounts,
+          actor: this.principal.actor,
+          viewerRealmId: this.principal.boundRealmId,
+          targetRealmId: resolvedIn.id,
+          assetKind: "ledger",
+          orgPolicy: ctx.org.policy,
+          writeScope: this.effectiveWriteScope(),
+          category: "content",
+        });
+        preferredRealmId = resolvedIn.id;
+        explicitInRealm = { id: resolvedIn.id, path: resolvedIn.path };
+      }
+    }
+
+    // Validate idempotencyKey characters (no NUL bytes or lone surrogates) strictly AFTER
+    // explicit `--in` write-permission check and BEFORE any repair hints or routing side effects.
+    assertValidIdempotencyKeyChars(params.idempotencyKey);
+
     // Strictly validate untrusted defaultAboutHint shape (S18); NEVER read process env/cwd here (S6).
+    // Runs strictly AFTER explicit `--in` write-permission check so read-only mounts fail with `forbidden`
+    // even when a default-about reference is ambiguous.
     const validatedDefaultAboutHint = validateDefaultAboutHint(
       params.defaultAboutHint,
     );
@@ -520,19 +563,24 @@ export class LocalMindSurface implements MindSurface {
       params.strictAbout === true || this.principal.strictAbout === true;
     const effectiveRequireAbout = this.principal.requireAbout === true;
 
-    let preferredRealmId = this.principal.boundRealmId;
-    if (params.in?.trim()) {
-      try {
-        preferredRealmId = resolveVisibleRealm({
-          realms: ctx.realms,
-          orgId: ctx.org.id,
-          ref: params.in.trim(),
-          scope: ctx.scope,
-        }).id;
-      } catch {
-        preferredRealmId = this.principal.boundRealmId;
-      }
-    }
+    const retryStrictAbout: boolean | undefined =
+      params.strictAbout === true
+        ? true
+        : params.strictAbout === false && this.principal.strictAbout !== true
+          ? false
+          : undefined;
+
+    const writeRetryContext: WriteRetryContext = {
+      command: "write",
+      kind: params.kind,
+      sensitivity: params.sensitivity,
+      supersedes: params.supersedes,
+      because: params.because,
+      occurredAt: params.occurredAt,
+      idempotencyKey: params.idempotencyKey?.trim() || undefined,
+      strictAbout: retryStrictAbout,
+      about: aboutRes.effectiveAbout,
+    };
 
     // Pre-routing zero-side-effect `require_about` + `strict_about` validation (v0.8.2 C7 / v0.8.9):
     // MUST run strictly BEFORE resolveWriteTargetRealm (which can lazily create `/inbox` in open mode),
@@ -552,6 +600,8 @@ export class LocalMindSurface implements MindSurface {
       body: params.body,
       sensitivity: params.sensitivity,
       preferredRealmId,
+      explicitInRealm,
+      retryContext: writeRetryContext,
     });
     assertStrictAboutResolved({
       db: this.engine.db,
@@ -564,6 +614,8 @@ export class LocalMindSurface implements MindSurface {
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
       strictAbout: effectiveStrictAbout,
+      explicitInRealm,
+      retryContext: writeRetryContext,
     });
 
     const routed = resolveWriteTargetRealm({
@@ -581,6 +633,7 @@ export class LocalMindSurface implements MindSurface {
       workspaceMarkerRef: validatedHint,
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
+      retryContext: writeRetryContext,
     });
 
     const refreshedScope =
@@ -595,7 +648,7 @@ export class LocalMindSurface implements MindSurface {
         : ctx.scope;
 
     const writeScope = this.effectiveWriteScope();
-    assertWriteAccess({
+    assertWritePermission({
       realms: routed.realms,
       mounts: ctx.mounts,
       actor: this.principal.actor,
@@ -677,6 +730,8 @@ export class LocalMindSurface implements MindSurface {
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
       strictAbout: effectiveStrictAbout,
+      retryStrictAbout,
+      explicitInRealm,
       aboutExplicitNone,
       supersedes: params.supersedes,
       because: params.because,
@@ -735,6 +790,40 @@ export class LocalMindSurface implements MindSurface {
 
   async rawAdd(params: SurfaceRawAddInput): Promise<SeabedEntry> {
     const ctx = this.resolveScopeContext(false);
+    if (params.in?.trim()) {
+      let resolvedIn: Realm | null = null;
+      try {
+        resolvedIn = resolveVisibleRealm({
+          realms: ctx.realms,
+          orgId: ctx.org.id,
+          ref: params.in.trim(),
+          scope: ctx.scope,
+        });
+      } catch {
+        resolvedIn = null;
+      }
+      if (resolvedIn) {
+        assertWritePermission({
+          realms: ctx.realms,
+          mounts: ctx.mounts,
+          actor: this.principal.actor,
+          viewerRealmId: this.principal.boundRealmId,
+          targetRealmId: resolvedIn.id,
+          assetKind: "seabed",
+          orgPolicy: ctx.org.policy,
+          writeScope: this.effectiveWriteScope(),
+          category: "content",
+        });
+      }
+    }
+    if (params.idempotencyKey !== undefined && !params.idempotencyKey.trim()) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "idempotencyKey cannot be empty when provided",
+      );
+    }
+    assertValidIdempotencyKeyChars(params.idempotencyKey);
+
     const text = params.text.trim();
     if (!text) {
       throw new MindError("INVALID_INPUT", "Raw seabed text cannot be empty");
@@ -935,6 +1024,35 @@ export class LocalMindSurface implements MindSurface {
 
   async addRule(params: SurfaceAddRuleInput): Promise<LedgerRecord> {
     const rawAbout = params.about ?? [];
+    const previewAbout = rawAbout
+      .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+      .map((a) => a.trim());
+    const aboutHint =
+      previewAbout.length > 0
+        ? ` ${previewAbout.map((a) => `--about ${a}`).join(" ")}`
+        : "";
+    const cliCmd = `meru-mind rule add --in ${params.in} --title ${JSON.stringify(params.title)} --body ${JSON.stringify(params.body)}${aboutHint} --as-human`;
+    this.assertNotWeakenedCookie("rule add", cliCmd);
+    this.assertHuman("add rules", cliCmd);
+    const ctx = this.resolveScopeContext(false);
+    const targetRealm = resolveVisibleRealm({
+      realms: ctx.realms,
+      orgId: ctx.org.id,
+      ref: params.in,
+      scope: ctx.scope,
+    });
+    assertWritePermission({
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      targetRealmId: targetRealm.id,
+      assetKind: "rule",
+      orgPolicy: ctx.org.policy,
+      writeScope: this.effectiveWriteScope(),
+      category: "admin",
+    });
+    assertValidIdempotencyKeyChars(params.idempotencyKey);
     for (const item of rawAbout) {
       if (typeof item !== "string" || item.trim().length === 0) {
         throw new MindError(
@@ -952,26 +1070,49 @@ export class LocalMindSurface implements MindSurface {
       }
     }
     const aboutList = rawAbout.map((a) => a.trim());
-    const aboutHint =
-      aboutList.length > 0
-        ? ` ${aboutList.map((a) => `--about ${a}`).join(" ")}`
-        : "";
-    const cliCmd = `meru-mind rule add --in ${params.in} --title ${JSON.stringify(params.title)} --body ${JSON.stringify(params.body)}${aboutHint} --as-human`;
-    this.assertNotWeakenedCookie("rule add", cliCmd);
-    this.assertHuman("add rules", cliCmd);
-    const ctx = this.resolveScopeContext(false);
-    const targetRealm = resolveVisibleRealm({
-      realms: ctx.realms,
-      orgId: ctx.org.id,
-      ref: params.in,
-      scope: ctx.scope,
-    });
     const sensitivity: Sensitivity = params.sensitivity ?? "internal";
     assertNoAccidentalSecret({
       texts: [params.title, params.body],
       sensitivity,
       surfaceHint: "Remove plaintext credentials before adding a rule.",
     });
+    const explicitRuleRealm: ExplicitInRealm = {
+      id: targetRealm.id,
+      path: targetRealm.path,
+    };
+    const ruleIdemKey = params.idempotencyKey?.trim() || undefined;
+    const ruleLocalActor: LocalActorRetryFlags | undefined =
+      this.principal.authKind === "local"
+        ? params.retryLocalActor
+          ? {
+              ...params.retryLocalActor,
+              ...(this.principal.actor.kind === "human"
+                ? { asHuman: true }
+                : {}),
+            }
+          : {
+              ...(this.principal.actor.kind === "human"
+                ? { asHuman: true }
+                : {}),
+              ...(this.principal.actor.id !== "user"
+                ? { actorId: this.principal.actor.id }
+                : {}),
+              ...(this.principal.actor.family
+                ? { actorFamily: this.principal.actor.family }
+                : {}),
+            }
+        : undefined;
+    const ruleRetryContext: WriteRetryContext = {
+      command: "rule",
+      sensitivity,
+      supersedes: params.supersedes,
+      because: params.because,
+      occurredAt: params.occurredAt,
+      idempotencyKey: ruleIdemKey,
+      strictAbout: params.retryStrictAbout,
+      localActor: ruleLocalActor,
+      about: aboutList,
+    };
     const effectiveStrictAbout = this.principal.strictAbout === true;
     if (effectiveStrictAbout && aboutList.length > 0) {
       assertStrictAboutResolved({
@@ -985,6 +1126,9 @@ export class LocalMindSurface implements MindSurface {
         about: aboutList,
         allowAliasResolution: true,
         strictAbout: true,
+        explicitInRealm: explicitRuleRealm,
+        command: "rule",
+        retryContext: ruleRetryContext,
       });
     }
     const vis = createVisibilityHelpers({
@@ -1002,6 +1146,9 @@ export class LocalMindSurface implements MindSurface {
       about: aboutList,
       scope: ctx.scope,
       vis,
+      explicitInRealm: explicitRuleRealm,
+      command: "rule",
+      retryContext: ruleRetryContext,
     });
     const supersedesList = (params.supersedes ?? [])
       .map((s) => s.trim())
@@ -1020,6 +1167,10 @@ export class LocalMindSurface implements MindSurface {
       refs: becauseList,
       objectIds: resolvedAbout.objectIds,
       resourceTags: resolvedAbout.resourceTags,
+      retryAboutRefs: aboutList.length > 0 ? Array.from(new Set(aboutList)) : undefined,
+      retryStrictAbout: params.retryStrictAbout,
+      retryIdempotencyKey: ruleIdemKey,
+      retryLocalActor: ruleLocalActor,
       supersedesIds: supersedesList.length > 0 ? supersedesList : undefined,
       occurredAt: params.occurredAt,
       sensitivity: params.sensitivity,

@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { assertSafeIdentifier } from "../adapters/local-drive.js";
-import { assertValidObjectRefParts } from "./refs.js";
+import {
+  assertValidObjectRefParts,
+  formatRealmQualifiedObjectRef,
+  formatShellSafeObjectRef,
+} from "./refs.js";
 import {
   compileAliasMatcher,
   isAliasRowMentionEligible,
@@ -375,14 +379,33 @@ export class ObjectEngine {
       const sameRealmMatch = matchingByKindName.find(
         (o) => o.realmId === targetRealm.id,
       );
-      const otherVisibleMatch = matchingByKindName.find(
-        (o) =>
-          o.realmId !== targetRealm.id &&
-          scope.readableLedgerIds.includes(o.realmId),
-      );
+      const otherVisibleMatches = matchingByKindName
+        .filter(
+          (o) =>
+            o.realmId !== targetRealm.id &&
+            scope.readableLedgerIds.includes(o.realmId),
+        )
+        .map((o) => {
+          const otherRealmRaw = realms.find((r) => r.id === o.realmId);
+          const otherRealmPath = otherRealmRaw
+            ? vis.sanitizeRealm(otherRealmRaw).path
+            : o.realmId;
+          return {
+            obj: o,
+            realmPath: otherRealmPath,
+            ref: formatRealmQualifiedObjectRef(otherRealmPath, o.kind, o.name),
+          };
+        })
+        .sort(
+          (a, b) =>
+            a.realmPath.localeCompare(b.realmPath) ||
+            a.obj.id.localeCompare(b.obj.id),
+        );
 
-      if (params.ifNotExists) {
-        if (sameRealmMatch) {
+      const hasExplicitIn = Boolean(params.targetRealmRef?.trim());
+
+      if (sameRealmMatch) {
+        if (params.ifNotExists) {
           const sanitizedExisting = vis.sanitizeObject(sameRealmMatch);
           let drift: ObjectCreateDrift | undefined;
           if (
@@ -402,24 +425,6 @@ export class ObjectEngine {
             ...(drift ? { drift } : {}),
           };
         }
-        if (otherVisibleMatch) {
-          const otherRealmRaw = realms.find(
-            (r) => r.id === otherVisibleMatch.realmId,
-          );
-          const otherRealmPath = otherRealmRaw
-            ? vis.sanitizeRealm(otherRealmRaw).path
-            : otherVisibleMatch.realmId;
-          throw new MindError(
-            "CONFLICT",
-            `Object "${kind}:${name}" already exists in visible realm "${otherRealmPath}".`,
-            {
-              reason: "object_exists_in_other_realm",
-              existingObjectId: otherVisibleMatch.id,
-              existingRealmPath: otherRealmPath,
-            },
-          );
-        }
-      } else if (sameRealmMatch) {
         throw new MindError(
           "CONFLICT",
           `Object "${kind}:${name}" already exists in realm "${targetRealm.path}".`,
@@ -428,6 +433,25 @@ export class ObjectEngine {
             existingObjectId: sameRealmMatch.id,
           },
         );
+      }
+
+      if (otherVisibleMatches.length > 0 && (params.ifNotExists || !hasExplicitIn)) {
+        const firstOther = otherVisibleMatches[0]!;
+        const candidates = otherVisibleMatches.map((m) => m.ref);
+        const firstSafe = formatShellSafeObjectRef(
+          firstOther.ref,
+          firstOther.obj.id,
+        );
+        const message = params.ifNotExists
+          ? `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}".`
+          : `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}". Pass --in <realm> explicitly if you intend to create a separate realm-local object.`;
+        throw new MindError("CONFLICT", message, {
+          reason: "object_exists_in_other_realm",
+          existingObjectId: firstOther.obj.id,
+          existingRealmPath: firstOther.realmPath,
+          candidates,
+          try: `meru-mind show ${firstSafe}`,
+        });
       }
 
       const now = new Date().toISOString();

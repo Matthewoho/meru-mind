@@ -33,7 +33,11 @@ import {
   REDACTED_CONTENT_BLOCKED_MSG,
   REDACTED_CONTENT_TRY_HINT,
 } from "./content-hash.js";
-import { isAllowedSupersedeKind, type LedgerEngine } from "./ledger.js";
+import {
+  assertValidIdempotencyKeyChars,
+  isAllowedSupersedeKind,
+  type LedgerEngine,
+} from "./ledger.js";
 import {
   resolveRealmByPath,
   resolveVisibleRealm,
@@ -45,7 +49,9 @@ import {
   tryNormalizeResourceTag,
 } from "./object-rules.js";
 import {
+  buildRepairedAboutArgs,
   computeDuplicateObjectKeys,
+  formatAboutCommandTryHint,
   formatCanonicalObjectRef,
   formatShellSafeArg,
   formatShellSafeObjectRef,
@@ -53,7 +59,11 @@ import {
   resolveAboutRefsForWrite,
   type AboutAliasResolutionItem,
   type AboutUnresolvedRefItem,
+  type AboutWriteCommand,
+  type ExplicitInRealm,
+  type LocalActorRetryFlags,
   type ResolveAboutRefsForWriteResult,
+  type WriteRetryContext,
 } from "./refs.js";
 import type { SeaEngine } from "./sea.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
@@ -144,15 +154,24 @@ export function parseStrictAboutEnv(
 }
 
 /**
- * Pre-routing zero-side-effect strict `--about` validator (v0.8.2 C7).
+ * Canonical create-object hint shared across all 4 create hint surfaces (`surface-write.ts`,
+ * `cli.ts`, `surface-local.ts`). Always includes literal `--in <realm>` so callers must choose
+ * an intentional owning realm rather than silently anchoring domain objects on root.
+ */
+export function formatCreateObjectHint(kind: string, name: string): string {
+  return `meru-mind object create --in <realm> --kind ${formatShellSafeArg(kind)} --name ${formatShellSafeArg(name)}`;
+}
+
+/**
+ * Pre-routing zero-side-effect strict `--about` validator (v0.8.2 C7 / v0.8.13).
  * MUST be invoked strictly BEFORE `resolveWriteTargetRealm` (so `open`-mode Tier 4 never lazily
  * creates `/inbox`), BEFORE idempotency checks, and BEFORE any DB write!
  *
  * - No-op when `strictAbout !== true` or `about.length === 0` (explicit `--about none` / `about: []` succeeds).
  * - Ambiguous visible same-kind alias (>= 2 visible matches) -> throws `AMBIGUOUS_REF` listing strictly visible candidates.
  * - Unresolved ref (missed exact, `thing`, and unique visible alias/normalized name) -> throws `NOT_FOUND`
- *   with visible cross-kind candidates (if any) and `createObjectHint` in `try`, strictly byte-for-byte
- *   identical whether a hidden object exists or no object exists at all (zero existence oracle).
+ *   with visible cross-kind + same-kind near-name candidates (if any), non-mutating `try`, and `createObjectHint`
+ *   in details, strictly byte-for-byte identical whether a hidden object exists or no object exists at all (zero existence oracle).
  */
 export function assertStrictAboutResolved(params: {
   db: DbPort;
@@ -165,10 +184,23 @@ export function assertStrictAboutResolved(params: {
   about: string[];
   allowAliasResolution?: boolean;
   strictAbout?: boolean;
+  /** Optional explicit `--in <realm>` resolved by caller (NEVER populated from bound/fallback realm). */
+  explicitInRealm?: ExplicitInRealm | null;
+  /** Originating write surface command (`"write"` or `"rule"`). */
+  command?: AboutWriteCommand;
+  /** Full write request intent preserved in repair retry hints (`kind`, `sensitivity`, `supersedes`, `because`, `occurredAt`, `about`). */
+  retryContext?: WriteRetryContext;
 }): ResolveAboutRefsForWriteResult | null {
   if (params.strictAbout !== true || params.about.length === 0) {
     return null;
   }
+  const command: AboutWriteCommand =
+    params.retryContext?.command ?? params.command ?? "write";
+  const retryContext: WriteRetryContext = {
+    ...params.retryContext,
+    command,
+    about: params.retryContext?.about ?? params.about,
+  };
 
   const vis = createVisibilityHelpers({
     db: params.db,
@@ -188,21 +220,64 @@ export function assertStrictAboutResolved(params: {
     scope: params.scope,
     vis,
     allowAliasResolution: params.allowAliasResolution,
+    explicitInRealm: params.explicitInRealm,
+    command,
+    retryContext,
   });
 
   if (resolved.ambiguousAliases.length > 0) {
     const firstAmb = resolved.ambiguousAliases[0]!;
     const candidates = firstAmb.candidates.map((c) => c.ref);
-    const firstSafe = formatShellSafeObjectRef(
-      firstAmb.candidates[0]!.ref,
-      firstAmb.candidates[0]!.id,
+    const explicitMatches = params.explicitInRealm
+      ? firstAmb.candidates.filter(
+          (c) => c.realmId === params.explicitInRealm!.id,
+        )
+      : [];
+    const hasUniqueExplicitMatch = explicitMatches.length === 1;
+    const inArg = params.explicitInRealm
+      ? formatShellSafeArg(params.explicitInRealm.path)
+      : "<realm>";
+    const aboutArg = hasUniqueExplicitMatch
+      ? formatShellSafeObjectRef(
+          explicitMatches[0]!.ref,
+          explicitMatches[0]!.id,
+        )
+      : "<candidate>";
+    const firstAmbLower = firstAmb.input.toLowerCase();
+    const failedInputs = new Set(
+      resolved.ambiguousAliases
+        .filter(
+          (a) =>
+            a.input.toLowerCase() === firstAmbLower &&
+            !resolved.resolvedRawInputs?.has(a.input),
+        )
+        .map((a) => a.input),
     );
+    const repairedAboutArgs = buildRepairedAboutArgs({
+      originalAbout: retryContext.about,
+      failedInput: firstAmb.input,
+      failedInputs,
+      resolvedRawInputs: resolved.resolvedRawInputs,
+      resolvedObjectIdsByRaw: resolved.resolvedObjectIdsByRaw,
+      replacementRawRef: hasUniqueExplicitMatch
+        ? explicitMatches[0]!.ref
+        : undefined,
+      replacementObjectId: hasUniqueExplicitMatch
+        ? explicitMatches[0]!.id
+        : undefined,
+      replacementSafeArg: aboutArg,
+    });
     throw new MindError(
       "AMBIGUOUS_REF",
       `Object alias "${firstAmb.input}" matched ${candidates.length} visible "${firstAmb.objectKind}" objects`,
       {
         candidates,
-        try: `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${firstSafe}`,
+        try: formatAboutCommandTryHint(
+          command,
+          inArg,
+          repairedAboutArgs,
+          retryContext,
+        ),
       },
     );
   }
@@ -234,17 +309,105 @@ export function assertStrictAboutResolved(params: {
       vis,
       dupKeys,
     });
-    const candidates = crossMatches
-      .slice(0, MAX_WRITE_ECHO_SUGGESTIONS)
-      .map((m) => m.ref);
-    const createObjectHint = `meru-mind object create --kind ${formatShellSafeArg(firstMissing.objectKind)} --name ${formatShellSafeArg(firstMissing.objectName)}`;
+    const sameKindNearMatches = findSameKindNearNameVisibleObjects({
+      unresolved: firstMissing,
+      allVisibleObjects,
+      aliasesByObject,
+      vis,
+      dupKeys,
+    });
+
+    interface MergedUnresolvedCandidate {
+      obj: MindObject;
+      ref: string;
+      /** 0 = cross-kind exact, 1 = cross-kind norm/alias, 2 = same-kind token subset, 3 = same-kind substring */
+      tier: number;
+    }
+    const mergedById = new Map<string, MergedUnresolvedCandidate>();
+    const addCandidate = (cand: MergedUnresolvedCandidate) => {
+      const prev = mergedById.get(cand.obj.id);
+      if (!prev || cand.tier < prev.tier) {
+        mergedById.set(cand.obj.id, cand);
+      }
+    };
+    for (const m of crossMatches) {
+      addCandidate({
+        obj: m.obj,
+        ref: m.ref,
+        tier: m.isExactName ? 0 : 1,
+      });
+    }
+    for (const m of sameKindNearMatches) {
+      addCandidate({
+        obj: m.obj,
+        ref: m.ref,
+        tier: m.matchMode === "token_subset" ? 2 : 3,
+      });
+    }
+
+    const explicitRealmId = params.explicitInRealm?.id ?? null;
+    const rankedCandidates = Array.from(mergedById.values())
+      .sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        const aActive = !isObjectInactive(a.obj);
+        const bActive = !isObjectInactive(b.obj);
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        if (explicitRealmId) {
+          const aInExplicit = a.obj.realmId === explicitRealmId;
+          const bInExplicit = b.obj.realmId === explicitRealmId;
+          if (aInExplicit !== bInExplicit) return aInExplicit ? -1 : 1;
+        }
+        return a.ref.localeCompare(b.ref) || a.obj.id.localeCompare(b.obj.id);
+      })
+      .slice(0, MAX_WRITE_ECHO_SUGGESTIONS);
+
+    const candidates = rankedCandidates.map((m) => m.ref);
+    const createObjectHint = formatCreateObjectHint(
+      firstMissing.objectKind,
+      firstMissing.objectName,
+    );
+    const realmHintArg = params.explicitInRealm
+      ? formatShellSafeArg(params.explicitInRealm.path)
+      : "<realm>";
+    const firstMissingLower = firstMissing.input.toLowerCase();
+    const failedMissingInputs = new Set(
+      resolved.unresolvedRefs
+        .filter(
+          (u) =>
+            u.input.toLowerCase() === firstMissingLower &&
+            !resolved.resolvedRawInputs?.has(u.input),
+        )
+        .map((u) => u.input),
+    );
+    const tryHint =
+      rankedCandidates.length > 0
+        ? formatAboutCommandTryHint(
+            command,
+            realmHintArg,
+            buildRepairedAboutArgs({
+              originalAbout: retryContext.about,
+              failedInput: firstMissing.input,
+              failedInputs: failedMissingInputs,
+              resolvedRawInputs: resolved.resolvedRawInputs,
+              resolvedObjectIdsByRaw: resolved.resolvedObjectIdsByRaw,
+              replacementRawRef: rankedCandidates[0]!.ref,
+              replacementObjectId: rankedCandidates[0]!.obj.id,
+              replacementSafeArg: formatShellSafeObjectRef(
+                rankedCandidates[0]!.ref,
+                rankedCandidates[0]!.obj.id,
+              ),
+            }),
+            retryContext,
+          )
+        : `meru-mind ls ${realmHintArg} --only objects`;
+
     throw new MindError(
       "NOT_FOUND",
       `Object "${firstMissing.normalizedTag}" was not found in visible scope`,
       {
         ...(candidates.length > 0 ? { candidates } : {}),
         createObjectHint,
-        try: createObjectHint,
+        try: tryHint,
       },
     );
   }
@@ -280,6 +443,8 @@ export function assertRequireAboutDeclared(params: {
   body?: string;
   sensitivity?: Sensitivity;
   preferredRealmId?: string;
+  explicitInRealm?: ExplicitInRealm | null;
+  retryContext?: WriteRetryContext;
 }): void {
   if (params.requireAbout !== true) return;
   const rawKind = (params.kind ?? "finding").trim().toLowerCase();
@@ -308,9 +473,23 @@ export function assertRequireAboutDeclared(params: {
   }
 
   const top = suggestedObjects[0];
-  const tryHint = top
-    ? `meru-mind write --in <realm> --title "<title>" --body "<body>" --about ${formatShellSafeObjectRef(top.ref, top.id)} (or --about none)`
-    : 'meru-mind write --in <realm> --title "<title>" --body "<body>" --about <kind>:<name> (or --about none)';
+  const realmHintArg = params.explicitInRealm
+    ? formatShellSafeArg(params.explicitInRealm.path)
+    : "<realm>";
+  const aboutPlaceholder = top
+    ? formatShellSafeObjectRef(top.ref, top.id)
+    : "<kind>:<name>";
+  const tryHint = `${formatAboutCommandTryHint(
+    "write",
+    realmHintArg,
+    aboutPlaceholder,
+    {
+      ...params.retryContext,
+      command: "write",
+      kind: params.kind ?? params.retryContext?.kind,
+      sensitivity: params.sensitivity ?? params.retryContext?.sensitivity,
+    },
+  )} (or --about none)`;
 
   throw new MindError(
     "INVALID_INPUT",
@@ -343,6 +522,8 @@ export interface ResolveWriteTargetParams {
   about?: string[];
   /** Default true; must be false when `about` originated from default-about configs (.meru-mind-about / MERU_MIND_DEFAULT_ABOUT). */
   allowAliasResolution?: boolean;
+  /** Optional write request intent preserved in Tier-3 AMBIGUOUS_REF retry hints. */
+  retryContext?: WriteRetryContext;
 }
 
 export interface ResolvedWriteTarget {
@@ -437,6 +618,7 @@ export function resolveWriteTargetRealm(
       scope: params.scope,
       vis,
       allowAliasResolution: params.allowAliasResolution,
+      retryContext: params.retryContext,
     });
     if (resolvedAbout.objectIds.length > 0) {
       const objs = params.db.getObjectsByIds(resolvedAbout.objectIds);
@@ -502,6 +684,12 @@ export interface SurfaceWriteParams {
   allowAliasResolution?: boolean;
   /** Optional strict mode (v0.8.2 C7): reject unresolved or ambiguous `--about` refs with zero DB side effects. */
   strictAbout?: boolean;
+  /** True when caller explicitly opted into `--strict-about` (preserved in CLI repair retries). */
+  retryStrictAbout?: boolean;
+  /** Local CLI explicit actor flags (`--as-human`, `--actor`, `--actor-kind`, `--family`). */
+  retryLocalActor?: LocalActorRetryFlags;
+  /** Optional explicit `--in <realm>` resolved by caller (NEVER populated from bound/fallback realm). */
+  explicitInRealm?: ExplicitInRealm | null;
   /** True when the caller explicitly passed `--about none` / `about: ["none"]` (persists `records.about_explicit_none = 1`). */
   aboutExplicitNone?: boolean;
   supersedes?: string[];
@@ -539,6 +727,7 @@ export async function writeEverydayConclusion(
       },
     );
   }
+  assertValidIdempotencyKeyChars(params.explicitIdempotencyKey);
   if (!EVERYDAY_WRITE_KINDS.has(rawKind)) {
     throw new MindError(
       "INVALID_INPUT",
@@ -589,6 +778,20 @@ export async function writeEverydayConclusion(
     includeDescendantSeabed: false,
   });
 
+  const explicitIdemKey = params.explicitIdempotencyKey?.trim() || undefined;
+  const writeRetryContext: WriteRetryContext = {
+    command: "write",
+    kind,
+    sensitivity,
+    supersedes: params.supersedes,
+    because: params.because,
+    occurredAt: params.occurredAt,
+    idempotencyKey: explicitIdemKey,
+    strictAbout: params.retryStrictAbout,
+    localActor: params.retryLocalActor,
+    about: params.about,
+  };
+
   const resolvedAbout =
     params.strictAbout === true && (params.about?.length ?? 0) > 0
       ? assertStrictAboutResolved({
@@ -602,6 +805,8 @@ export async function writeEverydayConclusion(
           about: params.about ?? [],
           allowAliasResolution: params.allowAliasResolution,
           strictAbout: true,
+          explicitInRealm: params.explicitInRealm,
+          retryContext: writeRetryContext,
         })!
       : resolveAboutRefsForWrite({
           db: params.db,
@@ -611,6 +816,8 @@ export async function writeEverydayConclusion(
           scope: params.scope,
           vis,
           allowAliasResolution: params.allowAliasResolution,
+          explicitInRealm: params.explicitInRealm,
+          retryContext: writeRetryContext,
         });
 
   const supersedesIds = Array.from(
@@ -702,6 +909,12 @@ export async function writeEverydayConclusion(
     idempotencyKey = candidateKey;
   }
 
+  const retryAboutRefs = params.aboutExplicitNone
+    ? ["none"]
+    : Array.from(
+        new Set((params.about ?? []).map((a) => a.trim()).filter(Boolean)),
+      );
+
   return params.ledger.appendRecord({
     actor: params.actor,
     viewerRealmId: params.viewerRealmId,
@@ -715,6 +928,10 @@ export async function writeEverydayConclusion(
     objectIds: resolvedAbout.objectIds,
     resourceTags: resolvedAbout.resourceTags,
     aboutExplicitNone: params.aboutExplicitNone,
+    retryAboutRefs: retryAboutRefs.length > 0 ? retryAboutRefs : undefined,
+    retryStrictAbout: params.retryStrictAbout,
+    retryIdempotencyKey: explicitIdemKey,
+    retryLocalActor: params.retryLocalActor,
     supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
     occurredAt: params.occurredAt,
     sensitivity,
@@ -1365,6 +1582,195 @@ export function findCrossKindVisibleObjectsForUnresolvedAbout(params: {
   return hits;
 }
 
+export interface SameKindNearNameMatch {
+  obj: MindObject;
+  ref: string;
+  matchMode: "token_subset" | "substring";
+}
+
+const CJK_TOKEN_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_TOKEN_GLOBAL_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+
+function extractNearNameTokens(normalized: string): string[] {
+  const parts = normalized
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(
+      (t) =>
+        t.length >= 3 ||
+        (/^\p{Nd}+$/u.test(t) && t.length >= 2) ||
+        (CJK_TOKEN_RE.test(t) && t.length >= 2),
+    );
+  return Array.from(new Set(parts));
+}
+
+function extractNumericRuns(normalized: string): string[] {
+  return normalized.match(/\p{Nd}+/gu) ?? [];
+}
+
+function hasConflictingNumericRuns(aNorm: string, bNorm: string): boolean {
+  const aNums = extractNumericRuns(aNorm);
+  const bNums = extractNumericRuns(bNorm);
+  if (aNums.length === 0 || bNums.length === 0) return false;
+  if (aNums.length !== bNums.length) return true;
+  for (let i = 0; i < aNums.length; i++) {
+    if (aNums[i] !== bNums[i]) return true;
+  }
+  return false;
+}
+
+function isTokenSubset(smaller: string[], largerSet: Set<string>): boolean {
+  if (smaller.length === 0) return false;
+  for (const tok of smaller) {
+    if (!largerSet.has(tok)) return false;
+  }
+  return true;
+}
+
+function evaluateNearNameCandidateText(
+  targetNorm: string,
+  targetTokens: string[],
+  targetTokenSet: Set<string>,
+  targetCompact: string,
+  candidateRaw: string,
+): "token_subset" | "substring" | null {
+  if (candidateRaw.trim().startsWith("/")) return null;
+  const candNorm = normalizeAlias(candidateRaw);
+  if (!candNorm) return null;
+  if (hasConflictingNumericRuns(targetNorm, candNorm)) return null;
+
+  const candTokens = extractNearNameTokens(candNorm);
+  if (candTokens.length > 0) {
+    const candTokenSet = new Set(candTokens);
+    if (
+      isTokenSubset(targetTokens, candTokenSet) ||
+      isTokenSubset(candTokens, targetTokenSet)
+    ) {
+      return "token_subset";
+    }
+  }
+
+  const candCompact = candNorm.replace(/\s+/g, "");
+  const targetCpLen = Array.from(targetCompact).length;
+  const candCpLen = Array.from(candCompact).length;
+  const shorterCompact = targetCpLen <= candCpLen ? targetCompact : candCompact;
+  const shorterCpLen = Math.min(targetCpLen, candCpLen);
+  const shorterCjkCount = (shorterCompact.match(CJK_TOKEN_GLOBAL_RE) ?? []).length;
+  const meetsSubstringMin =
+    shorterCpLen >= 4 || shorterCjkCount >= 2;
+  if (
+    meetsSubstringMin &&
+    (targetCompact.includes(candCompact) || candCompact.includes(targetCompact))
+  ) {
+    return "substring";
+  }
+  return null;
+}
+
+/**
+ * Finds visible objects of the SAME kind with near-name lexical overlap (token subset or
+ * spaceless substring >= 4 chars; no edit distance and rejects conflicting numeric IDs so
+ * e.g. `OPS-55` never suggests `OPS-56` or `OPS-5`).
+ * Strictly operates over `allVisibleObjects` (zero hidden-object oracle) and skips `/`-prefixed
+ * path aliases and names.
+ */
+export function findSameKindNearNameVisibleObjects(params: {
+  unresolved: AboutUnresolvedRefItem;
+  allVisibleObjects: MindObject[];
+  aliasesByObject: Map<string, ObjectAlias[]>;
+  vis: VisibilityHelpers;
+  dupKeys: Set<string>;
+}): SameKindNearNameMatch[] {
+  const { unresolved, allVisibleObjects, aliasesByObject, vis, dupKeys } =
+    params;
+  if (unresolved.objectName.startsWith("/")) return [];
+  const targetNorm = normalizeAlias(unresolved.objectName);
+  if (!targetNorm) return [];
+  const targetTokens = extractNearNameTokens(targetNorm);
+  const targetCompact = targetNorm.replace(/\s+/g, "");
+  const targetCjkCount = (targetCompact.match(CJK_TOKEN_GLOBAL_RE) ?? []).length;
+  const targetMeetsSubstringMin =
+    Array.from(targetCompact).length >= 4 || targetCjkCount >= 2;
+  if (targetTokens.length === 0 && !targetMeetsSubstringMin) return [];
+  const targetTokenSet = new Set(targetTokens);
+  const targetKindLower = unresolved.objectKind.toLowerCase();
+
+  const hits: SameKindNearNameMatch[] = [];
+  for (const obj of allVisibleObjects) {
+    if (unresolved.scopedRealmId && obj.realmId !== unresolved.scopedRealmId) {
+      continue;
+    }
+    if (obj.kind.toLowerCase() !== targetKindLower) {
+      continue;
+    }
+    if (obj.name.startsWith("/")) {
+      continue;
+    }
+    const objNameNorm = normalizeAlias(obj.name);
+    if (objNameNorm && hasConflictingNumericRuns(targetNorm, objNameNorm)) {
+      continue;
+    }
+
+    let bestMode = evaluateNearNameCandidateText(
+      targetNorm,
+      targetTokens,
+      targetTokenSet,
+      targetCompact,
+      obj.name,
+    );
+
+    if (bestMode !== "token_subset") {
+      for (const a of aliasesByObject.get(obj.id) ?? []) {
+        if (
+          !a.isExplicit ||
+          a.alias.trim().startsWith("/") ||
+          a.aliasNorm.startsWith("/")
+        ) {
+          continue;
+        }
+        const mode = evaluateNearNameCandidateText(
+          targetNorm,
+          targetTokens,
+          targetTokenSet,
+          targetCompact,
+          a.alias,
+        );
+        if (mode === "token_subset") {
+          bestMode = "token_subset";
+          break;
+        }
+        if (mode === "substring" && !bestMode) {
+          bestMode = "substring";
+        }
+      }
+    }
+
+    if (bestMode) {
+      hits.push({
+        obj,
+        ref: formatCanonicalObjectRef(
+          obj,
+          vis.getSanitizedRealmPath(obj.realmId),
+          dupKeys,
+        ),
+        matchMode: bestMode,
+      });
+    }
+  }
+
+  hits.sort((a, b) => {
+    if (a.matchMode !== b.matchMode) {
+      return a.matchMode === "token_subset" ? -1 : 1;
+    }
+    const aActive = !isObjectInactive(a.obj);
+    const bActive = !isObjectInactive(b.obj);
+    if (aActive !== bActive) return aActive ? -1 : 1;
+    return a.ref.localeCompare(b.ref) || a.obj.id.localeCompare(b.obj.id);
+  });
+  return hits;
+}
+
 interface CandidateSuggestionRank {
   suggestion: SuggestedObjectEcho;
   /** 2 = ambiguous same-kind --about alias, 1 = cross-kind --about match, 0 = title/body text scan */
@@ -1768,7 +2174,7 @@ export async function buildWriteEcho(params: {
       if (colonIdx > 0 && colonIdx < firstTag.length - 1) {
         const tagKind = firstTag.slice(0, colonIdx);
         const tagName = firstTag.slice(colonIdx + 1);
-        createObjectHint = `meru-mind object create --kind ${formatShellSafeArg(tagKind)} --name ${formatShellSafeArg(tagName)}`;
+        createObjectHint = formatCreateObjectHint(tagKind, tagName);
       }
     }
 
