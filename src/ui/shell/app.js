@@ -107,6 +107,24 @@ const VOCAB = {
     memberActions: "Member actions",
     openRealmPrefix: "Open",
     copyActorId: "Copy actor ID",
+    viewActorActivity: "View activity history",
+    expandPresenceDrawer: "Expand activity drawer",
+    collapsePresenceDrawer: "Collapse activity drawer",
+    actorActivityBreadcrumb: "Activity",
+    actorActivityLiveHeading: "Live now",
+    actorActivityHistoryHeading: "History",
+    actorActivityNoLive: "No active sessions right now.",
+    actorActivityNoHistory: "No visible activity history in your current scope.",
+    actorActivityLoading: "Loading activity…",
+    actorActivityLoadFailed: "Could not load activity history.",
+    actorActivityRetry: "Retry",
+    actorActivityToday: "Today",
+    actorActivityYesterday: "Yesterday",
+    actorActivityKindRaw: "Raw",
+    actorActivityFocusSession: "Selected session",
+    actorActivityLoadMore: "Load more activity",
+    actorActivityBackToRealm: "Back to realm",
+    actorActivityOpenFull: "Open full activity history",
     sessWorking: "Working",
     sessOnline: "Online",
     sessTurnEnded: (age) => "Ended " + age + " ago",
@@ -650,6 +668,24 @@ const VOCAB = {
     memberActions: "成员操作",
     openRealmPrefix: "前往",
     copyActorId: "复制成员 ID",
+    viewActorActivity: "查看活动历史",
+    expandPresenceDrawer: "展开活动抽屉",
+    collapsePresenceDrawer: "收起活动抽屉",
+    actorActivityBreadcrumb: "活动历史",
+    actorActivityLiveHeading: "进行中",
+    actorActivityHistoryHeading: "历史记录",
+    actorActivityNoLive: "当前暂无活跃会话。",
+    actorActivityNoHistory: "当前权限范围内暂无可见的活动历史。",
+    actorActivityLoading: "正在加载活动历史…",
+    actorActivityLoadFailed: "加载活动历史失败。",
+    actorActivityRetry: "重试",
+    actorActivityToday: "今天",
+    actorActivityYesterday: "昨天",
+    actorActivityKindRaw: "原始证据",
+    actorActivityFocusSession: "当前选中会话",
+    actorActivityLoadMore: "加载更多活动",
+    actorActivityBackToRealm: "返回识界",
+    actorActivityOpenFull: "查看完整活动历史",
     sessWorking: "工作中",
     sessOnline: "在线",
     sessTurnEnded: (age) => age + " 前结束",
@@ -1209,7 +1245,11 @@ const ICONS = {
     "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
     "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z",
   ], 15),
-  dots: () => makeSvg(["M5 12h.01", "M12 12h.01", "M19 12h.01"], 14, 2.2),
+  dots: () => makeSvg([
+    { tag: "circle", attrs: { cx: 5, cy: 12, r: 0.9, fill: "currentColor" } },
+    { tag: "circle", attrs: { cx: 12, cy: 12, r: 0.9, fill: "currentColor" } },
+    { tag: "circle", attrs: { cx: 19, cy: 12, r: 0.9, fill: "currentColor" } },
+  ], 14, 1.5),
   copy: () => makeSvg(["M8 8h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z", "M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"], 14),
   check: () => makeSvg(["M5 12.5l4.2 4.2L19 7"], 13),
   arrowRight: () => makeSvg(["M5 12h14", "M13 6l6 6-6 6"], 14),
@@ -1231,6 +1271,16 @@ const ICONS = {
   chevronRight: (size = 12) => makeSvg(["M9 6l6 6-6 6"], size),
   chevronDown: (size = 12) => makeSvg(["M6 9l6 6 6-6"], size),
   chevronUp: () => makeSvg(["M18 15l-6-6-6 6"], 14),
+  drawerUp: (size = 13) => makeSvg(["M12 19V5", "M6 11l6-6 6 6"], size),
+  activity: (size = 14) => makeSvg(["M3 12h4l2.5-6 5 12 2.5-6H21"], size),
+  bot: (size = 15) => makeSvg([
+    { tag: "rect", attrs: { x: 4, y: 7, width: 16, height: 12, rx: 3 } },
+    "M12 7V4",
+    { tag: "circle", attrs: { cx: 12, cy: 3, r: 1 } },
+    "M9 12.5h.01",
+    "M15 12.5h.01",
+    "M9.5 16h5",
+  ], size),
   link: () => makeSvg(["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"], 14),
   terminal: () => makeSvg(["M4 17l6-6-6-6", "M12 19h8"], 14),
   bookOpen: () => makeSvg(["M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z", "M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"], 14),
@@ -1950,6 +2000,7 @@ function createEmptySearchState() {
     pathAliasMatch: null,
     executedQuery: "",
     executedSignature: "",
+    syncedChangeGen: -1,
   };
 }
 
@@ -1971,6 +2022,7 @@ function createInitialScopedSearchState() {
     debounceTimer: null,
     executedQuery: "",
     executedSignature: "",
+    syncedChangeGen: -1,
     targetKey: null,
   };
 }
@@ -2503,6 +2555,9 @@ function recomputeLocalPulseFreshness(nowMs = Date.now()) {
   for (const w of state.inFlight || []) {
     recomputePulseFreshness(w?.participants, nowMs);
   }
+  if (state.pendingPulsePatch && Array.isArray(state.pendingPulsePatch.pulses)) {
+    recomputePulseFreshness(state.pendingPulsePatch.pulses, nowMs);
+  }
 }
 
 function groupPulsesByActor(pulses) {
@@ -2778,8 +2833,14 @@ const state = {
   realmEntriesHasMore: false,
   realmEntriesCursor: null,
   realmEntriesLoadingMore: false,
+  realmEntriesDesiredCount: 25,
+  realmEntriesRevalidating: false,
+  realmEntriesError: null,
+  realmSyncedChangeGen: -1,
   entriesReqSeq: 0,
   selectRealmSeq: 0,
+  bgRefreshSeq: 0,
+  foregroundRealmInFlight: 0,
   lastWorkspaceViewKey: "",
   entryKindFilter: "all",
   entrySearchFilter: "",
@@ -2796,6 +2857,9 @@ const state = {
   pulseListSeq: 0,
   selfPulseSessionId: null,
   presenceCollapsed: loadSavedPresenceCollapsed(),
+  presenceDrawerOpen: false,
+  presenceDrawerRestoreCollapsed: false,
+  presenceDrawerSpacerHeight: 0,
   presenceMode: "people", // "in-flight" | "people"
   presenceModeInitialized: false,
   presenceModeUserSet: false,
@@ -2804,6 +2868,15 @@ const state = {
   presenceHovered: false,
   pendingPulsePatch: null,
   presenceScrollTop: 0,
+  navProgressActive: false,
+  navEpoch: 0,
+  serverChangeGen: 0,
+  objectSyncedChangeGen: -1,
+  pulseSyncedChangeGen: -1,
+  readerSyncedChangeGen: -1,
+  readerRevalidatingError: null,
+  readerRevalidateSeq: 0,
+  actorActivity: null, // null | { actorId, displayName, actorKind, focusSessionId, items, nextCursor, hasMore, kindFilter, status, error, desiredCount, syncedChangeGen, syncInFlight, syncDirty, syncDebounceTimer }
   openEntry: null, // entry opened full-width in Center Document Reader
   focusedEntryId: null, // list row focused via J/K (or matching openEntry)
   focusedEntry: null, // entry shown in Right Properties Rail
@@ -2824,8 +2897,10 @@ const state = {
   objectEntriesHasMore: false,
   objectEntriesCursor: null,
   objectEntriesLoadingMore: false,
+  objectEntriesDesiredCount: 25,
+  objectRevalidating: false,
+  objectLoadError: null,
   objectEntriesReqSeq: 0,
-  selectObjectSeq: 0,
   objectShowHistory: false,
   objectEntryKindFilter: "all",
   objectMentionsExpanded: false,
@@ -3251,7 +3326,123 @@ function buildSearchSignature(s = state.search, overrideContext = null) {
     s?.kind || "all",
     s?.history ? "1" : "0",
     s?.seabed ? "1" : "0",
+    String(state?.serverChangeGen ?? 0),
   ].join("|");
+}
+
+function isSearchServerStale(s) {
+  return Boolean(s && s.syncedChangeGen !== (state?.serverChangeGen ?? 0));
+}
+
+function clearScopedSearchCache(s) {
+  if (!s) return;
+  s.items = [];
+  s.highlights = {};
+  if ("scopeSummary" in s) s.scopeSummary = null;
+  s.nextCursor = null;
+  s.hasMore = false;
+  s.executedSignature = "";
+  s.syncedChangeGen = -1;
+}
+
+function prepareUnderlyingSurfaceRevalidationIfStale(opts = {}) {
+  if (state.openEntry || state.actorActivity || state.canvasSearch?.active) return null;
+  if (state.selectedObject?.ref) {
+    const objRef = state.selectedObject.ref;
+    const objStale = !state.objectRevalidating && state.objectSyncedChangeGen !== state.serverChangeGen;
+    const hasObjQ = Boolean(String(state.objectStreamSearchQuery || "").trim());
+    const objSearchStale =
+      hasObjQ &&
+      state.objectStreamSearch.status !== "loading" &&
+      isSearchServerStale(state.objectStreamSearch);
+    if (!objStale && !objSearchStale) return null;
+    if (objStale) {
+      state.objectEntriesDesiredCount = Math.max(
+        25,
+        state.objectEntriesDesiredCount || 25,
+        state.objectEntries.length,
+      );
+      state.selectedObject = {
+        ...state.selectedObject,
+        rules: [],
+        activeDecisions: { items: [], totalCount: 0 },
+        recentProposals: { items: [], totalCount: 0, olderCount: 0 },
+        pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
+        narrativeCard: null,
+      };
+      state.objectEntries = [];
+      state.objectEntriesCursor = null;
+      state.objectEntriesHasMore = false;
+      state.objectMentionsItems = [];
+      state.objectMentionsExpanded = false;
+      state.objectRevalidating = true;
+      state.objectLoadError = null;
+    }
+    if (objSearchStale) {
+      cancelPendingObjectStreamSearchTimer();
+      state.objectStreamSearch.seq += 1;
+      abortInFlightObjectStreamSearch();
+      clearScopedSearchCache(state.objectStreamSearch);
+      state.objectStreamSearch.status = "loading";
+      state.objectStreamSearch.error = null;
+    }
+    return () => {
+      if (state.selectedObject?.ref !== objRef) return;
+      if (objSearchStale) {
+        runObjectStreamSearch(objRef, { immediate: true, allowSingleChar: true });
+      }
+      if (objStale) {
+        void selectObjectByRef(objRef, false, {
+          silent: true,
+          skipUrlSync: true,
+          preserveLoadedCount: true,
+          revalidating: true,
+        });
+      }
+    };
+  }
+  const realmStale =
+    !state.realmEntriesRevalidating &&
+    !(opts.fromRender && state.foregroundRealmInFlight > 0) &&
+    state.realmSyncedChangeGen !== state.serverChangeGen;
+  const hasRealmQ = Boolean(String(state.entrySearchFilter || "").trim());
+  const realmSearchStale =
+    hasRealmQ &&
+    state.realmSearch.status !== "loading" &&
+    isSearchServerStale(state.realmSearch);
+  if (!realmStale && !realmSearchStale) return null;
+  if (realmSearchStale) {
+    cancelPendingRealmSearchTimer();
+    state.realmSearch.seq += 1;
+    abortInFlightRealmSearch();
+    clearScopedSearchCache(state.realmSearch);
+    state.realmSearch.status = "loading";
+    state.realmSearch.error = null;
+  }
+  if (realmStale) {
+    state.realmEntriesDesiredCount = Math.max(
+      25,
+      state.realmEntriesDesiredCount || 25,
+      state.realmEntries.length,
+    );
+    state.realmEntries = [];
+    state.realmEntriesCursor = null;
+    state.realmEntriesHasMore = false;
+    state.realmEntriesRevalidating = true;
+    state.realmEntriesError = null;
+  }
+  return () => {
+    if (realmSearchStale) {
+      runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+    }
+    if (realmStale) {
+      void selectRealm(state.activeRealmPath, undefined, {
+        background: true,
+        skipUrlSync: true,
+        preserveLoadedCount: true,
+      });
+    }
+  };
 }
 
 function isSearchResultStale(s = state.search) {
@@ -3379,6 +3570,7 @@ function resetSearchChannel(s, notifyFn, opts = {}) {
   s.pathAliasMatch = null;
   s.executedQuery = "";
   s.executedSignature = "";
+  s.syncedChangeGen = -1;
   if (opts.resetActiveIndex !== false) {
     s.activeIndex = -1;
   }
@@ -3417,19 +3609,39 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
     if (!curQ || s.objectOnly) return;
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
     s.abortController = ac;
-    const reqSig = buildSearchSignature(s);
+    const progressToken =
+      !opts.background &&
+      s === state.canvasSearch &&
+      state.canvasSearch?.active &&
+      typeof startWorkspaceNavProgress === "function"
+        ? startWorkspaceNavProgress()
+        : null;
 
     try {
-      const params = buildSearchApiParams(s, {
-        limit: opts.limit || 20,
-      });
-      const shouldProbePathAlias =
-        curQ.startsWith("/") && !state.realms.some((r) => r.path === curQ);
-      const [searchRes, pathRes] = await Promise.all([
-        client.search(curQ, params, ac ? { signal: ac.signal } : {}),
-        shouldProbePathAlias ? client.show(curQ).catch(() => null) : Promise.resolve(null),
-      ]);
-      if (reqSeq !== s.seq || buildSearchSignature(s) !== reqSig) return;
+      let searchRes = null;
+      let pathRes = null;
+      let committedSig = "";
+      let committedGen = state.serverChangeGen ?? 0;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        committedGen = state.serverChangeGen ?? 0;
+        committedSig = buildSearchSignature(s);
+        const params = buildSearchApiParams(s, {
+          limit: opts.limit || 20,
+        });
+        const shouldProbePathAlias =
+          curQ.startsWith("/") && !state.realms.some((r) => r.path === curQ);
+        [searchRes, pathRes] = await Promise.all([
+          client.search(curQ, params, ac ? { signal: ac.signal } : {}),
+          shouldProbePathAlias ? client.show(curQ).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (reqSeq !== s.seq) return;
+        if ((state.serverChangeGen ?? 0) === committedGen) {
+          if (buildSearchSignature(s) !== committedSig) return;
+          break;
+        }
+        searchRes = null;
+      }
+      if (!searchRes) return;
       if (s.abortController === ac) s.abortController = null;
       s.items = Array.isArray(searchRes?.items) ? searchRes.items : [];
       s.highlights = searchRes?.highlights && typeof searchRes.highlights === "object"
@@ -3442,16 +3654,30 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
         ? { query: curQ, card: pathRes.card }
         : null;
       s.executedQuery = curQ;
-      s.executedSignature = reqSig;
+      s.executedSignature = committedSig;
+      s.syncedChangeGen = committedGen;
       s.status = "done";
       s.error = null;
       notifyFn();
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== s.seq) return;
       if (s.abortController === ac) s.abortController = null;
+      if (typeof isSearchServerStale === "function" && isSearchServerStale(s)) {
+        s.items = [];
+        s.highlights = {};
+        s.scopeSummary = null;
+        s.nextCursor = null;
+        s.hasMore = false;
+        s.executedSignature = "";
+        s.syncedChangeGen = -1;
+      }
       s.status = "error";
       s.error = err?.message || st("searchFailed");
       notifyFn();
+    } finally {
+      if (progressToken !== null && typeof stopWorkspaceNavProgress === "function") {
+        stopWorkspaceNavProgress(progressToken);
+      }
     }
   };
 
@@ -3484,6 +3710,7 @@ async function loadMoreSearchChannel(s, notifyFn, opts = {}) {
 
   const reqSeq = s.seq;
   const reqSig = buildSearchSignature(s);
+  const startGen = state.serverChangeGen;
   const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
   s.loadMoreAbortController = ac;
   s.status = "loading-more";
@@ -3496,7 +3723,12 @@ async function loadMoreSearchChannel(s, notifyFn, opts = {}) {
       cursor: s.nextCursor,
     });
     const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
-    if (reqSeq !== s.seq || buildSearchSignature(s) !== reqSig) return;
+    if (reqSeq !== s.seq) return;
+    if (state.serverChangeGen !== startGen) {
+      scheduleSearchChannel(s, notifyFn, { ...opts, immediate: true, allowSingleChar: true });
+      return;
+    }
+    if (buildSearchSignature(s) !== reqSig) return;
     if (s.loadMoreAbortController === ac) s.loadMoreAbortController = null;
 
     const seenIds = new Set(s.items.map((x) => x.id));
@@ -3518,7 +3750,17 @@ async function loadMoreSearchChannel(s, notifyFn, opts = {}) {
   } catch (err) {
     if (err?.name === "AbortError" || reqSeq !== s.seq) return;
     if (s.loadMoreAbortController === ac) s.loadMoreAbortController = null;
-    s.status = "done";
+    if (typeof isSearchServerStale === "function" && isSearchServerStale(s)) {
+      s.items = [];
+      s.highlights = {};
+      s.nextCursor = null;
+      s.hasMore = false;
+      s.executedSignature = "";
+      s.syncedChangeGen = -1;
+      s.status = "error";
+    } else {
+      s.status = "done";
+    }
     s.error = err?.message || st("loadMoreFailed");
     notifyFn({ preserveScroll: true });
   }
@@ -3584,6 +3826,7 @@ function promoteSearchToCanvas() {
     state.canvasSearch.pathAliasMatch = state.search.pathAliasMatch || null;
     state.canvasSearch.executedQuery = state.search.executedQuery || q;
     state.canvasSearch.executedSignature = wantSig;
+    state.canvasSearch.syncedChangeGen = state.search.syncedChangeGen ?? (state?.serverChangeGen ?? 0);
     state.canvasSearch.status = "done";
     state.canvasSearch.error = null;
   } else {
@@ -3595,10 +3838,12 @@ function promoteSearchToCanvas() {
     state.canvasSearch.pathAliasMatch = null;
     state.canvasSearch.executedQuery = "";
     state.canvasSearch.executedSignature = "";
+    state.canvasSearch.syncedChangeGen = -1;
     state.canvasSearch.status = "idle";
     state.canvasSearch.error = null;
   }
 
+  if (typeof advanceNavEpoch === "function") advanceNavEpoch();
   if (state.openEntry) {
     teardownStudioReader();
     state.openEntry = null;
@@ -3606,24 +3851,38 @@ function promoteSearchToCanvas() {
     state.focusedEntry = null;
     state.selectedChain = null;
   }
+  state.actorActivity = null;
   closeModal({ restoreFocus: false });
   syncUrlFromState(false);
   if (state.canvasSearch.executedSignature !== wantSig || state.canvasSearch.status !== "done") {
     runCanvasSearch({ immediate: true, allowSingleChar: true });
   }
-  render();
+  if (typeof renderWithNav === "function") {
+    renderWithNav({ kind: "view-enter" });
+  } else {
+    render();
+  }
 }
 
 function exitCanvasSearch(opts = {}) {
   if (!state.canvasSearch.active) return;
+  if (!opts.preserveNavEpoch && typeof advanceNavEpoch === "function") {
+    advanceNavEpoch();
+  }
   invalidateSearchGeneration(state.canvasSearch);
   state.canvasSearch.active = false;
   activeCanvasSearchUpdater = null;
+  const triggerUnderlyingRevalidate = !opts.skipRender && typeof prepareUnderlyingSurfaceRevalidationIfStale === "function"
+    ? prepareUnderlyingSurfaceRevalidationIfStale()
+    : null;
   if (!opts.skipUrlSync) {
     syncUrlFromState(Boolean(opts.replaceUrl));
   }
   if (!opts.skipRender) {
     render();
+    if (typeof triggerUnderlyingRevalidate === "function") {
+      triggerUnderlyingRevalidate();
+    }
   }
 }
 
@@ -3848,6 +4107,7 @@ function buildRealmSearchSignature(realmPath = state.activeRealmPath) {
     realmPath || "/",
     state.entryKindFilter || "all",
     state.showLedgerHistory ? "1" : "0",
+    String(state?.serverChangeGen ?? 0),
   ].join("|");
 }
 
@@ -3891,6 +4151,7 @@ function resetRealmSearch(opts = {}) {
   state.realmSearch.error = null;
   state.realmSearch.executedQuery = "";
   state.realmSearch.executedSignature = "";
+  state.realmSearch.syncedChangeGen = -1;
   state.realmSearch.targetKey = null;
   if (!opts.silent && typeof activeRealmSearchUpdater === "function") {
     activeRealmSearchUpdater();
@@ -3922,25 +4183,31 @@ function scheduleRealmSearch(opts = {}) {
     if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
     const curQ = String(state.entrySearchFilter || "").trim();
     if (!curQ) return;
-    const reqSig = buildRealmSearchSignature(realmPath);
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
     state.realmSearch.abortController = ac;
 
     try {
-      const params = {
-        in: realmPath,
-        kind: state.entryKindFilter && state.entryKindFilter !== "all" ? state.entryKindFilter : undefined,
-        history: state.showLedgerHistory ? true : undefined,
-        limit: 25,
-      };
-      const res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
-      if (
-        reqSeq !== state.realmSearch.seq ||
-        state.activeRealmPath !== realmPath ||
-        buildRealmSearchSignature(realmPath) !== reqSig
-      ) {
-        return;
+      let res = null;
+      let committedSig = "";
+      let committedGen = state.serverChangeGen;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        committedGen = state.serverChangeGen;
+        committedSig = buildRealmSearchSignature(realmPath);
+        const params = {
+          in: realmPath,
+          kind: state.entryKindFilter && state.entryKindFilter !== "all" ? state.entryKindFilter : undefined,
+          history: state.showLedgerHistory ? true : undefined,
+          limit: 25,
+        };
+        res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
+        if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
+        if (state.serverChangeGen === committedGen) {
+          if (buildRealmSearchSignature(realmPath) !== committedSig) return;
+          break;
+        }
+        res = null;
       }
+      if (!res) return;
       if (state.realmSearch.abortController === ac) state.realmSearch.abortController = null;
       state.realmSearch.items = Array.isArray(res?.items) ? res.items : [];
       state.realmSearch.highlights = res?.highlights && typeof res.highlights === "object"
@@ -3949,13 +4216,22 @@ function scheduleRealmSearch(opts = {}) {
       state.realmSearch.nextCursor = res?.nextCursor || null;
       state.realmSearch.hasMore = Boolean(state.realmSearch.nextCursor);
       state.realmSearch.executedQuery = curQ;
-      state.realmSearch.executedSignature = reqSig;
+      state.realmSearch.executedSignature = committedSig;
+      state.realmSearch.syncedChangeGen = committedGen;
       state.realmSearch.status = "done";
       state.realmSearch.error = null;
       if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
       if (state.realmSearch.abortController === ac) state.realmSearch.abortController = null;
+      if (isSearchServerStale(state.realmSearch)) {
+        state.realmSearch.items = [];
+        state.realmSearch.highlights = {};
+        state.realmSearch.nextCursor = null;
+        state.realmSearch.hasMore = false;
+        state.realmSearch.executedSignature = "";
+        state.realmSearch.syncedChangeGen = -1;
+      }
       state.realmSearch.status = "error";
       state.realmSearch.error = err?.message || st("searchFailed");
       if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
@@ -3995,6 +4271,7 @@ async function loadMoreRealmEntriesSearch() {
 
   const reqSeq = state.realmSearch.seq;
   const reqSig = buildRealmSearchSignature(realmPath);
+  const startGen = state.serverChangeGen;
   const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
   state.realmSearch.loadMoreAbortController = ac;
   state.realmSearch.status = "loading-more";
@@ -4010,13 +4287,12 @@ async function loadMoreRealmEntriesSearch() {
       cursor: state.realmSearch.nextCursor,
     };
     const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
-    if (
-      reqSeq !== state.realmSearch.seq ||
-      state.activeRealmPath !== realmPath ||
-      buildRealmSearchSignature(realmPath) !== reqSig
-    ) {
+    if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
+    if (state.serverChangeGen !== startGen) {
+      scheduleRealmSearch({ immediate: true, allowSingleChar: true });
       return;
     }
+    if (buildRealmSearchSignature(realmPath) !== reqSig) return;
     if (state.realmSearch.loadMoreAbortController === ac) state.realmSearch.loadMoreAbortController = null;
 
     const seenIds = new Set(state.realmSearch.items.map((x) => x.id));
@@ -4037,7 +4313,17 @@ async function loadMoreRealmEntriesSearch() {
   } catch (err) {
     if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
     if (state.realmSearch.loadMoreAbortController === ac) state.realmSearch.loadMoreAbortController = null;
-    state.realmSearch.status = "done";
+    if (isSearchServerStale(state.realmSearch)) {
+      state.realmSearch.items = [];
+      state.realmSearch.highlights = {};
+      state.realmSearch.nextCursor = null;
+      state.realmSearch.hasMore = false;
+      state.realmSearch.executedSignature = "";
+      state.realmSearch.syncedChangeGen = -1;
+      state.realmSearch.status = "error";
+    } else {
+      state.realmSearch.status = "done";
+    }
     state.realmSearch.error = err?.message || st("loadMoreFailed");
     if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater({ preserveScroll: true });
   }
@@ -4051,6 +4337,7 @@ function buildObjectStreamSearchSignature(objRef) {
     objRef || "",
     state.objectEntryKindFilter || "all",
     state.objectShowHistory ? "1" : "0",
+    String(state?.serverChangeGen ?? 0),
   ].join("|");
 }
 
@@ -4098,6 +4385,7 @@ function resetObjectStreamSearch(opts = {}) {
   state.objectStreamSearch.error = null;
   state.objectStreamSearch.executedQuery = "";
   state.objectStreamSearch.executedSignature = "";
+  state.objectStreamSearch.syncedChangeGen = -1;
   state.objectStreamSearch.targetKey = null;
   if (!opts.silent && typeof activeObjectStreamSearchUpdater === "function") {
     activeObjectStreamSearchUpdater();
@@ -4128,27 +4416,33 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
     if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
     const curQ = String(state.objectStreamSearchQuery || "").trim();
     if (!curQ) return;
-    const reqSig = buildObjectStreamSearchSignature(objRef);
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
     state.objectStreamSearch.abortController = ac;
 
     try {
-      const params = {
-        about: objRef,
-        kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
-          ? state.objectEntryKindFilter
-          : undefined,
-        history: state.objectShowHistory ? true : undefined,
-        limit: 25,
-      };
-      const res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
-      if (
-        reqSeq !== state.objectStreamSearch.seq ||
-        state.selectedObject?.ref !== objRef ||
-        buildObjectStreamSearchSignature(objRef) !== reqSig
-      ) {
-        return;
+      let res = null;
+      let committedSig = "";
+      let committedGen = state.serverChangeGen;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        committedGen = state.serverChangeGen;
+        committedSig = buildObjectStreamSearchSignature(objRef);
+        const params = {
+          about: objRef,
+          kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
+            ? state.objectEntryKindFilter
+            : undefined,
+          history: state.objectShowHistory ? true : undefined,
+          limit: 25,
+        };
+        res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
+        if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
+        if (state.serverChangeGen === committedGen) {
+          if (buildObjectStreamSearchSignature(objRef) !== committedSig) return;
+          break;
+        }
+        res = null;
       }
+      if (!res) return;
       if (state.objectStreamSearch.abortController === ac) state.objectStreamSearch.abortController = null;
       state.objectStreamSearch.items = Array.isArray(res?.items) ? res.items : [];
       state.objectStreamSearch.highlights = res?.highlights && typeof res.highlights === "object"
@@ -4157,13 +4451,22 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
       state.objectStreamSearch.nextCursor = res?.nextCursor || null;
       state.objectStreamSearch.hasMore = Boolean(state.objectStreamSearch.nextCursor);
       state.objectStreamSearch.executedQuery = curQ;
-      state.objectStreamSearch.executedSignature = reqSig;
+      state.objectStreamSearch.executedSignature = committedSig;
+      state.objectStreamSearch.syncedChangeGen = committedGen;
       state.objectStreamSearch.status = "done";
       state.objectStreamSearch.error = null;
       if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
       if (state.objectStreamSearch.abortController === ac) state.objectStreamSearch.abortController = null;
+      if (isSearchServerStale(state.objectStreamSearch)) {
+        state.objectStreamSearch.items = [];
+        state.objectStreamSearch.highlights = {};
+        state.objectStreamSearch.nextCursor = null;
+        state.objectStreamSearch.hasMore = false;
+        state.objectStreamSearch.executedSignature = "";
+        state.objectStreamSearch.syncedChangeGen = -1;
+      }
       state.objectStreamSearch.status = "error";
       state.objectStreamSearch.error = err?.message || st("searchFailed");
       if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
@@ -4203,6 +4506,7 @@ async function loadMoreObjectStreamSearch(objRef) {
 
   const reqSeq = state.objectStreamSearch.seq;
   const reqSig = buildObjectStreamSearchSignature(objRef);
+  const startGen = state.serverChangeGen;
   const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
   state.objectStreamSearch.loadMoreAbortController = ac;
   state.objectStreamSearch.status = "loading-more";
@@ -4220,13 +4524,12 @@ async function loadMoreObjectStreamSearch(objRef) {
       cursor: state.objectStreamSearch.nextCursor,
     };
     const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
-    if (
-      reqSeq !== state.objectStreamSearch.seq ||
-      state.selectedObject?.ref !== objRef ||
-      buildObjectStreamSearchSignature(objRef) !== reqSig
-    ) {
+    if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
+    if (state.serverChangeGen !== startGen) {
+      scheduleObjectStreamSearch(objRef, { immediate: true, allowSingleChar: true });
       return;
     }
+    if (buildObjectStreamSearchSignature(objRef) !== reqSig) return;
     if (state.objectStreamSearch.loadMoreAbortController === ac) state.objectStreamSearch.loadMoreAbortController = null;
 
     const seenIds = new Set(state.objectStreamSearch.items.map((x) => x.id));
@@ -4247,7 +4550,17 @@ async function loadMoreObjectStreamSearch(objRef) {
   } catch (err) {
     if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
     if (state.objectStreamSearch.loadMoreAbortController === ac) state.objectStreamSearch.loadMoreAbortController = null;
-    state.objectStreamSearch.status = "done";
+    if (isSearchServerStale(state.objectStreamSearch)) {
+      state.objectStreamSearch.items = [];
+      state.objectStreamSearch.highlights = {};
+      state.objectStreamSearch.nextCursor = null;
+      state.objectStreamSearch.hasMore = false;
+      state.objectStreamSearch.executedSignature = "";
+      state.objectStreamSearch.syncedChangeGen = -1;
+      state.objectStreamSearch.status = "error";
+    } else {
+      state.objectStreamSearch.status = "done";
+    }
     state.objectStreamSearch.error = err?.message || st("loadMoreFailed");
     if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater({ preserveScroll: true });
   }
@@ -4791,6 +5104,605 @@ function cacheObjectScopesFromBriefAndRealm() {
   }
 }
 
+/* ==================== Motion Intent, Elastic Tab Ink & Pulse Drawer (v0.8.15) ==================== */
+
+let pendingNav = null;
+let tabInkMemory = { realmPath: null, tabId: null };
+let activeTabInkAnim = null;
+let activePresenceDrawerAnim = null;
+let workspaceNavProgressTimer = null;
+let lastRenderedNavEpoch = -1;
+let activeEntranceEl = null;
+let activeEntranceTimer = null;
+let deferredRenderPending = false;
+
+function normalizeActorKey(raw) {
+  return String(raw || "").trim().normalize("NFC").toLowerCase();
+}
+
+function advanceNavEpoch() {
+  state.navEpoch += 1;
+  stopWorkspaceNavProgress();
+  return state.navEpoch;
+}
+
+function clearActiveEntrance() {
+  if (activeEntranceTimer) {
+    clearTimeout(activeEntranceTimer);
+    activeEntranceTimer = null;
+  }
+  activeEntranceEl = null;
+}
+
+function cancelActiveTabInkAnim(rootEl = typeof document !== "undefined" ? document : null) {
+  if (activeTabInkAnim) {
+    try {
+      activeTabInkAnim.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    activeTabInkAnim = null;
+  }
+  const ink = rootEl ? rootEl.querySelector('.tab-bar [data-ui="tab-ink"]') : null;
+  if (ink && typeof ink.getAnimations === "function") {
+    try {
+      for (const a of ink.getAnimations()) {
+        try { a.cancel(); } catch {}
+      }
+    } catch {
+      // ignore mock DOM
+    }
+  }
+}
+
+function prefersReducedMotion() {
+  return Boolean(
+    typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+}
+
+function renderWithNav(nav) {
+  pendingNav = nav || null;
+  render();
+}
+
+let workspaceNavProgressToken = 0;
+
+function startWorkspaceNavProgress() {
+  const token = ++workspaceNavProgressToken;
+  if (workspaceNavProgressTimer) {
+    clearTimeout(workspaceNavProgressTimer);
+    workspaceNavProgressTimer = null;
+  }
+  workspaceNavProgressTimer = setTimeout(() => {
+    workspaceNavProgressTimer = null;
+    if (token !== workspaceNavProgressToken) return;
+    state.navProgressActive = true;
+    const bar = document.querySelector('[data-ui="workspace-nav-progress"]');
+    if (bar) bar.classList.add("is-loading");
+  }, 140);
+  return token;
+}
+
+function stopWorkspaceNavProgress(token) {
+  if (token !== undefined && token !== null && token !== workspaceNavProgressToken) {
+    return;
+  }
+  workspaceNavProgressToken += 1;
+  if (workspaceNavProgressTimer) {
+    clearTimeout(workspaceNavProgressTimer);
+    workspaceNavProgressTimer = null;
+  }
+  state.navProgressActive = false;
+  const bar = document.querySelector('[data-ui="workspace-nav-progress"]');
+  if (bar) bar.classList.remove("is-loading");
+}
+
+function isTabInkAnimationRunning() {
+  return Boolean(activeTabInkAnim && activeTabInkAnim.playState === "running");
+}
+
+function flushDeferredRenderIfIdle() {
+  if (!deferredRenderPending) return;
+  if ((activeEntranceEl && activeEntranceEl.isConnected) || isTabInkAnimationRunning()) {
+    return;
+  }
+  deferredRenderPending = false;
+  render();
+}
+
+function captureActiveTabInkTransform() {
+  if (!activeTabInkAnim) return null;
+  let captured = null;
+  try {
+    const existingInk = document.querySelector('.tab-bar [data-ui="tab-ink"]');
+    if (existingInk && typeof getComputedStyle === "function" && typeof DOMMatrix !== "undefined") {
+      const tf = getComputedStyle(existingInk).transform;
+      if (tf && tf !== "none") {
+        const m = new DOMMatrix(tf);
+        if (Number.isFinite(m.m41) && Number.isFinite(m.m11) && m.m11 > 0) {
+          captured = {
+            realmPath: tabInkMemory.realmPath,
+            left: m.m41,
+            width: m.m11,
+          };
+        }
+      }
+    }
+  } catch {
+    // ignore DOMMatrix/computed style errors in mock DOM
+  }
+  try {
+    activeTabInkAnim.cancel();
+  } catch {
+    // ignore cancel errors
+  }
+  activeTabInkAnim = null;
+  return captured;
+}
+
+function computeElasticTabInkKeyframes(fromLeft, fromWidth, toLeft, toWidth) {
+  const fL = Number.isFinite(Number(fromLeft)) ? Number(fromLeft) : 0;
+  const fW = Math.max(1, Number(fromWidth) || 1);
+  const tL = Math.max(0, Number(toLeft) || 0);
+  const tW = Math.max(1, Number(toWidth) || 1);
+  const fR = fL + fW;
+  const tR = tL + tW;
+  const movingRight = tL >= fL;
+  const travel = Math.abs(tL - fL);
+  const overshoot = Math.min(4, Math.max(2, Math.round(travel * 0.035)));
+
+  if (movingRight) {
+    const stretchLeft = fL + (tL - fL) * 0.12;
+    const stretchWidth = Math.max(tW, (tR + 2) - stretchLeft);
+    const overLeft = tL + overshoot;
+    const overWidth = Math.max(10, tW - Math.min(3, overshoot * 0.75));
+    return [
+      {
+        transform: "translateX(" + fL + "px) scaleX(" + fW + ")",
+        offset: 0,
+      },
+      {
+        transform: "translateX(" + stretchLeft.toFixed(2) + "px) scaleX(" + stretchWidth.toFixed(2) + ")",
+        offset: 0.38,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      },
+      {
+        transform: "translateX(" + overLeft.toFixed(2) + "px) scaleX(" + overWidth.toFixed(2) + ")",
+        offset: 0.76,
+        easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+      },
+      {
+        transform: "translateX(" + tL + "px) scaleX(" + tW + ")",
+        offset: 1,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      },
+    ];
+  }
+
+  const stretchLeft = tL - 2;
+  const stretchRight = fR - (fR - tR) * 0.12;
+  const stretchWidth = Math.max(tW, stretchRight - stretchLeft);
+  const overLeft = tL - overshoot;
+  const overWidth = Math.max(10, tW - Math.min(3, overshoot * 0.75));
+  return [
+    {
+      transform: "translateX(" + fL + "px) scaleX(" + fW + ")",
+      offset: 0,
+    },
+    {
+      transform: "translateX(" + stretchLeft.toFixed(2) + "px) scaleX(" + stretchWidth.toFixed(2) + ")",
+      offset: 0.38,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    },
+    {
+      transform: "translateX(" + overLeft.toFixed(2) + "px) scaleX(" + overWidth.toFixed(2) + ")",
+      offset: 0.76,
+      easing: "cubic-bezier(0.16, 1, 0.3, 1)",
+    },
+    {
+      transform: "translateX(" + tL + "px) scaleX(" + tW + ")",
+      offset: 1,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    },
+  ];
+}
+
+function snapTabInkBarSilently(rootEl = document) {
+  cancelActiveTabInkAnim(rootEl);
+  const tabs = rootEl ? rootEl.querySelector(".tab-bar") : null;
+  if (!tabs) return;
+  const ink = tabs.querySelector('[data-ui="tab-ink"]');
+  const activeBtn = tabs.querySelector(".tab-btn.active");
+  if (!ink || !activeBtn) return;
+  const w = activeBtn.offsetWidth || 0;
+  if (w <= 0) return;
+  const l = activeBtn.offsetLeft || 0;
+  tabs.classList.add("has-ink");
+  ink.style.transform = "translateX(" + l + "px) scaleX(" + w + ")";
+}
+
+function syncTabInkBar(shellEl, nav, interruptedFrom) {
+  const tabs = shellEl ? shellEl.querySelector(".tab-bar") : null;
+  if (!tabs) return;
+  const ink = tabs.querySelector('[data-ui="tab-ink"]');
+  const activeBtn = tabs.querySelector(".tab-btn.active");
+  if (!ink || !activeBtn) return;
+
+  const targetW = activeBtn.offsetWidth || 0;
+  const targetL = activeBtn.offsetLeft || 0;
+  const prevRealm = tabInkMemory.realmPath;
+  const prevTabId = tabInkMemory.tabId;
+  tabInkMemory = { realmPath: state.activeRealmPath, tabId: state.activeTab };
+
+  if (targetW <= 0) {
+    return;
+  }
+
+  tabs.classList.add("has-ink");
+  ink.style.transform = "translateX(" + targetL + "px) scaleX(" + targetW + ")";
+
+  const shouldAnimate = Boolean(
+    !prefersReducedMotion() &&
+      nav &&
+      nav.kind === "tab" &&
+      prevRealm === state.activeRealmPath &&
+      prevTabId &&
+      prevTabId !== state.activeTab &&
+      typeof ink.animate === "function",
+  );
+  if (!shouldAnimate) return;
+
+  let fromL = null;
+  let fromW = null;
+  if (
+    interruptedFrom &&
+    interruptedFrom.realmPath === state.activeRealmPath &&
+    interruptedFrom.width > 0
+  ) {
+    fromL = interruptedFrom.left;
+    fromW = interruptedFrom.width;
+  } else {
+    const prevBtn = tabs.querySelector('.tab-btn[data-tab="' + CSS.escape(prevTabId) + '"]');
+    if (prevBtn && (prevBtn.offsetWidth || 0) > 0) {
+      fromL = prevBtn.offsetLeft || 0;
+      fromW = prevBtn.offsetWidth || 0;
+    }
+  }
+
+  if (fromL === null || fromW === null || (fromL === targetL && fromW === targetW)) {
+    return;
+  }
+
+  const keyframes = computeElasticTabInkKeyframes(fromL, fromW, targetL, targetW);
+  const anim = ink.animate(keyframes, {
+    duration: 380,
+    fill: "none",
+  });
+  activeTabInkAnim = anim;
+  const clearRef = () => {
+    if (activeTabInkAnim === anim) {
+      activeTabInkAnim = null;
+      flushDeferredRenderIfIdle();
+    }
+  };
+  if (anim && typeof anim.addEventListener === "function") {
+    anim.addEventListener("finish", clearRef, { once: true });
+    anim.addEventListener("cancel", clearRef, { once: true });
+  }
+}
+
+function applyWorkspaceNavTransition(shellEl, nav) {
+  if (!shellEl || !nav || prefersReducedMotion()) return;
+  let target = null;
+  let cls = null;
+  if (nav.kind === "tab") {
+    const scroll = shellEl.querySelector(".workspace-scroll");
+    target = scroll ? scroll.firstElementChild : null;
+    cls = nav.dir < 0 ? "meru-tab-enter-left" : "meru-tab-enter-right";
+  } else if (nav.kind === "reader-enter") {
+    target = shellEl.querySelector(".reader-canvas");
+    cls = "meru-view-enter";
+  } else if (nav.kind === "object-enter") {
+    target = shellEl.querySelector(".object-page-canvas");
+    cls = "meru-view-enter";
+  } else if (nav.kind === "actor-enter") {
+    target = shellEl.querySelector(".actor-page-canvas");
+    cls = "meru-view-enter";
+  } else if (nav.kind === "view-enter") {
+    target =
+      shellEl.querySelector(".canvas-search-body") ||
+      shellEl.querySelector(".workspace-scroll")?.firstElementChild ||
+      null;
+    cls = "meru-view-enter";
+  } else if (nav.kind === "reader-exit") {
+    target =
+      shellEl.querySelector(".actor-page-canvas") ||
+      shellEl.querySelector(".object-page-canvas") ||
+      shellEl.querySelector(".workspace-scroll")?.firstElementChild ||
+      null;
+    cls = "meru-view-fade";
+  }
+  if (!target || !cls) return;
+  clearActiveEntrance();
+  activeEntranceEl = target;
+  target.classList.add(cls);
+  let finished = false;
+  const finishEntrance = () => {
+    if (finished) return;
+    finished = true;
+    target.classList.remove(cls);
+    if (activeEntranceEl === target) {
+      clearActiveEntrance();
+      flushDeferredRenderIfIdle();
+    }
+  };
+  target.addEventListener(
+    "animationend",
+    (ev) => {
+      if (ev && ev.target !== target) return;
+      finishEntrance();
+    },
+  );
+  activeEntranceTimer = setTimeout(finishEntrance, 260);
+}
+
+function presencePaneClassName() {
+  const effectiveCollapsed = Boolean(state.presenceCollapsed && !state.presenceDrawerOpen);
+  return (
+    "presence-pane" +
+    (effectiveCollapsed ? " collapsed" : "") +
+    (state.presenceDrawerOpen ? " is-drawer" : "")
+  );
+}
+
+function isPresencePaneHovered() {
+  if (state.presenceDrawerOpen) return false;
+  if (typeof document !== "undefined") {
+    const pane = document.querySelector('[data-ui="presence-pane"]');
+    if (pane && typeof pane.matches === "function") {
+      try {
+        return pane.matches(":hover");
+      } catch {
+        // fall through to cached flag
+      }
+    }
+  }
+  return Boolean(state.presenceHovered);
+}
+
+function syncPresenceDrawerSiblingInert(sidebarBodyEl) {
+  if (!sidebarBodyEl) return;
+  const open = Boolean(state.presenceDrawerOpen);
+  const realmScroll = sidebarBodyEl.querySelector(".sidebar-scroll");
+  if (realmScroll) {
+    realmScroll.inert = open;
+    realmScroll.setAttribute("aria-hidden", String(open));
+  }
+  const unfiledBar = sidebarBodyEl.querySelector(".sidebar-unfiled-bar");
+  if (unfiledBar) {
+    unfiledBar.inert = open;
+    unfiledBar.setAttribute("aria-hidden", String(open));
+  }
+}
+
+function ensurePresenceDrawerSpacer(sidebarBodyEl, paneEl, heightPx) {
+  if (!sidebarBodyEl || !paneEl) return null;
+  let spacer = sidebarBodyEl.querySelector('[data-ui="presence-drawer-spacer"]');
+  if (!spacer) {
+    spacer = document.createElement("div");
+    spacer.className = "presence-drawer-spacer";
+    spacer.dataset.ui = "presence-drawer-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    sidebarBodyEl.insertBefore(spacer, paneEl);
+  }
+  const safeH = Math.max(36, Math.round(Number(heightPx) || 36));
+  spacer.style.height = safeH + "px";
+  return spacer;
+}
+
+function removePresenceDrawerSpacer(sidebarBodyEl) {
+  if (!sidebarBodyEl) return;
+  const spacer = sidebarBodyEl.querySelector('[data-ui="presence-drawer-spacer"]');
+  if (spacer && typeof spacer.remove === "function") spacer.remove();
+}
+
+function togglePresenceDrawer(forceOpen = null, opts = {}) {
+  const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !state.presenceDrawerOpen;
+  if (nextOpen === state.presenceDrawerOpen) return;
+
+  if (activePresenceDrawerAnim) {
+    try {
+      activePresenceDrawerAnim.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    activePresenceDrawerAnim = null;
+  }
+
+  closePopover();
+  const pane = typeof document !== "undefined" ? document.querySelector('[data-ui="presence-pane"]') : null;
+  const sidebarBody = pane ? pane.closest('[data-ui="sidebar-body"]') : null;
+
+  if (!pane || !sidebarBody) {
+    if (nextOpen) {
+      if (state.presenceCollapsed) {
+        state.presenceDrawerRestoreCollapsed = true;
+        state.presenceCollapsed = false;
+      }
+      state.presenceDrawerOpen = true;
+      state.presenceDrawerSpacerHeight = 36;
+    } else {
+      state.presenceDrawerOpen = false;
+      if (state.presenceDrawerRestoreCollapsed) {
+        state.presenceCollapsed = true;
+        state.presenceDrawerRestoreCollapsed = false;
+      }
+      state.presenceDrawerSpacerHeight = 0;
+    }
+    updatePresencePanel();
+    return;
+  }
+
+  const reduced = Boolean(opts.immediate) || prefersReducedMotion() || typeof pane.animate !== "function";
+  const realmScroll = sidebarBody.querySelector(".sidebar-scroll");
+  const savedRealmScrollTop = realmScroll ? realmScroll.scrollTop : 0;
+
+  if (nextOpen) {
+    const beforeRect = pane.getBoundingClientRect();
+    let marginTop = 0;
+    try {
+      if (typeof getComputedStyle === "function") {
+        marginTop = parseFloat(getComputedStyle(pane).marginTop) || 0;
+      }
+    } catch {
+      marginTop = 0;
+    }
+    const restHeight = Math.max(
+      36,
+      Math.round((beforeRect.height || (state.presenceCollapsed ? 36 : 180)) + marginTop),
+    );
+    if (state.presenceCollapsed) {
+      state.presenceDrawerRestoreCollapsed = true;
+      state.presenceCollapsed = false;
+    } else {
+      state.presenceDrawerRestoreCollapsed = false;
+    }
+    state.presenceDrawerOpen = true;
+    state.presenceDrawerSpacerHeight = restHeight;
+
+    ensurePresenceDrawerSpacer(sidebarBody, pane, restHeight);
+    updatePresencePanel();
+    syncPresenceDrawerSiblingInert(sidebarBody);
+    if (realmScroll && savedRealmScrollTop > 0) {
+      realmScroll.scrollTop = savedRealmScrollTop;
+    }
+
+    if (!reduced) {
+      const afterRect = pane.getBoundingClientRect();
+      const dy = Math.round(beforeRect.top - afterRect.top);
+      if (Math.abs(dy) > 2) {
+        const anim = pane.animate(
+          [
+            { transform: "translateY(" + dy + "px)" },
+            { transform: "translateY(0)" },
+          ],
+          {
+            duration: 300,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            fill: "none",
+          },
+        );
+        activePresenceDrawerAnim = anim;
+        const done = () => {
+          if (activePresenceDrawerAnim === anim) activePresenceDrawerAnim = null;
+        };
+        anim.addEventListener("finish", done, { once: true });
+        anim.addEventListener("cancel", done, { once: true });
+      }
+    }
+    if (state.pendingPulsePatch) {
+      const pending = state.pendingPulsePatch;
+      applyPulsePayload(pending, false);
+      updatePresencePanel();
+    }
+    return;
+  }
+
+  // Closing drawer: smoothly slide back down to resting top before dropping absolute overlay
+  const openRect = pane.getBoundingClientRect();
+  const restoreCollapsed = Boolean(state.presenceDrawerRestoreCollapsed);
+  state.presenceDrawerOpen = false;
+  state.presenceDrawerRestoreCollapsed = false;
+  if (restoreCollapsed) {
+    state.presenceCollapsed = true;
+  }
+
+  if (reduced) {
+    state.presenceDrawerSpacerHeight = 0;
+    removePresenceDrawerSpacer(sidebarBody);
+    syncPresenceDrawerSiblingInert(sidebarBody);
+    updatePresencePanel();
+    if (realmScroll && savedRealmScrollTop > 0) {
+      realmScroll.scrollTop = savedRealmScrollTop;
+    }
+    return;
+  }
+
+  // Temporarily measure resting position in the same frame before painting
+  removePresenceDrawerSpacer(sidebarBody);
+  pane.className = presencePaneClassName();
+  const targetRect = pane.getBoundingClientRect();
+  let targetMarginTop = 0;
+  try {
+    if (typeof getComputedStyle === "function") {
+      targetMarginTop = parseFloat(getComputedStyle(pane).marginTop) || 0;
+    }
+  } catch {
+    targetMarginTop = 0;
+  }
+  const dy = Math.round(targetRect.top - openRect.top);
+
+  if (Math.abs(dy) <= 2) {
+    state.presenceDrawerSpacerHeight = 0;
+    syncPresenceDrawerSiblingInert(sidebarBody);
+    updatePresencePanel();
+    if (realmScroll && savedRealmScrollTop > 0) {
+      realmScroll.scrollTop = savedRealmScrollTop;
+    }
+    return;
+  }
+
+  ensurePresenceDrawerSpacer(
+    sidebarBody,
+    pane,
+    Math.max(36, Math.round((targetRect.height || 36) + targetMarginTop)),
+  );
+  pane.classList.add("is-drawer");
+  if (restoreCollapsed) {
+    pane.classList.remove("collapsed");
+  }
+  if (realmScroll && savedRealmScrollTop > 0) {
+    realmScroll.scrollTop = savedRealmScrollTop;
+  }
+
+  const finishClose = () => {
+    state.presenceDrawerSpacerHeight = 0;
+    removePresenceDrawerSpacer(sidebarBody);
+    syncPresenceDrawerSiblingInert(sidebarBody);
+    updatePresencePanel();
+    if (realmScroll && savedRealmScrollTop > 0) {
+      realmScroll.scrollTop = savedRealmScrollTop;
+    }
+  };
+
+  const anim = pane.animate(
+    [
+      { transform: "translateY(0)" },
+      { transform: "translateY(" + dy + "px)" },
+    ],
+    {
+      duration: 220,
+      easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+      fill: "none",
+    },
+  );
+  activePresenceDrawerAnim = anim;
+  let settled = false;
+  const onDone = () => {
+    if (settled) return;
+    settled = true;
+    if (activePresenceDrawerAnim === anim) activePresenceDrawerAnim = null;
+    if (!state.presenceDrawerOpen) {
+      finishClose();
+    }
+  };
+  anim.addEventListener("finish", onDone, { once: true });
+  anim.addEventListener("cancel", onDone, { once: true });
+}
+
 /* ==================== URL as Single Source of Truth ==================== */
 
 function isReservedShellPath(pathname) {
@@ -4813,6 +5725,7 @@ function parseUrlState() {
   const tab = normalizeTabParam(sp.get("tab") || "");
   const entryId = sp.get("entry") || null;
   const objectRef = sp.get("object") || null;
+  const actorId = (sp.get("actor") || "").trim() || null;
   const rawView = sp.get("view") || "";
   const view = (rawView === "md" || rawView === "raw" || rawView === "html") ? rawView : null;
   const searchQuery = sp.get("q") || "";
@@ -4829,6 +5742,7 @@ function parseUrlState() {
     tab,
     entryId,
     objectRef,
+    actorId,
     view,
     searchQuery,
     searchScope,
@@ -4852,16 +5766,21 @@ function buildUrlFromState() {
     state.selectedObject?.ref ||
     state.previousObject?.ref ||
     null;
+  const activeActorId = !state.canvasSearch?.active && !activeObjRef && state.actorActivity?.actorId
+    ? String(state.actorActivity.actorId).trim()
+    : null;
   const defaultTab = state.activeRealmPath === "/inbox" ? "inbox" : "entries";
   if (!state.canvasSearch?.active) {
-    if (!activeObjRef && state.unfiledTriageOpen) {
+    if (!activeObjRef && !activeActorId && state.unfiledTriageOpen) {
       sp.set("tab", "unfiled");
-    } else if (!activeObjRef && state.activeTab && state.activeTab !== defaultTab) {
+    } else if (!activeObjRef && !activeActorId && state.activeTab && state.activeTab !== defaultTab) {
       sp.set("tab", state.activeTab);
     }
   }
   if (activeObjRef) {
     sp.set("object", activeObjRef);
+  } else if (activeActorId) {
+    sp.set("actor", activeActorId);
   }
   if (state.canvasSearch?.active && String(state.canvasSearch.q || "").trim()) {
     sp.set("q", String(state.canvasSearch.q || "").trim());
@@ -4924,14 +5843,19 @@ function getFilteredRealmEntries() {
 }
 
 function getVisibleListEntries() {
+  const searchStale = (s) => typeof isSearchServerStale === "function" && isSearchServerStale(s);
   if (state.canvasSearch?.active) {
-    return state.canvasSearch.items || [];
+    return searchStale(state.canvasSearch) ? [] : (state.canvasSearch.items || []);
   }
   if (state.selectedObject || state.previousObject) {
-    if (state.objectStreamSearchQuery.trim() && state.objectStreamSearch.items.length > 0) {
-      return state.objectStreamSearch.items;
+    if (state.objectRevalidating) return [];
+    if (state.objectStreamSearchQuery.trim()) {
+      return searchStale(state.objectStreamSearch) ? [] : (state.objectStreamSearch.items || []);
     }
     return state.objectEntries || [];
+  }
+  if (state.actorActivity) {
+    return getFilteredActorActivityItems();
   }
   if (state.unfiledTriageOpen) {
     return state.unfiledEntriesRealmPath === state.activeRealmPath
@@ -4939,8 +5863,9 @@ function getVisibleListEntries() {
       : [];
   }
   if (state.activeTab === "entries") {
-    if (state.entrySearchFilter.trim() && state.realmSearch.items.length > 0) {
-      return state.realmSearch.items;
+    if (state.realmEntriesRevalidating) return [];
+    if (state.entrySearchFilter.trim()) {
+      return searchStale(state.realmSearch) ? [] : (state.realmSearch.items || []);
     }
     return getFilteredRealmEntries();
   }
@@ -4953,10 +5878,21 @@ function getVisibleListEntries() {
   return [];
 }
 
-function applyPulsePayload(pulseRes, deferIfHovered = false) {
+function isPulseServerStale() {
+  return state.pulseSyncedChangeGen !== state.serverChangeGen;
+}
+
+function applyPulsePayload(pulseRes, deferIfHovered = false, syncedGen = undefined) {
   if (!pulseRes || !Array.isArray(pulseRes.pulses)) return;
-  if (deferIfHovered && (state.presenceHovered || Boolean(state.popover))) {
+  if (typeof syncedGen === "number") {
+    state.pulseSyncedChangeGen = syncedGen;
+  }
+  const hovered = typeof isPresencePaneHovered === "function"
+    ? isPresencePaneHovered()
+    : Boolean(state.presenceHovered);
+  if (deferIfHovered && (hovered || Boolean(state.popover))) {
     state.pendingPulsePatch = pulseRes;
+    recomputePulseFreshness(pulseRes.pulses, Date.now());
     return;
   }
   state.pendingPulsePatch = null;
@@ -4975,15 +5911,72 @@ function applyPulsePayload(pulseRes, deferIfHovered = false) {
 async function loadRealmEntries(realmPath, reset = true, opts = {}) {
   const reqRealm = realmPath;
   const reqToken = ++state.entriesReqSeq;
-  const limit = opts.preserveLoadedCount
-    ? Math.min(200, Math.max(25, state.realmEntries.length))
-    : 25;
+  if (reset && opts.preserveLoadedCount) {
+    const targetCount = Math.max(25, state.realmEntriesDesiredCount || 25, state.realmEntries.length);
+    const collected = [];
+    const seen = new Set();
+    let cursor = undefined;
+    let lastTotal = null;
+    let lastNextCursor = null;
+    try {
+      while (true) {
+        const pageLimit = Math.min(200, Math.max(25, targetCount - collected.length));
+        const res = await client.ls({
+          ref: realmPath,
+          only: "entries",
+          limit: pageLimit,
+          cursor,
+          history: state.showLedgerHistory ? "true" : undefined,
+        });
+        if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+          return { ok: false, stale: true };
+        }
+        const batch = Array.isArray(res?.items) ? res.items : [];
+        for (const item of batch) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            collected.push(item);
+          }
+        }
+        if (typeof res?.totalMatched === "number") lastTotal = res.totalMatched;
+        else if (typeof res?.total === "number") lastTotal = res.total;
+        lastNextCursor = res?.nextCursor || null;
+        if (!lastNextCursor || collected.length >= targetCount) break;
+        cursor = lastNextCursor;
+      }
+    } catch (err) {
+      if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+        return { ok: false, stale: true, error: err };
+      }
+      if (opts.clearOnFailure || state.realmEntriesRevalidating || state.realmSyncedChangeGen !== state.serverChangeGen) {
+        state.realmEntries = [];
+        state.realmEntriesTotal = null;
+        state.realmEntriesCursor = null;
+        state.realmEntriesHasMore = false;
+        state.realmEntriesRevalidating = false;
+        state.realmEntriesError = err?.message || st("loadEntryFailed");
+      }
+      return { ok: false, stale: false, error: err };
+    }
+    if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+      return { ok: false, stale: true };
+    }
+    state.realmEntries = collected;
+    state.realmEntriesTotal = lastTotal;
+    state.realmEntriesCursor = lastNextCursor;
+    state.realmEntriesHasMore = Boolean(lastNextCursor);
+    state.realmEntriesDesiredCount = Math.max(25, targetCount, collected.length);
+    state.realmEntriesRevalidating = false;
+    state.realmEntriesError = null;
+    return { ok: true, stale: false };
+  }
+
   let res;
   try {
     res = await client.ls({
       ref: realmPath,
       only: "entries",
-      limit,
+      limit: 25,
       cursor: reset ? undefined : (state.realmEntriesCursor || undefined),
       history: state.showLedgerHistory ? "true" : undefined,
     });
@@ -4991,11 +5984,13 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
     if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
       return { ok: false, stale: true, error: err };
     }
-    if (reset && opts.clearOnFailure) {
+    if (reset && (opts.clearOnFailure || state.realmEntriesRevalidating || state.realmSyncedChangeGen !== state.serverChangeGen)) {
       state.realmEntries = [];
       state.realmEntriesTotal = null;
       state.realmEntriesCursor = null;
       state.realmEntriesHasMore = false;
+      state.realmEntriesRevalidating = false;
+      state.realmEntriesError = err?.message || st("loadEntryFailed");
     }
     return { ok: false, stale: false, error: err };
   }
@@ -5005,17 +6000,21 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
   const batch = Array.isArray(res?.items) ? res.items : [];
   if (reset) {
     state.realmEntries = batch;
+    state.realmEntriesDesiredCount = Math.max(25, batch.length);
   } else {
     const seen = new Set(state.realmEntries.map((x) => x.id));
     for (const item of batch) {
       if (!seen.has(item.id)) state.realmEntries.push(item);
     }
+    state.realmEntriesDesiredCount = Math.max(25, state.realmEntriesDesiredCount || 25, state.realmEntries.length);
   }
   state.realmEntriesTotal = typeof res?.totalMatched === "number"
     ? res.totalMatched
     : (typeof res?.total === "number" ? res.total : null);
   state.realmEntriesCursor = res?.nextCursor || null;
   state.realmEntriesHasMore = Boolean(state.realmEntriesCursor);
+  state.realmEntriesRevalidating = false;
+  state.realmEntriesError = null;
   return { ok: true, stale: false };
 }
 
@@ -5074,176 +6073,290 @@ function buildStudioPulsePayload(viewedRealmPath) {
 }
 
 async function selectRealm(realmPath, preferredTab, opts = {}) {
-  const mySeq = ++state.selectRealmSeq;
   const isBg = Boolean(opts.background);
-  const prevRealm = state.activeRealmPath;
-  state.activeRealmPath = realmPath;
-  expandAncestorsForPath(realmPath);
+  let myFgSeq = state.selectRealmSeq;
+  let myBgSeq = state.bgRefreshSeq;
   if (!isBg) {
-    state.mobileNavOpen = false;
-    closePopover();
-    if (!opts.keepSearch) {
-      invalidateSearchGeneration(state.canvasSearch);
-      state.canvasSearch.active = false;
-      activeCanvasSearchUpdater = null;
-    }
-  }
-  if (prevRealm !== realmPath) {
-    state.objectFilter = "";
-    state.objectKindFilter = "all";
-    state.entryKindFilter = "all";
-    state.entrySearchFilter = "";
-    resetRealmSearch({ silent: true });
-    state.rulesBannerExpanded = false;
-    state.realmEntriesTotal = null;
-    state.realmEntriesLoadingMore = false;
-    state.unfiledReqSeq += 1;
-    state.objectEntriesReqSeq += 1;
-    state.objectMentionsReqSeq += 1;
-    state.unfiledEntries = [];
-    state.unfiledEntriesRealmPath = null;
-    state.unfiledTotal = 0;
-    state.unfiledHasMore = false;
-    state.unfiledCursor = null;
-    state.unfiledLoading = false;
-    state.unfiledLoadingMore = false;
-    state.unfiledSelectedIds = new Set();
-    state.unfiledItemStatus = new Map();
-    state.unfiledTargetObjectRefs = new Set();
-    state.unfiledIncludeImported = false;
-    state.unfiledDeclaredNone = false;
-    state.unfiledImportedCount = 0;
-    state.readerObjectError = null;
-  }
-  if (!opts.keepReader) {
-    teardownStudioReader();
-    state.openEntry = null;
-    state.railCliCommand = null;
-    if (!opts.keepObject && !isBg) {
-      state.selectObjectSeq += 1;
-      state.focusedEntryId = null;
-      state.focusedEntry = null;
-      state.focusedObjectRef = null;
-      state.selectedChain = null;
-      state.selectedObject = null;
-      state.selectedObjectActivePeers = [];
-      state.previousObject = null;
-      state.objectEntries = [];
-      state.objectEntriesTotal = null;
-      state.objectEntriesHasMore = false;
-      state.objectEntriesCursor = null;
-      state.objectEntriesLoadingMore = false;
-      state.objectEntryKindFilter = "all";
-      resetObjectStreamSearch({ closeInput: true, silent: true });
-      if (prevRealm !== realmPath) {
-        state.savedListScrollTop = 0;
-      }
-      if (!state.inspectorPinned) {
-        state.inspectorOpen = false;
-      }
-    } else if (prevRealm !== realmPath) {
-      state.focusedEntryId = null;
-      state.focusedEntry = null;
-      state.focusedObjectRef = null;
-      state.selectedChain = null;
-      state.selectedObject = null;
-      state.selectedObjectActivePeers = [];
-      state.previousObject = null;
-      state.savedListScrollTop = 0;
-      if (!state.inspectorPinned) {
-        state.inspectorOpen = false;
-      }
-    }
-  }
-  const normalizedPreferred = preferredTab ? normalizeTabParam(preferredTab) : null;
-  if (normalizedPreferred === "unfiled") {
-    state.unfiledTriageOpen = true;
-    state.activeTab = "entries";
-  } else if (normalizedPreferred) {
-    state.unfiledTriageOpen = false;
-    state.activeTab = normalizedPreferred;
-  } else if (opts.keepUnfiled && state.unfiledTriageOpen && prevRealm === realmPath) {
-    // stay in unfiled triage on background refresh of same realm
-  } else if (realmPath === "/inbox") {
-    state.unfiledTriageOpen = false;
-    state.activeTab = "inbox";
+    myFgSeq = ++state.selectRealmSeq;
+    state.bgRefreshSeq += 1;
+    state.foregroundRealmInFlight += 1;
   } else {
-    state.unfiledTriageOpen = false;
-    state.activeTab = "entries";
+    myBgSeq = ++state.bgRefreshSeq;
   }
-
-  const shouldCheckOpenEntry = Boolean(opts.keepReader && state.openEntry && prevRealm === realmPath);
-  const openEntryIdBefore = shouldCheckOpenEntry ? state.openEntry.id : null;
-
-  const [showRes, objRes, inboxRes, openEntryCheck] = await Promise.all([
-    client.brief(realmPath),
-    client.ls({ ref: realmPath, only: "objects", limit: 120 }).catch(() => ({ objects: [] })),
-    realmPath === "/inbox"
-      ? client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }))
-      : Promise.resolve(null),
-    openEntryIdBefore ? fetchFlatEntry(openEntryIdBefore).catch(() => null) : Promise.resolve(null),
-  ]);
-  if (mySeq !== state.selectRealmSeq) return;
-
-  await loadRealmEntries(realmPath, true, {
-    preserveLoadedCount: Boolean(opts.preserveLoadedCount),
-    clearOnFailure: prevRealm !== realmPath,
-  });
-  if (mySeq !== state.selectRealmSeq) return;
-
-  state.brief = showRes?.refType === "realm" ? showRes.brief : null;
-  state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
-  cacheObjectScopesFromBriefAndRealm();
-  if (inboxRes) state.inboxEntries = inboxRes.items || [];
-  if (state.unfiledTriageOpen) {
-    await loadUnfiledEntries(realmPath, true, { preserveStatus: isBg });
-    if (mySeq !== state.selectRealmSeq) return;
+  const prevRealm = state.activeRealmPath;
+  if (!isBg && !opts.preserveNavEpoch) {
+    advanceNavEpoch();
   }
-  state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const myNavEpoch = state.navEpoch;
+  const isStaleRealm = () =>
+    isBg
+      ? (myBgSeq !== state.bgRefreshSeq || myFgSeq !== state.selectRealmSeq || state.foregroundRealmInFlight > 0)
+      : (myFgSeq !== state.selectRealmSeq || (!opts.preserveNavEpoch && state.navEpoch !== myNavEpoch));
+  if (!isBg && prevRealm !== realmPath) {
+    cancelActiveTabInkAnim();
+  }
+  const showProgress = !isBg && !opts.silent;
+  const progressToken = showProgress ? startWorkspaceNavProgress() : null;
+  try {
+    state.activeRealmPath = realmPath;
+    expandAncestorsForPath(realmPath);
+    if (!isBg) {
+      state.mobileNavOpen = false;
+      closePopover();
+      if (!opts.keepSearch) {
+        invalidateSearchGeneration(state.canvasSearch);
+        state.canvasSearch.active = false;
+        activeCanvasSearchUpdater = null;
+      }
+    }
+    if (prevRealm !== realmPath) {
+      state.objectFilter = "";
+      state.objectKindFilter = "all";
+      state.entryKindFilter = "all";
+      state.entrySearchFilter = "";
+      resetRealmSearch({ silent: true });
+      state.rulesBannerExpanded = false;
+      state.realmEntriesTotal = null;
+      state.realmEntriesLoadingMore = false;
+      state.realmEntriesDesiredCount = 25;
+      state.realmEntriesRevalidating = false;
+      state.realmEntriesError = null;
+      state.unfiledReqSeq += 1;
+      state.objectEntriesReqSeq += 1;
+      state.objectMentionsReqSeq += 1;
+      state.unfiledEntries = [];
+      state.unfiledEntriesRealmPath = null;
+      state.unfiledTotal = 0;
+      state.unfiledHasMore = false;
+      state.unfiledCursor = null;
+      state.unfiledLoading = false;
+      state.unfiledLoadingMore = false;
+      state.unfiledSelectedIds = new Set();
+      state.unfiledItemStatus = new Map();
+      state.unfiledTargetObjectRefs = new Set();
+      state.unfiledIncludeImported = false;
+      state.unfiledDeclaredNone = false;
+      state.unfiledImportedCount = 0;
+      state.readerObjectError = null;
+    }
+    const keepReaderNow = isBg ? Boolean(state.openEntry) : Boolean(opts.keepReader);
+    if (!keepReaderNow) {
+      teardownStudioReader();
+      state.openEntry = null;
+      state.railCliCommand = null;
+      if (!opts.keepObject && !isBg) {
+        state.focusedEntryId = null;
+        state.focusedEntry = null;
+        state.focusedObjectRef = null;
+        state.selectedChain = null;
+        state.selectedObject = null;
+        state.selectedObjectActivePeers = [];
+        state.previousObject = null;
+        if (!opts.keepActor) {
+          state.actorActivity = null;
+        }
+        state.objectEntries = [];
+        state.objectEntriesTotal = null;
+        state.objectEntriesHasMore = false;
+        state.objectEntriesCursor = null;
+        state.objectEntriesLoadingMore = false;
+        state.objectEntriesDesiredCount = 25;
+        state.objectRevalidating = false;
+        state.objectLoadError = null;
+        state.objectEntryKindFilter = "all";
+        resetObjectStreamSearch({ closeInput: true, silent: true });
+        if (prevRealm !== realmPath) {
+          state.savedListScrollTop = 0;
+        }
+        if (!state.inspectorPinned) {
+          state.inspectorOpen = false;
+        }
+      } else if (prevRealm !== realmPath) {
+        state.focusedEntryId = null;
+        state.focusedEntry = null;
+        state.focusedObjectRef = null;
+        state.selectedChain = null;
+        state.selectedObject = null;
+        state.selectedObjectActivePeers = [];
+        state.previousObject = null;
+        if (!opts.keepActor) {
+          state.actorActivity = null;
+        }
+        state.savedListScrollTop = 0;
+        if (!state.inspectorPinned) {
+          state.inspectorOpen = false;
+        }
+      }
+    }
+    const normalizedPreferred = preferredTab ? normalizeTabParam(preferredTab) : null;
+    if (normalizedPreferred === "unfiled") {
+      state.unfiledTriageOpen = true;
+      state.activeTab = "entries";
+    } else if (normalizedPreferred) {
+      state.unfiledTriageOpen = false;
+      state.activeTab = normalizedPreferred;
+    } else if (isBg && prevRealm === realmPath) {
+      // preserve current foreground tab / unfiled mode on background refresh of same realm
+    } else if (opts.keepUnfiled && state.unfiledTriageOpen && prevRealm === realmPath) {
+      // stay in unfiled triage on background refresh of same realm
+    } else if (realmPath === "/inbox") {
+      state.unfiledTriageOpen = false;
+      state.activeTab = "inbox";
+    } else {
+      state.unfiledTriageOpen = false;
+      state.activeTab = "entries";
+    }
 
-  if (state.whoami?.noPulse !== true) {
-    const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(realmPath);
-    const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
-    if (mySeq !== state.selectRealmSeq) return;
-    if (selfPulse?.sessionId) state.selfPulseSessionId = selfPulse.sessionId;
-  }
-  const pulseReqSeq = ++state.pulseListSeq;
-  const pulseRes = await client.pulse.list().catch(() => null);
-  if (mySeq !== state.selectRealmSeq) return;
-  if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
-    applyPulsePayload(pulseRes, isBg);
-  }
-  if (!opts.skipUrlSync) {
-    syncUrlFromState(Boolean(opts.replaceUrl));
-  }
+    const shouldCheckOpenEntry = Boolean(keepReaderNow && state.openEntry && prevRealm === realmPath);
+    const openEntryIdBefore = shouldCheckOpenEntry ? state.openEntry.id : null;
 
-  if (shouldCheckOpenEntry && state.openEntry && state.openEntry.id === openEntryIdBefore) {
-    const readerMounted = document.querySelector(
-      '[data-ui="center-doc-reader"] .reader-canvas[data-entry-id="' + CSS.escape(openEntryIdBefore) + '"]',
-    );
-    const nextFlat = openEntryCheck?.flat || null;
-    const entryUnchanged = Boolean(
-      readerMounted &&
-      (!nextFlat || (
+    let showRes = null;
+    let objRes = null;
+    let inboxRes = null;
+    let openEntryCheck = null;
+    let entriesRes = null;
+    let syncedGen = state.serverChangeGen;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      syncedGen = state.serverChangeGen;
+      [showRes, objRes, inboxRes, openEntryCheck] = await Promise.all([
+        client.brief(realmPath),
+        client.ls({ ref: realmPath, only: "objects", limit: 120 }).catch(() => ({ objects: [] })),
+        realmPath === "/inbox"
+          ? client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }))
+          : Promise.resolve(null),
+        openEntryIdBefore
+          ? fetchFlatEntry(openEntryIdBefore).catch((err) => ({
+              notFound: err?.status === 404 || err?.status === 403,
+            }))
+          : Promise.resolve(null),
+      ]);
+      if (isStaleRealm()) return;
+
+      entriesRes = await loadRealmEntries(realmPath, true, {
+        preserveLoadedCount: Boolean(opts.preserveLoadedCount),
+        clearOnFailure: prevRealm !== realmPath || Boolean(state.realmEntriesRevalidating),
+      });
+      if (isStaleRealm()) return;
+      if (state.serverChangeGen === syncedGen) break;
+    }
+
+    state.brief = showRes?.refType === "realm" ? showRes.brief : null;
+    state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
+    cacheObjectScopesFromBriefAndRealm();
+    if (inboxRes) state.inboxEntries = inboxRes.items || [];
+    if (entriesRes && entriesRes.ok) {
+      state.realmSyncedChangeGen = syncedGen;
+    }
+    if (state.unfiledTriageOpen) {
+      await loadUnfiledEntries(realmPath, true, { preserveStatus: isBg });
+      if (isStaleRealm()) return;
+    }
+    state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+    if (state.whoami?.noPulse !== true) {
+      const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(realmPath);
+      const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
+      if (isStaleRealm()) return;
+      if (selfPulse?.sessionId) state.selfPulseSessionId = selfPulse.sessionId;
+    }
+    const pulseReqSeq = ++state.pulseListSeq;
+    const pulseStartGen = state.serverChangeGen;
+    const pulseRes = await client.pulse.list().catch(() => null);
+    if (isStaleRealm()) return;
+    if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+      applyPulsePayload(pulseRes, isBg, pulseStartGen);
+    }
+    if (!opts.skipUrlSync) {
+      syncUrlFromState(Boolean(opts.replaceUrl));
+    }
+
+    if (progressToken !== null) {
+      stopWorkspaceNavProgress(progressToken);
+    }
+
+    if (shouldCheckOpenEntry && state.openEntry && state.openEntry.id === openEntryIdBefore) {
+      if (state.serverChangeGen !== syncedGen) {
+        replaceSidebarInPlace();
+        return;
+      }
+      const readerMounted = document.querySelector(
+        '[data-ui="center-doc-reader"] .reader-canvas[data-entry-id="' + CSS.escape(openEntryIdBefore) + '"]',
+      );
+      if (openEntryCheck?.notFound) {
+        closeReaderToList({ silent: true });
+        return;
+      }
+      const nextFlat = openEntryCheck?.flat || null;
+      if (!nextFlat) {
+        replaceSidebarInPlace();
+        return;
+      }
+      const entryUnchanged = Boolean(
+        readerMounted &&
+        !state.readerRevalidatingError &&
         nextFlat.body === state.openEntry.body &&
         nextFlat.title === state.openEntry.title &&
         nextFlat.status === state.openEntry.status &&
         nextFlat.redactedAt === state.openEntry.redactedAt &&
         nextFlat.updatedAt === state.openEntry.updatedAt &&
-        entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry)
-      )),
-    );
-    if (entryUnchanged) {
-      replaceSidebarInPlace();
-      return;
-    }
-    if (nextFlat) {
+        entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry),
+      );
+      state.readerSyncedChangeGen = syncedGen;
+      state.readerRevalidatingError = null;
+      if (entryUnchanged) {
+        replaceSidebarInPlace();
+        return;
+      }
       state.openEntry = nextFlat;
       state.focusedEntry = nextFlat;
       state.selectedChain = openEntryCheck.chainRes;
+    } else if (isBg && (state.openEntry || state.canvasSearch.active)) {
+      replaceSidebarInPlace();
+      return;
+    }
+    if (isBg && state.actorActivity && !state.openEntry && !state.selectedObject) {
+      const actorMounted = typeof document !== "undefined"
+        ? document.querySelector('[data-ui="center-actor-page"]')
+        : null;
+      if (actorMounted) {
+        replaceSidebarInPlace();
+        return;
+      }
+    }
+    if (isBg && state.selectedObject && !state.openEntry) {
+      const objMounted = typeof document !== "undefined"
+        ? document.querySelector('[data-ui="center-object-page"]')
+        : null;
+      if (objMounted) {
+        replaceSidebarInPlace();
+        return;
+      }
+    }
+    if (!isBg && opts.navKind && !state.openEntry && !state.selectedObject && !state.actorActivity) {
+      renderWithNav({ kind: opts.navKind });
+    } else if (!isBg && prevRealm !== realmPath && !state.openEntry && !state.selectedObject && !state.actorActivity) {
+      renderWithNav({ kind: "view-enter" });
+    } else {
+      render();
+    }
+  } catch (err) {
+    if (!isStaleRealm() && state.realmEntriesRevalidating) {
+      state.realmEntries = [];
+      state.realmEntriesTotal = null;
+      state.realmEntriesCursor = null;
+      state.realmEntriesHasMore = false;
+      state.realmEntriesRevalidating = false;
+      state.realmEntriesError = err?.message || st("loadEntryFailed");
+      render();
+    }
+  } finally {
+    if (!isBg) {
+      state.foregroundRealmInFlight = Math.max(0, state.foregroundRealmInFlight - 1);
+    }
+    if (progressToken !== null) {
+      stopWorkspaceNavProgress(progressToken);
     }
   }
-  render();
 }
 
 async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
@@ -5324,6 +6437,7 @@ async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
 }
 
 async function openUnfiledTriageView(opts = {}) {
+  advanceNavEpoch();
   teardownStudioReader();
   state.mobileNavOpen = false;
   closePopover();
@@ -5331,6 +6445,7 @@ async function openUnfiledTriageView(opts = {}) {
   state.selectedObject = null;
   state.selectedObjectActivePeers = [];
   state.previousObject = null;
+  state.actorActivity = null;
   state.focusedEntryId = null;
   state.focusedEntry = null;
   state.focusedObjectRef = null;
@@ -5356,7 +6471,7 @@ async function openUnfiledTriageView(opts = {}) {
   if (!opts.skipUrlSync) {
     syncUrlFromState(Boolean(opts.replaceUrl));
   }
-  render();
+  renderWithNav({ kind: "view-enter" });
   await loadUnfiledEntries(state.activeRealmPath, true);
   render();
 }
@@ -5610,15 +6725,70 @@ async function loadObjectMentions(objRef) {
 
 async function loadObjectEntries(objRef, reset = true, opts = {}) {
   const reqToken = ++state.objectEntriesReqSeq;
-  const startObjSeq = state.selectObjectSeq;
-  const limit = opts.preserveLoadedCount
-    ? Math.min(200, Math.max(25, state.objectEntries.length))
-    : 25;
+  const startNavEpoch = state.navEpoch;
+  if (reset && opts.preserveLoadedCount) {
+    const targetCount = Math.max(25, state.objectEntriesDesiredCount || 25, state.objectEntries.length);
+    const collected = [];
+    const seen = new Set();
+    let cursor = undefined;
+    let lastTotal = null;
+    let lastNextCursor = null;
+    try {
+      while (true) {
+        const pageLimit = Math.min(200, Math.max(25, targetCount - collected.length));
+        const res = await client.ls({
+          ref: objRef,
+          limit: pageLimit,
+          cursor,
+          kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
+            ? state.objectEntryKindFilter
+            : undefined,
+          history: state.objectShowHistory ? "true" : undefined,
+        });
+        if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+          return { ok: false, stale: true };
+        }
+        const batch = Array.isArray(res?.items) ? res.items : [];
+        for (const item of batch) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            collected.push(item);
+          }
+        }
+        if (typeof res?.totalMatched === "number") lastTotal = res.totalMatched;
+        else if (typeof res?.total === "number") lastTotal = res.total;
+        lastNextCursor = res?.nextCursor || null;
+        if (!lastNextCursor || collected.length >= targetCount) break;
+        cursor = lastNextCursor;
+      }
+    } catch (err) {
+      if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+        return { ok: false, stale: true, error: err };
+      }
+      if (opts.clearOnFailure || state.objectRevalidating || state.objectSyncedChangeGen !== state.serverChangeGen) {
+        state.objectEntries = [];
+        state.objectEntriesTotal = null;
+        state.objectEntriesCursor = null;
+        state.objectEntriesHasMore = false;
+      }
+      return { ok: false, stale: false, error: err };
+    }
+    if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+      return { ok: false, stale: true };
+    }
+    state.objectEntries = collected;
+    state.objectEntriesTotal = lastTotal;
+    state.objectEntriesCursor = lastNextCursor;
+    state.objectEntriesHasMore = Boolean(lastNextCursor);
+    state.objectEntriesDesiredCount = Math.max(25, targetCount, collected.length);
+    return { ok: true, stale: false };
+  }
+
   let res;
   try {
     res = await client.ls({
       ref: objRef,
-      limit,
+      limit: 25,
       cursor: reset ? undefined : (state.objectEntriesCursor || undefined),
       kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
         ? state.objectEntryKindFilter
@@ -5626,10 +6796,10 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       history: state.objectShowHistory ? "true" : undefined,
     });
   } catch (err) {
-    if (reqToken !== state.objectEntriesReqSeq || state.selectObjectSeq !== startObjSeq) {
+    if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
       return { ok: false, stale: true, error: err };
     }
-    if (reset && opts.clearOnFailure) {
+    if (reset && (opts.clearOnFailure || state.objectRevalidating || state.objectSyncedChangeGen !== state.serverChangeGen)) {
       state.objectEntries = [];
       state.objectEntriesTotal = null;
       state.objectEntriesCursor = null;
@@ -5637,17 +6807,19 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
     }
     return { ok: false, stale: false, error: err };
   }
-  if (reqToken !== state.objectEntriesReqSeq || state.selectObjectSeq !== startObjSeq) {
+  if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
     return { ok: false, stale: true };
   }
   const batch = Array.isArray(res?.items) ? res.items : [];
   if (reset) {
     state.objectEntries = batch;
+    state.objectEntriesDesiredCount = Math.max(25, batch.length);
   } else {
     const seen = new Set(state.objectEntries.map((x) => x.id));
     for (const item of batch) {
       if (!seen.has(item.id)) state.objectEntries.push(item);
     }
+    state.objectEntriesDesiredCount = Math.max(25, state.objectEntriesDesiredCount || 25, state.objectEntries.length);
   }
   state.objectEntriesTotal = typeof res?.totalMatched === "number"
     ? res.totalMatched
@@ -5658,21 +6830,37 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
 }
 
 async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
-  const mySeq = ++state.selectObjectSeq;
-  const isStaleNav = () =>
-    mySeq !== state.selectObjectSeq ||
-    (opts.expectedHydrateSeq !== undefined && opts.expectedHydrateSeq !== urlHydrateSeq);
+  const isSilentRefresh = Boolean(opts.silent && opts.expectedNavEpoch === undefined);
+  const myNavEpoch = opts.expectedNavEpoch !== undefined
+    ? opts.expectedNavEpoch
+    : (isSilentRefresh ? state.navEpoch : advanceNavEpoch());
   const prevRef = state.selectedObject?.ref || null;
   const isSameObject = Boolean(prevRef && prevRef === objRef);
+  const isStaleNav = () =>
+    myNavEpoch !== state.navEpoch ||
+    (isSilentRefresh && isSameObject && state.selectedObject?.ref !== objRef);
+  const showProgress = Boolean(opts.showProgress) || ((!opts.silent || Boolean(opts.revalidating)) && !opts.skipRender);
+  const progressToken = showProgress ? startWorkspaceNavProgress() : null;
   try {
-    const [res, streamRes] = await Promise.all([
-      client.show(objRef),
-      loadObjectEntries(objRef, true, {
-        preserveLoadedCount: Boolean(opts.preserveLoadedCount && isSameObject),
-        clearOnFailure: !isSameObject,
-      }),
-    ]);
-    if (isStaleNav()) return false;
+    let res = null;
+    let streamRes = null;
+    let syncedGen = state.serverChangeGen;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      syncedGen = state.serverChangeGen;
+      [res, streamRes] = await Promise.all([
+        client.show(objRef),
+        loadObjectEntries(objRef, true, {
+          preserveLoadedCount: Boolean(opts.preserveLoadedCount && isSameObject),
+          clearOnFailure: !isSameObject || Boolean(opts.revalidating),
+        }),
+      ]);
+      if (isStaleNav()) return false;
+      if (state.serverChangeGen === syncedGen) break;
+      res = null;
+      streamRes = null;
+    }
+    if (!res) return false;
+    if (progressToken !== null) stopWorkspaceNavProgress(progressToken);
     if (res?.refType === "object" && res.card) {
       const canonicalChanged = !prevRef || prevRef !== res.card.ref;
       if (!opts.keepSearch) {
@@ -5687,6 +6875,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.focusedEntry = null;
         state.selectedChain = null;
         state.previousObject = null;
+        state.actorActivity = null;
         state.unfiledTriageOpen = false;
       } else {
         teardownObjectNarrativeMarkdown();
@@ -5714,6 +6903,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.objectStaleCardHistoricMd = null;
         state.objectStaleCardHistoricCardId = null;
         state.objectEntriesLoadingMore = false;
+        state.objectEntriesDesiredCount = Math.max(25, state.objectEntries.length);
         state.objectShowHistory = false;
         state.objectEntryKindFilter = "all";
         resetObjectStreamSearch({ closeInput: true, silent: true });
@@ -5736,8 +6926,18 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       }
       // If initial loadObjectEntries failed or used a non-canonical ref and returned empty while counts.total > 0, retry with canonical ref
       if (streamRes && !streamRes.ok && res.card.ref && res.card.ref !== objRef) {
-        await loadObjectEntries(res.card.ref, true, { clearOnFailure: true });
+        streamRes = await loadObjectEntries(res.card.ref, true, { clearOnFailure: true });
         if (isStaleNav()) return false;
+      }
+      state.objectRevalidating = false;
+      if (streamRes && !streamRes.ok && !streamRes.stale) {
+        state.objectEntries = [];
+        state.objectEntriesCursor = null;
+        state.objectEntriesHasMore = false;
+        state.objectLoadError = streamRes.error?.message || st("loadObjectFailed");
+      } else {
+        state.objectLoadError = null;
+        state.objectSyncedChangeGen = syncedGen;
       }
       if (openInspector) {
         state.inspectorOpen = true;
@@ -5745,12 +6945,34 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.inspectorOpen = false;
       }
       if (!opts.skipUrlSync) syncUrlFromState(Boolean(opts.replaceUrl));
-      if (!opts.skipRender) render();
-      return true;
+      if (!opts.skipRender) {
+        if (!opts.silent && canonicalChanged) {
+          renderWithNav({ kind: "object-enter" });
+        } else {
+          render();
+        }
+      }
+      return !(streamRes && !streamRes.ok && !streamRes.stale);
     }
   } catch (err) {
-    if (!isStaleNav() && !opts.silent) {
-      showToast(err?.message || st("loadObjectFailed"));
+    if (!isStaleNav()) {
+      const wasStaleOrReval = Boolean(
+        opts.revalidating || state.objectRevalidating || state.objectSyncedChangeGen !== state.serverChangeGen,
+      );
+      if (wasStaleOrReval && state.selectedObject?.ref === objRef) {
+        state.objectRevalidating = false;
+        state.objectEntries = [];
+        state.objectEntriesCursor = null;
+        state.objectEntriesHasMore = false;
+        state.objectLoadError = err?.message || st("loadObjectFailed");
+        if (!opts.skipRender) render();
+      } else if (!opts.silent) {
+        showToast(err?.message || st("loadObjectFailed"));
+      }
+    }
+  } finally {
+    if (progressToken !== null) {
+      stopWorkspaceNavProgress(progressToken);
     }
   }
   return false;
@@ -5945,25 +7167,48 @@ function pickInitialReaderView(flat, requestedView) {
 }
 
 async function openEntryInCenter(entryId, opts = {}) {
+  const myNavEpoch = opts.expectedNavEpoch !== undefined
+    ? opts.expectedNavEpoch
+    : (opts.silent ? state.navEpoch : advanceNavEpoch());
+  const showProgress = Boolean(opts.showProgress) || !opts.silent;
+  const progressToken = showProgress ? startWorkspaceNavProgress() : null;
   try {
     if (!state.openEntry) {
       const wsScroll = document.querySelector(".workspace-scroll");
       if (wsScroll) state.savedListScrollTop = wsScroll.scrollTop;
     }
-    const fetched = await fetchFlatEntry(entryId);
+    let fetched = null;
+    let fetchedGen = state.serverChangeGen;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      fetchedGen = state.serverChangeGen;
+      fetched = await fetchFlatEntry(entryId);
+      if (state.navEpoch !== myNavEpoch) return;
+      if (state.serverChangeGen === fetchedGen) break;
+      // Intervening WS server change arrived while /v1/show was in flight: discard stale payload and re-fetch authoritative state.
+      fetched = null;
+    }
+    if (progressToken !== null) stopWorkspaceNavProgress(progressToken);
     if (!fetched) return;
     const { flat, chainRes } = fetched;
     const activeObj = state.selectedObject || state.previousObject;
-    if (opts.fromObject === false) {
+    if (opts.fromActor) {
       state.previousObject = null;
+    } else if (opts.fromObject === false) {
+      state.previousObject = null;
+      if (!opts.keepActor) {
+        state.actorActivity = null;
+      }
     } else if ((opts.fromObject || state.selectedObject) && activeObj) {
       state.previousObject = activeObj;
+      state.actorActivity = null;
     } else if (!state.previousObject) {
       state.previousObject = null;
     }
     state.selectedObject = null;
     state.focusedObjectRef = null;
     state.openEntry = flat;
+    state.readerSyncedChangeGen = fetchedGen;
+    state.readerRevalidatingError = null;
     state.focusedEntryId = flat.id;
     state.focusedEntry = flat;
     state.selectedChain = chainRes;
@@ -5979,26 +7224,153 @@ async function openEntryInCenter(entryId, opts = {}) {
     if (!opts.skipUrlSync) {
       syncUrlFromState(Boolean(opts.replaceUrl));
     }
-    render();
+    if (opts.silent) {
+      render();
+    } else {
+      renderWithNav({ kind: "reader-enter" });
+    }
   } catch (err) {
+    if (state.navEpoch !== myNavEpoch) return;
+    if (progressToken !== null) stopWorkspaceNavProgress(progressToken);
     showToast(err?.message || st("loadEntryFailed"));
+  } finally {
+    if (progressToken !== null) stopWorkspaceNavProgress(progressToken);
   }
 }
 
 function closeReaderToList(opts = {}) {
+  if (!opts.preserveNavEpoch) {
+    advanceNavEpoch();
+  }
   if (!state.openEntry) return;
   teardownStudioReader();
   const returnObj = opts.ignorePreviousObject ? null : state.previousObject;
   state.previousObject = null;
+  if (opts.ignorePreviousActor) {
+    state.actorActivity = null;
+  }
+  const returnActor = !returnObj ? state.actorActivity : null;
+  if (returnActor) {
+    // Physically clear cached rows while preserving loaded depth so failed or held revalidation can never redisplay redacted records.
+    returnActor.desiredCount = Math.max(
+      ACTOR_ACTIVITY_PAGE_SIZE,
+      returnActor.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
+      returnActor.items.length,
+    );
+    returnActor.items = [];
+    returnActor.nextCursor = null;
+    returnActor.hasMore = false;
+    returnActor.revalidating = true;
+    returnActor.status = "loading";
+    returnActor.error = null;
+  }
   state.openEntry = null;
+  state.readerRevalidatingError = null;
+  state.readerSyncedChangeGen = -1;
   state.focusedEntryId = null;
   state.focusedEntry = null;
   state.selectedChain = null;
   state.railCliCommand = null;
   state.readerObjectError = null;
-  if (returnObj) {
-    state.selectedObject = returnObj;
+  const hasActiveCanvasSearch = Boolean(
+    !returnActor && state.canvasSearch?.active && String(state.canvasSearch.q || "").trim(),
+  );
+  const hasActiveObjSearch = Boolean(
+    !hasActiveCanvasSearch && returnObj && String(state.objectStreamSearchQuery || "").trim(),
+  );
+  const hasActiveRealmSearch = Boolean(
+    !returnObj && !returnActor && !state.canvasSearch?.active && String(state.entrySearchFilter || "").trim(),
+  );
+  if (hasActiveCanvasSearch) {
+    if (returnObj) {
+      state.selectedObject = {
+        ...returnObj,
+        rules: [],
+        activeDecisions: { items: [], totalCount: 0 },
+        recentProposals: { items: [], totalCount: 0, olderCount: 0 },
+        pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
+        narrativeCard: null,
+      };
+      state.focusedObjectRef = returnObj.ref || null;
+      state.objectEntries = [];
+      state.objectEntriesCursor = null;
+      state.objectEntriesHasMore = false;
+      state.objectMentionsItems = [];
+      state.objectMentionsExpanded = false;
+      state.objectSyncedChangeGen = -1;
+    }
+    invalidateSearchGeneration(state.canvasSearch);
+    state.canvasSearch.items = [];
+    state.canvasSearch.highlights = {};
+    state.canvasSearch.scopeSummary = null;
+    state.canvasSearch.nextCursor = null;
+    state.canvasSearch.hasMore = false;
+    state.canvasSearch.executedSignature = "";
+    state.canvasSearch.syncedChangeGen = -1;
+    state.canvasSearch.status = "loading";
+    state.canvasSearch.error = null;
+  } else if (returnObj) {
+    state.objectEntriesDesiredCount = Math.max(
+      25,
+      state.objectEntriesDesiredCount || 25,
+      state.objectEntries.length,
+    );
+    // Keep only non-entry shell identity while revalidating; never flash stale rules/decisions/proposals/narrative/stream rows.
+    state.selectedObject = {
+      ...returnObj,
+      rules: [],
+      activeDecisions: { items: [], totalCount: 0 },
+      recentProposals: { items: [], totalCount: 0, olderCount: 0 },
+      pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
+      narrativeCard: null,
+    };
     state.focusedObjectRef = returnObj.ref || null;
+    state.objectEntries = [];
+    state.objectEntriesCursor = null;
+    state.objectEntriesHasMore = false;
+    state.objectMentionsItems = [];
+    state.objectMentionsExpanded = false;
+    state.objectRevalidating = true;
+    state.objectLoadError = null;
+    if (hasActiveObjSearch) {
+      cancelPendingObjectStreamSearchTimer();
+      state.objectStreamSearch.seq += 1;
+      abortInFlightObjectStreamSearch();
+      state.objectStreamSearch.items = [];
+      state.objectStreamSearch.highlights = {};
+      state.objectStreamSearch.nextCursor = null;
+      state.objectStreamSearch.hasMore = false;
+      state.objectStreamSearch.executedSignature = "";
+      state.objectStreamSearch.syncedChangeGen = -1;
+      state.objectStreamSearch.status = "loading";
+      state.objectStreamSearch.error = null;
+    }
+  } else if (!returnActor) {
+    if (hasActiveRealmSearch) {
+      cancelPendingRealmSearchTimer();
+      state.realmSearch.seq += 1;
+      abortInFlightRealmSearch();
+      state.realmSearch.items = [];
+      state.realmSearch.highlights = {};
+      state.realmSearch.nextCursor = null;
+      state.realmSearch.hasMore = false;
+      state.realmSearch.executedSignature = "";
+      state.realmSearch.syncedChangeGen = -1;
+      state.realmSearch.status = "loading";
+      state.realmSearch.error = null;
+    }
+    if (state.realmSyncedChangeGen !== state.serverChangeGen) {
+      state.realmEntriesDesiredCount = Math.max(
+        25,
+        state.realmEntriesDesiredCount || 25,
+        state.realmEntries.length,
+      );
+      state.realmEntries = [];
+      state.realmEntriesCursor = null;
+      state.realmEntriesHasMore = false;
+      state.realmEntriesRevalidating = true;
+      state.realmEntriesError = null;
+    }
   }
   state.restoreListScrollPending = true;
   if (!state.inspectorPinned) {
@@ -6007,7 +7379,466 @@ function closeReaderToList(opts = {}) {
   if (!opts.skipUrlSync) {
     syncUrlFromState(Boolean(opts.replaceUrl));
   }
-  render();
+  if (opts.silent) {
+    render();
+  } else {
+    renderWithNav({ kind: "reader-exit" });
+  }
+  if (returnActor && state.actorActivity === returnActor) {
+    const progressToken = opts.silent ? null : startWorkspaceNavProgress();
+    void requestActorActivitySync(returnActor, { immediate: true, forceFullWindow: true }).finally(() => {
+      if (progressToken !== null) stopWorkspaceNavProgress(progressToken);
+    });
+  } else if (hasActiveCanvasSearch) {
+    runCanvasSearch({ immediate: true, allowSingleChar: true });
+  } else if (returnObj && state.selectedObject?.ref === returnObj.ref) {
+    if (hasActiveObjSearch) {
+      runObjectStreamSearch(returnObj.ref, { immediate: true, allowSingleChar: true });
+    }
+    void selectObjectByRef(returnObj.ref, false, {
+      silent: true,
+      skipUrlSync: true,
+      preserveLoadedCount: true,
+      revalidating: true,
+    });
+  } else if (!returnActor) {
+    if (hasActiveRealmSearch) {
+      runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+    }
+    if (state.realmEntriesRevalidating) {
+      void selectRealm(state.activeRealmPath, undefined, {
+        background: true,
+        skipUrlSync: true,
+        preserveLoadedCount: true,
+      });
+    }
+  }
+}
+
+function getActorLivePulses(actorId) {
+  if (!actorId) return [];
+  const needle = normalizeActorKey(actorId);
+  const source = Array.isArray(state.pendingPulsePatch?.pulses)
+    ? state.pendingPulsePatch.pulses
+    : (state.pulses || []);
+  return source
+    .filter((p) => p && normalizeActorKey(p.actorId) === needle)
+    .slice()
+    .sort(comparePulsesByActionTime);
+}
+
+function actorActivityItemFilterKey(item) {
+  if (!item) return "entry";
+  if (item.sourceType === "seabed") return "raw";
+  return kindMeta(item.kind).key;
+}
+
+function getFilteredActorActivityItems() {
+  const aa = state.actorActivity;
+  if (!aa || aa.revalidating || !Array.isArray(aa.items)) return [];
+  const kf = aa.kindFilter || "all";
+  if (kf === "all") return aa.items;
+  return aa.items.filter((item) => actorActivityItemFilterKey(item) === kf);
+}
+
+const ACTOR_ACTIVITY_PAGE_SIZE = 30;
+const ACTOR_ACTIVITY_REFRESH_PAGE_SIZE = 50;
+const ACTOR_ACTIVITY_DEEP_DEBOUNCE_MS = 120;
+
+function isActorActivityActiveCenterView(aa) {
+  return Boolean(
+    aa &&
+      state.actorActivity === aa &&
+      !state.openEntry &&
+      !state.selectedObject &&
+      !state.canvasSearch.active,
+  );
+}
+
+function commitActorActivityUiIfVisible(aa) {
+  if (!isActorActivityActiveCenterView(aa)) return;
+  if (!hydrateActorActivityPageInPlace()) {
+    render();
+  }
+}
+
+function requestActorActivitySync(aa, opts = {}) {
+  if (!aa || state.actorActivity !== aa) return Promise.resolve(false);
+  aa.syncDirty = true;
+  if (opts.forceFullWindow) {
+    aa.forceFullWindowNext = true;
+  }
+  if (aa.syncDebounceTimer) {
+    clearTimeout(aa.syncDebounceTimer);
+    aa.syncDebounceTimer = null;
+  }
+  if (aa.syncInFlight && aa.syncPromise) {
+    return aa.syncPromise;
+  }
+  const immediate = opts.immediate !== false;
+  if (!immediate && !aa.syncInFlight && (aa.desiredCount || 0) > ACTOR_ACTIVITY_REFRESH_PAGE_SIZE) {
+    return new Promise((resolve) => {
+      aa.syncDebounceTimer = setTimeout(() => {
+        aa.syncDebounceTimer = null;
+        void runActorActivitySync(aa, opts).then(resolve);
+      }, ACTOR_ACTIVITY_DEEP_DEBOUNCE_MS);
+    });
+  }
+  return runActorActivitySync(aa, opts);
+}
+
+function runActorActivitySync(aa, opts = {}) {
+  if (!aa || state.actorActivity !== aa) return Promise.resolve(false);
+  if (aa.syncInFlight && aa.syncPromise) return aa.syncPromise;
+  aa.syncInFlight = true;
+  const p = (async () => {
+    let lastOk = true;
+    try {
+      while (state.actorActivity === aa && aa.syncDirty) {
+        aa.syncDirty = false;
+        const forceFull = Boolean(opts.forceFullWindow || aa.forceFullWindowNext);
+        aa.forceFullWindowNext = false;
+        const startGen = state.serverChangeGen;
+        const startKind = aa.kindFilter || "all";
+        const kindParam = startKind !== "all" ? { kind: startKind } : {};
+        const desired = Math.max(ACTOR_ACTIVITY_PAGE_SIZE, aa.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE, aa.items.length);
+        const canFastAppend = Boolean(
+          !forceFull &&
+            !aa.revalidating &&
+            aa.items.length > 0 &&
+            aa.items.length < desired &&
+            aa.nextCursor &&
+            aa.syncedChangeGen === startGen &&
+            aa.syncedKind === startKind,
+        );
+
+        if (canFastAppend) {
+          aa.status = "loading-more";
+          try {
+            const stepLimit = Math.min(50, Math.max(ACTOR_ACTIVITY_PAGE_SIZE, desired - aa.items.length));
+            const res = await client.actors.activity(aa.actorId, {
+              limit: stepLimit,
+              cursor: aa.nextCursor,
+              ...kindParam,
+            });
+            if (state.actorActivity !== aa) return false;
+            if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
+              aa.syncDirty = true;
+              continue;
+            }
+            if (res?.actor) {
+              if (res.actor.id) aa.actorId = res.actor.id;
+              if (res.actor.displayName) aa.displayName = res.actor.displayName;
+              if (res.actor.kind === "human" || res.actor.kind === "agent") aa.actorKind = res.actor.kind;
+            }
+            const batch = Array.isArray(res?.items) ? res.items : [];
+            const seen = new Set(aa.items.map((x) => x.id));
+            for (const item of batch) {
+              if (!seen.has(item.id)) aa.items.push(item);
+            }
+            aa.nextCursor = res?.nextCursor || null;
+            aa.hasMore = Boolean(aa.nextCursor);
+            aa.status = "done";
+            aa.error = null;
+            lastOk = true;
+            if (aa.items.length < (aa.desiredCount || 0) && aa.nextCursor) {
+              aa.syncDirty = true;
+            }
+            commitActorActivityUiIfVisible(aa);
+          } catch (err) {
+            if (state.actorActivity !== aa) return false;
+            if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
+              aa.syncDirty = true;
+              continue;
+            }
+            aa.status = "done";
+            aa.error = err?.message || st("actorActivityLoadFailed");
+            lastOk = false;
+            commitActorActivityUiIfVisible(aa);
+          }
+          continue;
+        }
+
+        // Authoritative full-window sync across the entire loaded depth (zero arbitrary page cap)
+        const collected = [];
+        const seen = new Set();
+        let cursor = undefined;
+        let lastNextCursor = null;
+        let resolvedActor = null;
+        let abortedForNewerChange = false;
+        try {
+          while (state.actorActivity === aa) {
+            const currentDesired = Math.max(
+              ACTOR_ACTIVITY_PAGE_SIZE,
+              aa.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
+              aa.revalidating ? 0 : aa.items.length,
+            );
+            const pageSize = currentDesired > ACTOR_ACTIVITY_PAGE_SIZE
+              ? ACTOR_ACTIVITY_REFRESH_PAGE_SIZE
+              : ACTOR_ACTIVITY_PAGE_SIZE;
+            const res = await client.actors.activity(aa.actorId, {
+              limit: pageSize,
+              cursor,
+              ...kindParam,
+            });
+            if (state.actorActivity !== aa) return false;
+            if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
+              abortedForNewerChange = true;
+              aa.syncDirty = true;
+              break;
+            }
+            if (res?.actor) {
+              if (!resolvedActor) {
+                resolvedActor = { ...res.actor };
+              } else {
+                if (res.actor.displayName && !resolvedActor.displayName) {
+                  resolvedActor.displayName = res.actor.displayName;
+                }
+                if ((res.actor.kind === "human" || res.actor.kind === "agent") && !resolvedActor.kind) {
+                  resolvedActor.kind = res.actor.kind;
+                }
+              }
+            }
+            const batch = Array.isArray(res?.items) ? res.items : [];
+            for (const item of batch) {
+              if (!seen.has(item.id)) {
+                seen.add(item.id);
+                collected.push(item);
+              }
+            }
+            lastNextCursor = res?.nextCursor || null;
+            if (!lastNextCursor) break;
+            const updatedDesired = Math.max(
+              ACTOR_ACTIVITY_PAGE_SIZE,
+              aa.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
+              aa.revalidating ? 0 : aa.items.length,
+            );
+            if (collected.length >= updatedDesired) break;
+            cursor = lastNextCursor;
+          }
+          if (state.actorActivity !== aa) return false;
+          if (abortedForNewerChange || state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
+            aa.syncDirty = true;
+            continue;
+          }
+          const prevMeta = (aa.actorId || "") + "|" + (aa.displayName || "") + "|" + (aa.actorKind || "");
+          if (resolvedActor) {
+            if (resolvedActor.id) aa.actorId = resolvedActor.id;
+            if (resolvedActor.displayName) {
+              aa.displayName = resolvedActor.displayName;
+            } else if (collected.length === 0 && getActorLivePulses(aa.actorId).length === 0) {
+              aa.displayName = null;
+            }
+            if (resolvedActor.kind === "human" || resolvedActor.kind === "agent") {
+              aa.actorKind = resolvedActor.kind;
+            } else if (collected.length === 0 && getActorLivePulses(aa.actorId).length === 0) {
+              aa.actorKind = null;
+            }
+          }
+          const nextMeta = (aa.actorId || "") + "|" + (aa.displayName || "") + "|" + (aa.actorKind || "");
+          const prevSig = actorActivityItemsSignature(aa.items);
+          const nextSig = actorActivityItemsSignature(collected);
+          const prevCursor = aa.nextCursor || null;
+          const wasLoading = aa.status !== "done" || Boolean(aa.revalidating);
+          aa.items = collected;
+          aa.nextCursor = lastNextCursor;
+          aa.hasMore = Boolean(lastNextCursor);
+          aa.syncedChangeGen = startGen;
+          aa.syncedKind = startKind;
+          aa.revalidating = false;
+          aa.status = "done";
+          aa.error = null;
+          lastOk = true;
+          if (wasLoading || prevSig !== nextSig || prevCursor !== lastNextCursor || prevMeta !== nextMeta) {
+            commitActorActivityUiIfVisible(aa);
+          }
+        } catch (err) {
+          if (state.actorActivity !== aa) return false;
+          const cacheIsStale = Boolean(aa.revalidating || aa.syncedChangeGen !== state.serverChangeGen);
+          aa.revalidating = false;
+          if (cacheIsStale) {
+            aa.items = [];
+            aa.nextCursor = null;
+            aa.hasMore = false;
+          }
+          aa.status = aa.items.length === 0 ? "error" : "done";
+          aa.error = err?.message || st("actorActivityLoadFailed");
+          lastOk = false;
+          commitActorActivityUiIfVisible(aa);
+        }
+        opts = {};
+      }
+    } finally {
+      aa.syncInFlight = false;
+      aa.syncPromise = null;
+      if (aa.status === "loading-more") {
+        aa.status = "done";
+        commitActorActivityUiIfVisible(aa);
+      }
+    }
+    return lastOk;
+  })();
+  aa.syncPromise = p;
+  return p;
+}
+
+async function openActorActivityInCenter(actorId, opts = {}) {
+  const cleanId = String(actorId || "").trim();
+  if (!cleanId) return false;
+  closePopover();
+  if (typeof window !== "undefined" && window.innerWidth <= 780) {
+    if (state.presenceDrawerOpen && typeof togglePresenceDrawer === "function") {
+      togglePresenceDrawer(false, { immediate: true });
+    }
+    if (state.mobileNavOpen) {
+      closeMobileNav({ returnFocus: false });
+    }
+  }
+  const cleanKey = normalizeActorKey(cleanId);
+  const myNavEpoch = opts.expectedNavEpoch !== undefined
+    ? opts.expectedNavEpoch
+    : (opts.silent ? state.navEpoch : advanceNavEpoch());
+  const sameActor = Boolean(
+    state.actorActivity &&
+      normalizeActorKey(state.actorActivity.actorId) === cleanKey &&
+      !state.openEntry &&
+      !state.selectedObject &&
+      !state.canvasSearch.active,
+  );
+
+  invalidateSearchGeneration(state.canvasSearch);
+  state.canvasSearch.active = false;
+  activeCanvasSearchUpdater = null;
+  if (!opts.keepReader) {
+    teardownStudioReader();
+    state.openEntry = null;
+  }
+  teardownObjectNarrativeMarkdown();
+  state.selectedObject = null;
+  state.selectedObjectActivePeers = [];
+  state.previousObject = null;
+  state.unfiledTriageOpen = false;
+  state.focusedEntryId = null;
+  state.focusedEntry = null;
+  state.focusedObjectRef = null;
+  state.selectedChain = null;
+  state.railCliCommand = null;
+  if (!state.inspectorPinned && !opts.keepReader) {
+    state.inspectorOpen = false;
+  }
+
+  const liveMatches = getActorLivePulses(cleanId);
+  const hintDisplayName =
+    opts.displayName ||
+    liveMatches.find((p) => p.actorDisplayName)?.actorDisplayName ||
+    (normalizeActorKey(state.whoami?.actor?.id) === cleanKey
+      ? (state.whoami.actor.displayName || null)
+      : null) ||
+    (sameActor ? state.actorActivity?.displayName : null) ||
+    null;
+  const hintKind =
+    opts.actorKind ||
+    liveMatches[0]?.actorKind ||
+    (normalizeActorKey(state.whoami?.actor?.id) === cleanKey
+      ? (state.whoami.actor.kind || null)
+      : null) ||
+    (sameActor ? state.actorActivity?.actorKind : null) ||
+    null;
+
+  if (state.actorActivity?.syncDebounceTimer) {
+    clearTimeout(state.actorActivity.syncDebounceTimer);
+  }
+  const prevItems = sameActor && Array.isArray(state.actorActivity?.items)
+    ? state.actorActivity.items
+    : [];
+  const prevDesired = sameActor
+    ? Math.max(ACTOR_ACTIVITY_PAGE_SIZE, state.actorActivity?.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE, prevItems.length)
+    : ACTOR_ACTIVITY_PAGE_SIZE;
+  const prevKind = sameActor ? (state.actorActivity?.kindFilter || "all") : "all";
+  const aa = {
+    actorId: liveMatches[0]?.actorId || cleanId,
+    displayName: hintDisplayName,
+    actorKind: hintKind === "human" || hintKind === "agent" ? hintKind : null,
+    focusSessionId: opts.focusSessionId || null,
+    items: prevItems,
+    nextCursor: sameActor ? (state.actorActivity?.nextCursor || null) : null,
+    hasMore: sameActor ? Boolean(state.actorActivity?.hasMore) : false,
+    kindFilter: prevKind,
+    syncedKind: sameActor ? (state.actorActivity?.syncedKind || prevKind) : "all",
+    status: prevItems.length > 0 ? "done" : "loading",
+    revalidating: false,
+    error: null,
+    desiredCount: prevDesired,
+    syncedChangeGen: -1,
+    syncInFlight: false,
+    syncPromise: null,
+    syncDirty: false,
+    forceFullWindowNext: false,
+    syncDebounceTimer: null,
+  };
+  state.actorActivity = aa;
+
+  if (!opts.skipUrlSync) {
+    syncUrlFromState(Boolean(opts.replaceUrl));
+  }
+  if (!opts.skipRender) {
+    if (opts.silent || sameActor) {
+      if (!hydrateActorActivityPageInPlace()) {
+        render();
+      }
+    } else {
+      renderWithNav({ kind: "actor-enter" });
+    }
+  }
+
+  const showProgress = Boolean(opts.showProgress) || (!opts.silent && !opts.skipRender);
+  const progressToken = showProgress ? startWorkspaceNavProgress() : null;
+  try {
+    return await requestActorActivitySync(aa, { immediate: true, forceFullWindow: true });
+  } finally {
+    if (progressToken !== null) {
+      stopWorkspaceNavProgress(progressToken);
+    }
+  }
+}
+
+function closeActorActivityView(opts = {}) {
+  if (!opts.preserveNavEpoch) {
+    advanceNavEpoch();
+  }
+  if (!state.actorActivity) return;
+  if (state.actorActivity.syncDebounceTimer) {
+    clearTimeout(state.actorActivity.syncDebounceTimer);
+  }
+  state.actorActivity = null;
+  const triggerUnderlyingRevalidate = !opts.skipRender && typeof prepareUnderlyingSurfaceRevalidationIfStale === "function"
+    ? prepareUnderlyingSurfaceRevalidationIfStale()
+    : null;
+  if (!opts.skipUrlSync) {
+    syncUrlFromState(Boolean(opts.replaceUrl));
+  }
+  if (!opts.skipRender) {
+    if (opts.silent) {
+      render();
+    } else {
+      renderWithNav({ kind: "reader-exit" });
+    }
+    if (typeof triggerUnderlyingRevalidate === "function") {
+      triggerUnderlyingRevalidate();
+    }
+  }
+}
+
+function actorActivityItemsSignature(items) {
+  return (items || [])
+    .map((x) => [x.id, x.status, x.title || "", x.snippet || "", x.realmPath || "", (x.about || []).join("|")].join(":"))
+    .join("\n");
+}
+
+async function refreshActorActivityBackground() {
+  const aa = state.actorActivity;
+  if (!aa || !aa.actorId) return;
+  await requestActorActivitySync(aa, { immediate: false });
 }
 
 async function focusEntryInList(entryId, summaryHint = null) {
@@ -6029,7 +7860,14 @@ async function focusEntryInList(entryId, summaryHint = null) {
     }
   });
   try {
-    const fetched = await fetchFlatEntry(entryId);
+    let fetched = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fetchStartGen = state.serverChangeGen;
+      fetched = await fetchFlatEntry(entryId);
+      if (state.focusedEntryId !== entryId) return;
+      if (state.serverChangeGen === fetchStartGen) break;
+      fetched = null;
+    }
     if (!fetched || state.focusedEntryId !== entryId) return;
     state.focusedEntry = fetched.flat;
     state.selectedChain = fetched.chainRes;
@@ -6043,27 +7881,95 @@ async function selectEntryById(entryId, _openInspector = true, fromObject = fals
   await openEntryInCenter(entryId, { fromObject });
 }
 
+async function revalidateOpenEntryOnWsChange(entryId) {
+  if (!entryId || state.openEntry?.id !== entryId) return;
+  const reqSeq = ++state.readerRevalidateSeq;
+  try {
+    let fetched = null;
+    let startGen = state.serverChangeGen;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      startGen = state.serverChangeGen;
+      fetched = await fetchFlatEntry(entryId);
+      if (reqSeq !== state.readerRevalidateSeq || state.openEntry?.id !== entryId) return;
+      if (state.serverChangeGen === startGen) break;
+      fetched = null;
+    }
+    if (reqSeq !== state.readerRevalidateSeq || state.openEntry?.id !== entryId) return;
+    if (!fetched?.flat) {
+      closeReaderToList({ silent: true });
+      return;
+    }
+    const nextFlat = fetched.flat;
+    const changed =
+      Boolean(state.readerRevalidatingError) ||
+      nextFlat.body !== state.openEntry.body ||
+      nextFlat.title !== state.openEntry.title ||
+      nextFlat.status !== state.openEntry.status ||
+      nextFlat.redactedAt !== state.openEntry.redactedAt ||
+      nextFlat.updatedAt !== state.openEntry.updatedAt ||
+      entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.openEntry);
+    state.readerSyncedChangeGen = startGen;
+    state.readerRevalidatingError = null;
+    if (changed) {
+      state.openEntry = nextFlat;
+      state.focusedEntry = nextFlat;
+      state.selectedChain = fetched.chainRes;
+      render();
+    }
+  } catch (err) {
+    if (reqSeq !== state.readerRevalidateSeq || state.openEntry?.id !== entryId) return;
+    if (err?.status === 404 || err?.status === 403) {
+      closeReaderToList({ silent: true });
+      return;
+    }
+    // Revalidation failed after WS change (e.g. 503): strip unverified title/body so redacted text cannot persist.
+    state.readerRevalidatingError = err?.message || st("loadEntryFailed");
+    state.openEntry = {
+      ...state.openEntry,
+      title: "",
+      body: "",
+      snippet: "",
+    };
+    state.focusedEntry = state.openEntry;
+    render();
+  }
+}
+
 async function refreshAll(opts = {}) {
   const startSeq = state.selectRealmSeq;
   ensureCollapsedRealmsLoaded();
   ensureExpandedObjectKindsLoaded();
   const pulseReqSeq = ++state.pulseListSeq;
-  const [treeRes, pulseRes] = await Promise.all([
+  const pulseStartGen = state.serverChangeGen;
+  // Decouple MindPulse refresh from /v1/tree so a slow or failing /v1/tree cannot stall live pulse freshness.
+  const pulsePromise = client.pulse
+    .list()
+    .then((pulseRes) => {
+      if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+        applyPulsePayload(pulseRes, Boolean(opts.background), pulseStartGen);
+        if (opts.background) {
+          updatePresencePanel();
+          updateActorLiveSectionInPlace();
+        }
+      }
+      return pulseRes;
+    })
+    .catch(() => null);
+  const [treeRes] = await Promise.all([
     client.tree({ ref: "/", depth: "all", objects: true }),
-    client.pulse.list().catch(() => null),
+    pulsePromise,
   ]);
-  if (opts.background && state.selectRealmSeq !== startSeq) return;
   state.realms = treeRes.realms || [];
   state.realmTree = Array.isArray(treeRes.realmTree) ? treeRes.realmTree : [];
   state.realmCounts = flattenRealmTreeCounts(state.realmTree);
   rebuildVisibleObjectIndexes(treeRes.objectTree, treeRes.objects);
-  if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
-    applyPulsePayload(pulseRes, Boolean(opts.background));
-  }
   state.hasInboxRealm = state.realms.some((r) => r.path === "/inbox");
+  if (opts.background && (state.selectRealmSeq !== startSeq || state.foregroundRealmInFlight > 0)) {
+    return;
+  }
   if (state.hasInboxRealm) {
     const lsInbox = await client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }));
-    if (opts.background && state.selectRealmSeq !== startSeq) return;
+    if (opts.background && (state.selectRealmSeq !== startSeq || state.foregroundRealmInFlight > 0)) return;
     state.inboxEntries = lsInbox.items || [];
   } else {
     state.inboxEntries = [];
@@ -6072,25 +7978,74 @@ async function refreshAll(opts = {}) {
   const targetPath = state.realms.some((r) => r.path === desiredRealm)
     ? desiredRealm
     : (state.realms[0]?.path || "/");
-  const activeObjRef = state.selectedObject?.ref || null;
   const keepCount = Boolean(
-    opts.preserveLoadedCount ?? (targetPath === state.activeRealmPath && state.realmEntries.length > 25),
+    opts.preserveLoadedCount ?? (
+      targetPath === state.activeRealmPath &&
+      Math.max(state.realmEntriesDesiredCount || 25, state.realmEntries.length) > 25
+    ),
   );
-  await selectRealm(targetPath, opts.tab || (state.unfiledTriageOpen ? "unfiled" : state.activeTab), {
-    keepReader: Boolean(opts.keepReader ?? state.openEntry),
-    keepObject: Boolean(opts.keepObject ?? activeObjRef),
-    keepUnfiled: Boolean(state.unfiledTriageOpen),
-    preserveLoadedCount: keepCount,
-    skipUrlSync: Boolean(opts.skipUrlSync),
-    replaceUrl: Boolean(opts.replaceUrl),
-    background: Boolean(opts.background),
-  });
-  if (activeObjRef && state.selectedObject?.ref === activeObjRef && !state.openEntry) {
-    await selectObjectByRef(activeObjRef, false, {
+  await selectRealm(
+    targetPath,
+    opts.background ? opts.tab : (opts.tab || (state.unfiledTriageOpen ? "unfiled" : state.activeTab)),
+    {
+      keepReader: opts.background ? Boolean(state.openEntry) : Boolean(opts.keepReader ?? state.openEntry),
+      keepObject: opts.background ? Boolean(state.selectedObject) : Boolean(opts.keepObject ?? state.selectedObject),
+      keepActor: opts.background ? Boolean(state.actorActivity) : Boolean(opts.keepActor ?? state.actorActivity),
+      keepSearch: Boolean(state.canvasSearch?.active),
+      keepUnfiled: Boolean(state.unfiledTriageOpen),
+      preserveLoadedCount: keepCount,
+      preserveNavEpoch: true,
+      skipUrlSync: Boolean(opts.skipUrlSync),
+      replaceUrl: Boolean(opts.replaceUrl),
+      background: Boolean(opts.background),
+    },
+  );
+  if (opts.background && state.foregroundRealmInFlight > 0) return;
+  const liveObjRef = state.selectedObject?.ref || null;
+  const canvasForeground = Boolean(!state.openEntry && state.canvasSearch?.active);
+  if (liveObjRef && !state.openEntry) {
+    await selectObjectByRef(liveObjRef, false, {
+      keepSearch: canvasForeground,
+      skipRender: canvasForeground,
       skipUrlSync: true,
-      preserveLoadedCount: state.objectEntries.length > 25,
-      silent: Boolean(opts.background),
+      preserveLoadedCount: Math.max(state.objectEntriesDesiredCount || 25, state.objectEntries.length) > 25,
+      silent: true,
     });
+    if (
+      state.selectedObject?.ref === liveObjRef &&
+      !state.openEntry &&
+      !state.canvasSearch?.active &&
+      String(state.objectStreamSearchQuery || "").trim() &&
+      isSearchServerStale(state.objectStreamSearch)
+    ) {
+      runObjectStreamSearch(liveObjRef, { immediate: true, allowSingleChar: true });
+    }
+  } else if (state.actorActivity) {
+    await refreshActorActivityBackground();
+  } else if (
+    !state.openEntry &&
+    !state.canvasSearch?.active &&
+    state.activeTab === "entries" &&
+    String(state.entrySearchFilter || "").trim() &&
+    isSearchServerStale(state.realmSearch)
+  ) {
+    runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+  }
+  if (
+    !state.openEntry &&
+    state.canvasSearch?.active &&
+    String(state.canvasSearch.q || "").trim() &&
+    isSearchServerStale(state.canvasSearch)
+  ) {
+    runCanvasSearch({ immediate: true, allowSingleChar: true, background: Boolean(opts.background) });
+  }
+  if (
+    state.modal === "search" &&
+    !state.search.objectOnly &&
+    String(state.search.q || "").trim() &&
+    isSearchServerStale(state.search)
+  ) {
+    scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
   }
 }
 
@@ -6394,6 +8349,28 @@ function renderAuthScreen() {
   brand.appendChild(word);
   card.appendChild(brand);
 
+  if (state.readerRevalidatingError) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "reader-revalidation-error";
+    errBox.setAttribute("role", "alert");
+    const errMsg = document.createElement("span");
+    errMsg.textContent = state.readerRevalidatingError;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      void revalidateOpenEntryOnWsChange(e.id);
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    canvas.appendChild(errBox);
+    scroll.appendChild(canvas);
+    main.appendChild(scroll);
+    return main;
+  }
+
   const h1 = document.createElement("h1");
   h1.className = "auth-title";
   h1.textContent = state.oidcEnabled ? st("authTitleSso") : st("authTitleCli");
@@ -6463,8 +8440,17 @@ function buildPresencePane() {
   }
   recomputePresenceData();
 
+  const computePaneClass = () => {
+    const effCollapsed = Boolean(state.presenceCollapsed && !state.presenceDrawerOpen);
+    return (
+      "presence-pane" +
+      (effCollapsed ? " collapsed" : "") +
+      (state.presenceDrawerOpen ? " is-drawer" : "")
+    );
+  };
+
   const presencePane = document.createElement("section");
-  presencePane.className = "presence-pane" + (state.presenceCollapsed ? " collapsed" : "");
+  presencePane.className = computePaneClass();
   presencePane.dataset.ui = "presence-pane";
   presencePane.addEventListener("mouseenter", () => {
     state.presenceHovered = true;
@@ -6485,7 +8471,7 @@ function buildPresencePane() {
   toggleSectionBtn.type = "button";
   toggleSectionBtn.className = "presence-collapse-btn";
   toggleSectionBtn.dataset.ui = "presence-section-toggle";
-  toggleSectionBtn.setAttribute("aria-expanded", String(!state.presenceCollapsed));
+  toggleSectionBtn.setAttribute("aria-expanded", String(!(state.presenceCollapsed && !state.presenceDrawerOpen)));
   toggleSectionBtn.appendChild(ICONS.chevronRight(14));
   const pLbl = document.createElement("span");
   pLbl.textContent = st("presence");
@@ -6499,6 +8485,10 @@ function buildPresencePane() {
     toggleSectionBtn.appendChild(totalCnt);
   }
   toggleSectionBtn.addEventListener("click", () => {
+    if (state.presenceDrawerOpen && typeof togglePresenceDrawer === "function") {
+      togglePresenceDrawer(false);
+      return;
+    }
     state.presenceCollapsed = !state.presenceCollapsed;
     try {
       if (typeof localStorage !== "undefined") {
@@ -6512,7 +8502,36 @@ function buildPresencePane() {
   });
   presenceHeader.appendChild(toggleSectionBtn);
 
-  let pScroll = !state.presenceCollapsed ? document.createElement("div") : null;
+  const presenceHeaderActions = document.createElement("div");
+  presenceHeaderActions.className = "presence-header-actions";
+
+  const modeSwitchSlot = document.createElement("div");
+  modeSwitchSlot.className = "presence-mode-slot";
+  presenceHeaderActions.appendChild(modeSwitchSlot);
+
+  const drawerBtn = document.createElement("button");
+  drawerBtn.type = "button";
+  drawerBtn.className = "presence-drawer-btn";
+  drawerBtn.dataset.ui = "presence-drawer-toggle";
+  const syncDrawerBtnMeta = () => {
+    const isOpen = Boolean(state.presenceDrawerOpen);
+    const tip = isOpen ? st("collapsePresenceDrawer") : st("expandPresenceDrawer");
+    drawerBtn.title = tip;
+    drawerBtn.setAttribute("aria-label", tip);
+    drawerBtn.setAttribute("aria-expanded", String(isOpen));
+  };
+  drawerBtn.appendChild(ICONS.drawerUp(13));
+  syncDrawerBtnMeta();
+  drawerBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (typeof togglePresenceDrawer === "function") {
+      togglePresenceDrawer();
+    }
+  });
+  presenceHeaderActions.appendChild(drawerBtn);
+  presenceHeader.appendChild(presenceHeaderActions);
+
+  let pScroll = !(state.presenceCollapsed && !state.presenceDrawerOpen) ? document.createElement("div") : null;
   if (pScroll) {
     pScroll.className = "presence-scroll";
     pScroll.dataset.ui = "presence-scroll";
@@ -6538,13 +8557,32 @@ function buildPresencePane() {
     const actionTs = getSessionActionTimestamp(s);
     const compactTime = formatCompactActionTime(actionTs);
 
+    const activeActorId = state.actorActivity?.actorId
+      ? String(state.actorActivity.actorId).trim().toLowerCase()
+      : "";
+    const activeFocusSessionId = state.actorActivity?.focusSessionId || "";
+    const isSessionSelected = Boolean(
+      activeActorId &&
+        !state.openEntry &&
+        !state.selectedObject &&
+        !state.canvasSearch?.active &&
+        String(s.actorId || "").trim().toLowerCase() === activeActorId &&
+        (activeFocusSessionId ? s.sessionId === activeFocusSessionId : !opts.nested),
+    );
     const row = document.createElement("button");
     row.type = "button";
-    row.className = "presence-session-row" + (opts.nested ? " is-nested" : "") + (opts.isPreview ? " is-preview" : "");
+    row.className =
+      "presence-session-row" +
+      (opts.nested ? " is-nested" : "") +
+      (opts.isPreview ? " is-preview" : "") +
+      (isSessionSelected ? " active" : "");
     row.dataset.ui = opts.isPreview ? "actor-collapsed-preview" : "presence-session-row";
     row.dataset.sessionId = s.sessionId || "";
     row.dataset.actorId = s.actorId || "";
     row.dataset.actionKind = actionMeta.kind;
+    if (isSessionSelected) {
+      row.setAttribute("aria-current", "page");
+    }
 
     if (!opts.isPreview) {
       const sDot = document.createElement("span");
@@ -6596,6 +8634,14 @@ function buildPresencePane() {
 
     row.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (typeof openActorActivityInCenter === "function") {
+        void openActorActivityInCenter(s.actorId, {
+          focusSessionId: s.sessionId || null,
+          displayName: resolvedGroup.actorDisplayName || null,
+          actorKind: resolvedGroup.actorKind || null,
+        });
+        return;
+      }
       state.popover = {
         kind: "member-card",
         anchorRect: rectOf(row),
@@ -6768,10 +8814,24 @@ function buildPresencePane() {
           groupEl.className = "presence-actor-group" + (isActorCollapsed ? " is-collapsed" : "");
           groupEl.dataset.actorGroup = g.actorId;
 
+          const activeActorId = state.actorActivity?.actorId
+            ? String(state.actorActivity.actorId).trim().toLowerCase()
+            : "";
+          const isActorSelected = Boolean(
+            activeActorId &&
+              !state.openEntry &&
+              !state.selectedObject &&
+              !state.canvasSearch?.active &&
+              String(g.actorId || "").trim().toLowerCase() === activeActorId,
+          );
           const row = document.createElement("div");
-          row.className = "member-row presence-actor-row";
+          row.className = "member-row presence-actor-row" + (isActorSelected ? " active" : "");
+          row.dataset.ui = "presence-actor-row";
           row.dataset.actorId = g.actorId;
           row.tabIndex = 0;
+          if (isActorSelected) {
+            row.setAttribute("aria-current", "page");
+          }
 
           const left = document.createElement("div");
           left.className = "member-left";
@@ -6859,6 +8919,13 @@ function buildPresencePane() {
 
           row.addEventListener("click", (ev) => {
             ev.stopPropagation();
+            if (typeof openActorActivityInCenter === "function") {
+              void openActorActivityInCenter(g.actorId, {
+                displayName: g.actorDisplayName || null,
+                actorKind: g.actorKind || null,
+              });
+              return;
+            }
             state.popover = {
               kind: "member-card",
               anchorRect: rectOf(row),
@@ -6868,6 +8935,26 @@ function buildPresencePane() {
               singleSession: false,
             };
             renderPopoverLayer();
+          });
+          row.addEventListener("keydown", (ev) => {
+            if (
+              ev.target &&
+              ev.target !== row &&
+              typeof ev.target.closest === "function" &&
+              ev.target.closest("button, a, input")
+            ) {
+              return;
+            }
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (typeof openActorActivityInCenter === "function") {
+                void openActorActivityInCenter(g.actorId, {
+                  displayName: g.actorDisplayName || null,
+                  actorKind: g.actorKind || null,
+                });
+              }
+            }
           });
           row.addEventListener("contextmenu", (ev) => {
             ev.preventDefault();
@@ -6980,9 +9067,9 @@ function buildPresencePane() {
     });
   }
 
-  if (!state.presenceCollapsed) {
+  if (!(state.presenceCollapsed && !state.presenceDrawerOpen)) {
     segEl = buildModeSwitchEl();
-    presenceHeader.appendChild(segEl);
+    modeSwitchSlot.appendChild(segEl);
   }
   presencePane.appendChild(presenceHeader);
 
@@ -6999,11 +9086,13 @@ function buildPresencePane() {
       state.presenceScrollTop = pScroll.scrollTop || 0;
     }
     recomputePresenceData();
-    presencePane.className = "presence-pane" + (state.presenceCollapsed ? " collapsed" : "");
-    toggleSectionBtn.setAttribute("aria-expanded", String(!state.presenceCollapsed));
+    const effCollapsed = Boolean(state.presenceCollapsed && !state.presenceDrawerOpen);
+    presencePane.className = computePaneClass();
+    toggleSectionBtn.setAttribute("aria-expanded", String(!effCollapsed));
     pLbl.textContent = st("presence");
+    syncDrawerBtnMeta();
 
-    const showCount = state.pulses.length > 0 || state.presenceCollapsed;
+    const showCount = state.pulses.length > 0 || effCollapsed;
     if (showCount) {
       if (!totalCnt) {
         totalCnt = document.createElement("span");
@@ -7017,19 +9106,19 @@ function buildPresencePane() {
       totalCnt = null;
     }
 
-    if (state.presenceCollapsed) {
-      if (segEl && typeof segEl.remove === "function") segEl.remove();
+    if (effCollapsed) {
+      modeSwitchSlot.textContent = "";
       segEl = null;
       if (pScroll && typeof pScroll.remove === "function") pScroll.remove();
       pScroll = null;
       scrollLoadBound = false;
     } else {
       if (!segEl || segLang !== state.lang || segMode !== state.presenceMode) {
-        if (segEl && typeof segEl.remove === "function") segEl.remove();
+        modeSwitchSlot.textContent = "";
         segLang = state.lang;
         segMode = state.presenceMode;
         segEl = buildModeSwitchEl();
-        presenceHeader.appendChild(segEl);
+        modeSwitchSlot.appendChild(segEl);
       }
       if (!pScroll) {
         pScroll = document.createElement("div");
@@ -7313,7 +9402,11 @@ function buildRealmTreeItem(node, depth, activeRealmSet) {
   item.dataset.realmItem = r.id;
 
   const row = document.createElement("div");
-  const isRealmActive = r.path === state.activeRealmPath && !state.selectedObject && !state.unfiledTriageOpen;
+  const isRealmActive =
+    r.path === state.activeRealmPath &&
+    !state.selectedObject &&
+    !state.actorActivity &&
+    !state.unfiledTriageOpen;
   row.className = "realm-row realm-depth-" + effectiveDepth + (isRealmActive ? " active" : "");
   row.dataset.realmPath = r.path;
   row.dataset.realmId = r.id;
@@ -7769,6 +9862,10 @@ function buildSidebar() {
   brandBar.appendChild(identity);
   aside.appendChild(brandBar);
 
+  const sidebarBody = document.createElement("div");
+  sidebarBody.className = "sidebar-body";
+  sidebarBody.dataset.ui = "sidebar-body";
+
   const scroll = document.createElement("div");
   scroll.className = "sidebar-scroll sidebar-realms-scroll";
 
@@ -7891,7 +9988,7 @@ function buildSidebar() {
     scroll.appendChild(objectsSection);
   }
 
-  aside.appendChild(scroll);
+  sidebarBody.appendChild(scroll);
 
   // Sidebar Bottom Unfiled Triage Entry (strictly hidden when unfiledCount === 0 or unavailable)
   const unfiledCount = typeof state.brief?.unfiledCount === "number" ? state.brief.unfiledCount : 0;
@@ -7930,10 +10027,21 @@ function buildSidebar() {
       void openUnfiledTriageView();
     });
     unfiledBar.appendChild(unfiledBtn);
-    aside.appendChild(unfiledBar);
+    sidebarBody.appendChild(unfiledBar);
   }
 
-  aside.appendChild(buildPresencePane());
+  if (state.presenceDrawerOpen) {
+    const spacer = document.createElement("div");
+    spacer.className = "presence-drawer-spacer";
+    spacer.dataset.ui = "presence-drawer-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    spacer.style.height = Math.max(36, Math.round(state.presenceDrawerSpacerHeight || 180)) + "px";
+    sidebarBody.appendChild(spacer);
+  }
+
+  sidebarBody.appendChild(buildPresencePane());
+  syncPresenceDrawerSiblingInert(sidebarBody);
+  aside.appendChild(sidebarBody);
 
   const dock = document.createElement("div");
   dock.className = "utility-dock";
@@ -8732,7 +10840,11 @@ function buildEntriesSection(rules, rc) {
     realmLoadingBar.classList.toggle("is-loading", showLoadingVisual);
 
     if (activeQuery) {
-      const isLoading = rs.status === "loading";
+      const serverStale = isSearchServerStale(rs);
+      const isLoading =
+        rs.status === "loading" ||
+        state.realmEntriesRevalidating ||
+        (serverStale && rs.status !== "error" && Boolean(rs.executedQuery));
 
       if (rs.error) {
         const errBox = document.createElement("div");
@@ -8751,11 +10863,12 @@ function buildEntriesSection(rules, rc) {
         return;
       }
 
-      const items = rs.items || [];
+      const items = (state.realmEntriesRevalidating || serverStale) ? [] : (rs.items || []);
       if (items.length === 0) {
         if (isLoading) {
           const loadingEl = document.createElement("div");
           loadingEl.className = "empty-state";
+          loadingEl.dataset.ui = "realm-search-loading";
           loadingEl.textContent = st("searchLoading");
           listWrap.appendChild(loadingEl);
           return;
@@ -8827,6 +10940,41 @@ function buildEntriesSection(rules, rc) {
       if (wsScroll && prevScrollTop !== null) {
         wsScroll.scrollTop = prevScrollTop;
       }
+      return;
+    }
+
+    if (state.realmEntriesRevalidating) {
+      const loadingEl = document.createElement("div");
+      loadingEl.className = "actor-empty-hint";
+      loadingEl.dataset.ui = "realm-entries-loading";
+      loadingEl.textContent = st("actorActivityLoading");
+      listWrap.appendChild(loadingEl);
+      return;
+    }
+
+    if (state.realmEntriesError && state.realmEntries.length === 0) {
+      const errBox = document.createElement("div");
+      errBox.className = "actor-error-box";
+      errBox.dataset.ui = "realm-entries-error";
+      const errMsg = document.createElement("span");
+      errMsg.textContent = state.realmEntriesError;
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "small-btn";
+      retryBtn.textContent = st("actorActivityRetry");
+      retryBtn.addEventListener("click", () => {
+        state.realmEntriesRevalidating = true;
+        state.realmEntriesError = null;
+        render();
+        void selectRealm(state.activeRealmPath, undefined, {
+          background: true,
+          skipUrlSync: true,
+          preserveLoadedCount: true,
+        });
+      });
+      errBox.appendChild(errMsg);
+      errBox.appendChild(retryBtn);
+      listWrap.appendChild(errBox);
       return;
     }
 
@@ -9179,6 +11327,12 @@ function buildDocumentReader() {
   main.className = "workspace-col doc-reader-col";
   main.dataset.ui = "center-doc-reader";
 
+  const navProg = document.createElement("div");
+  navProg.className = "workspace-nav-progress" + (state.navProgressActive ? " is-loading" : "");
+  navProg.dataset.ui = "workspace-nav-progress";
+  navProg.setAttribute("aria-hidden", "true");
+  main.appendChild(navProg);
+
   const e = state.openEntry;
   const isRedacted = Boolean(e.redactedAt) || e.status === "retracted";
   const km = kindMeta(e.extKind || e.kind);
@@ -9210,7 +11364,12 @@ function buildDocumentReader() {
     ? st("canvasSearchBackLabel", String(state.canvasSearch?.q || "").trim())
     : (state.previousObject
       ? state.previousObject.ref
-      : (e.realmPath || state.activeRealmPath || "/"));
+      : (state.actorActivity
+        ? formatActorLabel({
+            actorId: state.actorActivity.actorId,
+            actorDisplayName: state.actorActivity.displayName,
+          })
+        : (e.realmPath || state.activeRealmPath || "/")));
   backBtn.appendChild(backLbl);
   backBtn.addEventListener("click", () => {
     closeReaderToList();
@@ -9366,6 +11525,28 @@ function buildDocumentReader() {
     const expCount = Number(ev?.detail?.expandedCount || 0);
     canvas.classList.toggle("has-expanded-mermaid", expCount > 0);
   });
+
+  if (state.readerRevalidatingError) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "reader-revalidation-error";
+    errBox.setAttribute("role", "alert");
+    const errMsg = document.createElement("span");
+    errMsg.textContent = state.readerRevalidatingError;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      void revalidateOpenEntryOnWsChange(e.id);
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    canvas.appendChild(errBox);
+    scroll.appendChild(canvas);
+    main.appendChild(scroll);
+    return main;
+  }
 
   const h1 = document.createElement("h1");
   h1.className = "reader-doc-title";
@@ -9610,6 +11791,12 @@ function buildObjectPage() {
   main.dataset.ui = "center-object-page";
   main.dataset.objectRef = card.ref || "";
 
+  const navProg = document.createElement("div");
+  navProg.className = "workspace-nav-progress" + (state.navProgressActive ? " is-loading" : "");
+  navProg.dataset.ui = "workspace-nav-progress";
+  navProg.setAttribute("aria-hidden", "true");
+  main.appendChild(navProg);
+
   const scroll = document.createElement("div");
   scroll.className = "workspace-scroll object-page-scroll";
 
@@ -9635,7 +11822,7 @@ function buildObjectPage() {
   realmBtn.dataset.ui = "object-crumb-realm";
   realmBtn.textContent = realmLinkPath;
   realmBtn.addEventListener("click", () => {
-    void selectRealm(realmLinkPath, "entries");
+    void selectRealm(realmLinkPath, "entries", { navKind: "reader-exit" });
   });
   crumbNav.appendChild(realmBtn);
 
@@ -9687,6 +11874,28 @@ function buildObjectPage() {
   titleIcon.title = objectKindLabel(card.kind) + (card.kind ? (" (" + card.kind + ")") : "");
   titleIcon.appendChild(iconForObjectKind(card.kind, 20));
   titleRow.appendChild(titleIcon);
+
+  if (state.readerRevalidatingError) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "reader-revalidation-error";
+    errBox.setAttribute("role", "alert");
+    const errMsg = document.createElement("span");
+    errMsg.textContent = state.readerRevalidatingError;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      void revalidateOpenEntryOnWsChange(e.id);
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    canvas.appendChild(errBox);
+    scroll.appendChild(canvas);
+    main.appendChild(scroll);
+    return main;
+  }
 
   const h1 = document.createElement("h1");
   h1.className = "object-page-title";
@@ -10046,7 +12255,7 @@ function buildObjectPage() {
           if (state.objectMentionsItemStatus.get(item.id)?.status === "linking") return;
           const targetObjRef = card.ref;
           const originRealmPath = state.activeRealmPath;
-          const originObjSeq = state.selectObjectSeq;
+          const originNavEpoch = state.navEpoch;
           const lockedScroll = scroll.scrollTop;
           state.objectMentionsItemStatus.set(item.id, { status: "linking" });
           render();
@@ -10071,7 +12280,7 @@ function buildObjectPage() {
             const [freshCard, freshBrief] = await Promise.all([
               client.show(targetObjRef).catch(() => null),
               client.brief(originRealmPath).catch(() => null),
-              state.selectObjectSeq === originObjSeq && state.selectedObject?.ref === targetObjRef
+              state.navEpoch === originNavEpoch && state.selectedObject?.ref === targetObjRef
                 ? loadObjectEntries(targetObjRef, true, { preserveLoadedCount: true }).catch(() => null)
                 : Promise.resolve(null),
             ]);
@@ -10082,7 +12291,7 @@ function buildObjectPage() {
             if (
               freshCard?.refType === "object"
               && freshCard.card
-              && state.selectObjectSeq === originObjSeq
+              && state.navEpoch === originNavEpoch
               && state.selectedObject?.ref === targetObjRef
             ) {
               state.selectedObject = freshCard.card;
@@ -10685,7 +12894,11 @@ function buildObjectPage() {
     streamLoadingBar.classList.toggle("is-loading", showLoadingVisual);
 
     if (activeQuery) {
-      const isLoading = os.status === "loading";
+      const serverStale = isSearchServerStale(os);
+      const isLoading =
+        os.status === "loading" ||
+        state.objectRevalidating ||
+        (serverStale && os.status !== "error" && Boolean(os.executedQuery));
 
       if (os.error) {
         const errBox = document.createElement("div");
@@ -10704,11 +12917,12 @@ function buildObjectPage() {
         return;
       }
 
-      const items = os.items || [];
+      const items = (state.objectRevalidating || serverStale) ? [] : (os.items || []);
       if (items.length === 0) {
         if (isLoading) {
           const loadingEl = document.createElement("div");
           loadingEl.className = "empty-state";
+          loadingEl.dataset.ui = "object-search-loading";
           loadingEl.textContent = st("searchLoading");
           streamWrap.appendChild(loadingEl);
           return;
@@ -10779,6 +12993,42 @@ function buildObjectPage() {
       if (restoreFocus || opts.preserveScroll) {
         scroll.scrollTop = prevScrollTop;
       }
+      return;
+    }
+
+    if (state.objectRevalidating) {
+      const loadingEl = document.createElement("div");
+      loadingEl.className = "actor-empty-hint";
+      loadingEl.dataset.ui = "object-stream-loading";
+      loadingEl.textContent = st("actorActivityLoading");
+      streamWrap.appendChild(loadingEl);
+      return;
+    }
+
+    if (state.objectLoadError && (state.objectEntries || []).length === 0) {
+      const errBox = document.createElement("div");
+      errBox.className = "actor-error-box";
+      errBox.dataset.ui = "object-stream-error";
+      const errMsg = document.createElement("span");
+      errMsg.textContent = state.objectLoadError;
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "small-btn";
+      retryBtn.textContent = st("actorActivityRetry");
+      retryBtn.addEventListener("click", () => {
+        state.objectRevalidating = true;
+        state.objectLoadError = null;
+        render();
+        void selectObjectByRef(card.ref, false, {
+          silent: true,
+          skipUrlSync: true,
+          preserveLoadedCount: true,
+          revalidating: true,
+        });
+      });
+      errBox.appendChild(errMsg);
+      errBox.appendChild(retryBtn);
+      streamWrap.appendChild(errBox);
       return;
     }
 
@@ -10934,6 +13184,28 @@ function buildUnfiledTriageView() {
 
   const titleRow = document.createElement("div");
   titleRow.className = "title-row";
+  if (state.readerRevalidatingError) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "reader-revalidation-error";
+    errBox.setAttribute("role", "alert");
+    const errMsg = document.createElement("span");
+    errMsg.textContent = state.readerRevalidatingError;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      void revalidateOpenEntryOnWsChange(e.id);
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    canvas.appendChild(errBox);
+    scroll.appendChild(canvas);
+    main.appendChild(scroll);
+    return main;
+  }
+
   const h1 = document.createElement("h1");
   h1.className = "page-title";
   h1.textContent = st("unfiledTitle");
@@ -11414,6 +13686,12 @@ function buildCanvasSearchView() {
   main.className = "workspace-col canvas-search-col";
   main.dataset.ui = "canvas-search-view";
 
+  const navProg = document.createElement("div");
+  navProg.className = "workspace-nav-progress" + (state.navProgressActive ? " is-loading" : "");
+  navProg.dataset.ui = "workspace-nav-progress";
+  navProg.setAttribute("aria-hidden", "true");
+  main.appendChild(navProg);
+
   const head = document.createElement("div");
   head.className = "workspace-header canvas-search-header";
 
@@ -11519,9 +13797,12 @@ function buildCanvasSearchView() {
 
     const q = String(cs.q || "").trim();
     const effScope = getEffectiveSearchScope(cs);
-    const items = cs.items || [];
+    const serverStale = isSearchServerStale(cs);
+    const items = serverStale ? [] : (cs.items || []);
     const isStale = isSearchResultStale(cs);
-    const isLoading = cs.status === "loading";
+    const isLoading =
+      cs.status === "loading" ||
+      (serverStale && cs.status !== "error" && Boolean(cs.executedQuery));
     const showLoadingVisual = isLoading || isStale;
 
     if (cs.error) {
@@ -11723,6 +14004,972 @@ function buildCanvasSearchView() {
   return main;
 }
 
+/* ==================== Formal Center Actor / Agent Activity History (v0.8.15) ==================== */
+
+function formatActorDayBucketLabel(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+  const now = new Date();
+  const toDayKey = (dt) =>
+    dt.getFullYear() +
+    "-" +
+    String(dt.getMonth() + 1).padStart(2, "0") +
+    "-" +
+    String(dt.getDate()).padStart(2, "0");
+  const key = toDayKey(d);
+  if (key === toDayKey(now)) return st("actorActivityToday");
+  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (key === toDayKey(yest)) return st("actorActivityYesterday");
+  return key;
+}
+
+function buildActorLiveSectionBody(aa, livePulses) {
+  const frag = document.createDocumentFragment();
+  if (!livePulses || livePulses.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "actor-empty-hint";
+    empty.dataset.ui = "actor-live-empty";
+    empty.textContent = st("actorActivityNoLive");
+    frag.appendChild(empty);
+    return frag;
+  }
+
+  const ordered = livePulses.slice();
+  if (aa.focusSessionId) {
+    const focusIdx = ordered.findIndex((p) => p.sessionId === aa.focusSessionId);
+    if (focusIdx > 0) {
+      const [pinned] = ordered.splice(focusIdx, 1);
+      ordered.unshift(pinned);
+    }
+  }
+  const bucketCounts = countSessionClientBuckets(ordered);
+  const list = document.createElement("div");
+  list.className = "actor-live-list";
+
+  for (const s of ordered) {
+    const isFocused = Boolean(aa.focusSessionId && s.sessionId === aa.focusSessionId);
+    const card = document.createElement("div");
+    card.className = "actor-live-card" + (isFocused ? " is-focused" : "");
+    card.dataset.ui = "actor-live-session";
+    card.dataset.sessionId = s.sessionId || "";
+
+    const top = document.createElement("div");
+    top.className = "actor-live-top";
+
+    const ident = document.createElement("div");
+    ident.className = "actor-live-ident";
+    const sDot = document.createElement("span");
+    sDot.className = sessionDotClass(s);
+    sDot.title = sessionDotTitle(s);
+    ident.appendChild(sDot);
+
+    const clientLbl = document.createElement("span");
+    clientLbl.className = "actor-live-client";
+    clientLbl.textContent = formatSessionDisplayLabel(s, bucketCounts, { showActor: false });
+    ident.appendChild(clientLbl);
+
+    const stateLbl = document.createElement("span");
+    stateLbl.className = "actor-live-status-text";
+    stateLbl.textContent = formatSessionStateBadge(s);
+    ident.appendChild(stateLbl);
+    top.appendChild(ident);
+
+    const targetRealm = s.realmPath || (s.focus && s.focus[0]) || "/";
+    const realmBtn = document.createElement("button");
+    realmBtn.type = "button";
+    realmBtn.className = "actor-context-chip";
+    realmBtn.dataset.ui = "actor-session-realm";
+    realmBtn.textContent = formatHumanRealmPath(targetRealm);
+    realmBtn.title = targetRealm;
+    realmBtn.addEventListener("click", () => {
+      void selectRealm(targetRealm);
+    });
+    top.appendChild(realmBtn);
+    card.appendChild(top);
+
+    const noteText = typeof s.note === "string" && s.note.trim() ? s.note.trim() : "";
+    if (noteText) {
+      const noteP = document.createElement("p");
+      noteP.className = "actor-live-note";
+      noteP.textContent = noteText;
+      card.appendChild(noteP);
+    }
+
+    const trailItems = [];
+    if (Array.isArray(s.trail)) {
+      for (const ti of s.trail) {
+        if (ti) trailItems.push(ti);
+      }
+    }
+    if (s.lastWrite && !trailItems.some((ti) => isSameTrailItem(ti, s.lastWrite))) {
+      trailItems.push(s.lastWrite);
+    }
+
+    if (trailItems.length > 0 && !isPulseServerStale()) {
+      const trailWrap = document.createElement("div");
+      trailWrap.className = "actor-live-trail";
+      for (const ti of trailItems.slice(0, 6)) {
+        const text = pulseItemText(ti);
+        if (!text) continue;
+        const tMeta = pulseActionMeta(ti.kind || "read");
+        const targetRef = typeof ti.targetRef === "string" && ti.targetRef.trim() ? ti.targetRef.trim() : "";
+        const isEntryTarget = targetRef.startsWith("rec_") || targetRef.startsWith("sea_");
+        const isObjTarget = Boolean(targetRef && OBJECT_TAG_CHIP_RE.test(targetRef));
+        const clickable = isEntryTarget || isObjTarget;
+
+        const tRow = document.createElement(clickable ? "button" : "div");
+        if (clickable) tRow.type = "button";
+        tRow.className = "actor-trail-row" + (clickable ? " is-clickable" : "");
+        tRow.dataset.ui = "actor-live-trail-row";
+        if (targetRef) tRow.dataset.targetRef = targetRef;
+
+        const ico = document.createElement("span");
+        ico.className = "presence-action-icon" + (tMeta.isWrite ? " is-write" : "");
+        ico.appendChild(tMeta.icon(12));
+        tRow.appendChild(ico);
+
+        const txt = document.createElement("span");
+        txt.className = "actor-trail-text";
+        txt.textContent = text;
+        tRow.appendChild(txt);
+
+        if (ti.at) {
+          const tm = document.createElement("span");
+          tm.className = "actor-trail-time";
+          tm.textContent = formatCompactActionTime(ti.at);
+          tm.title = formatStamp(ti.at);
+          tRow.appendChild(tm);
+        }
+
+        if (clickable) {
+          tRow.addEventListener("click", () => {
+            if (isEntryTarget) {
+              void openEntryInCenter(targetRef, { fromActor: true });
+            } else if (isObjTarget) {
+              void selectObjectByRef(targetRef, false);
+            }
+          });
+        }
+        trailWrap.appendChild(tRow);
+      }
+      if (trailWrap.childNodes.length > 0) {
+        card.appendChild(trailWrap);
+      }
+    }
+
+    list.appendChild(card);
+  }
+
+  frag.appendChild(list);
+  return frag;
+}
+
+function populateActorHeaderIdentity(headerEl, aa, livePulses) {
+  if (!headerEl || !aa) return;
+  const displayLabel = formatActorLabel({
+    actorId: aa.actorId,
+    actorDisplayName:
+      aa.displayName || livePulses.find((p) => p.actorDisplayName)?.actorDisplayName || null,
+  });
+  const actorKind = aa.actorKind || livePulses[0]?.actorKind || null;
+  const liveGroup = livePulses.length > 0 ? groupPulsesByActor(livePulses)[0] : null;
+
+  const idCrumb = headerEl.querySelector('[data-ui="actor-crumb-id"]');
+  if (idCrumb) idCrumb.textContent = "@" + aa.actorId;
+
+  const av = headerEl.querySelector('[data-ui="actor-page-avatar"]');
+  if (av) {
+    clearEl(av);
+    av.appendChild(actorKind === "human" ? ICONS.user() : ICONS.bot(16));
+  }
+
+  const h1 = headerEl.querySelector('[data-ui="actor-page-title"]');
+  if (h1) h1.textContent = displayLabel;
+
+  const dotSlot = headerEl.querySelector('[data-ui="actor-header-dot-slot"]');
+  if (dotSlot) {
+    clearEl(dotSlot);
+    if (liveGroup) {
+      const dot = document.createElement("span");
+      dot.className = groupDotClass(liveGroup);
+      dot.title = groupDotTitle(liveGroup);
+      dot.setAttribute("aria-label", dot.title);
+      dotSlot.appendChild(dot);
+    }
+  }
+
+  const metaRow = headerEl.querySelector('[data-ui="actor-page-meta"]');
+  if (metaRow) {
+    clearEl(metaRow);
+    const handleSpan = document.createElement("span");
+    handleSpan.className = "actor-page-handle";
+    handleSpan.textContent = "@" + aa.actorId;
+    metaRow.appendChild(handleSpan);
+    const metaParts = [];
+    if (actorKind === "human" || actorKind === "agent") {
+      metaParts.push(actorKind === "human" ? st("actorHumanMember") : st("actorAgent"));
+    }
+    if (livePulses.length > 0) {
+      metaParts.push(
+        livePulses.length + " " + (livePulses.length === 1 ? st("sessionSingle") : st("sessionsPlural")),
+      );
+    }
+    if (metaParts.length > 0) {
+      const sepSpan = document.createElement("span");
+      sepSpan.textContent = "· " + metaParts.join(" · ");
+      metaRow.appendChild(sepSpan);
+    }
+  }
+
+  const ctxSlot = headerEl.querySelector('[data-ui="actor-header-context-slot"]');
+  if (ctxSlot) {
+    let focusedCtxKey = null;
+    if (
+      typeof document !== "undefined" &&
+      document.activeElement &&
+      typeof ctxSlot.contains === "function" &&
+      ctxSlot.contains(document.activeElement)
+    ) {
+      focusedCtxKey = document.activeElement.dataset?.contextKey || null;
+    }
+    clearEl(ctxSlot);
+    const activeRealms = [];
+    const seenRealms = new Set();
+    const activeKeys = [];
+    const seenKeys = new Set();
+    for (const p of livePulses) {
+      if (p.realmPath && !seenRealms.has(p.realmPath)) {
+        seenRealms.add(p.realmPath);
+        activeRealms.push(p.realmPath);
+      }
+      for (const k of p.keys || []) {
+        if (k && !seenKeys.has(k)) {
+          seenKeys.add(k);
+          activeKeys.push(k);
+        }
+      }
+    }
+    if (activeRealms.length > 0 || activeKeys.length > 0) {
+      const ctxBar = document.createElement("div");
+      ctxBar.className = "actor-page-context-bar";
+      for (const rp of activeRealms.slice(0, 6)) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "actor-context-chip";
+        btn.dataset.contextKey = "realm:" + rp;
+        btn.appendChild(ICONS.realm(12));
+        const sp = document.createElement("span");
+        sp.textContent = formatHumanRealmPath(rp);
+        btn.appendChild(sp);
+        btn.title = rp;
+        btn.addEventListener("click", () => {
+          void selectRealm(rp);
+        });
+        ctxBar.appendChild(btn);
+      }
+      const visibleObjRefSet = new Set(
+        (state.visibleObjects || []).map((o) => String(o.canonicalRef || "").toLowerCase()),
+      );
+      for (const key of activeKeys.slice(0, 6)) {
+        const isVisibleObj = visibleObjRefSet.has(String(key).toLowerCase());
+        const chip = document.createElement(isVisibleObj ? "button" : "span");
+        if (isVisibleObj) {
+          chip.type = "button";
+          chip.dataset.contextKey = "key:" + key;
+        }
+        chip.className = "actor-context-chip" + (isVisibleObj ? "" : " is-static");
+        chip.textContent = key;
+        if (isVisibleObj) {
+          chip.addEventListener("click", () => {
+            void selectObjectByRef(key, false);
+          });
+        }
+        ctxBar.appendChild(chip);
+      }
+      ctxSlot.appendChild(ctxBar);
+      if (focusedCtxKey) {
+        const restoreEl = ctxSlot.querySelector(
+          '[data-context-key="' + CSS.escape(focusedCtxKey) + '"]',
+        );
+        if (restoreEl && typeof restoreEl.focus === "function") {
+          restoreEl.focus({ preventScroll: true });
+        }
+      }
+    }
+  }
+}
+
+function captureActorHistoryFocus(histSec) {
+  if (
+    !histSec ||
+    typeof document === "undefined" ||
+    !document.activeElement ||
+    typeof histSec.contains !== "function" ||
+    !histSec.contains(document.activeElement)
+  ) {
+    return null;
+  }
+  const active = document.activeElement;
+  if (active.dataset?.ui === "actor-kind-filter" && active.dataset?.kindFilter) {
+    return { type: "filter", kindFilter: active.dataset.kindFilter };
+  }
+  if (active.dataset?.ui === "actor-history-load-more") {
+    return { type: "load-more" };
+  }
+  const row = typeof active.closest === "function"
+    ? active.closest('[data-ui="actor-history-row"]')
+    : null;
+  if (row && row.dataset?.entryId) {
+    if (active === row) {
+      return { type: "row", entryId: row.dataset.entryId };
+    }
+    if (active.dataset?.chipKey) {
+      return { type: "chip", entryId: row.dataset.entryId, chipKey: active.dataset.chipKey };
+    }
+  }
+  return null;
+}
+
+function restoreActorHistoryFocus(histSec, snap) {
+  if (!histSec || !snap) return;
+  let target = null;
+  if (snap.type === "filter" && snap.kindFilter) {
+    target = histSec.querySelector(
+      '[data-ui="actor-kind-filter"][data-kind-filter="' + CSS.escape(snap.kindFilter) + '"]',
+    );
+  } else if (snap.type === "load-more") {
+    target = histSec.querySelector('[data-ui="actor-history-load-more"]');
+  } else if (snap.type === "row" && snap.entryId) {
+    target = histSec.querySelector(
+      '[data-ui="actor-history-row"][data-entry-id="' + CSS.escape(snap.entryId) + '"]',
+    );
+  } else if (snap.type === "chip" && snap.entryId && snap.chipKey) {
+    const row = histSec.querySelector(
+      '[data-ui="actor-history-row"][data-entry-id="' + CSS.escape(snap.entryId) + '"]',
+    );
+    if (row) {
+      target = row.querySelector('[data-chip-key="' + CSS.escape(snap.chipKey) + '"]');
+    }
+  }
+  if (target && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+}
+
+function populateActorHistorySection(histSec, aa) {
+  if (!histSec || !aa) return;
+  const canonicalOrder = [
+    { key: "all", label: st("kindAll") },
+    { key: "decision", label: st("kindDecision") },
+    { key: "finding", label: st("kindFinding") },
+    { key: "proposal", label: st("kindProposal") },
+    { key: "claim", label: st("kindClaim") },
+    { key: "rule", label: st("kindRule") },
+    { key: "raw", label: st("actorActivityKindRaw") },
+  ];
+
+  // Mount header + canonical filter controls ONCE so pointer-press/focus survives background refreshes!
+  let histHead = histSec.querySelector('[data-ui="actor-history-head"]');
+  let histBody = histSec.querySelector('[data-ui="actor-history-body"]');
+  if (!histHead || !histBody) {
+    clearEl(histSec);
+    histHead = document.createElement("div");
+    histHead.className = "actor-section-head";
+    histHead.dataset.ui = "actor-history-head";
+    const histTitle = document.createElement("h2");
+    histTitle.className = "actor-section-title";
+    histTitle.appendChild(ICONS.history(13));
+    const histLbl = document.createElement("span");
+    histLbl.textContent = st("actorActivityHistoryHeading");
+    histTitle.appendChild(histLbl);
+    histHead.appendChild(histTitle);
+
+    const filterGroup = document.createElement("div");
+    filterGroup.className = "kind-filter-group";
+    const markFilterPointerDown = () => {
+      actorFilterPointerDown = true;
+    };
+    filterGroup.addEventListener("pointerdown", markFilterPointerDown);
+    filterGroup.addEventListener("mousedown", markFilterPointerDown);
+    for (const opt of canonicalOrder) {
+      const fBtn = document.createElement("button");
+      fBtn.type = "button";
+      fBtn.className = "kind-filter-btn";
+      fBtn.dataset.ui = "actor-kind-filter";
+      fBtn.dataset.kindFilter = opt.key;
+      fBtn.textContent = opt.label;
+      fBtn.addEventListener("click", () => {
+        const cur = state.actorActivity;
+        if (!cur || (cur.kindFilter || "all") === opt.key) return;
+        cur.kindFilter = opt.key;
+        cur.items = [];
+        cur.nextCursor = null;
+        cur.hasMore = false;
+        cur.desiredCount = ACTOR_ACTIVITY_PAGE_SIZE;
+        cur.status = "loading";
+        cur.revalidating = false;
+        cur.error = null;
+        cur.syncedChangeGen = -1;
+        if (!hydrateActorActivityPageInPlace()) render();
+        const progTok = startWorkspaceNavProgress();
+        void requestActorActivitySync(cur, { immediate: true, forceFullWindow: true }).finally(() => {
+          stopWorkspaceNavProgress(progTok);
+        });
+      });
+      filterGroup.appendChild(fBtn);
+    }
+    histHead.appendChild(filterGroup);
+    histSec.appendChild(histHead);
+
+    histBody = document.createElement("div");
+    histBody.className = "actor-history-body-slot";
+    histBody.dataset.ui = "actor-history-body";
+    histSec.appendChild(histBody);
+  }
+
+  // Sync active/aria-pressed on the persistent filter buttons in place (zero DOM detach!)
+  const activeFilter = aa.kindFilter || "all";
+  for (const fBtn of histHead.querySelectorAll('[data-ui="actor-kind-filter"]')) {
+    const isActive = fBtn.dataset.kindFilter === activeFilter;
+    fBtn.classList.toggle("active", isActive);
+    fBtn.setAttribute("aria-pressed", String(isActive));
+  }
+
+  const focusSnap = captureActorHistoryFocus(histBody);
+  clearEl(histBody);
+
+  if (aa.revalidating || (aa.status === "loading" && aa.items.length === 0)) {
+    const loadingEl = document.createElement("div");
+    loadingEl.className = "actor-empty-hint";
+    loadingEl.dataset.ui = "actor-history-loading";
+    loadingEl.textContent = st("actorActivityLoading");
+    histBody.appendChild(loadingEl);
+    restoreActorHistoryFocus(histBody, focusSnap);
+    return;
+  }
+
+  if (aa.status === "error" && aa.items.length === 0) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "actor-history-error";
+    const errMsg = document.createElement("span");
+    errMsg.textContent = aa.error || st("actorActivityLoadFailed");
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      const cur = state.actorActivity;
+      if (!cur) return;
+      cur.status = "loading";
+      cur.error = null;
+      if (!hydrateActorActivityPageInPlace()) render();
+      const progTok = startWorkspaceNavProgress();
+      void requestActorActivitySync(cur, { immediate: true, forceFullWindow: true }).finally(() => {
+        stopWorkspaceNavProgress(progTok);
+      });
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    histBody.appendChild(errBox);
+    restoreActorHistoryFocus(histBody, focusSnap);
+    return;
+  }
+
+  const filtered = getFilteredActorActivityItems();
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "actor-empty-hint";
+    empty.dataset.ui = "actor-history-empty";
+    empty.textContent = (aa.kindFilter && aa.kindFilter !== "all") ? st("noFilteredEntries") : st("actorActivityNoHistory");
+    histBody.appendChild(empty);
+    restoreActorHistoryFocus(histBody, focusSnap);
+    return;
+  }
+
+  const dayGroups = [];
+  let curBucket = null;
+  for (const item of filtered) {
+    const dayLbl = formatActorDayBucketLabel(item.at || item.createdAt);
+    if (!curBucket || curBucket.label !== dayLbl) {
+      curBucket = { label: dayLbl, items: [] };
+      dayGroups.push(curBucket);
+    }
+    curBucket.items.push(item);
+  }
+
+  for (const grp of dayGroups) {
+    const grpEl = document.createElement("div");
+    grpEl.className = "actor-day-group";
+    if (grp.label) {
+      const dayHead = document.createElement("div");
+      dayHead.className = "actor-day-label";
+      dayHead.textContent = grp.label;
+      grpEl.appendChild(dayHead);
+    }
+    const listEl = document.createElement("div");
+    listEl.className = "actor-history-list";
+
+    for (const item of grp.items) {
+      const isSeabed = item.sourceType === "seabed";
+      const km = isSeabed
+        ? { key: "raw", label: st("actorActivityKindRaw"), icon: ICONS.archive }
+        : kindMeta(item.extKind || item.kind);
+      const row = document.createElement("div");
+      row.className = "actor-history-row";
+      row.dataset.ui = "actor-history-row";
+      row.dataset.entryId = item.id;
+      row.dataset.listEntryId = item.id;
+      row.tabIndex = 0;
+
+      const rowMain = document.createElement("div");
+      rowMain.className = "actor-history-main";
+
+      const icoWrap = document.createElement("span");
+      icoWrap.className = "actor-history-icon";
+      icoWrap.title = km.label;
+      icoWrap.appendChild(km.icon(14));
+      rowMain.appendChild(icoWrap);
+
+      const bodyCol = document.createElement("div");
+      bodyCol.className = "actor-history-body";
+
+      const titleLine = document.createElement("div");
+      titleLine.className = "actor-history-title-line";
+      const titleEl = document.createElement("span");
+      titleEl.className = "actor-history-title";
+      let displayTitle = item.title || item.id;
+      if (isSeabed && item.kind) {
+        const rawKindLoc = pulseRawKindLabel(item.kind);
+        if (rawKindLoc) {
+          const locTitle = rawKindLoc.charAt(0).toUpperCase() + rawKindLoc.slice(1);
+          const rawBase = String(item.kind);
+          if (displayTitle === rawBase) {
+            displayTitle = locTitle;
+          } else if (displayTitle.startsWith(rawBase + " (")) {
+            displayTitle = locTitle + displayTitle.slice(rawBase.length);
+          }
+        }
+      }
+      titleEl.textContent = displayTitle;
+      titleLine.appendChild(titleEl);
+      if (item.status === "superseded") {
+        const stPill = document.createElement("span");
+        stPill.className = "actor-history-status";
+        stPill.textContent = st("statusSuperseded");
+        titleLine.appendChild(stPill);
+      }
+      bodyCol.appendChild(titleLine);
+
+      if (item.snippet && item.snippet !== item.title) {
+        const snipEl = document.createElement("div");
+        snipEl.className = "actor-history-snippet";
+        snipEl.textContent = item.snippet;
+        bodyCol.appendChild(snipEl);
+      }
+
+      const metaChips = document.createElement("div");
+      metaChips.className = "actor-history-meta";
+      if (item.realmPath) {
+        const rChip = document.createElement("button");
+        rChip.type = "button";
+        rChip.className = "actor-history-chip";
+        rChip.dataset.chipKey = "realm:" + item.realmPath;
+        rChip.textContent = formatHumanRealmPath(item.realmPath);
+        rChip.title = item.realmPath;
+        rChip.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void selectRealm(item.realmPath);
+        });
+        metaChips.appendChild(rChip);
+      }
+      for (const ref of (item.about || []).slice(0, 4)) {
+        const oChip = document.createElement("button");
+        oChip.type = "button";
+        oChip.className = "actor-history-chip";
+        oChip.dataset.chipKey = "obj:" + ref;
+        oChip.textContent = ref;
+        oChip.title = ref;
+        oChip.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void selectObjectByRef(ref, false);
+        });
+        metaChips.appendChild(oChip);
+      }
+      if (metaChips.childNodes.length > 0) {
+        bodyCol.appendChild(metaChips);
+      }
+
+      rowMain.appendChild(bodyCol);
+      row.appendChild(rowMain);
+
+      const tmEl = document.createElement("span");
+      tmEl.className = "actor-history-time";
+      tmEl.textContent = formatCompactActionTime(item.at || item.createdAt);
+      if (item.at || item.createdAt) {
+        tmEl.title = formatStamp(item.at || item.createdAt);
+      }
+      row.appendChild(tmEl);
+
+      row.addEventListener("click", () => {
+        void openEntryInCenter(item.id, { fromActor: true });
+      });
+      row.addEventListener("keydown", (ev) => {
+        if (
+          ev.target &&
+          ev.target !== row &&
+          typeof ev.target.closest === "function" &&
+          ev.target.closest("button, a, input")
+        ) {
+          return;
+        }
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          void openEntryInCenter(item.id, { fromActor: true });
+        }
+      });
+      listEl.appendChild(row);
+    }
+
+    grpEl.appendChild(listEl);
+    histBody.appendChild(grpEl);
+  }
+
+  if (aa.hasMore) {
+    const foot = document.createElement("div");
+    foot.className = "entries-pagination-footer";
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    const isBusy = aa.status === "loading-more";
+    moreBtn.className = "load-more-pill" + (isBusy ? " is-busy" : "");
+    moreBtn.dataset.ui = "actor-history-load-more";
+    moreBtn.setAttribute("aria-disabled", String(isBusy));
+    moreBtn.textContent = isBusy ? st("loadingMoreEntries") : st("actorActivityLoadMore");
+    moreBtn.addEventListener("click", () => {
+      const cur = state.actorActivity;
+      if (!cur || cur !== aa || cur.status === "loading-more") return;
+      cur.desiredCount = Math.max(cur.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE, cur.items.length) + ACTOR_ACTIVITY_PAGE_SIZE;
+      cur.status = "loading-more";
+      moreBtn.setAttribute("aria-disabled", "true");
+      moreBtn.classList.add("is-busy");
+      moreBtn.textContent = st("loadingMoreEntries");
+      void requestActorActivitySync(cur, { immediate: true });
+    });
+    foot.appendChild(moreBtn);
+    histBody.appendChild(foot);
+  }
+  restoreActorHistoryFocus(histBody, focusSnap);
+}
+
+function captureActorLiveHostFocus(hostEl) {
+  if (
+    !hostEl ||
+    typeof document === "undefined" ||
+    !document.activeElement ||
+    typeof hostEl.contains !== "function" ||
+    !hostEl.contains(document.activeElement)
+  ) {
+    return null;
+  }
+  const active = document.activeElement;
+  const card = typeof active.closest === "function"
+    ? active.closest('[data-ui="actor-live-session"]')
+    : null;
+  return {
+    sessionId: card?.dataset?.sessionId || "",
+    ui: active.dataset?.ui || "",
+    targetRef: active.dataset?.targetRef || "",
+  };
+}
+
+function restoreActorLiveHostFocus(hostEl, snap) {
+  if (!hostEl || !snap) return;
+  const scope = snap.sessionId
+    ? hostEl.querySelector(
+        '[data-ui="actor-live-session"][data-session-id="' + CSS.escape(snap.sessionId) + '"]',
+      )
+    : hostEl;
+  if (!scope) return;
+  let target = null;
+  if (snap.ui === "actor-session-realm") {
+    target = scope.querySelector('[data-ui="actor-session-realm"]');
+  } else if (snap.ui === "actor-live-trail-row" && snap.targetRef) {
+    target = scope.querySelector(
+      '[data-ui="actor-live-trail-row"][data-target-ref="' + CSS.escape(snap.targetRef) + '"]',
+    );
+  }
+  if (target && typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+}
+
+let actorFilterPointerDown = false;
+let actorLiveDeferredWhilePressed = false;
+
+function releaseActorFilterPointerGuard() {
+  if (!actorFilterPointerDown) return;
+  actorFilterPointerDown = false;
+  if (actorLiveDeferredWhilePressed) {
+    actorLiveDeferredWhilePressed = false;
+    setTimeout(() => {
+      if (!actorFilterPointerDown && state.actorActivity && !state.openEntry) {
+        updateActorLiveSectionInPlace();
+      }
+    }, 0);
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pointerup", releaseActorFilterPointerGuard, true);
+  window.addEventListener("mouseup", releaseActorFilterPointerGuard, true);
+  window.addEventListener("pointercancel", releaseActorFilterPointerGuard, true);
+  window.addEventListener("blur", releaseActorFilterPointerGuard);
+}
+
+function updateActorLiveSectionInPlace() {
+  const aa = state.actorActivity;
+  if (!aa || state.openEntry) return;
+  const pageEl = typeof document !== "undefined"
+    ? document.querySelector('[data-ui="center-actor-page"]')
+    : null;
+  if (!pageEl) return;
+  if (actorFilterPointerDown) {
+    actorLiveDeferredWhilePressed = true;
+    return;
+  }
+  const livePulses = getActorLivePulses(aa.actorId);
+  const host = pageEl.querySelector('[data-ui="actor-live-body"]');
+  if (host) {
+    const focusSnap = captureActorLiveHostFocus(host);
+    clearEl(host);
+    host.appendChild(buildActorLiveSectionBody(aa, livePulses));
+    restoreActorLiveHostFocus(host, focusSnap);
+  }
+  const cntEl = pageEl.querySelector('[data-ui="actor-live-count"]');
+  if (cntEl) {
+    cntEl.textContent = livePulses.length > 0 ? String(livePulses.length) : "";
+  }
+  const headerEl = pageEl.querySelector('[data-ui="actor-page-header"]');
+  if (headerEl) {
+    populateActorHeaderIdentity(headerEl, aa, livePulses);
+  }
+}
+
+function hydrateActorActivityPageInPlace() {
+  const aa = state.actorActivity;
+  if (!isActorActivityActiveCenterView(aa) || typeof document === "undefined") return false;
+  const pageEl = document.querySelector('[data-ui="center-actor-page"]');
+  if (!pageEl) return false;
+  if (normalizeActorKey(pageEl.dataset.actorId) !== normalizeActorKey(aa.actorId)) {
+    return false;
+  }
+  pageEl.dataset.actorId = aa.actorId || "";
+  if (actorFilterPointerDown) {
+    // Keep sections above the filter bar frozen in height while pointer is held down on a filter pill.
+    actorLiveDeferredWhilePressed = true;
+  } else {
+    const livePulses = getActorLivePulses(aa.actorId);
+    const headerEl = pageEl.querySelector('[data-ui="actor-page-header"]');
+    if (headerEl) populateActorHeaderIdentity(headerEl, aa, livePulses);
+    const liveHost = pageEl.querySelector('[data-ui="actor-live-body"]');
+    if (liveHost) {
+      const focusSnap = captureActorLiveHostFocus(liveHost);
+      clearEl(liveHost);
+      liveHost.appendChild(buildActorLiveSectionBody(aa, livePulses));
+      restoreActorLiveHostFocus(liveHost, focusSnap);
+    }
+    const cntEl = pageEl.querySelector('[data-ui="actor-live-count"]');
+    if (cntEl) {
+      cntEl.textContent = livePulses.length > 0 ? String(livePulses.length) : "";
+    }
+  }
+  const histSec = pageEl.querySelector('[data-ui="actor-history-section"]');
+  if (histSec) populateActorHistorySection(histSec, aa);
+  return true;
+}
+
+function buildActorActivityPage() {
+  const aa = state.actorActivity;
+  const main = document.createElement("main");
+  main.className = "workspace-col actor-page-col";
+  main.dataset.ui = "center-actor-page";
+  main.dataset.actorId = aa?.actorId || "";
+
+  const navProg = document.createElement("div");
+  navProg.className = "workspace-nav-progress" + (state.navProgressActive ? " is-loading" : "");
+  navProg.dataset.ui = "workspace-nav-progress";
+  navProg.setAttribute("aria-hidden", "true");
+  main.appendChild(navProg);
+
+  const scroll = document.createElement("div");
+  scroll.className = "workspace-scroll actor-page-scroll";
+
+  const canvas = document.createElement("div");
+  canvas.className = "actor-page-canvas";
+
+  const livePulses = getActorLivePulses(aa.actorId);
+
+  // 1. Header
+  const header = document.createElement("header");
+  header.className = "actor-page-header";
+  header.dataset.ui = "actor-page-header";
+
+  const headTop = document.createElement("div");
+  headTop.className = "actor-page-head-top";
+
+  const crumbNav = document.createElement("nav");
+  crumbNav.className = "object-breadcrumb";
+  crumbNav.setAttribute("aria-label", "Breadcrumb");
+
+  const realmBtn = document.createElement("button");
+  realmBtn.type = "button";
+  realmBtn.className = "object-crumb-btn";
+  realmBtn.dataset.ui = "actor-crumb-realm";
+  realmBtn.title = st("actorActivityBackToRealm");
+  realmBtn.textContent = state.activeRealmPath || "/";
+  realmBtn.addEventListener("click", () => {
+    closeActorActivityView();
+  });
+  crumbNav.appendChild(realmBtn);
+
+  const sep1 = document.createElement("span");
+  sep1.className = "object-crumb-sep";
+  sep1.setAttribute("aria-hidden", "true");
+  sep1.textContent = "›";
+  crumbNav.appendChild(sep1);
+
+  const actCrumb = document.createElement("span");
+  actCrumb.className = "object-crumb-kind";
+  actCrumb.textContent = st("actorActivityBreadcrumb");
+  crumbNav.appendChild(actCrumb);
+
+  const sep2 = document.createElement("span");
+  sep2.className = "object-crumb-sep";
+  sep2.setAttribute("aria-hidden", "true");
+  sep2.textContent = "›";
+  crumbNav.appendChild(sep2);
+
+  const idCrumb = document.createElement("span");
+  idCrumb.className = "object-crumb-name";
+  idCrumb.dataset.ui = "actor-crumb-id";
+  crumbNav.appendChild(idCrumb);
+  headTop.appendChild(crumbNav);
+
+  const headActions = document.createElement("div");
+  headActions.className = "actor-page-actions";
+  const copyIdBtn = makeIconBtn(ICONS.copy(), st("copyActorId"), () => {
+    const curId = state.actorActivity?.actorId || aa.actorId;
+    void copyText(curId, st("copiedToast", curId));
+  });
+  copyIdBtn.dataset.ui = "actor-copy-id-btn";
+  headActions.appendChild(copyIdBtn);
+
+  const refreshBtn = makeIconBtn(ICONS.refresh(), st("refreshTooltip"), () => {
+    const cur = state.actorActivity || aa;
+    void openActorActivityInCenter(cur.actorId, {
+      focusSessionId: cur.focusSessionId,
+      replaceUrl: true,
+      silent: true,
+    });
+  });
+  refreshBtn.dataset.ui = "actor-refresh-btn";
+  headActions.appendChild(refreshBtn);
+  headTop.appendChild(headActions);
+  header.appendChild(headTop);
+
+  const titleRow = document.createElement("div");
+  titleRow.className = "actor-page-title-row";
+
+  const av = document.createElement("span");
+  av.className = "actor-page-avatar";
+  av.dataset.ui = "actor-page-avatar";
+  titleRow.appendChild(av);
+
+  if (state.readerRevalidatingError) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "reader-revalidation-error";
+    errBox.setAttribute("role", "alert");
+    const errMsg = document.createElement("span");
+    errMsg.textContent = state.readerRevalidatingError;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      void revalidateOpenEntryOnWsChange(e.id);
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    canvas.appendChild(errBox);
+    scroll.appendChild(canvas);
+    main.appendChild(scroll);
+    return main;
+  }
+
+  const h1 = document.createElement("h1");
+  h1.className = "actor-page-title";
+  h1.dataset.ui = "actor-page-title";
+  titleRow.appendChild(h1);
+
+  const dotSlot = document.createElement("span");
+  dotSlot.className = "actor-header-dot-slot";
+  dotSlot.dataset.ui = "actor-header-dot-slot";
+  titleRow.appendChild(dotSlot);
+  header.appendChild(titleRow);
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "actor-page-meta";
+  metaRow.dataset.ui = "actor-page-meta";
+  header.appendChild(metaRow);
+
+  const ctxSlot = document.createElement("div");
+  ctxSlot.dataset.ui = "actor-header-context-slot";
+  header.appendChild(ctxSlot);
+
+  populateActorHeaderIdentity(header, aa, livePulses);
+  canvas.appendChild(header);
+
+  // 2. Live Now Section (live pulses + trail, updates silently in place on 10s poll)
+  const liveSec = document.createElement("section");
+  liveSec.className = "actor-section";
+  liveSec.dataset.ui = "actor-live-section";
+
+  const liveHead = document.createElement("div");
+  liveHead.className = "actor-section-head";
+  const liveTitle = document.createElement("h2");
+  liveTitle.className = "actor-section-title";
+  liveTitle.appendChild(ICONS.activity(13));
+  const liveLbl = document.createElement("span");
+  liveLbl.textContent = st("actorActivityLiveHeading");
+  liveTitle.appendChild(liveLbl);
+  const liveCnt = document.createElement("span");
+  liveCnt.className = "actor-section-count";
+  liveCnt.dataset.ui = "actor-live-count";
+  liveCnt.textContent = livePulses.length > 0 ? String(livePulses.length) : "";
+  liveTitle.appendChild(liveCnt);
+  liveHead.appendChild(liveTitle);
+  liveSec.appendChild(liveHead);
+
+  const liveBody = document.createElement("div");
+  liveBody.dataset.ui = "actor-live-body";
+  liveBody.appendChild(buildActorLiveSectionBody(aa, livePulses));
+  liveSec.appendChild(liveBody);
+  canvas.appendChild(liveSec);
+
+  // 3. Committed History Section
+  const histSec = document.createElement("section");
+  histSec.className = "actor-section";
+  histSec.dataset.ui = "actor-history-section";
+  populateActorHistorySection(histSec, aa);
+
+  canvas.appendChild(histSec);
+  scroll.appendChild(canvas);
+  main.appendChild(scroll);
+  return main;
+}
+
 /* ==================== Main Workspace ==================== */
 
 function buildWorkspace() {
@@ -11738,11 +14985,20 @@ function buildWorkspace() {
   if (state.selectedObject) {
     return buildObjectPage();
   }
+  if (state.actorActivity) {
+    return buildActorActivityPage();
+  }
   if (state.unfiledTriageOpen) {
     return buildUnfiledTriageView();
   }
   const main = document.createElement("main");
   main.className = "workspace-col";
+
+  const navProg = document.createElement("div");
+  navProg.className = "workspace-nav-progress" + (state.navProgressActive ? " is-loading" : "");
+  navProg.dataset.ui = "workspace-nav-progress";
+  navProg.setAttribute("aria-hidden", "true");
+  main.appendChild(navProg);
 
   const rules = state.brief?.middleMind?.rules?.items || [];
   const rc = state.realmCounts[state.activeRealmPath] || {};
@@ -11755,6 +15011,28 @@ function buildWorkspace() {
 
   const titleRow = document.createElement("div");
   titleRow.className = "title-row";
+  if (state.readerRevalidatingError) {
+    const errBox = document.createElement("div");
+    errBox.className = "actor-error-box";
+    errBox.dataset.ui = "reader-revalidation-error";
+    errBox.setAttribute("role", "alert");
+    const errMsg = document.createElement("span");
+    errMsg.textContent = state.readerRevalidatingError;
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "small-btn";
+    retryBtn.textContent = st("actorActivityRetry");
+    retryBtn.addEventListener("click", () => {
+      void revalidateOpenEntryOnWsChange(e.id);
+    });
+    errBox.appendChild(errMsg);
+    errBox.appendChild(retryBtn);
+    canvas.appendChild(errBox);
+    scroll.appendChild(canvas);
+    main.appendChild(scroll);
+    return main;
+  }
+
   const h1 = document.createElement("h1");
   h1.className = "page-title";
   h1.textContent = state.activeRealmPath === "/inbox" ? st("tabInbox") : realmDisplayName(activeRealmObj);
@@ -11799,7 +15077,8 @@ function buildWorkspace() {
       chip.appendChild(dot);
       chip.appendChild(who);
 
-      const summary = peer.note || sessionActivityText(peer) || "";
+      const pulseStale = isPulseServerStale();
+      const summary = pulseStale ? "" : (peer.note || sessionActivityText(peer) || "");
       if (summary) {
         const ctx = document.createElement("span");
         ctx.className = "peer-chip-ctx";
@@ -11815,8 +15094,8 @@ function buildWorkspace() {
       const peerIdentity = peerLabel !== peer.actorId ? (peerLabel + " (@" + peer.actorId + ")") : peer.actorId;
       chip.title = dedupTooltipParts([
         peerIdentity + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
-        peer.note ? ('"' + peer.note + '"') : "",
-        sessionActivityText(peer) || "",
+        !pulseStale && peer.note ? ('"' + peer.note + '"') : "",
+        !pulseStale ? (sessionActivityText(peer) || "") : "",
       ]);
 
       chip.addEventListener("click", (ev) => {
@@ -11865,7 +15144,8 @@ function buildWorkspace() {
     tabDefs.push({ id: "inbox", label: st("tabInbox"), icon: ICONS.inbox, count: state.inboxEntries.length });
   }
 
-  for (const t of tabDefs) {
+  for (let tabIdx = 0; tabIdx < tabDefs.length; tabIdx += 1) {
+    const t = tabDefs[tabIdx];
     const btn = document.createElement("button");
     btn.type = "button";
     btn.setAttribute("role", "tab");
@@ -11889,12 +15169,21 @@ function buildWorkspace() {
       btn.appendChild(cnt);
     }
     btn.addEventListener("click", () => {
+      if (state.activeTab === t.id) return;
+      advanceNavEpoch();
+      const prevIdx = tabDefs.findIndex((x) => x.id === state.activeTab);
+      const dir = prevIdx >= 0 && tabIdx < prevIdx ? -1 : 1;
       state.activeTab = t.id;
       syncUrlFromState(true);
-      render();
+      renderWithNav({ kind: "tab", dir });
     });
     tabs.appendChild(btn);
   }
+  const inkBar = document.createElement("span");
+  inkBar.className = "tab-ink";
+  inkBar.dataset.ui = "tab-ink";
+  inkBar.setAttribute("aria-hidden", "true");
+  tabs.appendChild(inkBar);
   head.appendChild(tabs);
   main.appendChild(head);
 
@@ -12531,6 +15820,27 @@ function buildPopoverSessionItem(s, opts = {}) {
     void selectRealm(targetRealm);
   });
   item.appendChild(realmBtn);
+
+  if (opts.showActivityLink && s.actorId && typeof openActorActivityInCenter === "function") {
+    const actBtn = document.createElement("button");
+    actBtn.type = "button";
+    actBtn.className = "popover-session-realm";
+    actBtn.dataset.ui = "popover-session-open-activity";
+    actBtn.title = st("actorActivityOpenFull");
+    actBtn.appendChild(ICONS.activity(13));
+    const aSpan = document.createElement("span");
+    aSpan.textContent = st("viewActorActivity");
+    actBtn.appendChild(aSpan);
+    actBtn.addEventListener("click", () => {
+      closePopover();
+      void openActorActivityInCenter(s.actorId, {
+        focusSessionId: s.sessionId || null,
+        displayName: s.actorDisplayName || null,
+        actorKind: s.actorKind || null,
+      });
+    });
+    item.appendChild(actBtn);
+  }
   return item;
 }
 
@@ -12894,10 +16204,10 @@ function renderPopover() {
     const list = document.createElement("div");
     list.className = "popover-session-list";
     for (const r of roots) {
-      list.appendChild(buildPopoverSessionItem(r, { showActor: true, isChild: false, bucketCounts }));
+      list.appendChild(buildPopoverSessionItem(r, { showActor: true, isChild: false, bucketCounts, showActivityLink: true }));
       const kids = childrenByParent.get(r.sessionId) || [];
       for (const k of kids) {
-        list.appendChild(buildPopoverSessionItem(k, { showActor: true, isChild: true, bucketCounts }));
+        list.appendChild(buildPopoverSessionItem(k, { showActor: true, isChild: true, bucketCounts, showActivityLink: true }));
       }
     }
     pop.appendChild(list);
@@ -13078,6 +16388,10 @@ function renderPopover() {
 
     const head = document.createElement("div");
     head.className = "popover-head";
+    const headRow = document.createElement("div");
+    headRow.className = "popover-head-row";
+    const headMain = document.createElement("div");
+    headMain.className = "popover-head-main";
     const groupActorLabel = formatActorLabel(group);
     const nm = document.createElement("div");
     nm.className = "popover-name";
@@ -13094,8 +16408,27 @@ function renderPopover() {
       actorKindLabel,
       countLabel,
     ].filter(Boolean).join(" · ");
-    head.appendChild(nm);
-    head.appendChild(sub);
+    headMain.appendChild(nm);
+    headMain.appendChild(sub);
+    headRow.appendChild(headMain);
+
+    const openActBtn = document.createElement("button");
+    openActBtn.type = "button";
+    openActBtn.className = "popover-activity-btn";
+    openActBtn.dataset.ui = "member-card-open-activity";
+    openActBtn.title = st("actorActivityOpenFull");
+    openActBtn.setAttribute("aria-label", st("actorActivityOpenFull"));
+    openActBtn.appendChild(ICONS.activity(14));
+    openActBtn.addEventListener("click", () => {
+      closePopover();
+      void openActorActivityInCenter(group.actorId, {
+        focusSessionId: singleSession && focusedPulse ? focusedPulse.sessionId : null,
+        displayName: group.actorDisplayName || null,
+        actorKind: group.actorKind || null,
+      });
+    });
+    headRow.appendChild(openActBtn);
+    head.appendChild(headRow);
     pop.appendChild(head);
 
     const bucketCounts = countSessionClientBuckets(sortedSessions);
@@ -13168,6 +16501,24 @@ function renderPopover() {
   }
 
   if (state.popover.kind === "member-menu" && group) {
+    const viewAct = document.createElement("button");
+    viewAct.type = "button";
+    viewAct.className = "menu-item";
+    viewAct.dataset.ui = "member-menu-open-activity";
+    viewAct.appendChild(ICONS.activity(13));
+    const vSpan = document.createElement("span");
+    vSpan.textContent = st("viewActorActivity");
+    viewAct.appendChild(vSpan);
+    viewAct.addEventListener("click", () => {
+      closePopover();
+      void openActorActivityInCenter(group.actorId, {
+        focusSessionId: state.popover?.pulse?.sessionId || null,
+        displayName: group.actorDisplayName || null,
+        actorKind: group.actorKind || null,
+      });
+    });
+    pop.appendChild(viewAct);
+
     const seenRealms = new Set();
     for (const s of group.sessions) {
       const rp = s.realmPath || "/";
@@ -13228,20 +16579,23 @@ function openSearchModal(opts = {}) {
     state.search.targetObjectRef = cs.targetObjectRef || state.selectedObject?.ref || state.previousObject?.ref || null;
     state.search.scopedObjectRef = state.search.targetObjectRef;
     state.search.targetRealmPath = cs.targetRealmPath || state.activeRealmPath || "/";
-    state.search.items = Array.isArray(cs.items) ? cs.items.slice() : [];
-    state.search.highlights = cs.highlights ? { ...cs.highlights } : {};
-    state.search.scopeSummary = cs.scopeSummary || null;
-    state.search.nextCursor = cs.nextCursor || null;
-    state.search.hasMore = Boolean(cs.hasMore);
+    state.search.items = isSearchServerStale(cs) ? [] : (Array.isArray(cs.items) ? cs.items.slice() : []);
+    state.search.highlights = isSearchServerStale(cs) ? {} : (cs.highlights ? { ...cs.highlights } : {});
+    state.search.scopeSummary = isSearchServerStale(cs) ? null : (cs.scopeSummary || null);
+    state.search.nextCursor = isSearchServerStale(cs) ? null : (cs.nextCursor || null);
+    state.search.hasMore = isSearchServerStale(cs) ? false : Boolean(cs.hasMore);
     state.search.pathAliasMatch = cs.pathAliasMatch || null;
     state.search.executedQuery = cs.executedQuery || "";
-    state.search.executedSignature = cs.executedSignature || "";
+    state.search.executedSignature = isSearchServerStale(cs) ? "" : (cs.executedSignature || "");
+    state.search.syncedChangeGen = isSearchServerStale(cs)
+      ? -1
+      : (typeof cs.syncedChangeGen === "number" ? cs.syncedChangeGen : -1);
     state.search.status = cs.status === "loading" || cs.status === "loading-more" ? "idle" : cs.status;
     state.search.error = cs.error || null;
     state.search.activeIndex = -1;
     state.search.scrollTop = 0;
     const wantSig = buildSearchSignature(state.search);
-    if (String(state.search.q || "").trim() && (state.search.executedSignature !== wantSig || state.search.status === "idle")) {
+    if (String(state.search.q || "").trim() && (state.search.executedSignature !== wantSig || state.search.status === "idle" || isSearchServerStale(state.search))) {
       shouldRefreshDraft = true;
     }
   } else if (o.objectOnly === true) {
@@ -13258,6 +16612,7 @@ function openSearchModal(opts = {}) {
     state.search.error = null;
     state.search.executedQuery = "";
     state.search.executedSignature = "";
+    state.search.syncedChangeGen = -1;
   } else {
     state.search.objectOnly = false;
     state.search.targetObjectRef = state.selectedObject?.ref || state.previousObject?.ref || null;
@@ -13271,8 +16626,8 @@ function openSearchModal(opts = {}) {
     const qTrim = String(state.search.q || "").trim();
     if (
       qTrim &&
-      state.search.status === "done" &&
-      isSearchResultStale(state.search)
+      (state.search.status === "done" || state.search.status === "error") &&
+      (isSearchResultStale(state.search) || isSearchServerStale(state.search))
     ) {
       shouldRefreshDraft = true;
     }
@@ -13600,8 +16955,12 @@ function renderModal() {
       const q = String(state.search.q || "").trim();
       const effScope = getEffectiveSearchScope(state.search);
       const isObjectOnly = Boolean(state.search.objectOnly);
+      const serverStale = !isObjectOnly && isSearchServerStale(state.search);
       const isStale = !isObjectOnly && isSearchResultStale(state.search);
-      const isLoading = !isObjectOnly && state.search.status === "loading";
+      const isLoading =
+        !isObjectOnly &&
+        (state.search.status === "loading" ||
+          (serverStale && state.search.status !== "error" && Boolean(state.search.executedQuery)));
       const showLoadingVisual = isLoading || isStale;
       loadingBar.classList.toggle("is-loading", showLoadingVisual);
       syncClearBtn();
@@ -13616,7 +16975,7 @@ function renderModal() {
       const pathAliasObj = !isObjectOnly && state.search.pathAliasMatch && state.search.pathAliasMatch.query === q
         ? state.search.pathAliasMatch.card
         : null;
-      const items = !isObjectOnly ? (state.search.items || []) : [];
+      const items = (!isObjectOnly && !serverStale) ? (state.search.items || []) : [];
 
       if (!q && items.length === 0) {
         const hint = document.createElement("div");
@@ -14546,11 +17905,30 @@ function getRenderViewKey() {
     "|" +
     (state.openEntry?.id || "") +
     "|" +
-    (state.selectedObject?.ref || "")
+    (state.selectedObject?.ref || "") +
+    "|" +
+    (state.actorActivity?.actorId || "")
   );
 }
 
 function render() {
+  const isNavigationRender = Boolean(
+    pendingNav !== null || state.navEpoch !== lastRenderedNavEpoch || !state.whoami,
+  );
+  if (
+    !isNavigationRender &&
+    ((activeEntranceEl && activeEntranceEl.isConnected) || isTabInkAnimationRunning())
+  ) {
+    deferredRenderPending = true;
+    return;
+  }
+  deferredRenderPending = false;
+  clearActiveEntrance();
+  lastRenderedNavEpoch = state.navEpoch;
+
+  const nav = pendingNav;
+  pendingNav = null;
+  const interruptedTabInk = captureActiveTabInkTransform();
   cancelAllSubtreeAnimations();
   state.sidebarResizing = false;
   if (!state.whoami) {
@@ -14576,6 +17954,12 @@ function render() {
   const nextViewKey = getRenderViewKey();
   const viewKeyChanged = prevViewKey !== nextViewKey;
   state.lastWorkspaceViewKey = nextViewKey;
+  // Render-time freshness invariant: transitioning onto any underlying surface with stale serverChangeGen
+  // must clear stale cached rows BEFORE painting DOM and immediately revalidate (covers popstate & all paths).
+  const autoRevalidateUnderlying =
+    viewKeyChanged && typeof prepareUnderlyingSurfaceRevalidationIfStale === "function"
+      ? prepareUnderlyingSurfaceRevalidationIfStale({ fromRender: true })
+      : null;
 
   const activeScopedInput =
     typeof document !== "undefined" &&
@@ -14589,6 +17973,10 @@ function render() {
           end: document.activeElement.selectionEnd,
         }
       : null;
+  const existingSidebarEl = app.querySelector(".studio-sidebar");
+  const sidebarFocusSnap = !activeScopedInput && existingSidebarEl
+    ? captureSidebarFocusKey(existingSidebarEl)
+    : null;
 
   clearEl(app);
 
@@ -14611,7 +17999,8 @@ function render() {
     sheet.appendChild(buildInspector());
   }
 
-  shell.appendChild(buildSidebar());
+  const nextSidebarEl = buildSidebar();
+  shell.appendChild(nextSidebarEl);
   shell.appendChild(buildSidebarResizeHandle(shell));
   shell.appendChild(scrim);
   shell.appendChild(buildTopbar());
@@ -14658,10 +18047,17 @@ function render() {
         try { restored.setSelectionRange(activeScopedInput.start, activeScopedInput.end); } catch {}
       }
     }
+  } else if (sidebarFocusSnap) {
+    restoreSidebarFocusKey(nextSidebarEl, sidebarFocusSnap);
   }
 
+  syncTabInkBar(shell, nav, interruptedTabInk);
+  applyWorkspaceNavTransition(shell, nav);
   renderPopoverLayer(false);
   renderModalLayer(false);
+  if (typeof autoRevalidateUnderlying === "function") {
+    autoRevalidateUnderlying();
+  }
 }
 
 /* ==================== Keyboard Shortcuts & Pump ==================== */
@@ -14678,7 +18074,14 @@ window.addEventListener("resize", () => {
     if (shell) shell.classList.remove("mobile-nav-open");
   }
   syncSidebarAccessibility();
+  snapTabInkBarSilently();
 });
+
+if (typeof document !== "undefined" && document.fonts && typeof document.fonts.ready?.then === "function") {
+  document.fonts.ready.then(() => {
+    snapTabInkBarSilently();
+  }).catch(() => {});
+}
 
 document.addEventListener(
   "scroll",
@@ -14688,6 +18091,19 @@ document.addEventListener(
     const layer = document.getElementById("meru-popover-layer");
     if (layer && ev.target instanceof Node && layer.contains(ev.target)) return;
     closePopover();
+  },
+  true,
+);
+
+window.addEventListener(
+  "keydown",
+  (ev) => {
+    if (ev.key !== "Escape" || isImeComposingEvent(ev)) return;
+    if (!state.modal && !state.popover && state.presenceDrawerOpen) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      togglePresenceDrawer(false);
+    }
   },
   true,
 );
@@ -14725,17 +18141,23 @@ window.addEventListener("keydown", (ev) => {
       closePopover();
     } else if (state.popover) {
       closePopover();
+    } else if (state.presenceDrawerOpen) {
+      togglePresenceDrawer(false);
     } else if (state.mobileNavOpen) {
       closeMobileNav({ returnFocus: true });
     } else if (state.openEntry) {
       closeReaderToList();
     } else if (state.canvasSearch.active) {
       exitCanvasSearch();
+    } else if (state.actorActivity) {
+      closeActorActivityView();
     } else if (state.unfiledTriageOpen) {
+      advanceNavEpoch();
       state.unfiledTriageOpen = false;
       syncUrlFromState(true);
       render();
     } else if (state.focusedEntryId || state.focusedObjectRef) {
+      advanceNavEpoch();
       state.focusedEntryId = null;
       state.focusedEntry = null;
       state.focusedObjectRef = null;
@@ -14789,11 +18211,9 @@ window.addEventListener("keydown", (ev) => {
   }
 });
 
-let urlHydrateSeq = 0;
-
 window.addEventListener("popstate", () => {
   if (!state.whoami) return;
-  void applyUrlStateFromLocation();
+  void applyUrlStateFromLocation().catch(() => {});
 });
 
 function hydrateCanvasSearchFromUrl(parsed, resolvedContext = null) {
@@ -14837,8 +18257,7 @@ function hydrateSearchFromUrl(parsed, resolvedContext = null) {
 }
 
 async function applyUrlStateFromLocation() {
-  const myHydrateSeq = ++urlHydrateSeq;
-  state.selectObjectSeq += 1;
+  const myNavEpoch = advanceNavEpoch();
   const parsed = parseUrlState();
   const hasUrlSearch = Boolean(String(parsed.searchQuery || "").trim());
   const targetRealm = state.realms.some((r) => r.path === parsed.realmPath)
@@ -14846,17 +18265,19 @@ async function applyUrlStateFromLocation() {
     : (state.realms[0]?.path || "/");
   if (
     targetRealm !== state.activeRealmPath ||
-    (!parsed.objectRef && !hasUrlSearch && parsed.tab === "unfiled" && !state.unfiledTriageOpen) ||
-    (!parsed.objectRef && !hasUrlSearch && parsed.tab !== "unfiled" && state.unfiledTriageOpen) ||
-    (!parsed.objectRef && !hasUrlSearch && parsed.tab && parsed.tab !== state.activeTab)
+    (!parsed.objectRef && !parsed.actorId && !hasUrlSearch && parsed.tab === "unfiled" && !state.unfiledTriageOpen) ||
+    (!parsed.objectRef && !parsed.actorId && !hasUrlSearch && parsed.tab !== "unfiled" && state.unfiledTriageOpen) ||
+    (!parsed.objectRef && !parsed.actorId && !hasUrlSearch && parsed.tab && parsed.tab !== state.activeTab)
   ) {
     await selectRealm(targetRealm, parsed.tab || undefined, {
       keepReader: Boolean(parsed.entryId),
       keepObject: Boolean(parsed.objectRef),
+      keepActor: Boolean(parsed.actorId),
       keepSearch: hasUrlSearch,
+      preserveNavEpoch: true,
       skipUrlSync: true,
     });
-    if (myHydrateSeq !== urlHydrateSeq) return;
+    if (myNavEpoch !== state.navEpoch) return;
   }
 
   // Resolve destination object scope BEFORE hydrating and running Canvas search
@@ -14872,9 +18293,9 @@ async function applyUrlStateFromLocation() {
           skipUrlSync: true,
           skipRender: true,
           silent: true,
-          expectedHydrateSeq: myHydrateSeq,
+          expectedNavEpoch: myNavEpoch,
         });
-        if (myHydrateSeq !== urlHydrateSeq) return;
+        if (myNavEpoch !== state.navEpoch) return;
       }
     } else if (state.selectedObject || state.previousObject) {
       teardownObjectNarrativeMarkdown();
@@ -14902,38 +18323,91 @@ async function applyUrlStateFromLocation() {
         skipUrlSync: true,
         skipRender: true,
         silent: true,
-        expectedHydrateSeq: myHydrateSeq,
+        expectedNavEpoch: myNavEpoch,
       });
-      if (myHydrateSeq !== urlHydrateSeq) return;
+      if (myNavEpoch !== state.navEpoch) return;
+    } else if (
+      !hasUrlSearch &&
+      !parsed.objectRef &&
+      parsed.actorId &&
+      normalizeActorKey(state.actorActivity?.actorId) !== normalizeActorKey(parsed.actorId)
+    ) {
+      await openActorActivityInCenter(parsed.actorId, {
+        keepReader: true,
+        skipUrlSync: true,
+        skipRender: true,
+        silent: true,
+        expectedNavEpoch: myNavEpoch,
+      });
+      if (myNavEpoch !== state.navEpoch) return;
     }
     if (state.openEntry?.id !== parsed.entryId || (parsed.view && parsed.view !== state.readerView)) {
       await openEntryInCenter(parsed.entryId, {
         fromObject: Boolean(parsed.objectRef),
+        fromActor: Boolean(!parsed.objectRef && parsed.actorId),
         fromSearch: hasUrlSearch,
         requestedView: parsed.view,
         skipUrlSync: true,
+        expectedNavEpoch: myNavEpoch,
       });
     }
   } else if (hasUrlSearch) {
     if (state.openEntry) {
-      closeReaderToList({ skipUrlSync: true });
+      closeReaderToList({ skipUrlSync: true, ignorePreviousActor: true, preserveNavEpoch: true });
     } else {
       render();
     }
   } else if (parsed.objectRef) {
     if (state.openEntry && state.previousObject?.ref === parsed.objectRef) {
-      closeReaderToList({ skipUrlSync: true });
+      closeReaderToList({ skipUrlSync: true, preserveNavEpoch: true });
     } else if (state.selectedObject?.ref === parsed.objectRef && !state.openEntry) {
       if (!state.inspectorPinned) state.inspectorOpen = false;
+      const triggerUnderlying =
+        typeof prepareUnderlyingSurfaceRevalidationIfStale === "function"
+          ? prepareUnderlyingSurfaceRevalidationIfStale()
+          : null;
       render();
+      if (typeof triggerUnderlying === "function") triggerUnderlying();
     } else {
       await selectObjectByRef(parsed.objectRef, false, {
         skipUrlSync: true,
-        expectedHydrateSeq: myHydrateSeq,
+        expectedNavEpoch: myNavEpoch,
+      });
+    }
+  } else if (parsed.actorId) {
+    if (state.openEntry && normalizeActorKey(state.actorActivity?.actorId) === normalizeActorKey(parsed.actorId)) {
+      closeReaderToList({ skipUrlSync: true, preserveNavEpoch: true });
+    } else if (normalizeActorKey(state.actorActivity?.actorId) === normalizeActorKey(parsed.actorId) && !state.openEntry) {
+      const aa = state.actorActivity;
+      const actorStale = Boolean(aa && aa.syncedChangeGen !== state.serverChangeGen);
+      if (actorStale) {
+        aa.desiredCount = Math.max(
+          ACTOR_ACTIVITY_PAGE_SIZE,
+          aa.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
+          aa.items.length,
+        );
+        aa.items = [];
+        aa.nextCursor = null;
+        aa.hasMore = false;
+        aa.revalidating = true;
+        aa.status = "loading";
+        aa.error = null;
+      }
+      render();
+      if (actorStale) {
+        void requestActorActivitySync(aa, { immediate: true, forceFullWindow: true });
+      }
+    } else {
+      await openActorActivityInCenter(parsed.actorId, {
+        skipUrlSync: true,
+        silent: true,
+        expectedNavEpoch: myNavEpoch,
       });
     }
   } else if (state.openEntry) {
-    closeReaderToList({ skipUrlSync: true, ignorePreviousObject: true });
+    closeReaderToList({ skipUrlSync: true, ignorePreviousObject: true, ignorePreviousActor: true, preserveNavEpoch: true });
+  } else if (state.actorActivity) {
+    closeActorActivityView({ skipUrlSync: true, silent: true, preserveNavEpoch: true });
   } else if (state.selectedObject || state.previousObject) {
     teardownObjectNarrativeMarkdown();
     state.selectedObject = null;
@@ -14941,9 +18415,19 @@ async function applyUrlStateFromLocation() {
     state.previousObject = null;
     state.focusedObjectRef = null;
     if (!state.inspectorPinned) state.inspectorOpen = false;
+    const triggerUnderlying =
+      typeof prepareUnderlyingSurfaceRevalidationIfStale === "function"
+        ? prepareUnderlyingSurfaceRevalidationIfStale()
+        : null;
     render();
+    if (typeof triggerUnderlying === "function") triggerUnderlying();
   } else if (searchChanged) {
+    const triggerUnderlying =
+      typeof prepareUnderlyingSurfaceRevalidationIfStale === "function"
+        ? prepareUnderlyingSurfaceRevalidationIfStale()
+        : null;
     render();
+    if (typeof triggerUnderlying === "function") triggerUnderlying();
   }
 }
 
@@ -14953,6 +18437,7 @@ client.pump.subscribe((snap) => {
   state.pumpGeneration = snap.generation ?? state.pumpGeneration;
   state.pumpCursorSeq = snap.cursorSeq ?? state.pumpCursorSeq;
   if (snap.status === "auth-required") {
+    advanceNavEpoch();
     state.whoami = null;
     render();
     return;
@@ -14965,7 +18450,14 @@ client.pump.subscribe((snap) => {
     render();
   }
   if (snap.lastFrames && snap.lastFrames.length > 0) {
-    void refreshAll({ keepReader: Boolean(state.openEntry), skipUrlSync: true, background: true });
+    state.serverChangeGen += 1;
+    if (state.actorActivity) {
+      state.actorActivity.syncDirty = true;
+    }
+    if (state.openEntry?.id) {
+      void revalidateOpenEntryOnWsChange(state.openEntry.id);
+    }
+    void refreshAll({ skipUrlSync: true, background: true }).catch(() => {});
   }
 });
 
@@ -14975,17 +18467,20 @@ const PULSE_SELF_HEARTBEAT_MS = 40_000;
 async function studioPulseListPollTick() {
   if (!state.whoami || document.visibilityState !== "visible") return;
   const reqSeq = ++state.pulseListSeq;
+  const pulseStartGen = state.serverChangeGen;
   try {
     const pulseRes = await client.pulse.list().catch(() => null);
     if (reqSeq !== state.pulseListSeq) return;
     if (pulseRes?.pulses) {
-      applyPulsePayload(pulseRes, true);
+      applyPulsePayload(pulseRes, true, pulseStartGen);
     } else {
       recomputeLocalPulseFreshness(Date.now());
     }
+    state.presenceHovered = isPresencePaneHovered();
     if (!state.presenceHovered && !state.popover) {
       updatePresencePanel();
     }
+    updateActorLiveSectionInPlace();
   } catch {
     // quiet failure on background pulse list poll
   }
@@ -15073,14 +18568,26 @@ async function boot() {
           skipRender: true,
           silent: true,
         });
+      } else if (initialUrl.actorId) {
+        await openActorActivityInCenter(initialUrl.actorId, {
+          keepReader: true,
+          skipUrlSync: true,
+          skipRender: true,
+          silent: true,
+        });
       }
       await openEntryInCenter(initialUrl.entryId, {
         fromObject: Boolean(initialUrl.objectRef),
+        fromActor: Boolean(!initialUrl.objectRef && initialUrl.actorId),
         requestedView: initialUrl.view,
         replaceUrl: true,
+        silent: true,
+        showProgress: true,
       });
     } else if (initialUrl.objectRef) {
-      await selectObjectByRef(initialUrl.objectRef, false, { replaceUrl: true });
+      await selectObjectByRef(initialUrl.objectRef, false, { replaceUrl: true, silent: true, showProgress: true });
+    } else if (initialUrl.actorId) {
+      await openActorActivityInCenter(initialUrl.actorId, { replaceUrl: true, silent: true, showProgress: true });
     } else {
       syncUrlFromState(true);
     }

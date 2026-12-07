@@ -74,6 +74,7 @@ import {
   sanitizeClientHint,
   sanitizePulseHeaderNote,
 } from "./pulse.js";
+import { queryActorActivity } from "./actor-activity.js";
 import { ChangeWakeBus } from "./pump.js";
 import {
   createAuthToken,
@@ -920,10 +921,12 @@ export async function startMindServer(
 
         // REST API under /v1/*
         if (pathname.startsWith("/v1/")) {
-          const isPulseRoute = pathname === "/v1/pulse";
+          const isSilentReadRoute =
+            pathname === "/v1/pulse" ||
+            (method === "GET" && pathname === "/v1/actors/activity");
           const principal = authenticate(req, {
             allowCookie: true,
-            skipTouchLastUsed: isPulseRoute,
+            skipTouchLastUsed: isSilentReadRoute,
           });
           actorId = principal.actor.id;
           // P0 #3: Enforce JSON Content-Type and same-Origin CSRF boundary on Cookie writes
@@ -2055,6 +2058,20 @@ export async function startMindServer(
                 removedPulses,
                 closedWebSockets,
               });
+              return;
+            }
+
+            if (method === "GET" && pathname === "/v1/actors/activity") {
+              const out = queryActorActivity({
+                db: engine!.db,
+                pulseStore,
+                principal,
+                actor: sp.get("actor"),
+                limit: sp.get("limit"),
+                kind: sp.get("kind"),
+                cursor: sp.get("cursor"),
+              });
+              sendJson(res, 200, out);
               return;
             }
 

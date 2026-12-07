@@ -156,6 +156,12 @@ export interface UnifiedEntryRef {
   createdAt: string;
 }
 
+export interface ActorActivityCandidateRow {
+  sourceType: "record" | "seabed";
+  id: string;
+  createdAt: string;
+}
+
 export interface DbPort {
   readonly vecEnabled: boolean;
   readonly vectorDimensions: number;
@@ -314,6 +320,22 @@ export interface DbPort {
     limit: number;
     excludeSensitivities?: Sensitivity[];
   }): SeabedEntry[];
+  listActorActivityCandidates(params: {
+    orgId: string;
+    authorId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    kind?:
+      | "all"
+      | "decision"
+      | "finding"
+      | "proposal"
+      | "claim"
+      | "rule"
+      | "raw";
+    cursor?: { createdAt: string; id: string } | null;
+    limit: number;
+  }): ActorActivityCandidateRow[];
   listPendingHumanQuestions(filter: {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];

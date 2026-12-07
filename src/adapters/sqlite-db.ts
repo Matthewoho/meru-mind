@@ -18,6 +18,7 @@ import {
   type SearchConcept,
 } from "../query/fts-query.js";
 import type {
+  ActorActivityCandidateRow,
   ChangeLogAboutFilter,
   DateWindowMatch,
   DateWindowQueryParams,
@@ -2857,6 +2858,96 @@ export class SqliteDb implements DbPort {
       .prepare(`SELECT * FROM records WHERE id > ? ORDER BY id ASC LIMIT ?`)
       .all(afterId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRecord(r));
+  }
+
+  listActorActivityCandidates(params: {
+    orgId: string;
+    authorId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    kind?:
+      | "all"
+      | "decision"
+      | "finding"
+      | "proposal"
+      | "claim"
+      | "rule"
+      | "raw";
+    cursor?: { createdAt: string; id: string } | null;
+    limit: number;
+  }): ActorActivityCandidateRow[] {
+    const branches: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+    const kindFilter = params.kind ?? "all";
+    const includeRecords = kindFilter !== "raw";
+    const includeSeabed = kindFilter === "all" || kindFilter === "raw";
+
+    if (includeRecords && params.ledgerRealmIds.length > 0) {
+      const conds = [
+        `org_id = ?`,
+        `unicode_lower(author_id) = unicode_lower(?)`,
+        `realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
+        `redacted_at IS NULL`,
+        `sensitivity != 'secret'`,
+        `status IN ('active', 'superseded')`,
+      ];
+      sqlParams.push(params.orgId, params.authorId, ...params.ledgerRealmIds);
+      if (kindFilter !== "all") {
+        conds.push(`kind = ?`);
+        sqlParams.push(kindFilter);
+      }
+      if (params.cursor) {
+        conds.push(`(created_at < ? OR (created_at = ? AND id < ?))`);
+        sqlParams.push(
+          params.cursor.createdAt,
+          params.cursor.createdAt,
+          params.cursor.id,
+        );
+      }
+      branches.push(
+        `SELECT 'record' AS source_type, id, created_at FROM records WHERE ${conds.join(" AND ")}`,
+      );
+    }
+
+    if (includeSeabed && params.seabedRealmIds.length > 0) {
+      const conds = [
+        `org_id = ?`,
+        `unicode_lower(author_id) = unicode_lower(?)`,
+        `realm_id IN (${placeholders(params.seabedRealmIds.length)})`,
+        `redacted_at IS NULL`,
+        `sensitivity != 'secret'`,
+      ];
+      sqlParams.push(params.orgId, params.authorId, ...params.seabedRealmIds);
+      if (params.cursor) {
+        conds.push(`(created_at < ? OR (created_at = ? AND id < ?))`);
+        sqlParams.push(
+          params.cursor.createdAt,
+          params.cursor.createdAt,
+          params.cursor.id,
+        );
+      }
+      branches.push(
+        `SELECT 'seabed' AS source_type, id, created_at FROM seabed_entries WHERE ${conds.join(" AND ")}`,
+      );
+    }
+
+    if (branches.length === 0 || params.limit <= 0) {
+      return [];
+    }
+
+    const unionSql =
+      branches.length === 1
+        ? branches[0]!
+        : `SELECT source_type, id, created_at FROM (${branches.join(" UNION ALL ")})`;
+    const rows = this.db
+      .prepare(`${unionSql} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...sqlParams, params.limit) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      sourceType: row.source_type === "seabed" ? "seabed" : "record",
+      id: String(row.id),
+      createdAt: String(row.created_at),
+    }));
   }
 
   listPendingHumanQuestions(filter: {
@@ -6269,7 +6360,7 @@ export class SqliteDb implements DbPort {
   isActorDisabled(orgId: string, actorId: string): boolean {
     const row = this.db
       .prepare(
-        `SELECT 1 AS hit FROM disabled_actors WHERE org_id = ? AND LOWER(actor_id) = LOWER(?)`,
+        `SELECT 1 AS hit FROM disabled_actors WHERE org_id = ? AND unicode_lower(actor_id) = unicode_lower(?)`,
       )
       .get(orgId, actorId) as { hit?: number } | undefined;
     return Boolean(row?.hit);
@@ -6346,7 +6437,7 @@ export class SqliteDb implements DbPort {
     if (!normalized) return null;
     const row = this.db
       .prepare(
-        `SELECT * FROM actors WHERE org_id = ? AND LOWER(actor_id) = LOWER(?) LIMIT 1`,
+        `SELECT * FROM actors WHERE org_id = ? AND unicode_lower(actor_id) = unicode_lower(?) LIMIT 1`,
       )
       .get(orgId, normalized) as Record<string, unknown> | undefined;
     return row ? this.mapActor(row) : null;

@@ -139,7 +139,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.8.14`）
+### 已知局限（`v0.8.15`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -168,7 +168,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.8.14`）
+## 已交付能力演进（`v0.2.0` → `v0.8.15`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -201,6 +201,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.8.12`**：零迁移 Studio 侧边栏精细打磨与全功能实时搜索（`⌘K` 实时检索面板、画布 `?q=...` 搜索结果视图与三处原位作用域搜索）（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——全面升级侧边栏排版与动效（默认 `272px` 可拖动调整 `232–420px`、`⌘\` 桌面收起、侧边栏与在线区字号 `>= 12px`、CSS 箭头旋转与非破坏性 `.nav-subtree` 展开/收起、吸顶分组标题、在线面板折叠持久化与 `revealObjectInSidebar()` 自动定位），并将 Studio 搜索升级为共享引擎（支持 `AbortController` + 单调 `seq` 防并发乱序与 IME 组字安全防误触发），打通 `⌘K` 实时防抖检索（范围/类型/历史/下级原始归档筛选、无框平铺结果行、单色调 `mark.meru-hl`、`aria-activedescendant` 键盘导航与游标分页）、URL 同步的画布 `?q=...` 结果模式、识界记录流与对象记录流服务端原位搜索以及侧边栏对象快速查找图标。
 - **`v0.8.13`**：零迁移对象影子重名守卫、显式 `--in` 歧义排序与非破坏性 `try:` 提示升级（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——省略 `--in` 的 `object create` 在其他可见识界已存在同名对象时直接返回 `CONFLICT`（附 `candidates` 与 `meru-mind show` 提示，零隐藏域存在性神谕，显式 `--in` 多团队同名对象原样保留）；`AMBIGUOUS_REF` 按显式 `--in`（不回落绑定域）与活跃态优先排序，无唯一命中时 `try:` 使用字面量 `<candidate>` 不替调用方盲选；`strict-about` `NOT_FOUND` 新增零神谕同 kind 近名匹配（词元子集与 `>=4` 码点去空格 / `>=2` 汉字 CJK 子串并拦截编号数字冲突，避免 `OPS-55` 误推 `OPS-56`），将 `try:` 改为非破坏性复用或 `ls <realm> --only objects`（原生适配 MCP），并将统一带字面量 `--in <realm>` 的 `createObjectHint` 移入 CLI/HTTP `details`（文本输出 `create:` 行、MCP 省略）；同时补齐 `object ls|list` 指路提示与 `supersedes` 类型不匹配跨 CLI/MCP 的可执行 `try:` 提示。
 - **`v0.8.14`**：零迁移非叶子识界强制 `--in` 建对象守卫、结构化错误透传与 Linux CI 跨平台 Shell 兼容加固（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——在内核 `ObjectsService.createObjectWithStatus()` 拦截省略 `--in` 且隐式落点存在可见、活跃、非 `open`-`/inbox` 直接子识界的新建对象请求，返回 `INVALID_INPUT`（`details.reason: "explicit_realm_required"`、`boundRealmPath`、`childRealms` 上限 20 与 `totalChildRealms`）及不瞎猜子域的 `try:`（保留 `--parent`、`--if-not-exists` 与前导 `-` 安全引用；零隐藏子域存在性神谕，显式 `--in <父域>` 与叶子识界省略 `--in` 照常放行）；统一拦截空 `--in ""`（`empty_realm_ref`），并在 `toSurfaceError` 白名单补全 `explicit_realm_required`、`empty_realm_ref` 与 `object_exists_in_other_realm` 透传，移除 `refs.ts` 中硬编码的 `--in /ops`；新增可移植 `test/helpers/shells.ts`、CI 自动安装 `zsh` + `MERU_REQUIRE_ZSH=1` 与测试目录硬编码 shell 路径静态扫描门禁。
+- **`v0.8.15`**：零迁移 Studio 弹性光条动效、左侧 Pulse 上滑全屏抽屉与中央成员/Agent 活动历史视图（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——为中间栏目 Tab（记录 / 对象 / 规矩 / 待分拣）上线 GPU 合成可打断弹性液态光条（拉伸 → 滑移过冲 → 回弹停靠）与一次性 `pendingNav` 内容/阅读器/对象/活动视图入场动效（后台 WS 与 10 秒轮询零误触发，完整支持 `prefers-reduced-motion`）；为左侧 Pulse 区新增纯线性 `1.5px` 向上箭头图标，点击丝滑上拉抽屉覆盖识界与对象树（顶栏 `Meru Mind` 与底栏账号区锚定不动、箭头旋 180°、保留底层滚动位与 `Esc` 收起）；新增零存在性神谕只读接口 `GET /v1/actors/activity`（严格隔离 `tree` 模式、`secret`/撤回记录、不发 Pulse 遥测、仅基于可见行生成游标）并在点击 Pulse 成员/会话时于中间内容区打开正式的「成员 / Agent 活动历史」视图（URL `?actor=...` 同步、实时会话轨迹与按天分页持久历史、点击记录进入阅读器并一键返回）。
 
 ## 开源协议
 

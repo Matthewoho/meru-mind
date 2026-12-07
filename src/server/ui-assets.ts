@@ -430,6 +430,12 @@ export function createMindClient(options = {}) {
       updateDisplayName: (displayName) =>
         apiRequest("POST", "/v1/me/profile", { body: { displayName } }),
     },
+    actors: {
+      activity: (actorId, params = {}) =>
+        apiRequest("GET", "/v1/actors/activity", {
+          query: { actor: actorId, ...(params && typeof params === "object" ? params : {}) },
+        }),
+    },
     logout: () => fetch((baseUrl || "") + "/_meru/logout", { method: "POST", credentials: "same-origin" }),
   };
 }

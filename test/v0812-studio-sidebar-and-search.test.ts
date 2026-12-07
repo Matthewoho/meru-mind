@@ -1168,12 +1168,12 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     expect(helpers.buildUrlFromState()).toContain("object=service%3Aedge-gateway");
     expect(helpers.buildUrlFromState()).not.toContain("payments-api");
 
-    // R2 P1 navigation-generation guard: applyUrlStateFromLocation bumps selectObjectSeq & selectObjectByRef checks expectedHydrateSeq
+    // Unified navEpoch navigation-generation guard: applyUrlStateFromLocation advances navEpoch & selectObjectByRef checks myNavEpoch !== state.navEpoch
     const applyUrlFn = extractBlock(DEFAULT_SHELL_JS, "async function applyUrlStateFromLocation(");
-    expect(applyUrlFn).toContain("state.selectObjectSeq += 1;");
-    expect(applyUrlFn).toContain("expectedHydrateSeq: myHydrateSeq");
+    expect(applyUrlFn).toContain("const myNavEpoch = advanceNavEpoch();");
+    expect(applyUrlFn).toContain("expectedNavEpoch: myNavEpoch");
     const selectObjFn = extractBlock(DEFAULT_SHELL_JS, "async function selectObjectByRef(");
-    expect(selectObjFn).toContain("opts.expectedHydrateSeq !== urlHydrateSeq");
+    expect(selectObjFn).toContain("myNavEpoch !== state.navEpoch");
 
     // R2/R3 P2 debounce cancellation guard: closeModal cancels pending search debounce timer and reverts unexecuted draft
     const closeModalFn = extractBlock(DEFAULT_SHELL_JS, "function closeModal(");
@@ -1195,10 +1195,10 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.8.14");
-    expect(MERU_MIND_VERSION).toBe("0.8.14");
+    expect(pkg.version).toBe("0.8.15");
+    expect(MERU_MIND_VERSION).toBe("0.8.15");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.8.14"',
+      'return "0.8.15"',
     );
 
     for (const rel of [
@@ -1208,7 +1208,7 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       "docs/deployment-and-frontend.md",
     ]) {
       const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.14}");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.15}");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.13");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.12");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.11");
@@ -1218,16 +1218,18 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       "## [0.8.12] - 2026-12-04",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain(
-      "Known Limitations (`v0.8.14`)",
+      "Known Limitations (`v0.8.15`)",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.12`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.13`**:");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.15`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.14`**:");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain(
-      "已知局限（`v0.8.14`）",
+      "已知局限（`v0.8.15`）",
     );
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.12`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.13`**：");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.15`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.14`**：");
 
     // Schema v17, 31 tables, 37 indexes, 0 sqlite_stat%

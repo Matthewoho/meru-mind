@@ -1749,3 +1749,32 @@ export interface ExportMdResult {
   manifestPath: string | null;
   items: ExportMdItemResult[];
 }
+
+export interface ActorActivityItem {
+  sourceType: "record" | "seabed";
+  id: string;
+  kind: string;
+  extKind?: string;
+  status: "active" | "superseded" | "evidence";
+  title: string;
+  snippet: string;
+  realmPath: string;
+  about: string[];
+  at: string;
+  createdAt: string;
+  occurredAt: string | null;
+  supersedesId?: string | null;
+  supersededById?: string | null;
+  authorId: string;
+  realmArchived?: boolean;
+}
+
+export interface ActorActivityResult {
+  actor: {
+    id: string;
+    displayName: string | null;
+    kind: "human" | "agent" | null;
+  };
+  items: ActorActivityItem[];
+  nextCursor: string | null;
+}
