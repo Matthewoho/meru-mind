@@ -2,6 +2,13 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.8.16] - 2026-12-07
+
+Zero SQLite schema migration hotfix release (Schema stays `v17`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; `PULSE_SNAPSHOT_VERSION` stays `3`; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` 0-byte diff at strictly `25` lines).
+
+### Studio UI — Crisp Elastic Tab Ink-Bar Rasterization
+- **Eliminated Horizontal `scaleX()` Sawtooth Aliasing on `.tab-ink` (`src/ui/shell/styles.css`)**: Set `border-radius: 0` on the `1px × 2px` GPU-composited `.tab-ink` underline bar so horizontal WAAPI `scaleX(~200)` stretch transforms never magnify subpixel rounded-corner alpha ramps into visible staircase edges on Retina displays.
+
 ## [0.8.15] - 2026-12-07
 
 Zero SQLite schema migration release (Schema stays `v17`: `31` core tables, `37` core indexes, `0` `sqlite_stat%` rows; `PULSE_SNAPSHOT_VERSION` stays `3`; MCP stays strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` 0-byte diff at strictly `25` lines).

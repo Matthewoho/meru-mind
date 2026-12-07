@@ -1559,7 +1559,7 @@ html[data-theme="dark"] .status-dot.turn-ended {
   bottom: 0;
   width: 1px;
   height: 2px;
-  border-radius: 1px;
+  border-radius: 0;
   background: var(--meru-fg);
   transform-origin: 0 50%;
   pointer-events: none;

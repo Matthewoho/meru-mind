@@ -16,7 +16,7 @@
 
 services:
   meru-mind:
-    image: ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.15}
+    image: ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.16}
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
