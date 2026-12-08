@@ -766,6 +766,7 @@ describe("v0.6.1 Actors Role, Editable DisplayName & Fable R2 Hardenings", () =>
       actorId: "alice",
       displayName: "Alice Lin",
       role: "admin",
+      pulseVisibility: "scoped",
     });
 
     // Immediately reflected in BOTH /v1/whoami and /_meru/session!

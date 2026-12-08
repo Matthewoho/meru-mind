@@ -1236,6 +1236,14 @@ html[data-theme="dark"] .status-dot.turn-ended {
   outline: 2px solid var(--meru-data-hue);
 }
 
+.avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .avatar-circle {
   width: 24px;
   height: 24px;
@@ -1248,6 +1256,23 @@ html[data-theme="dark"] .status-dot.turn-ended {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.dock-stealth-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--meru-surface-floating);
+  color: var(--meru-fg);
+  border: 1.5px solid var(--meru-frame);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
 }
 
 .actor-label {
@@ -1465,6 +1490,14 @@ html[data-theme="dark"] .status-dot.turn-ended {
   font-size: var(--meru-fs-sm);
   color: var(--meru-fg-secondary);
   max-width: 72ch;
+}
+
+[data-ui="realm-peers-host"][hidden],
+[data-ui="inspector-realm-peers-host"][hidden],
+[data-ui="inspector-entry-peers-host"][hidden],
+[data-ui="object-signal-bar-host"][hidden],
+[data-ui="object-peers-host"][hidden] {
+  display: none;
 }
 
 /* Contextual inline Active Peers bar (rendered ONLY when other active sessions share this realm) */
@@ -4399,6 +4432,48 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   color: var(--meru-status-err);
 }
 
+.profile-stealth-item {
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.profile-stealth-item:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.profile-stealth-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.profile-switch-track {
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--meru-border-strong);
+  flex-shrink: 0;
+  transition: background 140ms ease;
+}
+.profile-switch-track.is-on {
+  background: var(--meru-accent);
+}
+.profile-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--meru-surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.profile-switch-track.is-on .profile-switch-thumb {
+  background: var(--meru-accent-fg);
+  transform: translateX(12px);
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -6402,11 +6477,63 @@ mark.meru-hl {
   word-break: break-word;
 }
 
+.actor-live-sublabel {
+  font-size: var(--meru-fs-xs);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--meru-fg-muted);
+  padding: 2px 6px 0;
+}
+
+.actor-live-cursor-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.actor-cursor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--meru-fg);
+  font-size: var(--meru-fs-sm);
+  font-weight: 500;
+  text-align: left;
+  width: 100%;
+  transition: background 110ms ease, color 110ms ease;
+}
+.actor-cursor-row.is-clickable {
+  cursor: pointer;
+}
+.actor-cursor-row.is-clickable:hover {
+  background: var(--meru-surface-hover);
+}
+.actor-cursor-row.is-clickable:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -1px;
+}
+.actor-cursor-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .actor-live-trail {
   display: flex;
   flex-direction: column;
   gap: 3px;
   padding-top: 2px;
+}
+.actor-live-trail.has-cursor-above {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--meru-rule);
 }
 
 .actor-trail-row {

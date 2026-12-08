@@ -213,22 +213,41 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
       expect(opsRaw).not.toContain("free-text-leak-attempt");
     }
 
-    // 2. Valid same-realm focus items on `/` ARE preserved (realm, same-realm object, same-realm entry)
-    const validFocusResp = await fetch(`${srv.url}/v1/pulse`, {
+    // 2. Valid same-realm cursorRef / legacy focus[0] on `/` updates cursor (never populates focus/keys)
+    const validObjResp = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: cookieHeaders,
       body: JSON.stringify({
         realmRef: "/",
-        focus: ["/", "service:root-portal", rootWrite.record.id],
+        cursorRef: "service:root-portal",
         clientHint: "browser",
       }),
     });
-    expect(validFocusResp.status).toBe(200);
-    const validPulse = (await validFocusResp.json()) as PulseEntry;
-    expect(validPulse.focus).toEqual(["/", "service:root-portal", rootWrite.record.id]);
-    expect(validPulse.keys).toContain("service:root-portal");
+    expect(validObjResp.status).toBe(200);
+    const validObjPulse = (await validObjResp.json()) as PulseEntry;
+    expect(validObjPulse.focus).toEqual([]);
+    expect(validObjPulse.keys).toEqual([]);
+    expect(validObjPulse.cursor?.realmPath).toBe("/");
+    expect(validObjPulse.cursor?.targetRef).toBe("service:root-portal");
 
-    // 3. Mixed valid + cross-realm focus keeps ONLY the same-realm item
+    // Legacy v0.8.16 `focus: [entryId]` fallback also maps to cursor.targetRef (zero intent layer)
+    const validEntryResp = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: cookieHeaders,
+      body: JSON.stringify({
+        realmRef: "/",
+        focus: [rootWrite.record.id],
+        clientHint: "browser",
+      }),
+    });
+    expect(validEntryResp.status).toBe(200);
+    const validPulse = (await validEntryResp.json()) as PulseEntry;
+    expect(validPulse.focus).toEqual([]);
+    expect(validPulse.keys).toEqual([]);
+    expect(validPulse.cursor?.realmPath).toBe("/");
+    expect(validPulse.cursor?.targetRef).toBe(rootWrite.record.id);
+
+    // 3. Object ID in target realm canonicalizes to kind:name in cursor.targetRef; extra focus items stripped
     const mixedResp = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: cookieHeaders,
@@ -240,9 +259,11 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     });
     expect(mixedResp.status).toBe(200);
     const mixedPulse = (await mixedResp.json()) as PulseEntry;
-    expect(mixedPulse.focus).toEqual([rootObj.object.id]);
+    expect(mixedPulse.focus).toEqual([]);
+    expect(mixedPulse.keys).toEqual([]);
+    expect(mixedPulse.cursor?.targetRef).toBe("service:root-portal");
 
-    // 4. Navigating to a non-writable realm sends `realmRef: "/", focus: []` -> 200 OK & clears stale keys
+    // 4. Clearing cursorRef (`focus: []` or omitted) downgrades to realm-only cursor
     const clearResp = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: cookieHeaders,
@@ -256,9 +277,10 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     const clearedPulse = (await clearResp.json()) as PulseEntry;
     expect(clearedPulse.focus).toEqual([]);
     expect(clearedPulse.keys).toEqual([]);
+    expect(clearedPulse.cursor?.realmPath).toBe("/");
+    expect(clearedPulse.cursor?.targetRef).toBeUndefined();
 
-    // 4.5 Cookie `keys` defense-in-depth (R1 P2-2): cross-realm / unverified `keys` submitted via Cookie
-    //     are silently dropped (200 OK, zero leak to siblings), while same-realm object keys are kept
+    // 4.5 Cookie `keys` & intent fields are ALWAYS silently stripped (v0.8.17 cursor-only contract)
     const cookieCrossKeysResp = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: cookieHeaders,
@@ -298,19 +320,29 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     });
     expect(cookieValidKeyResp.status).toBe(200);
     const cookieValidKeyPulse = (await cookieValidKeyResp.json()) as PulseEntry;
-    expect(cookieValidKeyPulse.keys).toEqual(["service:root-portal"]);
+    expect(cookieValidKeyPulse.keys).toEqual([]);
 
-    // 5. Explicit Cookie declare targeting a read-only child realm still returns 403 (server write-permission invariant intact)
+    // 5. v0.8.17: Cookie cursor targeting a read-only readable child realm returns 200 and stays invisible to /ops
     const explicitChildResp = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: cookieHeaders,
       body: JSON.stringify({
         realmRef: "/personal",
-        focus: [],
+        cursorRef: "project:secret-diary",
         clientHint: "browser",
       }),
     });
-    expect(explicitChildResp.status).toBe(403);
+    expect(explicitChildResp.status).toBe(200);
+    const childCursorPulse = (await explicitChildResp.json()) as PulseEntry;
+    expect(childCursorPulse.realmPath).toBe("/personal");
+    expect(childCursorPulse.cursor?.realmPath).toBe("/personal");
+    expect(childCursorPulse.cursor?.targetRef).toBe("project:secret-diary");
+    const opsAfterChildCursor = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${opsTok.token}` },
+    });
+    const opsAfterChildRaw = await opsAfterChildCursor.text();
+    expect(opsAfterChildRaw).not.toContain("/personal");
+    expect(opsAfterChildRaw).not.toContain("secret-diary");
   });
 
   it("C5.2 Open-mode Cookie focus guard keeps target-realm focus and drops other-realm focus without 403", async () => {
@@ -374,11 +406,13 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     expect(resp.status).toBe(200);
     const pulse = (await resp.json()) as PulseEntry;
     expect(pulse.realmPath).toBe("/ops");
-    expect(pulse.focus).toEqual(["service:gateway"]);
+    expect(pulse.focus).toEqual([]);
+    expect(pulse.cursor?.realmPath).toBe("/ops");
+    expect(pulse.cursor?.targetRef).toBe("service:gateway");
   });
 
-  it("C5.3 Studio getWritablePulseRealm & buildStudioPulsePayload eliminate child-realm 403s and prevent descendant focus leaks across tree & open modes", () => {
-    // Extract and execute the exact Studio heartbeat & sorting helpers from DEFAULT_SHELL_JS
+  it("C5.3 Studio isPulseRealmWritable & buildStudioCursorPayload emit exact cursor-only payloads across tree & open modes (no child-realm blanking)", () => {
+    // Extract and execute the exact Studio cursor, writability & sorting helpers from DEFAULT_SHELL_JS
     const extractFn = (src: string, fnName: string): string => {
       const start = src.indexOf(`function ${fnName}(`);
       expect(start, `expected function ${fnName} in DEFAULT_SHELL_JS`).toBeGreaterThanOrEqual(0);
@@ -402,12 +436,11 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     const helperBundle = [
       extractFn(DEFAULT_SHELL_JS, "isRealmArchivedInTree"),
       extractFn(DEFAULT_SHELL_JS, "isPulseRealmWritable"),
-      extractFn(DEFAULT_SHELL_JS, "getWritablePulseRealm"),
-      extractFn(DEFAULT_SHELL_JS, "buildStudioPulsePayload"),
+      extractFn(DEFAULT_SHELL_JS, "buildStudioCursorPayload"),
       extractFn(DEFAULT_SHELL_JS, "getSessionActionTimestamp"),
       extractFn(DEFAULT_SHELL_JS, "comparePulsesByActionTime"),
       extractFn(DEFAULT_SHELL_JS, "getSessionActionKind"),
-      "({ isRealmArchivedInTree, isPulseRealmWritable, getWritablePulseRealm, buildStudioPulsePayload, comparePulsesByActionTime, getSessionActionKind })",
+      "({ isRealmArchivedInTree, isPulseRealmWritable, buildStudioCursorPayload, comparePulsesByActionTime, getSessionActionKind })",
     ].join("\n\n");
 
     const state: Record<string, unknown> = {
@@ -423,56 +456,57 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
         { id: "r_arch", path: "/legacy", parentId: "r_root", archivedAt: "2026-01-01T00:00:00Z" },
         { id: "r_arch_child", path: "/legacy/sub", parentId: "r_arch", archivedAt: null },
       ],
+      activeRealmPath: "/",
       selectedObject: null,
       openEntry: null,
     };
 
     const api = vm.runInNewContext(helperBundle, { state }) as {
-      getWritablePulseRealm: (p: string) => string;
-      buildStudioPulsePayload: (p: string) => { pulseRealm: string; focus: string[] };
+      isPulseRealmWritable: (p: string) => boolean;
+      buildStudioCursorPayload: (p?: string) => { realmRef: string; cursorRef: string | null };
       comparePulsesByActionTime: (a: Partial<PulseEntry>, b: Partial<PulseEntry>) => number;
       getSessionActionKind: (s: Partial<PulseEntry>) => string;
     };
 
-    // 1. Tree-mode root human: ONLY `/` is writable; ALL child realms emit liveness-only heartbeat to `/` with empty focus
-    expect(api.buildStudioPulsePayload("/")).toEqual({ pulseRealm: "/", focus: ["/"] });
-    expect(api.buildStudioPulsePayload("/ops")).toEqual({ pulseRealm: "/", focus: [] });
-    expect(api.buildStudioPulsePayload("/ops/infra")).toEqual({ pulseRealm: "/", focus: [] });
-    expect(api.buildStudioPulsePayload("/personal")).toEqual({ pulseRealm: "/", focus: [] });
+    // 1. Write permission UI check (`isPulseRealmWritable`) remains strict for tree/open/archived realms
+    expect(api.isPulseRealmWritable("/")).toBe(true);
+    expect(api.isPulseRealmWritable("/ops")).toBe(false);
+    expect(api.isPulseRealmWritable("/legacy")).toBe(false);
+    expect(api.isPulseRealmWritable("/legacy/sub")).toBe(false);
 
-    // 2. Tree-mode root human on `/` with descendant object selected -> NEVER attach descendant ref to focus!
+    // 2. Tree-mode root human: cursor reports exact viewed child realm (server enforces intersection audience!)
+    expect(api.buildStudioCursorPayload("/")).toEqual({ realmRef: "/", cursorRef: null });
+    expect(api.buildStudioCursorPayload("/ops")).toEqual({ realmRef: "/ops", cursorRef: null });
+    expect(api.buildStudioCursorPayload("/ops/infra")).toEqual({ realmRef: "/ops/infra", cursorRef: null });
+    expect(api.buildStudioCursorPayload("/personal")).toEqual({ realmRef: "/personal", cursorRef: null });
+
+    // 3. Selected object emits object's owning realmRef + cursorRef (no focus/keys/note/mode)
     state.selectedObject = { ref: "project:secret-diary", realmPath: "/personal" };
-    expect(api.buildStudioPulsePayload("/")).toEqual({ pulseRealm: "/", focus: [] });
-
-    // 3. Tree-mode root human on `/` with root-owned object selected -> attaches root object focus
-    state.selectedObject = { ref: "service:root-portal", realmPath: "/" };
-    expect(api.buildStudioPulsePayload("/")).toEqual({
-      pulseRealm: "/",
-      focus: ["service:root-portal"],
+    expect(api.buildStudioCursorPayload("/")).toEqual({
+      realmRef: "/personal",
+      cursorRef: "project:secret-diary",
     });
+
+    // 4. Open entry takes precedence over selectedObject and emits entry's realmRef + entry ID
+    state.openEntry = { id: "rec_pers1", realmPath: "/personal" };
+    expect(api.buildStudioCursorPayload("/")).toEqual({
+      realmRef: "/personal",
+      cursorRef: "rec_pers1",
+    });
+    state.openEntry = null;
     state.selectedObject = null;
 
-    // 4. Tree-mode root human on `/` with descendant entry open -> NEVER attach descendant entry ID!
-    state.openEntry = { id: "rec_pers1", realmPath: "/personal" };
-    expect(api.buildStudioPulsePayload("/")).toEqual({ pulseRealm: "/", focus: [] });
-    state.openEntry = null;
-
-    // 5. Tree-mode sub-realm human bound to `/ops` viewing `/ops/infra` -> falls back to `/ops` with empty focus
-    state.whoami = { org: { policy: "tree" }, bound: { realmPath: "/ops" } };
-    expect(api.buildStudioPulsePayload("/ops")).toEqual({ pulseRealm: "/ops", focus: ["/ops"] });
-    expect(api.buildStudioPulsePayload("/ops/infra")).toEqual({ pulseRealm: "/ops", focus: [] });
-    expect(api.buildStudioPulsePayload("/")).toEqual({ pulseRealm: "/ops", focus: [] });
-
-    // 6. Open-mode user: non-archived realms are writable, archived realm/descendant falls back to bound realm with empty focus
+    // 5. Open-mode writability allows non-archived child realms and still blocks archived realms/descendants
     state.whoami = { org: { policy: "open" }, bound: { realmPath: "/" } };
-    expect(api.buildStudioPulsePayload("/ops/infra")).toEqual({
-      pulseRealm: "/ops/infra",
-      focus: ["/ops/infra"],
+    expect(api.isPulseRealmWritable("/ops/infra")).toBe(true);
+    expect(api.isPulseRealmWritable("/legacy")).toBe(false);
+    expect(api.isPulseRealmWritable("/legacy/sub")).toBe(false);
+    expect(api.buildStudioCursorPayload("/ops/infra")).toEqual({
+      realmRef: "/ops/infra",
+      cursorRef: null,
     });
-    expect(api.buildStudioPulsePayload("/legacy")).toEqual({ pulseRealm: "/", focus: [] });
-    expect(api.buildStudioPulsePayload("/legacy/sub")).toEqual({ pulseRealm: "/", focus: [] });
 
-    // 7. Action-time sort ranks recent writer above older writer who only ran a later `ls` (newer lastSeenAt)
+    // 6. Action-time sort ranks recent writer above older writer who only ran a later `ls` (newer lastSeenAt)
     const activeWriter: Partial<PulseEntry> = {
       sessionId: "ps_writer",
       lastActionAt: "2026-11-30T04:10:00.000Z",
@@ -486,7 +520,7 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     const sorted = [passiveLsReader, activeWriter].sort(api.comparePulsesByActionTime);
     expect(sorted.map((x) => x.sessionId)).toEqual(["ps_writer", "ps_ls"]);
 
-    // 8. Action kind inference picks latest trail item kind, then lastWrite, then note/working, else idle
+    // 7. Action kind inference picks latest trail item kind, then lastWrite, then note/working, else idle
     expect(api.getSessionActionKind({ trail: [{ realmId: "r", realmPath: "/ops", at: "", kind: "write", summary: "x", keys: [] }] })).toBe("write");
     expect(api.getSessionActionKind({ trail: [], lastWrite: { realmId: "r", realmPath: "/ops", at: "", kind: "object", summary: "x", keys: [] } })).toBe("object");
     expect(api.getSessionActionKind({ trail: [], note: "SLA-62 check" })).toBe("note");
@@ -504,16 +538,19 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     expect(DEFAULT_SHELL_JS).not.toMatch(/\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML\s*\(|document\.write\s*\(/);
     expect(DEFAULT_SHELL_JS).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
 
-    // Old plain-name unkeyed row removed; unified session row + collapsed actor preview + flat trail popover present
+    // Old plain-name unkeyed row & legacy focus-blanking hacks removed; unified session row + cursor sync present
     expect(DEFAULT_SHELL_JS).not.toContain("buildFlatActorRow");
     expect(DEFAULT_SHELL_JS).not.toContain("presence-flat-actor-row");
+    expect(DEFAULT_SHELL_JS).not.toContain("buildStudioPulsePayload");
+    expect(DEFAULT_SHELL_JS).not.toContain("getWritablePulseRealm");
     expect(DEFAULT_SHELL_JS).toContain("buildUnifiedSessionRow");
     expect(DEFAULT_SHELL_JS).toContain("actor-collapsed-preview");
     expect(DEFAULT_SHELL_JS).toContain("buildPopoverTrailList");
     expect(DEFAULT_SHELL_JS).toContain("popover-trail-list");
     expect(DEFAULT_SHELL_JS).toContain("popover-trail-row");
     expect(DEFAULT_SHELL_JS).toContain("comparePulsesByActionTime");
-    expect(DEFAULT_SHELL_JS).toContain("buildStudioPulsePayload");
+    expect(DEFAULT_SHELL_JS).toContain("buildStudioCursorPayload");
+    expect(DEFAULT_SHELL_JS).toContain("syncStudioSelfCursor");
     expect(DEFAULT_SHELL_JS).toContain("actionWrite");
     expect(DEFAULT_SHELL_JS).toContain("actionSearch");
     expect(DEFAULT_SHELL_JS).toContain("actionObject");

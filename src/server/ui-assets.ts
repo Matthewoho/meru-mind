@@ -111,12 +111,39 @@ export class MeruClientError extends Error {
   }
 }
 
+function generateTabSessionId() {
+  let hex = "";
+  try {
+    if (
+      typeof crypto !== "undefined" &&
+      typeof crypto.getRandomValues === "function" &&
+      typeof Uint8Array === "function"
+    ) {
+      const bytes = new Uint8Array(6);
+      crypto.getRandomValues(bytes);
+      for (let i = 0; i < bytes.length; i += 1) {
+        hex += bytes[i].toString(16).padStart(2, "0");
+      }
+    }
+  } catch {}
+  if (hex.length !== 12) {
+    hex = "";
+    for (let i = 0; i < 6; i += 1) {
+      hex += Math.floor(Math.random() * 256).toString(16).padStart(2, "0");
+    }
+  }
+  return "web-" + hex;
+}
+
 /**
  * Primitive 1..4 Factory: Pump (WS -> Long-Poll auto-fallback), CAS Inbox Triage,
  * Visible Scope Snapshots, and Pulse focus declarations.
  */
 export function createMindClient(options = {}) {
   const baseUrl = String(options.baseUrl || "").replace(/\\/+$/, "");
+  // Fresh per-document-instance ID in memory only (never sessionStorage, so window.open
+  // clones and tab reloads never collide or let a closing child delete its parent's pulse).
+  const tabSessionId = generateTabSessionId();
 
   async function apiRequest(method, path, opts = {}) {
     const url = new URL((baseUrl || window.location.origin) + path);
@@ -133,7 +160,12 @@ export function createMindClient(options = {}) {
         }
       }
     }
-    const headers = { Accept: "application/json" };
+    const headers = {
+      Accept: "application/json",
+      "X-Meru-Session-Id": tabSessionId,
+      "X-Meru-Client": "browser",
+    };
+    if (opts.revalidate === true) headers["X-Meru-Pulse-Revalidate"] = "1";
     if (opts.body !== undefined) headers["Content-Type"] = "application/json";
     const res = await fetch(url.toString(), {
       method,
@@ -161,6 +193,7 @@ export function createMindClient(options = {}) {
     cursorSeq: 0,
     topologyVersion: 1,
     lastFrames: [],
+    pulseRefreshSeq: 0,
     error: null,
   };
   let running = false;
@@ -289,6 +322,11 @@ export function createMindClient(options = {}) {
           topologyVersion: msg.topologyVersion ?? state.topologyVersion,
           lastFrames: frames,
         });
+      } else if (msg.type === "pulse_refresh") {
+        emit({
+          lastFrames: [],
+          pulseRefreshSeq: (state.pulseRefreshSeq || 0) + 1,
+        });
       }
     });
 
@@ -379,7 +417,11 @@ export function createMindClient(options = {}) {
       }
       return apiRequest("GET", "/v1/ls", { query });
     },
-    show: (ref, params = {}) => apiRequest("GET", "/v1/show", { query: { ref, ...params } }),
+    show: (ref, params = {}, reqOpts = {}) =>
+      apiRequest("GET", "/v1/show", {
+        query: { ref, ...params },
+        revalidate: Boolean(reqOpts && typeof reqOpts === "object" && reqOpts.revalidate === true),
+      }),
     brief: (realmPath = "/") => apiRequest("GET", "/v1/show", { query: { ref: realmPath } }),
     chain: (entryId) => apiRequest("GET", "/v1/entry/" + encodeURIComponent(entryId) + "/chain"),
     async search(query, params = {}, opts = {}) {
@@ -399,7 +441,8 @@ export function createMindClient(options = {}) {
       }
       if ("signal" in reqQuery) delete reqQuery.signal;
       const signal = opts && typeof opts === "object" ? opts.signal : undefined;
-      const res = await apiRequest("GET", "/v1/search", { query: reqQuery, signal });
+      const revalidate = Boolean(opts && typeof opts === "object" && opts.revalidate === true);
+      const res = await apiRequest("GET", "/v1/search", { query: reqQuery, signal, revalidate });
       const highlights = {};
       for (const item of res.items || []) {
         highlights[item.id] = {
@@ -423,12 +466,38 @@ export function createMindClient(options = {}) {
       list: () => apiRequest("GET", "/v1/pulse"),
       setFocus: (focus, note = null, realmRef = undefined, clientHint = "browser") =>
         apiRequest("POST", "/v1/pulse", { body: { focus, note, realmRef, clientHint } }),
+      setCursor: (realmRef, cursorRef = null, clientHint = "browser", cursorSeq = undefined) => {
+        const body = { realmRef, clientHint };
+        if (cursorRef) body.cursorRef = cursorRef;
+        if (typeof cursorSeq === "number" && Number.isSafeInteger(cursorSeq) && cursorSeq > 0) {
+          body.cursorSeq = cursorSeq;
+        }
+        return apiRequest("POST", "/v1/pulse", { body });
+      },
+      endSessionKeepalive: () => {
+        try {
+          const p = fetch((baseUrl || "") + "/v1/pulse", {
+            method: "POST",
+            credentials: "same-origin",
+            keepalive: true,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Meru-Session-Id": tabSessionId,
+              "X-Meru-Client": "browser",
+            },
+            body: JSON.stringify({ event: "session_end" }),
+          });
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } catch {}
+      },
       leave: (sessionId = undefined) =>
         apiRequest("DELETE", "/v1/pulse", { body: sessionId ? { sessionId } : {} }),
     },
     profile: {
       updateDisplayName: (displayName) =>
         apiRequest("POST", "/v1/me/profile", { body: { displayName } }),
+      updatePulseVisibility: (pulseVisibility) =>
+        apiRequest("POST", "/v1/me/profile", { body: { pulseVisibility } }),
     },
     actors: {
       activity: (actorId, params = {}) =>

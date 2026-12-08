@@ -827,12 +827,25 @@ describe("v0.8.4 C2 — Remove 16-Session Cap, Priority Eviction & Eliminate Emp
         mode: "working",
         nowMs: t0,
       });
-      // Navigation at t0+60s refreshes lastSeenAt without clobbering lastWrite or lastActionAt
+      // Bare nav without cursor update at t0+60s does NOT advance projected lastSeenAt (Non-Interference)
       store.observe({
         db: srv.engine.db,
         principal: p,
         sessionTag: "unit-nav",
         realmId: ops.id,
+        nowMs: t0 + 60_000,
+      });
+      const bareRows = store.listVisible({ db: srv.engine.db, principal: p, nowMs: t0 + 60_000 });
+      expect(bareRows).toHaveLength(1);
+      expect(bareRows[0]!.lastSeenAt).toBe(new Date(t0).toISOString());
+
+      // Explicit `show <realm>` (`updateCursor: true`) at t0+60s refreshes cursor.seenMs -> lastSeenAt without clobbering lastWrite or lastActionAt
+      store.observe({
+        db: srv.engine.db,
+        principal: p,
+        sessionTag: "unit-nav",
+        realmId: ops.id,
+        updateCursor: true,
         nowMs: t0 + 60_000,
       });
       const rows = store.listVisible({ db: srv.engine.db, principal: p, nowMs: t0 + 60_000 });
@@ -1122,7 +1135,7 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
     expect(rowBInB!.keys).toContain("file:secret-notes.md");
 
     // Snapshot v2 discarded cleanly; Snapshot v3 round-trips ownerRealmId & assetClass completely!
-    expect(PULSE_SNAPSHOT_VERSION).toBe(3);
+    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
     const snapV2Path = path.join(dir, "legacy-v2.json");
     fs.writeFileSync(
       snapV2Path,
@@ -1167,19 +1180,24 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
     const savedV3 = JSON.parse(fs.readFileSync(snapV3Path, "utf8")) as {
       version: number;
       entries: Array<{
-        trail: Array<{
-          assetClass: string;
-          keys: Array<{ key: string; ownerRealmId: string | null }>;
-        }>;
+        trailBuckets: Record<
+          string,
+          Array<{
+            assetClass: string;
+            keys: Array<{ key: string; ownerRealmId: string | null }>;
+          }>
+        >;
       }>;
     };
-    expect(savedV3.version).toBe(3);
+    expect(savedV3.version).toBe(5);
+    const allItems = (e: (typeof savedV3.entries)[number]) =>
+      Object.values(e.trailBuckets ?? {}).flat();
     const savedBEntry = savedV3.entries.find((e) =>
-      e.trail.some((t) => t.assetClass === "drive"),
+      allItems(e).some((t) => t.assetClass === "drive"),
     );
     expect(savedBEntry).toBeDefined();
     expect(
-      savedBEntry!.trail.some((t) =>
+      allItems(savedBEntry!).some((t) =>
         t.keys.some(
           (k) =>
             k.key === "service:parent-only" && k.ownerRealmId === hiddenParent.id,
@@ -1356,7 +1374,7 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
       version: number;
       entries: Array<{ sessionTag: string }>;
     };
-    expect(n3Snap.version).toBe(3);
+    expect(n3Snap.version).toBe(5);
     expect(n3Snap.entries.some((e) => e.sessionTag.startsWith("~derived:"))).toBe(false);
     expect(n3Snap.entries.some((e) => e.sessionTag === "n2-settle-sess")).toBe(true);
 

@@ -1068,6 +1068,7 @@ export interface WhoamiResult {
   version: string;
   schemaVersion: number;
   noPulse?: boolean;
+  pulseVisibility?: PulseVisibility;
   strictAbout?: boolean;
   requireAbout?: boolean;
   inbox?: {
@@ -1225,6 +1226,14 @@ export type PulseSource = "observed" | "hook" | "host" | "declared";
 export type PulseEventKind = "turn_start" | "heartbeat" | "turn_end" | "session_end";
 export type PulseSessionState = "working" | "turn_ended" | "silent" | "active" | "quiet";
 export type PulseAssetClass = "ledger" | "drive";
+export type PulseVisibility = "scoped" | "private";
+
+export interface PulseCursor {
+  realmId: string;
+  realmPath: string;
+  at: string;
+  targetRef?: string;
+}
 export type PulseActionKind =
   | "read"
   | "search"
@@ -1298,6 +1307,8 @@ export interface ActivePeerSummary {
   trail?: PulseTrailItem[];
   /** Pinned latest visible write/mutation action (never evicted by reads or navigation) */
   lastWrite?: PulseTrailItem | null;
+  /** Current focus/reading cursor visible to the viewer (null when hidden or unset) */
+  cursor: PulseCursor | null;
   mode?: PulseMode;
   state?: PulseSessionState;
   source?: PulseSource;

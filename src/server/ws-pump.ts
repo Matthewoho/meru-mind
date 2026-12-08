@@ -93,6 +93,7 @@ export interface AttachPumpWsOptions {
 export interface PumpWsHandle {
   (): void;
   closeForActor(orgId: string, actorId: string): number;
+  broadcastPulseRefresh(orgId: string): number;
 }
 
 /**
@@ -112,7 +113,12 @@ export function attachPumpWebSocketServer(
   const timeoutMs = options.inactivityTimeoutMs ?? INACTIVITY_TIMEOUT_MS;
   const activeSockets = new Map<
     Duplex,
-    { orgId: string; actorId: string; cleanup: () => void }
+    {
+      orgId: string;
+      actorId: string;
+      cleanup: () => void;
+      notifyPulseRefresh: () => boolean;
+    }
   >();
 
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -206,31 +212,49 @@ export function attachPumpWebSocketServer(
       }
     };
 
-    activeSockets.set(socket, {
-      orgId: principal.orgId,
-      actorId: principal.actor.id,
-      cleanup,
-    });
-
     const sendJsonFrame = (obj: unknown): Promise<void> => {
       if (closed || socket.destroyed || !socket.writable) {
         return Promise.resolve();
       }
       const frame = encodeWsFrame(0x1, Buffer.from(JSON.stringify(obj), "utf8"));
       return new Promise<void>((resolve) => {
-        const flushed = socket.write(frame, () => {
-          // Hard Condition #4: only proceed once kernel write buffer drains to 0
-          if (socket.writableLength === 0) {
-            resolve();
-          } else {
+        try {
+          const flushed = socket.write(frame, () => {
+            // Hard Condition #4: only proceed once kernel write buffer drains to 0
+            if (socket.writableLength === 0) {
+              resolve();
+            } else {
+              socket.once("drain", () => resolve());
+            }
+          });
+          if (!flushed) {
             socket.once("drain", () => resolve());
           }
-        });
-        if (!flushed) {
-          socket.once("drain", () => resolve());
+        } catch {
+          resolve();
         }
       });
     };
+
+    const notifyPulseRefresh = (): boolean => {
+      if (closed || !helloReceived || socket.destroyed || !socket.writable) {
+        return false;
+      }
+      if (!isPrincipalTokenActive(options.db, principal)) {
+        sendClose(socket, 4001, "Token revoked");
+        cleanup();
+        return false;
+      }
+      void sendJsonFrame({ type: "pulse_refresh" });
+      return true;
+    };
+
+    activeSockets.set(socket, {
+      orgId: principal.orgId,
+      actorId: principal.actor.id,
+      cleanup,
+      notifyPulseRefresh,
+    });
 
     const ensureBusSubscription = () => {
       const currentTopoVer = options.db.getTopologyVersion();
@@ -482,6 +506,17 @@ export function attachPumpWebSocketServer(
       }
     }
     return closedCount;
+  };
+
+  detach.broadcastPulseRefresh = (targetOrgId: string): number => {
+    let notifiedCount = 0;
+    for (const [, entry] of Array.from(activeSockets.entries())) {
+      if (entry.orgId !== targetOrgId) continue;
+      if (entry.notifyPulseRefresh()) {
+        notifiedCount += 1;
+      }
+    }
+    return notifiedCount;
   };
 
   return detach;

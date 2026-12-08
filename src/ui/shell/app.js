@@ -125,6 +125,9 @@ const VOCAB = {
     actorActivityLoadMore: "Load more activity",
     actorActivityBackToRealm: "Back to realm",
     actorActivityOpenFull: "Open full activity history",
+    pulseBrowsingRealm: (realm) => "Browsing " + realm,
+    actorLiveNowLabel: "Now",
+    actorLiveRecentLabel: "Recent",
     sessWorking: "Working",
     sessOnline: "Online",
     sessTurnEnded: (age) => "Ended " + age + " ago",
@@ -318,6 +321,10 @@ const VOCAB = {
     saving: "Saving...",
     displayNameSaved: "Display name updated",
     saveFailed: "Failed to save",
+    privateBrowsingLabel: "Private browsing",
+    privateBrowsingTooltip: "When on, your browsing location and reads are visible only to you and ancestors",
+    privateBrowsingOnToast: "Private browsing enabled",
+    privateBrowsingOffToast: "Private browsing disabled",
     signOut: "Sign out",
     authTitleSso: "Sign in to Meru Mind",
     authTitleCli: "Sign in via CLI",
@@ -686,6 +693,9 @@ const VOCAB = {
     actorActivityLoadMore: "加载更多活动",
     actorActivityBackToRealm: "返回识界",
     actorActivityOpenFull: "查看完整活动历史",
+    pulseBrowsingRealm: (realm) => "正在浏览 " + realm,
+    actorLiveNowLabel: "此刻",
+    actorLiveRecentLabel: "最近",
     sessWorking: "工作中",
     sessOnline: "在线",
     sessTurnEnded: (age) => age + " 前结束",
@@ -879,6 +889,10 @@ const VOCAB = {
     saving: "保存中…",
     displayNameSaved: "显示名称已更新",
     saveFailed: "保存失败",
+    privateBrowsingLabel: "隐身浏览",
+    privateBrowsingTooltip: "开启后，阅读位置与记录仅自己和上级可见",
+    privateBrowsingOnToast: "已开启隐身浏览",
+    privateBrowsingOffToast: "已关闭隐身浏览",
     signOut: "退出登录",
     authTitleSso: "登录 Meru Mind",
     authTitleCli: "通过 CLI 登录",
@@ -1285,7 +1299,13 @@ const ICONS = {
   terminal: () => makeSvg(["M4 17l6-6-6-6", "M12 19h8"], 14),
   bookOpen: () => makeSvg(["M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z", "M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"], 14),
   code: () => makeSvg(["M16 18l6-6-6-6", "M8 6l-6 6 6 6"], 14),
-  eye: () => makeSvg(["M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"], 14),
+  eye: (size = 14) => makeSvg(["M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z", "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"], size),
+  eyeOff: (size = 14) => makeSvg([
+    "M9.88 9.88a3 3 0 1 0 4.24 4.24",
+    "M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68",
+    "M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61",
+    "M2 2l20 20",
+  ], size),
   alertTriangle: (size = 14) => makeSvg([
     "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z",
     "M12 9v4",
@@ -2160,6 +2180,23 @@ function getSessionActionKind(s) {
   if (typeof s?.note === "string" && s.note.trim()) {
     return "note";
   }
+  const rawClient = String(s?.clientType || s?.clientHint || "").trim().toLowerCase();
+  const isBrowser = typeof isBrowserSession === "function" ? isBrowserSession(s) : rawClient === "browser";
+  if ((isBrowser || s?.mode === "observing") && s?.cursor && typeof s.cursor === "object") {
+    const targetRef = typeof s.cursor.targetRef === "string" ? s.cursor.targetRef.trim() : "";
+    if (!targetRef) {
+      return isBrowser ? "browser" : "read";
+    }
+    const trail = Array.isArray(s.trail) ? s.trail : [];
+    const match =
+      trail.find((ti) => ti && typeof ti.targetRef === "string" && ti.targetRef.trim() === targetRef) ||
+      (s.lastWrite && typeof s.lastWrite.targetRef === "string" && s.lastWrite.targetRef.trim() === targetRef
+        ? s.lastWrite
+        : null);
+    if (match?.kind) return match.kind;
+    if (typeof OBJECT_TAG_CHIP_RE !== "undefined" && OBJECT_TAG_CHIP_RE.test(targetRef)) return "object";
+    return "read";
+  }
   if (Array.isArray(s?.trail) && s.trail.length > 0 && s.trail[0]?.kind) {
     return s.trail[0].kind;
   }
@@ -2172,8 +2209,7 @@ function getSessionActionKind(s) {
   if (s?.activity) {
     return "read";
   }
-  const rawClient = String(s?.clientType || s?.clientHint || "").trim().toLowerCase();
-  if (rawClient === "browser") {
+  if (isBrowser) {
     return "browser";
   }
   return "idle";
@@ -2355,28 +2391,65 @@ function formatFreshnessSummary(freshness) {
   return freshness.summaryLine || "";
 }
 
+function resolveCursorDisplayText(s) {
+  const cursor = s?.cursor;
+  if (!cursor || typeof cursor !== "object") return "";
+  const targetRef = typeof cursor.targetRef === "string" ? cursor.targetRef.trim() : "";
+  if (targetRef) {
+    const trail = Array.isArray(s.trail) ? s.trail : [];
+    const match =
+      trail.find((ti) => ti && typeof ti.targetRef === "string" && ti.targetRef.trim() === targetRef) ||
+      (s.lastWrite && typeof s.lastWrite.targetRef === "string" && s.lastWrite.targetRef.trim() === targetRef
+        ? s.lastWrite
+        : null);
+    if (match) {
+      const matchedText = pulseItemText(match);
+      if (matchedText) return matchedText;
+    }
+    if (typeof OBJECT_TAG_CHIP_RE !== "undefined" && OBJECT_TAG_CHIP_RE.test(targetRef)) {
+      return st("pulseOpInspectObject", targetRef);
+    }
+    return st("pulseBrowsingRealm", formatHumanRealmPath(cursor.realmPath || s.realmPath || "/"));
+  }
+  return st("pulseBrowsingRealm", formatHumanRealmPath(cursor.realmPath || s.realmPath || "/"));
+}
+
 function getSessionCardPrimaryTitle(s) {
   const note = typeof s?.note === "string" ? s.note.trim() : "";
   if (note) return note;
+  const isBrowser = typeof isBrowserSession === "function"
+    ? isBrowserSession(s)
+    : String(s?.clientType || s?.clientHint || "").trim().toLowerCase() === "browser";
+  if ((isBrowser || s?.mode === "observing") && s?.cursor && typeof resolveCursorDisplayText === "function") {
+    const cursorText = resolveCursorDisplayText(s);
+    if (cursorText) return cursorText;
+  }
   const firstKey = Array.isArray(s?.keys)
     ? s.keys.find((k) => typeof k === "string" && k.trim())
     : "";
   if (firstKey) return firstKey.trim();
   const actText = sessionActivityText(s);
   if (actText) return actText;
-  return formatHumanRealmPath(s?.realmPath || "/");
+  return formatHumanRealmPath(s?.cursor?.realmPath || s?.realmPath || "/");
 }
 
 function getSessionPrimaryText(s, opts = {}) {
   const note = typeof s?.note === "string" ? s.note.trim() : "";
   if (note) return note;
+  const isBrowser = typeof isBrowserSession === "function"
+    ? isBrowserSession(s)
+    : String(s?.clientType || s?.clientHint || "").trim().toLowerCase() === "browser";
+  if ((isBrowser || s?.mode === "observing") && s?.cursor && typeof resolveCursorDisplayText === "function") {
+    const cursorText = resolveCursorDisplayText(s);
+    if (cursorText) return cursorText;
+  }
   const firstKey = Array.isArray(s?.keys)
     ? s.keys.find((k) => typeof k === "string" && k.trim())
     : "";
   if (firstKey) return firstKey.trim();
   const actText = sessionActivityText(s);
   if (actText) return actText;
-  const realmLabel = formatHumanRealmPath(s?.realmPath || "/");
+  const realmLabel = formatHumanRealmPath(s?.cursor?.realmPath || s?.realmPath || "/");
   if (opts.nested) {
     const clientLbl = formatSessionClientName(s);
     return realmLabel ? (clientLbl + " · " + realmLabel) : clientLbl;
@@ -2855,6 +2928,9 @@ const state = {
   inFlight: [],
   unkeyedCount: 0,
   pulseListSeq: 0,
+  pulseApplySeq: 0,
+  pulseAppliedRefreshSeq: 0,
+  latestAuthoritativePulseById: null,
   selfPulseSessionId: null,
   presenceCollapsed: loadSavedPresenceCollapsed(),
   presenceDrawerOpen: false,
@@ -2925,6 +3001,7 @@ const state = {
   pumpStatus: "disconnected",
   pumpGeneration: null,
   pumpCursorSeq: 0,
+  pumpPulseRefreshSeq: 0,
   lastSyncedAt: null,
   modal: null, // null | "search" | "write" | "settings" | "create-object"
   settingsTab: "appearance",
@@ -3229,6 +3306,9 @@ function closeModal(opts = {}) {
     }
   } else if (wasSearch) {
     lastSearchOpenerEl = null;
+  }
+  if (wasSearch && o.skipCursorSync !== true && (state.openEntry || state.selectedObject) && typeof syncStudioSelfCursor === "function") {
+    void syncStudioSelfCursor({ refreshList: false });
   }
 }
 
@@ -3630,9 +3710,16 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
         });
         const shouldProbePathAlias =
           curQ.startsWith("/") && !state.realms.some((r) => r.path === curQ);
+        const isBgReval = Boolean(opts.background) || attempt > 0;
+        const searchReqOpts = {
+          ...(ac ? { signal: ac.signal } : {}),
+          ...(isBgReval ? { revalidate: true } : {}),
+        };
         [searchRes, pathRes] = await Promise.all([
-          client.search(curQ, params, ac ? { signal: ac.signal } : {}),
-          shouldProbePathAlias ? client.show(curQ).catch(() => null) : Promise.resolve(null),
+          client.search(curQ, params, searchReqOpts),
+          shouldProbePathAlias
+            ? client.show(curQ, {}, isBgReval ? { revalidate: true } : undefined).catch(() => null)
+            : Promise.resolve(null),
         ]);
         if (reqSeq !== s.seq) return;
         if ((state.serverChangeGen ?? 0) === committedGen) {
@@ -3862,6 +3949,9 @@ function promoteSearchToCanvas() {
   } else {
     render();
   }
+  if (typeof syncStudioSelfCursor === "function") {
+    void syncStudioSelfCursor({ refreshList: true });
+  }
 }
 
 function exitCanvasSearch(opts = {}) {
@@ -3882,6 +3972,9 @@ function exitCanvasSearch(opts = {}) {
     render();
     if (typeof triggerUnderlyingRevalidate === "function") {
       triggerUnderlyingRevalidate();
+    }
+    if (typeof syncStudioSelfCursor === "function") {
+      void syncStudioSelfCursor({ refreshList: true });
     }
   }
 }
@@ -4199,7 +4292,11 @@ function scheduleRealmSearch(opts = {}) {
           history: state.showLedgerHistory ? true : undefined,
           limit: 25,
         };
-        res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
+        const isBgReval = Boolean(opts.background) || attempt > 0;
+        res = await client.search(curQ, params, {
+          ...(ac ? { signal: ac.signal } : {}),
+          ...(isBgReval ? { revalidate: true } : {}),
+        });
         if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
         if (state.serverChangeGen === committedGen) {
           if (buildRealmSearchSignature(realmPath) !== committedSig) return;
@@ -4434,7 +4531,11 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
           history: state.objectShowHistory ? true : undefined,
           limit: 25,
         };
-        res = await client.search(curQ, params, ac ? { signal: ac.signal } : {});
+        const isBgReval = Boolean(opts.background) || attempt > 0;
+        res = await client.search(curQ, params, {
+          ...(ac ? { signal: ac.signal } : {}),
+          ...(isBgReval ? { revalidate: true } : {}),
+        });
         if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
         if (state.serverChangeGen === committedGen) {
           if (buildObjectStreamSearchSignature(objRef) !== committedSig) return;
@@ -5882,28 +5983,288 @@ function isPulseServerStale() {
   return state.pulseSyncedChangeGen !== state.serverChangeGen;
 }
 
-function applyPulsePayload(pulseRes, deferIfHovered = false, syncedGen = undefined) {
-  if (!pulseRes || !Array.isArray(pulseRes.pulses)) return;
+function applyPulsePayload(pulseRes, deferIfHovered = false, syncedGen = undefined, appliedRefreshSeq = undefined) {
+  if (!pulseRes || !Array.isArray(pulseRes.pulses)) return { deferred: false, revokedOrShrank: false };
   if (typeof syncedGen === "number") {
     state.pulseSyncedChangeGen = syncedGen;
+  }
+  const incomingById = new Map();
+  for (const p of pulseRes.pulses) {
+    if (p && p.sessionId) incomingById.set(p.sessionId, p);
+  }
+  state.latestAuthoritativePulseById = incomingById;
+  state.pulseApplySeq = (state.pulseApplySeq || 0) + 1;
+  if (
+    typeof appliedRefreshSeq === "number" &&
+    appliedRefreshSeq > (state.pulseAppliedRefreshSeq || 0)
+  ) {
+    state.pulseAppliedRefreshSeq = appliedRefreshSeq;
   }
   const hovered = typeof isPresencePaneHovered === "function"
     ? isPresencePaneHovered()
     : Boolean(state.presenceHovered);
   if (deferIfHovered && (hovered || Boolean(state.popover))) {
     state.pendingPulsePatch = pulseRes;
-    recomputePulseFreshness(pulseRes.pulses, Date.now());
-    return;
+    const nowMs = Date.now();
+    recomputePulseFreshness(pulseRes.pulses, nowMs);
+    if (Array.isArray(pulseRes.inFlight)) {
+      for (const w of pulseRes.inFlight) {
+        recomputePulseFreshness(w?.participants, nowMs);
+      }
+    }
+
+    const trailSig = (ti) => [
+      ti?.realmId || "",
+      ti?.at || "",
+      ti?.kind || "",
+      ti?.targetRef || "",
+      ti?.summary || "",
+    ].join("\0");
+    const didPulseShrinkOrRedact = (prev, next) => {
+      if (!prev || !next) return false;
+      if (prev.cursor && !next.cursor) return true;
+      if (prev.cursor?.targetRef && !next.cursor?.targetRef) return true;
+      if (prev.lastWrite && !next.lastWrite) return true;
+      if (
+        prev.lastWrite &&
+        next.lastWrite &&
+        prev.lastWrite.at === next.lastWrite.at &&
+        (prev.lastWrite.summary !== next.lastWrite.summary ||
+          prev.lastWrite.targetRef !== next.lastWrite.targetRef ||
+          prev.lastWrite.realmId !== next.lastWrite.realmId)
+      ) {
+        return true;
+      }
+      if (prev.note && !next.note) return true;
+      if (prev.activity && !next.activity) return true;
+      if (prev.online && !next.online) return true;
+      if (prev.heartbeat && !next.heartbeat) return true;
+      const prevKeys = Array.isArray(prev.keys) ? prev.keys : [];
+      const nextKeySet = new Set(Array.isArray(next.keys) ? next.keys : []);
+      if (prevKeys.some((k) => !nextKeySet.has(k))) return true;
+      const prevFocus = Array.isArray(prev.focus) ? prev.focus : [];
+      const nextFocusSet = new Set(Array.isArray(next.focus) ? next.focus : []);
+      if (prevFocus.some((f) => !nextFocusSet.has(f))) return true;
+      const prevTrail = Array.isArray(prev.trail) ? prev.trail : [];
+      const nextTrail = Array.isArray(next.trail) ? next.trail : [];
+      if (nextTrail.length < prevTrail.length) return true;
+      if (prevTrail.length > 0) {
+        const nextTrailSet = new Set(nextTrail.map(trailSig));
+        const oldestNextAt = nextTrail[nextTrail.length - 1]?.at || "";
+        for (const item of prevTrail) {
+          const itemAt = item?.at || "";
+          if (itemAt >= oldestNextAt && !nextTrailSet.has(trailSig(item))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Never hold back removals or redactions while hovered/popover-open: preserve existing row
+    // order while immediately dropping vanished sessions and applying shrinkage in place.
+    const prevPulses = Array.isArray(state.pulses) ? state.pulses : [];
+    const nextPulses = [];
+    let revokedOrShrank = false;
+    let selfUpdated = false;
+    let selfFoundInExisting = false;
+
+    for (const existing of prevPulses) {
+      if (!existing || !existing.sessionId) continue;
+      const incoming = incomingById.get(existing.sessionId);
+      if (!incoming) {
+        revokedOrShrank = true;
+        continue;
+      }
+      if (state.selfPulseSessionId && existing.sessionId === state.selfPulseSessionId) {
+        selfFoundInExisting = true;
+        selfUpdated = true;
+        if (didPulseShrinkOrRedact(existing, incoming)) {
+          revokedOrShrank = true;
+        }
+        nextPulses.push(incoming);
+      } else if (didPulseShrinkOrRedact(existing, incoming)) {
+        revokedOrShrank = true;
+        nextPulses.push(incoming);
+      } else {
+        nextPulses.push(existing);
+      }
+    }
+    if (state.selfPulseSessionId && !selfFoundInExisting) {
+      const selfEntry = incomingById.get(state.selfPulseSessionId);
+      if (selfEntry) {
+        nextPulses.unshift(selfEntry);
+        selfUpdated = true;
+      }
+    }
+    if (revokedOrShrank || selfUpdated) {
+      state.pulses = nextPulses;
+    }
+
+    const nextById = new Map();
+    for (const p of nextPulses) {
+      if (p && p.sessionId) nextById.set(p.sessionId, p);
+    }
+
+    if (typeof reconcileSelectedObjectActivePeers === "function") {
+      if (reconcileSelectedObjectActivePeers(incomingById)) {
+        revokedOrShrank = true;
+      }
+    }
+
+    if (Array.isArray(state.inFlight) && state.inFlight.length > 0) {
+      const incomingInFlightByKey = new Map();
+      if (Array.isArray(pulseRes.inFlight)) {
+        for (const w of pulseRes.inFlight) {
+          if (w && w.key) incomingInFlightByKey.set(w.key, w);
+        }
+      }
+      const nextInFlight = [];
+      let inFlightChanged = false;
+      for (const w of state.inFlight) {
+        if (!w || !w.key) continue;
+        const incomingW = incomingInFlightByKey.get(w.key);
+        if (!incomingW) {
+          inFlightChanged = true;
+          revokedOrShrank = true;
+          continue;
+        }
+        const prevParticipants = Array.isArray(w.participants) ? w.participants : [];
+        const incomingParticipantsById = new Map();
+        if (Array.isArray(incomingW.participants)) {
+          for (const p of incomingW.participants) {
+            if (p && p.sessionId) incomingParticipantsById.set(p.sessionId, p);
+          }
+        }
+        let groupChanged = false;
+        const nextParticipants = [];
+        for (const p of prevParticipants) {
+          if (!p || !p.sessionId) continue;
+          const incP = incomingParticipantsById.get(p.sessionId);
+          if (!incP || !nextById.has(p.sessionId)) {
+            groupChanged = true;
+            inFlightChanged = true;
+            revokedOrShrank = true;
+            continue;
+          }
+          if (didPulseShrinkOrRedact(p, incP)) {
+            groupChanged = true;
+            inFlightChanged = true;
+            revokedOrShrank = true;
+            nextParticipants.push(incP);
+          } else {
+            nextParticipants.push(p);
+          }
+        }
+        if (prevParticipants.length > 0 && nextParticipants.length === 0) {
+          inFlightChanged = true;
+          revokedOrShrank = true;
+          continue;
+        }
+        if (groupChanged) {
+          nextInFlight.push({ ...incomingW, participants: nextParticipants });
+        } else {
+          nextInFlight.push(w);
+        }
+      }
+      if (inFlightChanged) {
+        state.inFlight = nextInFlight;
+      }
+    }
+
+    let closedAndFlushed = false;
+    if (revokedOrShrank && state.popover) {
+      if (state.popover.kind === "member-card" || state.popover.kind === "member-menu") {
+        const targetSessionId = state.popover.pulse?.sessionId || null;
+        const targetActorId = state.popover.group?.actorId || state.popover.pulse?.actorId || null;
+        if (targetActorId || targetSessionId) {
+          const targetActorLower = targetActorId ? String(targetActorId).toLowerCase() : "";
+          const actorSessions = targetActorLower
+            ? nextPulses.filter((p) => String(p.actorId || "").toLowerCase() === targetActorLower)
+            : (targetSessionId && nextById.has(targetSessionId) ? [nextById.get(targetSessionId)] : []);
+          const singleSessionVanished = Boolean(
+            state.popover.singleSession && targetSessionId && !nextById.has(targetSessionId),
+          );
+          if (singleSessionVanished || actorSessions.length === 0) {
+            if (typeof closePopover === "function") {
+              closePopover();
+              closedAndFlushed = state.pendingPulsePatch === null;
+            }
+          } else {
+            const freshGroup = typeof groupPulsesByActor === "function"
+              ? (groupPulsesByActor(actorSessions)[0] || null)
+              : {
+                  actorId: actorSessions[0].actorId,
+                  actorDisplayName: actorSessions[0].actorDisplayName || null,
+                  actorKind: actorSessions[0].actorKind || "agent",
+                  online: actorSessions.some((s) => Boolean(s.online)),
+                  active: actorSessions.some((s) => Boolean(s.active)),
+                  sessions: actorSessions,
+                };
+            if (freshGroup) {
+              state.popover.group = freshGroup;
+              state.popover.pulse =
+                (targetSessionId && nextById.get(targetSessionId)) ||
+                freshGroup.sessions[0] ||
+                null;
+              if (typeof renderPopoverLayer === "function") {
+                renderPopoverLayer(true);
+              }
+            }
+          }
+        }
+      } else if (state.popover.kind === "work-card" && state.popover.work?.key) {
+        const freshWork = (state.inFlight || []).find((w) => w && w.key === state.popover.work.key) || null;
+        if (!freshWork) {
+          if (typeof closePopover === "function") {
+            closePopover();
+            closedAndFlushed = state.pendingPulsePatch === null;
+          }
+        } else {
+          state.popover.work = freshWork;
+          if (typeof renderPopoverLayer === "function") {
+            renderPopoverLayer(true);
+          }
+        }
+      }
+    }
+
+    if (revokedOrShrank) {
+      if (!closedAndFlushed && typeof updatePresencePanel === "function") {
+        updatePresencePanel();
+      }
+      if (typeof updateActorLiveSectionInPlace === "function") {
+        updateActorLiveSectionInPlace();
+      }
+      if (typeof updateContextualPeerViewsInPlace === "function") {
+        updateContextualPeerViewsInPlace();
+      }
+    } else if (selfUpdated) {
+      if (typeof updateActorLiveSectionInPlace === "function" && state.actorActivity && !state.openEntry) {
+        updateActorLiveSectionInPlace();
+      }
+      if (typeof updateContextualPeerViewsInPlace === "function") {
+        updateContextualPeerViewsInPlace();
+      }
+    }
+    return { deferred: true, revokedOrShrank };
   }
   state.pendingPulsePatch = null;
   state.pulses = pulseRes.pulses;
   state.inFlight = Array.isArray(pulseRes.inFlight) ? pulseRes.inFlight : [];
   state.unkeyedCount = typeof pulseRes.unkeyedCount === "number" ? pulseRes.unkeyedCount : 0;
   recomputeLocalPulseFreshness(Date.now());
+  if (typeof reconcileSelectedObjectActivePeers === "function") {
+    reconcileSelectedObjectActivePeers();
+  }
   if (!state.presenceModeInitialized && !state.presenceModeUserSet) {
     state.presenceMode = state.inFlight.length > 0 ? "in-flight" : "people";
     state.presenceModeInitialized = true;
   }
+  if (typeof updateContextualPeerViewsInPlace === "function") {
+    updateContextualPeerViewsInPlace();
+  }
+  return { deferred: false, revokedOrShrank: false };
 }
 
 /* ==================== Data Loading ==================== */
@@ -6041,35 +6402,105 @@ function isPulseRealmWritable(candidatePath) {
   return candidatePath === boundPath;
 }
 
-function getWritablePulseRealm(preferredPath) {
-  const boundPath = state.whoami?.bound?.realmPath || "/";
-  if (preferredPath && isPulseRealmWritable(preferredPath)) {
-    return preferredPath;
-  }
-  return boundPath;
-}
+let selfCursorSyncSeq = 0;
+let pendingCursorSyncPromise = null;
 
-function buildStudioPulsePayload(viewedRealmPath) {
-  const pulseRealm = getWritablePulseRealm(viewedRealmPath);
-  if (!viewedRealmPath || viewedRealmPath !== pulseRealm) {
-    // Non-writable realm viewed: liveness-only heartbeat to writable bound realm with zero child focus
-    return { pulseRealm, focus: [] };
-  }
-  if (state.selectedObject?.ref) {
-    const objRealm = state.selectedObject.realmPath || null;
-    if (objRealm && objRealm === pulseRealm) {
-      return { pulseRealm, focus: [state.selectedObject.ref] };
-    }
-    return { pulseRealm, focus: [] };
+function buildStudioCursorPayload(preferredRealmPath) {
+  if (state.modal === "search" || (state.canvasSearch?.active && !state.openEntry)) {
+    return {
+      realmRef: preferredRealmPath || state.activeRealmPath || "/",
+      cursorRef: null,
+    };
   }
   if (state.openEntry?.id) {
-    const entryRealm = state.openEntry.realmPath || null;
-    if (entryRealm && entryRealm === pulseRealm) {
-      return { pulseRealm, focus: [state.openEntry.id] };
-    }
-    return { pulseRealm, focus: [] };
+    return {
+      realmRef: state.openEntry.realmPath || preferredRealmPath || state.activeRealmPath || "/",
+      cursorRef: state.openEntry.id,
+    };
   }
-  return { pulseRealm, focus: [pulseRealm] };
+  if (state.selectedObject?.ref) {
+    return {
+      realmRef: state.selectedObject.realmPath || preferredRealmPath || state.activeRealmPath || "/",
+      cursorRef: state.selectedObject.ref,
+    };
+  }
+  return {
+    realmRef: preferredRealmPath || state.activeRealmPath || "/",
+    cursorRef: null,
+  };
+}
+
+function mergeSelfPulseEntry(selfPulse) {
+  if (!selfPulse || typeof selfPulse !== "object" || !selfPulse.sessionId) return false;
+  state.selfPulseSessionId = selfPulse.sessionId;
+  const nextPulses = Array.isArray(state.pulses) ? state.pulses.slice() : [];
+  const idx = nextPulses.findIndex((p) => p && p.sessionId === selfPulse.sessionId);
+  if (idx >= 0) {
+    nextPulses[idx] = selfPulse;
+  } else {
+    nextPulses.unshift(selfPulse);
+  }
+  state.pulses = nextPulses;
+  if (state.pendingPulsePatch && Array.isArray(state.pendingPulsePatch.pulses)) {
+    const pendingPulses = state.pendingPulsePatch.pulses.slice();
+    const pIdx = pendingPulses.findIndex((p) => p && p.sessionId === selfPulse.sessionId);
+    if (pIdx >= 0) {
+      pendingPulses[pIdx] = selfPulse;
+    } else {
+      pendingPulses.unshift(selfPulse);
+    }
+    state.pendingPulsePatch = { ...state.pendingPulsePatch, pulses: pendingPulses };
+  }
+  if (typeof recomputeLocalPulseFreshness === "function") {
+    recomputeLocalPulseFreshness(Date.now());
+  }
+  return true;
+}
+
+async function syncStudioSelfCursor(opts = {}) {
+  if (!state.whoami || state.whoami.noPulse === true) return null;
+  const myCursorSeq = ++selfCursorSyncSeq;
+  const { realmRef, cursorRef } = buildStudioCursorPayload(opts.preferredRealmPath);
+  const reqPromise = client.pulse.setCursor(realmRef, cursorRef, "browser", myCursorSeq).catch(() => null);
+  pendingCursorSyncPromise = reqPromise;
+  const selfPulse = await reqPromise;
+  if (pendingCursorSyncPromise === reqPromise) {
+    pendingCursorSyncPromise = null;
+  }
+  if (myCursorSeq !== selfCursorSyncSeq) return selfPulse;
+  if (selfPulse?.sessionId) {
+    mergeSelfPulseEntry(selfPulse);
+    if (typeof updateActorLiveSectionInPlace === "function") {
+      updateActorLiveSectionInPlace();
+    }
+    if (typeof updateContextualPeerViewsInPlace === "function") {
+      updateContextualPeerViewsInPlace();
+    }
+    const hovered = typeof isPresencePaneHovered === "function"
+      ? isPresencePaneHovered()
+      : Boolean(state.presenceHovered);
+    if (!hovered && !state.popover && typeof updatePresencePanel === "function") {
+      updatePresencePanel();
+    }
+  }
+  if (opts.refreshList) {
+    const pulseReqSeq = ++state.pulseListSeq;
+    const pulseStartGen = state.serverChangeGen;
+    const pulseRes = await client.pulse.list().catch(() => null);
+    if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+      applyPulsePayload(pulseRes, Boolean(opts.deferIfHovered), pulseStartGen);
+      const hovered = typeof isPresencePaneHovered === "function"
+        ? isPresencePaneHovered()
+        : Boolean(state.presenceHovered);
+      if ((!opts.deferIfHovered || (!hovered && !state.popover)) && typeof updatePresencePanel === "function") {
+        updatePresencePanel();
+      }
+      if (typeof updateActorLiveSectionInPlace === "function") {
+        updateActorLiveSectionInPlace();
+      }
+    }
+  }
+  return selfPulse;
 }
 
 async function selectRealm(realmPath, preferredTab, opts = {}) {
@@ -6225,7 +6656,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           ? client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }))
           : Promise.resolve(null),
         openEntryIdBefore
-          ? fetchFlatEntry(openEntryIdBefore).catch((err) => ({
+          ? fetchFlatEntry(openEntryIdBefore, { revalidate: true }).catch((err) => ({
               notFound: err?.status === 404 || err?.status === 403,
             }))
           : Promise.resolve(null),
@@ -6253,18 +6684,17 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     }
     state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-    if (state.whoami?.noPulse !== true) {
-      const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(realmPath);
-      const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
+    if (!isBg && !opts.skipCursorSync && state.whoami?.noPulse !== true) {
+      await syncStudioSelfCursor({ refreshList: false, preferredRealmPath: realmPath });
       if (isStaleRealm()) return;
-      if (selfPulse?.sessionId) state.selfPulseSessionId = selfPulse.sessionId;
     }
     const pulseReqSeq = ++state.pulseListSeq;
     const pulseStartGen = state.serverChangeGen;
+    const pulseTargetRefreshSeq = state.pumpPulseRefreshSeq || 0;
     const pulseRes = await client.pulse.list().catch(() => null);
     if (isStaleRealm()) return;
     if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
-      applyPulsePayload(pulseRes, isBg, pulseStartGen);
+      applyPulsePayload(pulseRes, isBg, pulseStartGen, pulseTargetRefreshSeq);
     }
     if (!opts.skipUrlSync) {
       syncUrlFromState(Boolean(opts.replaceUrl));
@@ -6845,10 +7275,20 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
     let res = null;
     let streamRes = null;
     let syncedGen = state.serverChangeGen;
+    let showStartPulseRefreshSeq = state.pumpPulseRefreshSeq || 0;
+    let showStartPulseApplySeq = state.pulseApplySeq || 0;
     for (let attempt = 0; attempt < 4; attempt++) {
       syncedGen = state.serverChangeGen;
+      showStartPulseRefreshSeq = state.pumpPulseRefreshSeq || 0;
+      showStartPulseApplySeq = state.pulseApplySeq || 0;
       [res, streamRes] = await Promise.all([
-        client.show(objRef),
+        client.show(
+          objRef,
+          {},
+          Boolean(opts.background) || Boolean(opts.revalidating) || attempt > 0
+            ? { revalidate: true }
+            : undefined,
+        ),
         loadObjectEntries(objRef, true, {
           preserveLoadedCount: Boolean(opts.preserveLoadedCount && isSameObject),
           clearOnFailure: !isSameObject || Boolean(opts.revalidating),
@@ -6882,6 +7322,23 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       }
       state.selectedObject = res.card;
       state.selectedObjectActivePeers = Array.isArray(res.activePeers) ? res.activePeers : [];
+      const pulseRefreshArrivedDuringShow =
+        (state.pumpPulseRefreshSeq || 0) !== showStartPulseRefreshSeq;
+      const pulseListAppliedDuringShow =
+        (state.pulseApplySeq || 0) !== showStartPulseApplySeq;
+      if (
+        pulseRefreshArrivedDuringShow &&
+        (state.pulseAppliedRefreshSeq || 0) < (state.pumpPulseRefreshSeq || 0)
+      ) {
+        // A WS pulse_refresh revocation arrived while /v1/show was in flight and its follow-up
+        // GET /v1/pulse has not landed yet: fail closed so pre-revocation res.activePeers cannot
+        // resurrect a revoked peer. The in-flight GET /v1/pulse will repopulate authorized peers.
+        state.selectedObjectActivePeers = [];
+      } else if (pulseRefreshArrivedDuringShow || pulseListAppliedDuringShow) {
+        if (typeof reconcileSelectedObjectActivePeers === "function") {
+          reconcileSelectedObjectActivePeers(state.latestAuthoritativePulseById || undefined);
+        }
+      }
       state.focusedObjectRef = res.card.ref || objRef;
       state.railCliCommand = null;
       revealObjectInSidebar(res.card, { scrollIntoView: canonicalChanged || !opts.silent });
@@ -6951,6 +7408,9 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         } else {
           render();
         }
+        if (!opts.silent && !opts.skipCursorSync) {
+          void syncStudioSelfCursor({ refreshList: true });
+        }
       }
       return !(streamRes && !streamRes.ok && !streamRes.stale);
     }
@@ -6978,9 +7438,10 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
   return false;
 }
 
-async function fetchFlatEntry(entryId) {
+async function fetchFlatEntry(entryId, opts = {}) {
+  const showReqOpts = opts && opts.revalidate === true ? { revalidate: true } : undefined;
   const [showRes, chainRes] = await Promise.all([
-    client.show(entryId, { full: true }),
+    client.show(entryId, { full: true }, showReqOpts),
     entryId.startsWith("rec_") ? client.chain(entryId).catch(() => null) : Promise.resolve(null),
   ]);
   if (showRes?.refType !== "entry") return null;
@@ -7024,7 +7485,7 @@ async function refreshAfterEntryObjectMutation(entryId, originRealmPath) {
   const shouldRefreshUnfiled =
     state.unfiledTriageOpen || state.unfiledEntriesRealmPath === originRealmPath;
   const [fetched, briefRes] = await Promise.all([
-    fetchFlatEntry(entryId).catch(() => null),
+    fetchFlatEntry(entryId, { revalidate: true }).catch(() => null),
     client.brief(originRealmPath).catch(() => null),
     loadRealmEntries(originRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
     shouldRefreshUnfiled
@@ -7173,6 +7634,10 @@ async function openEntryInCenter(entryId, opts = {}) {
   const showProgress = Boolean(opts.showProgress) || !opts.silent;
   const progressToken = showProgress ? startWorkspaceNavProgress() : null;
   try {
+    if (opts.fromSearch && pendingCursorSyncPromise) {
+      await pendingCursorSyncPromise;
+      if (state.navEpoch !== myNavEpoch) return;
+    }
     if (!state.openEntry) {
       const wsScroll = document.querySelector(".workspace-scroll");
       if (wsScroll) state.savedListScrollTop = wsScroll.scrollTop;
@@ -7181,7 +7646,7 @@ async function openEntryInCenter(entryId, opts = {}) {
     let fetchedGen = state.serverChangeGen;
     for (let attempt = 0; attempt < 5; attempt++) {
       fetchedGen = state.serverChangeGen;
-      fetched = await fetchFlatEntry(entryId);
+      fetched = await fetchFlatEntry(entryId, { revalidate: attempt > 0 });
       if (state.navEpoch !== myNavEpoch) return;
       if (state.serverChangeGen === fetchedGen) break;
       // Intervening WS server change arrived while /v1/show was in flight: discard stale payload and re-fetch authoritative state.
@@ -7228,6 +7693,9 @@ async function openEntryInCenter(entryId, opts = {}) {
       render();
     } else {
       renderWithNav({ kind: "reader-enter" });
+      if (!opts.skipCursorSync) {
+        void syncStudioSelfCursor({ refreshList: true });
+      }
     }
   } catch (err) {
     if (state.navEpoch !== myNavEpoch) return;
@@ -7383,6 +7851,9 @@ function closeReaderToList(opts = {}) {
     render();
   } else {
     renderWithNav({ kind: "reader-exit" });
+    if (!opts.skipCursorSync) {
+      void syncStudioSelfCursor({ refreshList: true });
+    }
   }
   if (returnActor && state.actorActivity === returnActor) {
     const progressToken = opts.silent ? null : startWorkspaceNavProgress();
@@ -7686,6 +8157,10 @@ async function openActorActivityInCenter(actorId, opts = {}) {
   const cleanId = String(actorId || "").trim();
   if (!cleanId) return false;
   closePopover();
+  if (state.pendingPulsePatch) {
+    const pending = state.pendingPulsePatch;
+    applyPulsePayload(pending, false);
+  }
   if (typeof window !== "undefined" && window.innerWidth <= 780) {
     if (state.presenceDrawerOpen && typeof togglePresenceDrawer === "function") {
       togglePresenceDrawer(false, { immediate: true });
@@ -7791,6 +8266,22 @@ async function openActorActivityInCenter(actorId, opts = {}) {
     }
   }
 
+  if (state.whoami) {
+    const pulseReqSeq = ++state.pulseListSeq;
+    const pulseStartGen = state.serverChangeGen;
+    void client.pulse.list().then((pulseRes) => {
+      if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+        applyPulsePayload(pulseRes, false, pulseStartGen);
+        if (typeof updateActorLiveSectionInPlace === "function") {
+          updateActorLiveSectionInPlace();
+        }
+        if (typeof updatePresencePanel === "function") {
+          updatePresencePanel();
+        }
+      }
+    }).catch(() => {});
+  }
+
   const showProgress = Boolean(opts.showProgress) || (!opts.silent && !opts.skipRender);
   const progressToken = showProgress ? startWorkspaceNavProgress() : null;
   try {
@@ -7863,7 +8354,7 @@ async function focusEntryInList(entryId, summaryHint = null) {
     let fetched = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const fetchStartGen = state.serverChangeGen;
-      fetched = await fetchFlatEntry(entryId);
+      fetched = await fetchFlatEntry(entryId, { revalidate: attempt > 0 });
       if (state.focusedEntryId !== entryId) return;
       if (state.serverChangeGen === fetchStartGen) break;
       fetched = null;
@@ -7889,7 +8380,7 @@ async function revalidateOpenEntryOnWsChange(entryId) {
     let startGen = state.serverChangeGen;
     for (let attempt = 0; attempt < 3; attempt++) {
       startGen = state.serverChangeGen;
-      fetched = await fetchFlatEntry(entryId);
+      fetched = await fetchFlatEntry(entryId, { revalidate: true });
       if (reqSeq !== state.readerRevalidateSeq || state.openEntry?.id !== entryId) return;
       if (state.serverChangeGen === startGen) break;
       fetched = null;
@@ -7941,15 +8432,19 @@ async function refreshAll(opts = {}) {
   ensureExpandedObjectKindsLoaded();
   const pulseReqSeq = ++state.pulseListSeq;
   const pulseStartGen = state.serverChangeGen;
+  const pulseTargetRefreshSeq = state.pumpPulseRefreshSeq || 0;
   // Decouple MindPulse refresh from /v1/tree so a slow or failing /v1/tree cannot stall live pulse freshness.
   const pulsePromise = client.pulse
     .list()
     .then((pulseRes) => {
       if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
-        applyPulsePayload(pulseRes, Boolean(opts.background), pulseStartGen);
+        applyPulsePayload(pulseRes, Boolean(opts.background), pulseStartGen, pulseTargetRefreshSeq);
         if (opts.background) {
           updatePresencePanel();
           updateActorLiveSectionInPlace();
+          if (typeof updateContextualPeerViewsInPlace === "function") {
+            updateContextualPeerViewsInPlace();
+          }
         }
       }
       return pulseRes;
@@ -8010,6 +8505,7 @@ async function refreshAll(opts = {}) {
       skipUrlSync: true,
       preserveLoadedCount: Math.max(state.objectEntriesDesiredCount || 25, state.objectEntries.length) > 25,
       silent: true,
+      background: Boolean(opts.background),
     });
     if (
       state.selectedObject?.ref === liveObjRef &&
@@ -8018,7 +8514,11 @@ async function refreshAll(opts = {}) {
       String(state.objectStreamSearchQuery || "").trim() &&
       isSearchServerStale(state.objectStreamSearch)
     ) {
-      runObjectStreamSearch(liveObjRef, { immediate: true, allowSingleChar: true });
+      runObjectStreamSearch(liveObjRef, {
+        immediate: true,
+        allowSingleChar: true,
+        background: Boolean(opts.background),
+      });
     }
   } else if (state.actorActivity) {
     await refreshActorActivityBackground();
@@ -8029,7 +8529,11 @@ async function refreshAll(opts = {}) {
     String(state.entrySearchFilter || "").trim() &&
     isSearchServerStale(state.realmSearch)
   ) {
-    runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+    runRealmEntriesSearch({
+      immediate: true,
+      allowSingleChar: true,
+      background: Boolean(opts.background),
+    });
   }
   if (
     !state.openEntry &&
@@ -8045,7 +8549,11 @@ async function refreshAll(opts = {}) {
     String(state.search.q || "").trim() &&
     isSearchServerStale(state.search)
   ) {
-    scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
+    scheduleGlobalSearch({
+      immediate: true,
+      allowSingleChar: true,
+      background: Boolean(opts.background),
+    });
   }
 }
 
@@ -10051,15 +10559,30 @@ function buildSidebar() {
   profileBtn.type = "button";
   profileBtn.className = "profile-trigger";
   profileBtn.dataset.ui = "profile-trigger";
-  profileBtn.title = st("profileTooltip");
+  const isStealth = state.whoami.actor.kind === "human" && state.whoami.pulseVisibility === "private";
+  profileBtn.title = isStealth
+    ? (st("profileTooltip") + " · " + st("privateBrowsingLabel"))
+    : st("profileTooltip");
   const myDisplayName = state.whoami.actor.displayName || state.whoami.actor.id;
+  const avWrap = document.createElement("span");
+  avWrap.className = "avatar-wrap";
   const avCircle = document.createElement("span");
   avCircle.className = "avatar-circle";
   avCircle.textContent = String(myDisplayName || "U").slice(0, 1).toUpperCase();
+  avWrap.appendChild(avCircle);
+  if (isStealth) {
+    const badge = document.createElement("span");
+    badge.className = "dock-stealth-badge";
+    badge.dataset.ui = "dock-stealth-badge";
+    badge.title = st("privateBrowsingLabel");
+    badge.setAttribute("aria-label", st("privateBrowsingLabel"));
+    badge.appendChild(ICONS.eyeOff(9));
+    avWrap.appendChild(badge);
+  }
   const actorLabel = document.createElement("span");
   actorLabel.className = "actor-label";
   actorLabel.textContent = myDisplayName;
-  profileBtn.appendChild(avCircle);
+  profileBtn.appendChild(avWrap);
   profileBtn.appendChild(actorLabel);
   profileBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();
@@ -10087,6 +10610,39 @@ function buildSidebar() {
   aside.appendChild(dock);
 
   return aside;
+}
+
+function syncDockStealthBadge() {
+  if (typeof document === "undefined") return;
+  const trigger = document.querySelector('[data-ui="profile-trigger"]');
+  if (!trigger) return;
+  const isStealth = Boolean(
+    state.whoami?.actor?.kind === "human" && state.whoami?.pulseVisibility === "private",
+  );
+  trigger.title = isStealth
+    ? (st("profileTooltip") + " · " + st("privateBrowsingLabel"))
+    : st("profileTooltip");
+  const avWrap =
+    trigger.querySelector(".avatar-wrap") ||
+    trigger.querySelector(".avatar-circle")?.parentElement;
+  if (!avWrap) return;
+  const existing = avWrap.querySelector('[data-ui="dock-stealth-badge"]');
+  if (isStealth) {
+    if (!existing) {
+      const badge = document.createElement("span");
+      badge.className = "dock-stealth-badge";
+      badge.dataset.ui = "dock-stealth-badge";
+      badge.title = st("privateBrowsingLabel");
+      badge.setAttribute("aria-label", st("privateBrowsingLabel"));
+      badge.appendChild(ICONS.eyeOff(9));
+      avWrap.appendChild(badge);
+    } else {
+      existing.title = st("privateBrowsingLabel");
+      existing.setAttribute("aria-label", st("privateBrowsingLabel"));
+    }
+  } else if (existing) {
+    existing.remove();
+  }
 }
 
 function buildTopbar() {
@@ -11722,24 +12278,259 @@ function buildDocumentReader() {
 
 /* ==================== Center Object Page (v0.7.0) ==================== */
 
+function peerMatchesObjectCard(peer, card) {
+  if (!peer || !card) return false;
+  const keyLower = (String(card.kind || "") + ":" + String(card.name || "")).toLowerCase();
+  const refLower = String(card.ref || "").toLowerCase();
+  const keysMatch = Array.isArray(peer.keys) && peer.keys.some((k) => {
+    const kl = String(k).toLowerCase();
+    return kl === keyLower || kl === refLower;
+  });
+  if (keysMatch) return true;
+  const focusMatch = Array.isArray(peer.focus) && peer.focus.some((f) => {
+    const fl = String(f).toLowerCase();
+    return fl === keyLower || fl === refLower;
+  });
+  if (focusMatch) return true;
+  const cursorRefLower = String(peer.cursor?.targetRef || "").toLowerCase();
+  return Boolean(cursorRefLower && (cursorRefLower === keyLower || cursorRefLower === refLower));
+}
+
+function reconcileSelectedObjectActivePeers(sourceById) {
+  if (!Array.isArray(state.selectedObjectActivePeers) || state.selectedObjectActivePeers.length === 0) {
+    return false;
+  }
+  let byId = sourceById;
+  if (!byId) {
+    byId = new Map();
+    for (const p of state.pulses || []) {
+      if (p && p.sessionId) byId.set(p.sessionId, p);
+    }
+  }
+  const card = state.selectedObject;
+  const next = [];
+  let changed = false;
+  for (const existing of state.selectedObjectActivePeers) {
+    if (!existing || !existing.sessionId) {
+      changed = true;
+      continue;
+    }
+    const latest = byId.get(existing.sessionId);
+    if (!latest || !latest.active) {
+      changed = true;
+      continue;
+    }
+    const latestKeySet = new Set(
+      Array.isArray(latest.keys) ? latest.keys.map((k) => String(k).toLowerCase()) : [],
+    );
+    const retainedMatchedKeys = Array.isArray(existing.matchedKeys)
+      ? existing.matchedKeys.filter((k) => latestKeySet.has(String(k).toLowerCase()))
+      : [];
+    const stillMatches =
+      retainedMatchedKeys.length > 0 ||
+      (card ? peerMatchesObjectCard(latest, card) : true);
+    if (!stillMatches) {
+      changed = true;
+      continue;
+    }
+    const merged = retainedMatchedKeys.length > 0
+      ? { ...latest, matchedKeys: retainedMatchedKeys }
+      : latest;
+    if (
+      latest !== existing ||
+      (Array.isArray(existing.matchedKeys) && retainedMatchedKeys.length !== existing.matchedKeys.length)
+    ) {
+      changed = true;
+    }
+    next.push(merged);
+  }
+  if (changed) {
+    state.selectedObjectActivePeers = next;
+  }
+  return changed;
+}
+
 function getObjectActivePeers(card) {
+  if ((state.pulseAppliedRefreshSeq || 0) < (state.pumpPulseRefreshSeq || 0)) {
+    // A WS pulse_refresh revocation arrived and its follow-up GET /v1/pulse has not landed yet:
+    // fail closed across BOTH selectedObjectActivePeers and pre-revocation state.pulses so a
+    // slow /v1/show response can never flash a revoked peer before the fresh pulse list applies.
+    return [];
+  }
   const bySession = new Map();
   for (const p of state.selectedObjectActivePeers || []) {
-    if (p && p.sessionId && p.sessionId !== state.selfPulseSessionId) {
+    if (p && p.active !== false && p.sessionId && p.sessionId !== state.selfPulseSessionId) {
       bySession.set(p.sessionId, p);
     }
   }
-  const keyLower = (String(card.kind || "") + ":" + String(card.name || "")).toLowerCase();
-  const refLower = String(card.ref || "").toLowerCase();
   for (const p of state.pulses || []) {
     if (!p || !p.active || !p.sessionId || p.sessionId === state.selfPulseSessionId) continue;
-    const keysMatch = Array.isArray(p.keys) && p.keys.some((k) => String(k).toLowerCase() === keyLower || String(k).toLowerCase() === refLower);
-    const focusMatch = Array.isArray(p.focus) && p.focus.some((f) => String(f).toLowerCase() === keyLower || String(f).toLowerCase() === refLower);
-    if ((keysMatch || focusMatch) && !bySession.has(p.sessionId)) {
+    if (peerMatchesObjectCard(p, card) && !bySession.has(p.sessionId)) {
       bySession.set(p.sessionId, p);
     }
   }
   return Array.from(bySession.values());
+}
+
+function buildObjectSignalBarEl(card) {
+  if (!card) return null;
+  const rules = Array.isArray(card.rules) ? card.rules : [];
+  const objectPeers = getObjectActivePeers(card);
+  const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
+  if (rules.length === 0 && objectPeers.length === 0 && mentionsCount === 0) {
+    return null;
+  }
+
+  const signalBar = document.createElement("div");
+  signalBar.className = "object-signal-bar";
+  signalBar.dataset.ui = "object-signal-bar";
+  signalBar.setAttribute("role", "toolbar");
+
+  if (rules.length > 0) {
+    const rulesBtn = document.createElement("button");
+    rulesBtn.type = "button";
+    rulesBtn.className = "signal-pill" + (state.objectRulesExpanded ? " active" : "");
+    rulesBtn.dataset.ui = "signal-rules-btn";
+    rulesBtn.setAttribute("aria-expanded", String(state.objectRulesExpanded));
+    rulesBtn.appendChild(ICONS.kindRule(14));
+    const lbl = document.createElement("span");
+    lbl.className = "signal-pill-label";
+    lbl.textContent = st("signalRules");
+    rulesBtn.appendChild(lbl);
+    const cnt = document.createElement("span");
+    cnt.className = "signal-pill-count";
+    cnt.dataset.ui = "signal-rules-count";
+    cnt.textContent = fmtNum(rules.length);
+    rulesBtn.appendChild(cnt);
+    const chev = document.createElement("span");
+    chev.className = "signal-pill-chev";
+    chev.appendChild(state.objectRulesExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+    rulesBtn.appendChild(chev);
+    rulesBtn.addEventListener("click", () => {
+      state.objectRulesExpanded = !state.objectRulesExpanded;
+      render();
+    });
+    signalBar.appendChild(rulesBtn);
+  }
+
+  if (objectPeers.length > 0) {
+    const peersBtn = document.createElement("button");
+    peersBtn.type = "button";
+    peersBtn.className = "signal-pill signal-live" + (state.objectPeersExpanded ? " active" : "");
+    peersBtn.dataset.ui = "signal-peers-btn";
+    peersBtn.setAttribute("aria-expanded", String(state.objectPeersExpanded));
+    peersBtn.appendChild(ICONS.users());
+    const lbl = document.createElement("span");
+    lbl.className = "signal-pill-label";
+    lbl.textContent = st("signalPeers");
+    peersBtn.appendChild(lbl);
+    const cnt = document.createElement("span");
+    cnt.className = "signal-pill-count";
+    cnt.textContent = fmtNum(objectPeers.length);
+    peersBtn.appendChild(cnt);
+    peersBtn.addEventListener("click", () => {
+      state.objectPeersExpanded = !state.objectPeersExpanded;
+      render();
+    });
+    signalBar.appendChild(peersBtn);
+  }
+
+  if (mentionsCount > 0) {
+    const mentionsBtn = document.createElement("button");
+    mentionsBtn.type = "button";
+    mentionsBtn.className = "signal-pill" + (state.objectMentionsExpanded ? " active" : "");
+    mentionsBtn.dataset.ui = "signal-mentions-btn";
+    mentionsBtn.setAttribute("aria-expanded", String(state.objectMentionsExpanded));
+    mentionsBtn.title = card.unfiledMentionsApproximate
+      ? st("mentionsApproxTooltip")
+      : st("mentionsTooltip");
+    mentionsBtn.appendChild(ICONS.mentions(14));
+    const lbl = document.createElement("span");
+    lbl.className = "signal-pill-label";
+    lbl.textContent = st("signalMentions");
+    mentionsBtn.appendChild(lbl);
+    const cnt = document.createElement("span");
+    cnt.className = "signal-pill-count";
+    cnt.dataset.ui = "signal-mentions-count";
+    cnt.textContent = fmtNum(mentionsCount) + (card.unfiledMentionsApproximate ? "+" : "");
+    mentionsBtn.appendChild(cnt);
+    const chev = document.createElement("span");
+    chev.className = "signal-pill-chev";
+    chev.appendChild(state.objectMentionsExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+    mentionsBtn.appendChild(chev);
+    mentionsBtn.addEventListener("click", () => {
+      state.objectMentionsExpanded = !state.objectMentionsExpanded;
+      if (state.objectMentionsExpanded) {
+        void loadObjectMentions(card.ref);
+      } else {
+        render();
+      }
+    });
+    signalBar.appendChild(mentionsBtn);
+  }
+
+  return signalBar;
+}
+
+function buildObjectPeersPanelEl(card) {
+  if (!card || !state.objectPeersExpanded) return null;
+  const objectPeers = getObjectActivePeers(card);
+  if (objectPeers.length === 0) return null;
+
+  const peersPanel = document.createElement("div");
+  peersPanel.className = "object-peers-panel";
+  peersPanel.dataset.ui = "object-peers-panel";
+  const groupsByActor = new Map(groupPulsesByActor(state.pulses).map((g) => [g.actorId, g]));
+  for (const peer of objectPeers) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "peer-chip";
+    const dot = document.createElement("span");
+    dot.className = sessionDotClass(peer);
+    dot.title = sessionDotTitle(peer);
+    const who = document.createElement("span");
+    who.className = "peer-chip-who";
+    const peerLabel = formatActorLabel(peer);
+    who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+    if (peerLabel !== peer.actorId) {
+      who.title = peerLabel + " (@" + peer.actorId + ")";
+    }
+    chip.appendChild(dot);
+    chip.appendChild(who);
+    const summary = peer.note || sessionActivityText(peer) || "";
+    if (summary) {
+      const ctx = document.createElement("span");
+      ctx.className = "peer-chip-ctx";
+      ctx.textContent = summary;
+      chip.appendChild(ctx);
+    }
+    const age = document.createElement("span");
+    age.className = "peer-chip-age";
+    age.textContent = formatCompactActionTime(getSessionActionTimestamp(peer)) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
+    chip.appendChild(age);
+    chip.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const group = groupsByActor.get(peer.actorId) || {
+        actorId: peer.actorId,
+        actorDisplayName: peer.actorDisplayName || null,
+        actorKind: peer.actorKind,
+        online: peer.online,
+        active: peer.active,
+        sessions: [peer],
+      };
+      state.popover = {
+        kind: "member-card",
+        anchorRect: rectOf(chip),
+        placement: "below",
+        group,
+        pulse: peer,
+        singleSession: true,
+      };
+      renderPopoverLayer();
+    });
+    peersPanel.appendChild(chip);
+  }
+  return peersPanel;
 }
 
 function buildObjectBriefSummaryRow(item, kindFallback) {
@@ -11942,97 +12733,17 @@ function buildObjectPage() {
   const objectPeers = getObjectActivePeers(card);
   const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
 
-  if (rules.length > 0 || objectPeers.length > 0 || mentionsCount > 0) {
-    const signalBar = document.createElement("div");
-    signalBar.className = "object-signal-bar";
-    signalBar.dataset.ui = "object-signal-bar";
-    signalBar.setAttribute("role", "toolbar");
-
-    if (rules.length > 0) {
-      const rulesBtn = document.createElement("button");
-      rulesBtn.type = "button";
-      rulesBtn.className = "signal-pill" + (state.objectRulesExpanded ? " active" : "");
-      rulesBtn.dataset.ui = "signal-rules-btn";
-      rulesBtn.setAttribute("aria-expanded", String(state.objectRulesExpanded));
-      rulesBtn.appendChild(ICONS.kindRule(14));
-      const lbl = document.createElement("span");
-      lbl.className = "signal-pill-label";
-      lbl.textContent = st("signalRules");
-      rulesBtn.appendChild(lbl);
-      const cnt = document.createElement("span");
-      cnt.className = "signal-pill-count";
-      cnt.dataset.ui = "signal-rules-count";
-      cnt.textContent = fmtNum(rules.length);
-      rulesBtn.appendChild(cnt);
-      const chev = document.createElement("span");
-      chev.className = "signal-pill-chev";
-      chev.appendChild(state.objectRulesExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
-      rulesBtn.appendChild(chev);
-      rulesBtn.addEventListener("click", () => {
-        state.objectRulesExpanded = !state.objectRulesExpanded;
-        render();
-      });
-      signalBar.appendChild(rulesBtn);
-    }
-
-    if (objectPeers.length > 0) {
-      const peersBtn = document.createElement("button");
-      peersBtn.type = "button";
-      peersBtn.className = "signal-pill signal-live" + (state.objectPeersExpanded ? " active" : "");
-      peersBtn.dataset.ui = "signal-peers-btn";
-      peersBtn.setAttribute("aria-expanded", String(state.objectPeersExpanded));
-      peersBtn.appendChild(ICONS.users());
-      const lbl = document.createElement("span");
-      lbl.className = "signal-pill-label";
-      lbl.textContent = st("signalPeers");
-      peersBtn.appendChild(lbl);
-      const cnt = document.createElement("span");
-      cnt.className = "signal-pill-count";
-      cnt.textContent = fmtNum(objectPeers.length);
-      peersBtn.appendChild(cnt);
-      peersBtn.addEventListener("click", () => {
-        state.objectPeersExpanded = !state.objectPeersExpanded;
-        render();
-      });
-      signalBar.appendChild(peersBtn);
-    }
-
-    if (mentionsCount > 0) {
-      const mentionsBtn = document.createElement("button");
-      mentionsBtn.type = "button";
-      mentionsBtn.className = "signal-pill" + (state.objectMentionsExpanded ? " active" : "");
-      mentionsBtn.dataset.ui = "signal-mentions-btn";
-      mentionsBtn.setAttribute("aria-expanded", String(state.objectMentionsExpanded));
-      mentionsBtn.title = card.unfiledMentionsApproximate
-        ? st("mentionsApproxTooltip")
-        : st("mentionsTooltip");
-      mentionsBtn.appendChild(ICONS.mentions(14));
-      const lbl = document.createElement("span");
-      lbl.className = "signal-pill-label";
-      lbl.textContent = st("signalMentions");
-      mentionsBtn.appendChild(lbl);
-      const cnt = document.createElement("span");
-      cnt.className = "signal-pill-count";
-      cnt.dataset.ui = "signal-mentions-count";
-      cnt.textContent = fmtNum(mentionsCount) + (card.unfiledMentionsApproximate ? "+" : "");
-      mentionsBtn.appendChild(cnt);
-      const chev = document.createElement("span");
-      chev.className = "signal-pill-chev";
-      chev.appendChild(state.objectMentionsExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
-      mentionsBtn.appendChild(chev);
-      mentionsBtn.addEventListener("click", () => {
-        state.objectMentionsExpanded = !state.objectMentionsExpanded;
-        if (state.objectMentionsExpanded) {
-          void loadObjectMentions(card.ref);
-        } else {
-          render();
-        }
-      });
-      signalBar.appendChild(mentionsBtn);
-    }
-
-    canvas.appendChild(signalBar);
+  const signalHost = document.createElement("div");
+  signalHost.dataset.ui = "object-signal-bar-host";
+  const signalBarEl = typeof buildObjectSignalBarEl === "function"
+    ? buildObjectSignalBarEl(card)
+    : null;
+  if (signalBarEl) {
+    signalHost.appendChild(signalBarEl);
+  } else {
+    signalHost.hidden = true;
   }
+  canvas.appendChild(signalHost);
 
   // Expandable Untruncated Rules Drawer (grouped: Wall / Object & ancestors / --with)
   if (state.objectRulesExpanded && rules.length > 0) {
@@ -12095,63 +12806,18 @@ function buildObjectPage() {
     canvas.appendChild(rulesPanel);
   }
 
-  // Expandable Active Peers Drawer
-  if (state.objectPeersExpanded && objectPeers.length > 0) {
-    const peersPanel = document.createElement("div");
-    peersPanel.className = "object-peers-panel";
-    peersPanel.dataset.ui = "object-peers-panel";
-    const groupsByActor = new Map(groupPulsesByActor(state.pulses).map((g) => [g.actorId, g]));
-    for (const peer of objectPeers) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "peer-chip";
-      const dot = document.createElement("span");
-      dot.className = sessionDotClass(peer);
-      dot.title = sessionDotTitle(peer);
-      const who = document.createElement("span");
-      who.className = "peer-chip-who";
-      const peerLabel = formatActorLabel(peer);
-      who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
-      if (peerLabel !== peer.actorId) {
-        who.title = peerLabel + " (@" + peer.actorId + ")";
-      }
-      chip.appendChild(dot);
-      chip.appendChild(who);
-      const summary = peer.note || sessionActivityText(peer) || "";
-      if (summary) {
-        const ctx = document.createElement("span");
-        ctx.className = "peer-chip-ctx";
-        ctx.textContent = summary;
-        chip.appendChild(ctx);
-      }
-      const age = document.createElement("span");
-      age.className = "peer-chip-age";
-      age.textContent = formatCompactActionTime(getSessionActionTimestamp(peer)) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
-      chip.appendChild(age);
-      chip.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const group = groupsByActor.get(peer.actorId) || {
-          actorId: peer.actorId,
-          actorDisplayName: peer.actorDisplayName || null,
-          actorKind: peer.actorKind,
-          online: peer.online,
-          active: peer.active,
-          sessions: [peer],
-        };
-        state.popover = {
-          kind: "member-card",
-          anchorRect: rectOf(chip),
-          placement: "below",
-          group,
-          pulse: peer,
-          singleSession: true,
-        };
-        renderPopoverLayer();
-      });
-      peersPanel.appendChild(chip);
-    }
-    canvas.appendChild(peersPanel);
+  // Expandable Active Peers Drawer (hosted for live in-place pulse_refresh updates)
+  const objectPeersHost = document.createElement("div");
+  objectPeersHost.dataset.ui = "object-peers-host";
+  const peersPanelEl = typeof buildObjectPeersPanelEl === "function"
+    ? buildObjectPeersPanelEl(card)
+    : null;
+  if (peersPanelEl) {
+    objectPeersHost.appendChild(peersPanelEl);
+  } else {
+    objectPeersHost.hidden = true;
   }
+  canvas.appendChild(objectPeersHost);
 
   // Expandable Unfiled Mentions Panel (GET /v1/ls?ref=<objectRef>&mode=mentions + 1-click link)
   if (state.objectMentionsExpanded) {
@@ -12278,7 +12944,7 @@ function buildObjectPage() {
 
             // Quietly reconcile object brief, record stream & sidebar unfiled count
             const [freshCard, freshBrief] = await Promise.all([
-              client.show(targetObjRef).catch(() => null),
+              client.show(targetObjRef, {}, { revalidate: true }).catch(() => null),
               client.brief(originRealmPath).catch(() => null),
               state.navEpoch === originNavEpoch && state.selectedObject?.ref === targetObjRef
                 ? loadObjectEntries(targetObjRef, true, { preserveLoadedCount: true }).catch(() => null)
@@ -14075,7 +14741,7 @@ function buildActorLiveSectionBody(aa, livePulses) {
     ident.appendChild(stateLbl);
     top.appendChild(ident);
 
-    const targetRealm = s.realmPath || (s.focus && s.focus[0]) || "/";
+    const targetRealm = s.cursor?.realmPath || s.realmPath || (s.focus && s.focus[0]) || "/";
     const realmBtn = document.createElement("button");
     realmBtn.type = "button";
     realmBtn.className = "actor-context-chip";
@@ -14096,6 +14762,69 @@ function buildActorLiveSectionBody(aa, livePulses) {
       card.appendChild(noteP);
     }
 
+    const pulseFresh = !isPulseServerStale();
+    let hasCursorBlock = false;
+    if (s.cursor && typeof s.cursor === "object" && pulseFresh) {
+      const cursorText = resolveCursorDisplayText(s);
+      if (cursorText) {
+        hasCursorBlock = true;
+        const cursorGroup = document.createElement("div");
+        cursorGroup.className = "actor-live-cursor-group";
+
+        const nowLbl = document.createElement("div");
+        nowLbl.className = "actor-live-sublabel";
+        nowLbl.textContent = st("actorLiveNowLabel");
+        cursorGroup.appendChild(nowLbl);
+
+        const cursorTargetRef = typeof s.cursor.targetRef === "string" ? s.cursor.targetRef.trim() : "";
+        const isCursorEntry = cursorTargetRef.startsWith("rec_") || cursorTargetRef.startsWith("sea_");
+        const isCursorObj = Boolean(cursorTargetRef && OBJECT_TAG_CHIP_RE.test(cursorTargetRef));
+        const cursorClickable = isCursorEntry || isCursorObj;
+
+        const cursorRow = document.createElement(cursorClickable ? "button" : "div");
+        if (cursorClickable) cursorRow.type = "button";
+        cursorRow.className = "actor-cursor-row" + (cursorClickable ? " is-clickable" : "");
+        cursorRow.dataset.ui = "actor-live-cursor";
+        if (cursorTargetRef) cursorRow.dataset.targetRef = cursorTargetRef;
+
+        const cursorKind = !cursorTargetRef
+          ? (isBrowserSession(s) ? "browser" : "read")
+          : isCursorObj
+            ? "object"
+            : "read";
+        const cMeta = pulseActionMeta(cursorKind);
+        const cIco = document.createElement("span");
+        cIco.className = "presence-action-icon";
+        cIco.appendChild(cMeta.icon(12));
+        cursorRow.appendChild(cIco);
+
+        const cTxt = document.createElement("span");
+        cTxt.className = "actor-cursor-text";
+        cTxt.textContent = cursorText;
+        cursorRow.appendChild(cTxt);
+
+        if (s.cursor.at) {
+          const cTm = document.createElement("span");
+          cTm.className = "actor-trail-time";
+          cTm.textContent = formatCompactActionTime(s.cursor.at);
+          cTm.title = formatStamp(s.cursor.at);
+          cursorRow.appendChild(cTm);
+        }
+
+        if (cursorClickable) {
+          cursorRow.addEventListener("click", () => {
+            if (isCursorEntry) {
+              void openEntryInCenter(cursorTargetRef, { fromActor: true });
+            } else if (isCursorObj) {
+              void selectObjectByRef(cursorTargetRef, false);
+            }
+          });
+        }
+        cursorGroup.appendChild(cursorRow);
+        card.appendChild(cursorGroup);
+      }
+    }
+
     const trailItems = [];
     if (Array.isArray(s.trail)) {
       for (const ti of s.trail) {
@@ -14106,12 +14835,20 @@ function buildActorLiveSectionBody(aa, livePulses) {
       trailItems.push(s.lastWrite);
     }
 
-    if (trailItems.length > 0 && !isPulseServerStale()) {
+    if (trailItems.length > 0 && pulseFresh) {
       const trailWrap = document.createElement("div");
-      trailWrap.className = "actor-live-trail";
+      trailWrap.className = "actor-live-trail" + (hasCursorBlock ? " has-cursor-above" : "");
+      let addedTrailRows = 0;
       for (const ti of trailItems.slice(0, 6)) {
         const text = pulseItemText(ti);
         if (!text) continue;
+        if (addedTrailRows === 0) {
+          const recentLbl = document.createElement("div");
+          recentLbl.className = "actor-live-sublabel";
+          recentLbl.textContent = st("actorLiveRecentLabel");
+          trailWrap.appendChild(recentLbl);
+        }
+        addedTrailRows += 1;
         const tMeta = pulseActionMeta(ti.kind || "read");
         const targetRef = typeof ti.targetRef === "string" && ti.targetRef.trim() ? ti.targetRef.trim() : "";
         const isEntryTarget = targetRef.startsWith("rec_") || targetRef.startsWith("sea_");
@@ -14153,7 +14890,7 @@ function buildActorLiveSectionBody(aa, livePulses) {
         }
         trailWrap.appendChild(tRow);
       }
-      if (trailWrap.childNodes.length > 0) {
+      if (addedTrailRows > 0) {
         card.appendChild(trailWrap);
       }
     }
@@ -14239,9 +14976,10 @@ function populateActorHeaderIdentity(headerEl, aa, livePulses) {
     const activeKeys = [];
     const seenKeys = new Set();
     for (const p of livePulses) {
-      if (p.realmPath && !seenRealms.has(p.realmPath)) {
-        seenRealms.add(p.realmPath);
-        activeRealms.push(p.realmPath);
+      const rp = p.cursor?.realmPath || p.realmPath;
+      if (rp && !seenRealms.has(rp)) {
+        seenRealms.add(rp);
+        activeRealms.push(rp);
       }
       for (const k of p.keys || []) {
         if (k && !seenKeys.has(k)) {
@@ -14694,6 +15432,8 @@ function restoreActorLiveHostFocus(hostEl, snap) {
   let target = null;
   if (snap.ui === "actor-session-realm") {
     target = scope.querySelector('[data-ui="actor-session-realm"]');
+  } else if (snap.ui === "actor-live-cursor") {
+    target = scope.querySelector('[data-ui="actor-live-cursor"]');
   } else if (snap.ui === "actor-live-trail-row" && snap.targetRef) {
     target = scope.querySelector(
       '[data-ui="actor-live-trail-row"][data-target-ref="' + CSS.escape(snap.targetRef) + '"]',
@@ -15047,88 +15787,18 @@ function buildWorkspace() {
     head.appendChild(scopeP);
   }
 
-  // Contextual inline Active Peers strip: strictly hidden when 0 other peers are active here
-  const realmPeers = (state.pulses || []).filter(
-    (p) => p.realmPath === state.activeRealmPath && p.active && p.sessionId !== state.selfPulseSessionId,
-  );
-  if (realmPeers.length > 0) {
-    const peersBar = document.createElement("div");
-    peersBar.className = "realm-peers-bar";
-    peersBar.dataset.ui = "realm-peers-bar";
-
-    const peersLbl = document.createElement("span");
-    peersLbl.className = "realm-peers-label";
-    peersLbl.textContent = st("activeHere");
-    peersBar.appendChild(peersLbl);
-
-    const groupsByActor = new Map(groupPulsesByActor(state.pulses).map((g) => [g.actorId, g]));
-    const shownPeers = realmPeers.slice(0, 4);
-    for (const peer of shownPeers) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "peer-chip";
-      const dot = document.createElement("span");
-      dot.className = sessionDotClass(peer);
-      dot.title = sessionDotTitle(peer);
-      const who = document.createElement("span");
-      who.className = "peer-chip-who";
-      const peerLabel = formatActorLabel(peer);
-      who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
-      chip.appendChild(dot);
-      chip.appendChild(who);
-
-      const pulseStale = isPulseServerStale();
-      const summary = pulseStale ? "" : (peer.note || sessionActivityText(peer) || "");
-      if (summary) {
-        const ctx = document.createElement("span");
-        ctx.className = "peer-chip-ctx";
-        ctx.textContent = summary;
-        chip.appendChild(ctx);
-      }
-
-      const age = document.createElement("span");
-      age.className = "peer-chip-age";
-      age.textContent = formatCompactActionTime(getSessionActionTimestamp(peer)) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
-      chip.appendChild(age);
-
-      const peerIdentity = peerLabel !== peer.actorId ? (peerLabel + " (@" + peer.actorId + ")") : peer.actorId;
-      chip.title = dedupTooltipParts([
-        peerIdentity + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
-        !pulseStale && peer.note ? ('"' + peer.note + '"') : "",
-        !pulseStale ? (sessionActivityText(peer) || "") : "",
-      ]);
-
-      chip.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const group = groupsByActor.get(peer.actorId) || {
-          actorId: peer.actorId,
-          actorDisplayName: peer.actorDisplayName || null,
-          actorKind: peer.actorKind,
-          online: peer.online,
-          active: peer.active,
-          sessions: [peer],
-        };
-        state.popover = {
-          kind: "member-card",
-          anchorRect: rectOf(chip),
-          placement: "below",
-          group,
-          pulse: peer,
-          singleSession: true,
-        };
-        renderPopoverLayer();
-      });
-      peersBar.appendChild(chip);
-    }
-
-    if (realmPeers.length > shownPeers.length) {
-      const more = document.createElement("span");
-      more.className = "realm-peers-more";
-      more.textContent = "+" + (realmPeers.length - shownPeers.length);
-      peersBar.appendChild(more);
-    }
-    head.appendChild(peersBar);
+  // Contextual inline Active Peers strip (hosted for live in-place pulse_refresh updates)
+  const realmPeersHost = document.createElement("div");
+  realmPeersHost.dataset.ui = "realm-peers-host";
+  const realmPeersBarEl = typeof buildRealmPeersBarEl === "function"
+    ? buildRealmPeersBarEl()
+    : null;
+  if (realmPeersBarEl) {
+    realmPeersHost.appendChild(realmPeersBarEl);
+  } else {
+    realmPeersHost.hidden = true;
   }
+  head.appendChild(realmPeersHost);
 
   // Clean 3-tab bar (+ conditional Inbox tab when /inbox exists); count pills hidden when 0
   const tabs = document.createElement("div");
@@ -15504,46 +16174,18 @@ function buildInspector() {
       scroll.appendChild(sec);
     }
 
-    // Active Peers touching this realm/entry — hidden if 0 peers
-    const entryRealm = e.realmPath || state.activeRealmPath;
-    const relevantPeers = (state.pulses || []).filter(
-      (p) =>
-        p.active &&
-        p.sessionId !== state.selfPulseSessionId &&
-        (p.realmPath === entryRealm || (Array.isArray(p.focus) && p.focus.includes(e.id))),
-    );
-    if (relevantPeers.length > 0) {
-      const sec = document.createElement("div");
-      sec.className = "rail-section";
-      const lbl = document.createElement("div");
-      lbl.className = "rail-section-head";
-      lbl.textContent = st("activePeers");
-      sec.appendChild(lbl);
-      const list = document.createElement("div");
-      list.className = "rail-peer-list";
-      for (const peer of relevantPeers.slice(0, 5)) {
-        const pRow = document.createElement("div");
-        pRow.className = "rail-peer-row";
-        const dot = document.createElement("span");
-        dot.className = "status-dot realm-live-dot";
-        const who = document.createElement("span");
-        who.className = "rail-peer-who";
-        const peerLabel = formatActorLabel(peer);
-        who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
-        if (peerLabel !== peer.actorId) {
-          who.title = peerLabel + " (@" + peer.actorId + ")";
-        }
-        const act = document.createElement("span");
-        act.className = "rail-peer-act";
-        act.textContent = sessionActivityText(peer) || peer.note || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
-        pRow.appendChild(dot);
-        pRow.appendChild(who);
-        pRow.appendChild(act);
-        list.appendChild(pRow);
-      }
-      sec.appendChild(list);
-      scroll.appendChild(sec);
+    // Active Peers touching this realm/entry — hosted for live in-place pulse_refresh updates
+    const entryPeersHost = document.createElement("div");
+    entryPeersHost.dataset.ui = "inspector-entry-peers-host";
+    const entryPeersSec = typeof buildInspectorEntryPeersSectionEl === "function"
+      ? buildInspectorEntryPeersSectionEl(e)
+      : null;
+    if (entryPeersSec) {
+      entryPeersHost.appendChild(entryPeersSec);
+    } else {
+      entryPeersHost.hidden = true;
     }
+    scroll.appendChild(entryPeersHost);
 
     // Contextual CLI Governance Command Box — shown only on explicit request
     if (state.railCliCommand) {
@@ -15594,45 +16236,256 @@ function buildInspector() {
     { label: st("propRules"), value: fmtNum(rulesCount), mono: true },
   ]));
 
-  const realmPeers = (state.pulses || []).filter(
-    (p) => p.active && p.sessionId !== state.selfPulseSessionId && p.realmPath === state.activeRealmPath,
-  );
-  if (realmPeers.length > 0) {
-    const sec = document.createElement("div");
-    sec.className = "rail-section";
-    const lbl = document.createElement("div");
-    lbl.className = "rail-section-head";
-    lbl.textContent = st("activePeers");
-    sec.appendChild(lbl);
-    const list = document.createElement("div");
-    list.className = "rail-peer-list";
-    for (const peer of realmPeers.slice(0, 6)) {
-      const pRow = document.createElement("div");
-      pRow.className = "rail-peer-row";
-      const dot = document.createElement("span");
-      dot.className = sessionDotClass(peer);
-      dot.title = sessionDotTitle(peer);
-      const who = document.createElement("span");
-      who.className = "rail-peer-who";
-      const peerLabel = formatActorLabel(peer);
-      who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
-      if (peerLabel !== peer.actorId) {
-        who.title = peerLabel + " (@" + peer.actorId + ")";
-      }
-      const act = document.createElement("span");
-      act.className = "rail-peer-act";
-      act.textContent = peer.note || sessionActivityText(peer) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
-      pRow.appendChild(dot);
-      pRow.appendChild(who);
-      pRow.appendChild(act);
-      list.appendChild(pRow);
-    }
-    sec.appendChild(list);
-    scroll.appendChild(sec);
+  const inspectorRealmPeersHost = document.createElement("div");
+  inspectorRealmPeersHost.dataset.ui = "inspector-realm-peers-host";
+  const inspectorRealmPeersSec = typeof buildInspectorRealmPeersSectionEl === "function"
+    ? buildInspectorRealmPeersSectionEl()
+    : null;
+  if (inspectorRealmPeersSec) {
+    inspectorRealmPeersHost.appendChild(inspectorRealmPeersSec);
+  } else {
+    inspectorRealmPeersHost.hidden = true;
   }
+  scroll.appendChild(inspectorRealmPeersHost);
 
   aside.appendChild(scroll);
   return aside;
+}
+
+function buildRealmPeersBarEl() {
+  const realmPeers = (state.pulses || []).filter(
+    (p) => p.realmPath === state.activeRealmPath && p.active && p.sessionId !== state.selfPulseSessionId,
+  );
+  if (realmPeers.length === 0) return null;
+
+  const peersBar = document.createElement("div");
+  peersBar.className = "realm-peers-bar";
+  peersBar.dataset.ui = "realm-peers-bar";
+
+  const peersLbl = document.createElement("span");
+  peersLbl.className = "realm-peers-label";
+  peersLbl.textContent = st("activeHere");
+  peersBar.appendChild(peersLbl);
+
+  const groupsByActor = new Map(groupPulsesByActor(state.pulses).map((g) => [g.actorId, g]));
+  const shownPeers = realmPeers.slice(0, 4);
+  for (const peer of shownPeers) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "peer-chip";
+    const dot = document.createElement("span");
+    dot.className = sessionDotClass(peer);
+    dot.title = sessionDotTitle(peer);
+    const who = document.createElement("span");
+    who.className = "peer-chip-who";
+    const peerLabel = formatActorLabel(peer);
+    who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+    chip.appendChild(dot);
+    chip.appendChild(who);
+
+    const pulseStale = isPulseServerStale();
+    const summary = pulseStale ? "" : (peer.note || sessionActivityText(peer) || "");
+    if (summary) {
+      const ctx = document.createElement("span");
+      ctx.className = "peer-chip-ctx";
+      ctx.textContent = summary;
+      chip.appendChild(ctx);
+    }
+
+    const age = document.createElement("span");
+    age.className = "peer-chip-age";
+    age.textContent = formatCompactActionTime(getSessionActionTimestamp(peer)) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
+    chip.appendChild(age);
+
+    const peerIdentity = peerLabel !== peer.actorId ? (peerLabel + " (@" + peer.actorId + ")") : peer.actorId;
+    chip.title = dedupTooltipParts([
+      peerIdentity + " (" + (peer.actorKind === "human" ? st("actorHuman") : st("actorAgent")) + (peer.clientHint ? ", " + peer.clientHint : "") + " " + shortSessionHandle(peer.sessionId) + ")",
+      !pulseStale && peer.note ? ('"' + peer.note + '"') : "",
+      !pulseStale ? (sessionActivityText(peer) || "") : "",
+    ]);
+
+    chip.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const group = groupsByActor.get(peer.actorId) || {
+        actorId: peer.actorId,
+        actorDisplayName: peer.actorDisplayName || null,
+        actorKind: peer.actorKind,
+        online: peer.online,
+        active: peer.active,
+        sessions: [peer],
+      };
+      state.popover = {
+        kind: "member-card",
+        anchorRect: rectOf(chip),
+        placement: "below",
+        group,
+        pulse: peer,
+        singleSession: true,
+      };
+      renderPopoverLayer();
+    });
+    peersBar.appendChild(chip);
+  }
+
+  if (realmPeers.length > shownPeers.length) {
+    const more = document.createElement("span");
+    more.className = "realm-peers-more";
+    more.textContent = "+" + (realmPeers.length - shownPeers.length);
+    peersBar.appendChild(more);
+  }
+  return peersBar;
+}
+
+function buildInspectorEntryPeersSectionEl(entry) {
+  if (!entry) return null;
+  const entryRealm = entry.realmPath || state.activeRealmPath;
+  const relevantPeers = (state.pulses || []).filter(
+    (p) =>
+      p.active &&
+      p.sessionId !== state.selfPulseSessionId &&
+      (p.realmPath === entryRealm ||
+        (Array.isArray(p.focus) && p.focus.includes(entry.id)) ||
+        p.cursor?.targetRef === entry.id),
+  );
+  if (relevantPeers.length === 0) return null;
+
+  const sec = document.createElement("div");
+  sec.className = "rail-section";
+  sec.dataset.ui = "inspector-entry-peers";
+  const lbl = document.createElement("div");
+  lbl.className = "rail-section-head";
+  lbl.textContent = st("activePeers");
+  sec.appendChild(lbl);
+  const list = document.createElement("div");
+  list.className = "rail-peer-list";
+  for (const peer of relevantPeers.slice(0, 5)) {
+    const pRow = document.createElement("div");
+    pRow.className = "rail-peer-row";
+    const dot = document.createElement("span");
+    dot.className = "status-dot realm-live-dot";
+    const who = document.createElement("span");
+    who.className = "rail-peer-who";
+    const peerLabel = formatActorLabel(peer);
+    who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+    if (peerLabel !== peer.actorId) {
+      who.title = peerLabel + " (@" + peer.actorId + ")";
+    }
+    const act = document.createElement("span");
+    act.className = "rail-peer-act";
+    act.textContent = sessionActivityText(peer) || peer.note || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
+    pRow.appendChild(dot);
+    pRow.appendChild(who);
+    pRow.appendChild(act);
+    list.appendChild(pRow);
+  }
+  sec.appendChild(list);
+  return sec;
+}
+
+function buildInspectorRealmPeersSectionEl() {
+  const realmPeers = (state.pulses || []).filter(
+    (p) => p.active && p.sessionId !== state.selfPulseSessionId && p.realmPath === state.activeRealmPath,
+  );
+  if (realmPeers.length === 0) return null;
+
+  const sec = document.createElement("div");
+  sec.className = "rail-section";
+  sec.dataset.ui = "inspector-realm-peers";
+  const lbl = document.createElement("div");
+  lbl.className = "rail-section-head";
+  lbl.textContent = st("activePeers");
+  sec.appendChild(lbl);
+  const list = document.createElement("div");
+  list.className = "rail-peer-list";
+  for (const peer of realmPeers.slice(0, 6)) {
+    const pRow = document.createElement("div");
+    pRow.className = "rail-peer-row";
+    const dot = document.createElement("span");
+    dot.className = sessionDotClass(peer);
+    dot.title = sessionDotTitle(peer);
+    const who = document.createElement("span");
+    who.className = "rail-peer-who";
+    const peerLabel = formatActorLabel(peer);
+    who.textContent = peer.clientHint ? (peerLabel + " · " + peer.clientHint) : peerLabel;
+    if (peerLabel !== peer.actorId) {
+      who.title = peerLabel + " (@" + peer.actorId + ")";
+    }
+    const act = document.createElement("span");
+    act.className = "rail-peer-act";
+    act.textContent = peer.note || sessionActivityText(peer) || (peer.online ? st("nowTag") : formatPulseAge(peer.ageSeconds));
+    pRow.appendChild(dot);
+    pRow.appendChild(who);
+    pRow.appendChild(act);
+    list.appendChild(pRow);
+  }
+  sec.appendChild(list);
+  return sec;
+}
+
+function updateContextualPeerViewsInPlace() {
+  if (typeof document === "undefined") return;
+
+  const realmPeersHost = document.querySelector('[data-ui="realm-peers-host"]');
+  if (realmPeersHost && typeof buildRealmPeersBarEl === "function") {
+    clearEl(realmPeersHost);
+    const barEl = buildRealmPeersBarEl();
+    if (barEl) {
+      realmPeersHost.hidden = false;
+      realmPeersHost.appendChild(barEl);
+    } else {
+      realmPeersHost.hidden = true;
+    }
+  }
+
+  const inspectorRealmHost = document.querySelector('[data-ui="inspector-realm-peers-host"]');
+  if (inspectorRealmHost && typeof buildInspectorRealmPeersSectionEl === "function") {
+    clearEl(inspectorRealmHost);
+    const secEl = buildInspectorRealmPeersSectionEl();
+    if (secEl) {
+      inspectorRealmHost.hidden = false;
+      inspectorRealmHost.appendChild(secEl);
+    } else {
+      inspectorRealmHost.hidden = true;
+    }
+  }
+
+  const inspectorEntryHost = document.querySelector('[data-ui="inspector-entry-peers-host"]');
+  if (inspectorEntryHost && typeof buildInspectorEntryPeersSectionEl === "function") {
+    clearEl(inspectorEntryHost);
+    const focusEntry = state.openEntry || state.selectedEntry;
+    const secEl = focusEntry ? buildInspectorEntryPeersSectionEl(focusEntry) : null;
+    if (secEl) {
+      inspectorEntryHost.hidden = false;
+      inspectorEntryHost.appendChild(secEl);
+    } else {
+      inspectorEntryHost.hidden = true;
+    }
+  }
+
+  const objectCard = state.selectedObject;
+  const objectSignalHost = document.querySelector('[data-ui="object-signal-bar-host"]');
+  if (objectSignalHost && typeof buildObjectSignalBarEl === "function") {
+    clearEl(objectSignalHost);
+    const sigEl = objectCard ? buildObjectSignalBarEl(objectCard) : null;
+    if (sigEl) {
+      objectSignalHost.hidden = false;
+      objectSignalHost.appendChild(sigEl);
+    } else {
+      objectSignalHost.hidden = true;
+    }
+  }
+
+  const objectPeersHost = document.querySelector('[data-ui="object-peers-host"]');
+  if (objectPeersHost && typeof buildObjectPeersPanelEl === "function") {
+    clearEl(objectPeersHost);
+    const panelEl = objectCard ? buildObjectPeersPanelEl(objectCard) : null;
+    if (panelEl) {
+      objectPeersHost.hidden = false;
+      objectPeersHost.appendChild(panelEl);
+    } else {
+      objectPeersHost.hidden = true;
+    }
+  }
 }
 
 /* ==================== Popovers & Modals ==================== */
@@ -15803,7 +16656,7 @@ function buildPopoverSessionItem(s, opts = {}) {
     item.appendChild(actEl);
   }
 
-  const targetRealm = s.realmPath || (s.focus && s.focus[0]) || "/";
+  const targetRealm = s.cursor?.realmPath || s.realmPath || (s.focus && s.focus[0]) || "/";
   const realmLabel = formatHumanRealmPath(targetRealm);
   const realmBtn = document.createElement("button");
   realmBtn.type = "button";
@@ -16353,6 +17206,70 @@ function renderPopover() {
     });
     pop.appendChild(editForm);
 
+    if (state.whoami?.actor?.kind === "human") {
+      const isPrivate = state.whoami.pulseVisibility === "private";
+      const stealthBtn = document.createElement("button");
+      stealthBtn.type = "button";
+      stealthBtn.className = "menu-item profile-stealth-item" + (isPrivate ? " is-checked" : "");
+      stealthBtn.setAttribute("role", "switch");
+      stealthBtn.setAttribute("aria-checked", isPrivate ? "true" : "false");
+      stealthBtn.dataset.ui = "profile-pulse-visibility-toggle";
+      stealthBtn.title = st("privateBrowsingTooltip");
+      stealthBtn.setAttribute("aria-label", st("privateBrowsingLabel") + " — " + st("privateBrowsingTooltip"));
+
+      const leftGrp = document.createElement("span");
+      leftGrp.className = "profile-stealth-left";
+      leftGrp.appendChild(isPrivate ? ICONS.eyeOff(14) : ICONS.eye(14));
+      const lbl = document.createElement("span");
+      lbl.textContent = st("privateBrowsingLabel");
+      leftGrp.appendChild(lbl);
+
+      const track = document.createElement("span");
+      track.className = "profile-switch-track" + (isPrivate ? " is-on" : "");
+      track.setAttribute("aria-hidden", "true");
+      const thumb = document.createElement("span");
+      thumb.className = "profile-switch-thumb";
+      track.appendChild(thumb);
+
+      stealthBtn.appendChild(leftGrp);
+      stealthBtn.appendChild(track);
+
+      stealthBtn.addEventListener("click", async () => {
+        if (stealthBtn.disabled) return;
+        const prevPrivate = state.whoami?.pulseVisibility === "private";
+        const nextVisibility = prevPrivate ? "scoped" : "private";
+        stealthBtn.disabled = true;
+        try {
+          const res = await client.profile.updatePulseVisibility(nextVisibility);
+          const confirmedPrivate = res?.pulseVisibility === "private";
+          if (state.whoami) {
+            if (confirmedPrivate) {
+              state.whoami.pulseVisibility = "private";
+            } else {
+              delete state.whoami.pulseVisibility;
+            }
+          }
+          syncDockStealthBadge();
+          renderPopoverLayer(true);
+          showToast(confirmedPrivate ? st("privateBrowsingOnToast") : st("privateBrowsingOffToast"));
+          const pulseReqSeq = ++state.pulseListSeq;
+          const pulseStartGen = state.serverChangeGen;
+          void client.pulse.list().then((pulseRes) => {
+            if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+              applyPulsePayload(pulseRes, false, pulseStartGen);
+              updatePresencePanel();
+              updateActorLiveSectionInPlace();
+            }
+          }).catch(() => {});
+        } catch (err) {
+          stealthBtn.disabled = false;
+          stealthBtn.setAttribute("aria-checked", prevPrivate ? "true" : "false");
+          showToast((err && err.message) ? String(err.message) : st("saveFailed"));
+        }
+      });
+      pop.appendChild(stealthBtn);
+    }
+
     const signOut = document.createElement("button");
     signOut.type = "button";
     signOut.className = "menu-item danger";
@@ -16649,6 +17566,9 @@ function openSearchModal(opts = {}) {
   if (shouldRefreshDraft) {
     scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
   }
+  if ((state.openEntry || state.selectedObject) && typeof syncStudioSelfCursor === "function") {
+    void syncStudioSelfCursor({ refreshList: false });
+  }
 }
 
 function composerTitlePlaceholderForKind(kind) {
@@ -16709,7 +17629,7 @@ async function submitComposer() {
     await refreshAll();
     if (prevObjRef) {
       const [freshObj] = await Promise.all([
-        client.show(prevObjRef).catch(() => null),
+        client.show(prevObjRef, {}, { revalidate: true }).catch(() => null),
         loadObjectEntries(prevObjRef, true, { preserveLoadedCount: state.objectEntries.length > 25 }).catch(() => null),
       ]);
       if (freshObj?.refType === "object" && freshObj.card) {
@@ -17139,7 +18059,7 @@ function renderModal() {
         };
         const openPaletteEntry = (entryId) => {
           if (isSearchResultStale(state.search)) return;
-          closeModal({ restoreFocus: false });
+          closeModal({ restoreFocus: false, skipCursorSync: true });
           if (
             state.canvasSearch.active &&
             state.search.executedSignature !== state.canvasSearch.executedSignature
@@ -17148,7 +18068,7 @@ function renderModal() {
             state.canvasSearch.active = false;
             activeCanvasSearchUpdater = null;
           }
-          void openEntryInCenter(entryId);
+          void openEntryInCenter(entryId, { fromSearch: true });
         };
         const didRender = renderSearchEntryResults(
           entriesContainer,
@@ -18157,6 +19077,7 @@ window.addEventListener("keydown", (ev) => {
       syncUrlFromState(true);
       render();
     } else if (state.focusedEntryId || state.focusedObjectRef) {
+      const hadSelectedObj = Boolean(state.selectedObject);
       advanceNavEpoch();
       state.focusedEntryId = null;
       state.focusedEntry = null;
@@ -18168,6 +19089,9 @@ window.addEventListener("keydown", (ev) => {
       }
       syncUrlFromState(true);
       render();
+      if (hadSelectedObj) {
+        void syncStudioSelfCursor({ refreshList: true });
+      }
     }
     return;
   }
@@ -18276,6 +19200,7 @@ async function applyUrlStateFromLocation() {
       keepSearch: hasUrlSearch,
       preserveNavEpoch: true,
       skipUrlSync: true,
+      skipCursorSync: true,
     });
     if (myNavEpoch !== state.navEpoch) return;
   }
@@ -18292,6 +19217,7 @@ async function applyUrlStateFromLocation() {
           keepReader: Boolean(parsed.entryId),
           skipUrlSync: true,
           skipRender: true,
+          skipCursorSync: true,
           silent: true,
           expectedNavEpoch: myNavEpoch,
         });
@@ -18322,6 +19248,7 @@ async function applyUrlStateFromLocation() {
         keepSearch: false,
         skipUrlSync: true,
         skipRender: true,
+        skipCursorSync: true,
         silent: true,
         expectedNavEpoch: myNavEpoch,
       });
@@ -18348,18 +19275,19 @@ async function applyUrlStateFromLocation() {
         fromSearch: hasUrlSearch,
         requestedView: parsed.view,
         skipUrlSync: true,
+        skipCursorSync: true,
         expectedNavEpoch: myNavEpoch,
       });
     }
   } else if (hasUrlSearch) {
     if (state.openEntry) {
-      closeReaderToList({ skipUrlSync: true, ignorePreviousActor: true, preserveNavEpoch: true });
+      closeReaderToList({ skipUrlSync: true, skipCursorSync: true, ignorePreviousActor: true, preserveNavEpoch: true });
     } else {
       render();
     }
   } else if (parsed.objectRef) {
     if (state.openEntry && state.previousObject?.ref === parsed.objectRef) {
-      closeReaderToList({ skipUrlSync: true, preserveNavEpoch: true });
+      closeReaderToList({ skipUrlSync: true, skipCursorSync: true, preserveNavEpoch: true });
     } else if (state.selectedObject?.ref === parsed.objectRef && !state.openEntry) {
       if (!state.inspectorPinned) state.inspectorOpen = false;
       const triggerUnderlying =
@@ -18371,12 +19299,13 @@ async function applyUrlStateFromLocation() {
     } else {
       await selectObjectByRef(parsed.objectRef, false, {
         skipUrlSync: true,
+        skipCursorSync: true,
         expectedNavEpoch: myNavEpoch,
       });
     }
   } else if (parsed.actorId) {
     if (state.openEntry && normalizeActorKey(state.actorActivity?.actorId) === normalizeActorKey(parsed.actorId)) {
-      closeReaderToList({ skipUrlSync: true, preserveNavEpoch: true });
+      closeReaderToList({ skipUrlSync: true, skipCursorSync: true, preserveNavEpoch: true });
     } else if (normalizeActorKey(state.actorActivity?.actorId) === normalizeActorKey(parsed.actorId) && !state.openEntry) {
       const aa = state.actorActivity;
       const actorStale = Boolean(aa && aa.syncedChangeGen !== state.serverChangeGen);
@@ -18405,7 +19334,7 @@ async function applyUrlStateFromLocation() {
       });
     }
   } else if (state.openEntry) {
-    closeReaderToList({ skipUrlSync: true, ignorePreviousObject: true, ignorePreviousActor: true, preserveNavEpoch: true });
+    closeReaderToList({ skipUrlSync: true, skipCursorSync: true, ignorePreviousObject: true, ignorePreviousActor: true, preserveNavEpoch: true });
   } else if (state.actorActivity) {
     closeActorActivityView({ skipUrlSync: true, silent: true, preserveNavEpoch: true });
   } else if (state.selectedObject || state.previousObject) {
@@ -18429,6 +19358,12 @@ async function applyUrlStateFromLocation() {
     render();
     if (typeof triggerUnderlying === "function") triggerUnderlying();
   }
+
+  // Unified popstate cursor sync: guarantees Browser Back / Forward always syncs the final
+  // settled (realm, openEntry, selectedObject) cursor exactly once with zero branch drift.
+  if (myNavEpoch === state.navEpoch && typeof syncStudioSelfCursor === "function") {
+    void syncStudioSelfCursor({ refreshList: true });
+  }
 }
 
 client.pump.subscribe((snap) => {
@@ -18436,6 +19371,11 @@ client.pump.subscribe((snap) => {
   state.pumpStatus = snap.status;
   state.pumpGeneration = snap.generation ?? state.pumpGeneration;
   state.pumpCursorSeq = snap.cursorSeq ?? state.pumpCursorSeq;
+  const nextPulseRefreshSeq = typeof snap.pulseRefreshSeq === "number" ? snap.pulseRefreshSeq : 0;
+  const pulseRefreshAdvanced = nextPulseRefreshSeq > (state.pumpPulseRefreshSeq || 0);
+  if (pulseRefreshAdvanced) {
+    state.pumpPulseRefreshSeq = nextPulseRefreshSeq;
+  }
   if (snap.status === "auth-required") {
     advanceNavEpoch();
     state.whoami = null;
@@ -18459,6 +19399,9 @@ client.pump.subscribe((snap) => {
     }
     void refreshAll({ skipUrlSync: true, background: true }).catch(() => {});
   }
+  if (pulseRefreshAdvanced) {
+    void studioPulseListPollTick();
+  }
 });
 
 const PULSE_LIST_POLL_MS = 10_000;
@@ -18468,19 +19411,26 @@ async function studioPulseListPollTick() {
   if (!state.whoami || document.visibilityState !== "visible") return;
   const reqSeq = ++state.pulseListSeq;
   const pulseStartGen = state.serverChangeGen;
+  const targetRefreshSeq = state.pumpPulseRefreshSeq || 0;
   try {
     const pulseRes = await client.pulse.list().catch(() => null);
     if (reqSeq !== state.pulseListSeq) return;
+    let applyRes = null;
     if (pulseRes?.pulses) {
-      applyPulsePayload(pulseRes, true, pulseStartGen);
+      applyRes = applyPulsePayload(pulseRes, true, pulseStartGen, targetRefreshSeq);
     } else {
       recomputeLocalPulseFreshness(Date.now());
     }
     state.presenceHovered = isPresencePaneHovered();
     if (!state.presenceHovered && !state.popover) {
-      updatePresencePanel();
+      if (!applyRes?.revokedOrShrank) {
+        updatePresencePanel();
+      }
     }
     updateActorLiveSectionInPlace();
+    if (typeof updateContextualPeerViewsInPlace === "function") {
+      updateContextualPeerViewsInPlace();
+    }
   } catch {
     // quiet failure on background pulse list poll
   }
@@ -18489,9 +19439,7 @@ async function studioPulseListPollTick() {
 async function studioPulseSelfHeartbeatTick() {
   if (!state.whoami || state.whoami.noPulse === true || document.visibilityState !== "visible") return;
   try {
-    const { pulseRealm, focus: pulseFocus } = buildStudioPulsePayload(state.activeRealmPath);
-    const selfPulse = await client.pulse.setFocus(pulseFocus, null, pulseRealm, "browser").catch(() => null);
-    if (selfPulse?.sessionId) state.selfPulseSessionId = selfPulse.sessionId;
+    await syncStudioSelfCursor({ refreshList: false });
   } catch {
     // quiet failure on background pulse heartbeat
   }
@@ -18516,6 +19464,14 @@ document.addEventListener("visibilitychange", () => {
     void studioPulseKeepaliveTick();
   }
 });
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", () => {
+    if (state.whoami && state.whoami.noPulse !== true) {
+      client.pulse.endSessionKeepalive();
+    }
+  });
+}
 
 async function boot() {
   try {
@@ -18590,6 +19546,9 @@ async function boot() {
       await openActorActivityInCenter(initialUrl.actorId, { replaceUrl: true, silent: true, showProgress: true });
     } else {
       syncUrlFromState(true);
+    }
+    if (initialUrl.entryId || initialUrl.objectRef) {
+      void syncStudioSelfCursor({ refreshList: true });
     }
     client.pump.start(state.whoami.latestSeq || 0);
   } catch {

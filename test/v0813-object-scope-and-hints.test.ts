@@ -1306,9 +1306,9 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.16");
-    expect(MERU_MIND_VERSION).toBe("0.8.16");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.8.16"');
+    expect(pkg.version).toBe("0.8.17");
+    expect(MERU_MIND_VERSION).toBe("0.8.17");
+    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.8.17"');
 
     const topHelp = await runCli(["--help"]);
     expect(topHelp.exitCode).toBe(0);

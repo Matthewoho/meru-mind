@@ -610,8 +610,11 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
       }>;
     }>(peerRes.body);
     const peers = showData.activePeers ?? [];
-    expect(peers.length).toBe(4);
-    expect(new Set(peers.map((p) => p.sessionId)).size).toBe(4);
+    // Session 4 (`win-cred`) ONLY issued a credential-like search query, which is dropped by
+    // sanitization; under Non-Interference, a session with zero visible actions/cursor/declaration
+    // emits no empty ghost row (3 visible peers, zero secret leakage).
+    expect(peers.length).toBe(3);
+    expect(new Set(peers.map((p) => p.sessionId)).size).toBe(3);
 
     const activities = peers.map((p) => p.activity ?? "");
     expect(
@@ -626,7 +629,21 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
     expect(joined).not.toContain("mm_live_supersecret");
     expect(activities.some((a) => a === "wrote entry")).toBe(true);
 
-    // Tree-mode security check: reading a read-only ancestor entry MUST NOT attach its activity
+    // Tree-mode security check (v0.8.17 intersection audience):
+    // - Agent bound to /eng stays anchored on /eng when reading a read-only ancestor entry
+    // - Root admin (Readers(/) ∩ Legal(/eng)) sees the read trail/cursor while realmPath stays /eng
+    // - Unrelated sibling /ops (NOT in Legal(/eng)) sees ZERO rows and ZERO ancestor title
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "ops",
+      name: "Operations",
+      scope: "Include: ops. Exclude: eng.",
+    });
+    const opsTok = await admin.createToken({
+      actorId: "ops-viewer",
+      actorKind: "agent",
+      boundRealmRef: "/ops",
+    });
     const rootEntry = await admin.write({
       in: "/",
       kind: "decision",
@@ -653,12 +670,31 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
       headers: { Authorization: `Bearer ${adminTok.token}` },
     });
     const pulseJson = (await pulseAfterTree.json()) as {
-      pulses: Array<{ actorId: string; realmPath: string; activity?: string | null }>;
+      pulses: Array<{
+        actorId: string;
+        sessionTag: string | null;
+        realmPath: string;
+        activity?: string | null;
+        cursor?: { realmPath: string; targetRef?: string } | null;
+      }>;
     };
     const matthewPulses = pulseJson.pulses.filter((p) => p.actorId === "matthew");
-    // Agent bound to /eng MUST stay on /eng and NEVER attach read-only ancestor title as activity
+    // Agent bound to /eng MUST stay anchored on /eng (never hijacked to /)
     expect(matthewPulses.every((p) => p.realmPath === "/eng")).toBe(true);
-    expect(JSON.stringify(matthewPulses)).not.toContain("ROOT_ONLY_ANCESTOR_DECISION");
+    const readerPulse = matthewPulses.find((p) => p.sessionTag === "win-tree-reader");
+    expect(readerPulse).toBeDefined();
+    expect(readerPulse!.cursor?.realmPath).toBe("/");
+    expect(readerPulse!.cursor?.targetRef).toBe(rootEntry.record.id);
+
+    // Sibling /ops MUST NOT see /eng agent or any covert channel via shared ancestor /
+    const opsPulseRes = await fetch(`${srv.url}/v1/pulse`, {
+      headers: { Authorization: `Bearer ${opsTok.token}` },
+    });
+    const opsPulseJson = (await opsPulseRes.json()) as {
+      pulses: Array<{ actorId: string; sessionTag: string | null }>;
+    };
+    expect(opsPulseJson.pulses.some((p) => p.actorId === "matthew")).toBe(false);
+    expect(opsPulseJson.pulses.some((p) => p.sessionTag === "win-tree-reader")).toBe(false);
 
     await admin.close();
   });

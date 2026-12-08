@@ -11,6 +11,7 @@ import { sanitizeRealmsForScope } from "../engine/visibility.js";
 import { normalizeAlias } from "../format/inactive-badges.js";
 import {
   effectiveWriteScope,
+  getAncestorIds,
   resolveAccessScope,
   resolveWriteAccess,
 } from "../policy.js";
@@ -19,16 +20,17 @@ import {
   MindError,
   type AccessScope,
   type ActivePeerSummary,
-  type MindObject,
   type Principal,
   type PulseActionDetail,
   type PulseActionKind,
   type PulseAssetClass,
+  type PulseCursor,
   type PulseEventKind,
   type PulseMode,
   type PulseSessionState,
   type PulseSource,
   type PulseTrailItem,
+  type PulseVisibility,
   type Realm,
 } from "../types.js";
 import {
@@ -53,7 +55,7 @@ import {
 } from "./pulse-keys.js";
 
 export { MAX_ACTIVITY_CHARS, sanitizeObservedActivity };
-export type { PulseAssetClass };
+export type { PulseAssetClass, PulseCursor, PulseVisibility };
 
 export interface PulseEntry {
   sessionId: string;
@@ -83,6 +85,8 @@ export interface PulseEntry {
   trail: PulseTrailItem[];
   /** Pinned latest visible write/mutation action (never evicted by reads or navigation, filtered per viewer) */
   lastWrite: PulseTrailItem | null;
+  /** Current focus/reading cursor visible to the viewer (null when hidden or unset) */
+  cursor: PulseCursor | null;
   mode: PulseMode;
   state: PulseSessionState;
   source: PulseSource;
@@ -160,16 +164,53 @@ export const MAX_FOCUS_REFS = 3;
 export const MAX_FOCUS_ITEM_CHARS = 120;
 export const MAX_NOTE_CHARS = 140;
 export const MAX_TRAIL_ITEMS = 5;
-export const PULSE_SNAPSHOT_VERSION = 3;
+export const MAX_TRAIL_ITEMS_PER_NAMESPACE = 1024;
+export const PULSE_SNAPSHOT_VERSION = 5;
 export const MAX_SESSION_TAG_CHARS = 64;
 export const MAX_CLIENT_HINT_CHARS = 32;
 export const MAX_ACTOR_DISPLAY_NAME_CHARS = 80;
 export const MAX_TOTAL_SESSIONS = 4_096;
+export const MAX_COOKIE_SESSIONS_PER_PRINCIPAL = 16;
 export const ONLINE_WINDOW_MS = 90_000;
 export const SILENT_WINDOW_MS = 5 * 60_000;
 export const ACTIVE_PEER_WINDOW_MS = 15 * 60_000;
 export const STALE_EVICT_MS = 45 * 60_000;
 export const TURN_ENDED_EVICT_MS = 24 * 60 * 60_000;
+
+export function pulseVisibilityMetaKey(orgId: string, actorId: string): string {
+  return `pulse_visibility:${orgId}:${actorId.trim().toLowerCase()}`;
+}
+
+export function getActorPulseVisibility(
+  db: DbPort,
+  orgId: string,
+  actorId: string,
+): PulseVisibility {
+  const normalizedActor = actorId.trim().toLowerCase();
+  if (!orgId || !normalizedActor) return "scoped";
+  const raw = db.getMeta(pulseVisibilityMetaKey(orgId, normalizedActor));
+  return raw === "private" ? "private" : "scoped";
+}
+
+export function setActorPulseVisibility(
+  db: DbPort,
+  orgId: string,
+  actorId: string,
+  visibility: PulseVisibility,
+): PulseVisibility {
+  const normalizedActor = actorId.trim().toLowerCase();
+  if (!orgId || !normalizedActor) {
+    throw new MindError("INVALID_INPUT", "orgId and actorId must not be empty");
+  }
+  if (visibility !== "scoped" && visibility !== "private") {
+    throw new MindError(
+      "INVALID_INPUT",
+      `pulseVisibility must be "scoped" or "private" (got "${String(visibility)}")`,
+    );
+  }
+  db.setMeta(pulseVisibilityMetaKey(orgId, normalizedActor), visibility);
+  return visibility;
+}
 
 const MAX_ENCODED_PULSE_NOTE_HEADER_CHARS = 8_192;
 const MAX_SAFE_EPOCH_MS = 8_640_000_000_000_000;
@@ -218,6 +259,18 @@ interface StoredPulseKey {
 }
 
 type TurnPhase = "none" | "in_turn" | "turn_ended";
+type PulseAuthKind = "bearer" | "cookie";
+
+interface StoredPulseCursor {
+  realmId: string;
+  assetClass: PulseAssetClass;
+  /** When the cursor target/realm last changed (keepalive does NOT advance atMs) */
+  atMs: number;
+  /** When the cursor was last explicitly confirmed/kept-alive (Cookie POST) or updated (Bearer show) */
+  seenMs: number;
+  targetRef?: string;
+  inWriteScope: boolean;
+}
 
 interface StoredTrailItem {
   realmId: string;
@@ -228,6 +281,14 @@ interface StoredTrailItem {
   detail?: PulseActionDetail;
   keys: StoredPulseKey[];
   targetRef?: string;
+  /**
+   * Process-local keyed HMAC of a confidential/redacted entry ID (NEVER serialized to
+   * shutdown snapshots and NEVER exposed to any projection/viewer). Allows server-verified
+   * Cookie background revalidation and redact() purging to match ONLY the exact same
+   * confidential target without ever leaking its ID or conflating two distinct entries.
+   */
+  internalTargetHmac?: string;
+  inWriteScope: boolean;
 }
 
 interface StoredPulse {
@@ -237,10 +298,16 @@ interface StoredPulse {
   parentSessionTag: string | null;
   externalSessionId: string;
   orgId: string;
+  /** Immutable principal bound realm (ALWAYS principal.boundRealmId, never drifts) */
+  boundRealmId: string;
+  /** Auth channel kind ("cookie" for browser sessions, "bearer" for CLI/MCP/local sessions) */
+  authKind: PulseAuthKind;
   /** Anchored home realm (set by declare or initial writable observe; never moved by subsequent observe) */
   homeRealmId: string;
-  /** Most recent writable navigation realm (e.g. show <realm>), used only when no trail/declared action exists */
-  lastNavRealmId: string | null;
+  /** Current focus/reading cursor with its own liveness timestamp (`seenMs`) */
+  cursor: StoredPulseCursor | null;
+  /** Monotonic sequence counter for Cookie cursor updates (rejects out-of-order delayed POSTs) */
+  lastCursorSeq: number;
   actorId: string;
   actorDisplayName: string | null;
   actorKind: "human" | "agent" | "system";
@@ -253,22 +320,46 @@ interface StoredPulse {
   note: string | null;
   /** Timestamp of last substantive declaration on homeRealmId (null if never declared) */
   declaredMs: number | null;
+  /** Liveness timestamp of homeRealmId intent layer (Bearer declare / changed header note; ALWAYS null for Cookie) */
+  intentSeenMs: number | null;
   /** Mode declared on homeRealmId */
   declaredMode: PulseMode;
-  /** Up to MAX_TRAIL_ITEMS most recent substantive actions, newest first, each tagged with its writable realmId */
-  trail: StoredTrailItem[];
-  /** Pinned latest substantive write/mutation action (never evicted by reads or navigation) */
-  lastWrite: StoredTrailItem | null;
+  /** Per-equivalence-class trail buckets keyed by `${realmId}\0${assetClass}\0${w|r}`, each <= MAX_TRAIL_ITEMS newest-first */
+  trailBuckets: Record<string, StoredTrailItem[]>;
+  /** Per-equivalence-class pinned latest write keyed by `${realmId}\0${assetClass}` */
+  lastWriteBuckets: Record<string, StoredTrailItem>;
+  /**
+   * RAM-only server-confirmed active Cookie reader target (NEVER projected, NEVER serialized
+   * to shutdown snapshots). Restricts `X-Meru-Pulse-Revalidate: 1` strictly to the single
+   * currently active foreground reader target so reading C1 -> C2 -> spoofed revalidation of C1
+   * can never swallow C1's fresh read.
+   */
+  activeReadTarget?: {
+    realmId: string;
+    assetClass: PulseAssetClass;
+    targetRef?: string;
+    internalTargetHmac?: string;
+  } | null;
+  /** RAM-only server-confirmed active Cookie search target (NEVER projected, NEVER serialized) */
+  activeSearchTarget?: {
+    realmId: string;
+    summary: string;
+  } | null;
   source: PulseSource;
+  /** Set ONLY by Bearer declare(); observe() NEVER mutates turnPhase or turnEndedMs */
   turnPhase: TurnPhase;
   turnEndedMs: number | null;
   heartbeat: boolean;
+  /** Strictly a RAM GC / capacity-eviction watermark — projectForViewer() MUST NEVER read this */
   lastSeenMs: number;
 }
 
 type SnapshotStoredPulse = Omit<
   StoredPulse,
-  "externalSessionId" | "actorDisplayName"
+  | "externalSessionId"
+  | "actorDisplayName"
+  | "activeReadTarget"
+  | "activeSearchTarget"
 > & {
   actorDisplayName?: string | null;
 };
@@ -279,7 +370,7 @@ interface SnapshotPayload {
   entries: SnapshotStoredPulse[];
 }
 
-export function sanitizeActorDisplayName(raw?: string | null): string | null {
+export function sanitizeActorDisplayName(raw?: unknown): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
@@ -293,8 +384,8 @@ export function sanitizeActorDisplayName(raw?: string | null): string | null {
   );
 }
 
-export function sanitizeClientHint(raw?: string | null): string | null {
-  if (!raw) return null;
+export function sanitizeClientHint(raw?: unknown): string | null {
+  if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_CLIENT_HINT_CHARS) return null;
   return CLIENT_HINT_RE.test(trimmed) ? trimmed.toLowerCase() : null;
@@ -306,7 +397,7 @@ export function sanitizeClientHint(raw?: string | null): string | null {
  * - Drops credential/secret-looking notes silently (checked BEFORE truncation, including newline/tab/zero-width splits)
  * - Truncates safely to `MAX_NOTE_CHARS` without splitting UTF-16 surrogate pairs
  */
-export function sanitizePulseNoteText(raw?: string | null): string | null {
+export function sanitizePulseNoteText(raw?: unknown): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
@@ -323,7 +414,7 @@ export function sanitizePulseNoteText(raw?: string | null): string | null {
  * Never throws: malformed percent-encoding, oversized headers, control-only strings,
  * and credential-like notes are all silently dropped (`null`).
  */
-export function sanitizePulseHeaderNote(raw?: string | null): string | null {
+export function sanitizePulseHeaderNote(raw?: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_ENCODED_PULSE_NOTE_HEADER_CHARS) {
@@ -338,7 +429,7 @@ export function sanitizePulseHeaderNote(raw?: string | null): string | null {
   return sanitizePulseNoteText(decoded);
 }
 
-function sanitizeFocusItem(raw?: string | null): string | null {
+function sanitizeFocusItem(raw?: unknown): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = stripLoneSurrogates(raw)
     .replace(/[\r\n\t]+/g, " ")
@@ -405,16 +496,15 @@ function sanitizeStoredKeysFromSnapshot(raw: unknown): StoredPulseKey[] {
   return normalizeProvenancedKeys(inputs);
 }
 
-function sanitizeTargetRef(raw?: string | null): string | undefined {
-  if (!raw) return undefined;
-  const rawStr = String(raw);
-  const cleaned = stripLoneSurrogates(rawStr)
+function sanitizeTargetRef(raw?: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = stripLoneSurrogates(raw)
     .replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(UNICODE_CTRL_AND_BIDI_RE, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned || cleaned.length > MAX_TARGET_REF_CHARS) return undefined;
-  if (isCredentialLikeText(rawStr) || isCredentialLikeText(cleaned)) {
+  if (isCredentialLikeText(raw) || isCredentialLikeText(cleaned)) {
     return undefined;
   }
   return cleaned;
@@ -526,6 +616,36 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     ...(detail ? { detail } : {}),
     keys,
     ...(targetRef ? { targetRef } : {}),
+    inWriteScope: rec.inWriteScope === true,
+  };
+}
+
+function sanitizeCursorFromSnapshot(raw: unknown): StoredPulseCursor | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.realmId !== "string" ||
+    !rec.realmId ||
+    !isValidEpochMs(rec.atMs) ||
+    !isValidEpochMs(rec.seenMs)
+  ) {
+    return null;
+  }
+  const targetRef = sanitizeTargetRef(
+    typeof rec.targetRef === "string" ? rec.targetRef : null,
+  );
+  let assetClass: PulseAssetClass =
+    rec.assetClass === "drive" ? "drive" : "ledger";
+  if (targetRef !== undefined && /^file:/i.test(targetRef)) {
+    assetClass = "drive";
+  }
+  return {
+    realmId: rec.realmId,
+    assetClass,
+    atMs: rec.atMs,
+    seenMs: rec.seenMs,
+    ...(targetRef ? { targetRef } : {}),
+    inWriteScope: rec.inWriteScope === true,
   };
 }
 
@@ -551,9 +671,12 @@ function sanitizeExposedSessionTag(tag: string): string | null {
   return tag;
 }
 
-function normalizeSessionTagStrict(raw?: string | null): string {
+function normalizeSessionTagStrict(raw?: unknown): string {
   if (raw === undefined || raw === null) return "default";
-  const trimmed = String(raw).trim();
+  if (typeof raw !== "string") {
+    throw new MindError("INVALID_INPUT", "Pulse sessionId must be a string");
+  }
+  const trimmed = raw.trim();
   if (!trimmed) return "default";
   if (trimmed.length > MAX_SESSION_TAG_CHARS) {
     throw new MindError(
@@ -576,18 +699,24 @@ function normalizeSessionTagStrict(raw?: string | null): string {
   return trimmed;
 }
 
-function normalizeSessionTagSafe(raw?: string | null): string {
-  if (!raw) return "default";
-  const cleaned = String(raw)
+function normalizeSessionTagSafe(raw?: unknown): string {
+  if (typeof raw !== "string") return "default";
+  const cleaned = raw
     .trim()
     .replace(/[\x00-\x1f\x7f]+/g, "")
     .slice(0, MAX_SESSION_TAG_CHARS);
   return cleaned || "default";
 }
 
-function normalizeOptionalParentTag(raw?: string | null): string | null {
+function normalizeOptionalParentTag(raw?: unknown): string | null {
   if (raw === undefined || raw === null) return null;
-  const trimmed = String(raw).trim();
+  if (typeof raw !== "string") {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Pulse parentSessionId must be a string",
+    );
+  }
+  const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.length > MAX_SESSION_TAG_CHARS || CONTROL_CHARS_RE.test(trimmed)) {
     throw new MindError(
@@ -604,27 +733,27 @@ function normalizeOptionalParentTag(raw?: string | null): string | null {
   return trimmed;
 }
 
-function normalizePulseMode(raw?: string | null): PulseMode | undefined {
+function normalizePulseMode(raw?: unknown): PulseMode | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (raw === "observing" || raw === "working") return raw;
   throw new MindError(
     "INVALID_INPUT",
-    `Invalid pulse mode "${raw}" (expected "observing" or "working")`,
+    `Invalid pulse mode "${String(raw)}" (expected "observing" or "working")`,
   );
 }
 
-function normalizePulseSource(raw?: string | null): PulseSource | undefined {
+function normalizePulseSource(raw?: unknown): PulseSource | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (raw === "observed" || raw === "hook" || raw === "host" || raw === "declared") {
     return raw;
   }
   throw new MindError(
     "INVALID_INPUT",
-    `Invalid pulse source "${raw}" (expected "observed", "hook", "host", or "declared")`,
+    `Invalid pulse source "${String(raw)}" (expected "observed", "hook", "host", or "declared")`,
   );
 }
 
-function normalizePulseEvent(raw?: string | null): PulseEventKind | undefined {
+function normalizePulseEvent(raw?: unknown): PulseEventKind | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (
     raw === "turn_start" ||
@@ -636,13 +765,63 @@ function normalizePulseEvent(raw?: string | null): PulseEventKind | undefined {
   }
   throw new MindError(
     "INVALID_INPUT",
-    `Invalid pulse event "${raw}" (expected "turn_start", "heartbeat", "turn_end", or "session_end")`,
+    `Invalid pulse event "${String(raw)}" (expected "turn_start", "heartbeat", "turn_end", or "session_end")`,
   );
 }
 
 function buildPrincipalNamespace(principal: Principal): string {
   // Include BOTH tokenId AND authKind because browser Cookie sessions reuse the minting Bearer tokenId
   return `${principal.orgId}\0${principal.actor.id}\0${principal.tokenId ?? "none"}\0${principal.authKind}`;
+}
+
+function trailBucketKey(
+  realmId: string,
+  assetClass: PulseAssetClass,
+  isWrite: boolean,
+): string {
+  return `${realmId}\0${assetClass}\0${isWrite ? "w" : "r"}`;
+}
+
+function writeBucketKey(realmId: string, assetClass: PulseAssetClass): string {
+  return `${realmId}\0${assetClass}`;
+}
+
+function countTrailItemsInBuckets(
+  buckets: Readonly<Record<string, ReadonlyArray<StoredTrailItem>>>,
+): number {
+  let total = 0;
+  for (const list of Object.values(buckets)) {
+    total += list.length;
+  }
+  return total;
+}
+
+function cloneTrailBuckets(
+  buckets: Readonly<Record<string, ReadonlyArray<StoredTrailItem>>>,
+): Record<string, StoredTrailItem[]> {
+  const out: Record<string, StoredTrailItem[]> = Object.create(null);
+  for (const [k, list] of Object.entries(buckets)) {
+    if (list.length > 0) {
+      out[k] = list.map((item) => ({
+        ...item,
+        keys: item.keys.map((kk) => ({ ...kk })),
+      }));
+    }
+  }
+  return out;
+}
+
+function cloneWriteBuckets(
+  buckets: Readonly<Record<string, StoredTrailItem>>,
+): Record<string, StoredTrailItem> {
+  const out: Record<string, StoredTrailItem> = Object.create(null);
+  for (const [k, item] of Object.entries(buckets)) {
+    out[k] = {
+      ...item,
+      keys: item.keys.map((kk) => ({ ...kk })),
+    };
+  }
+  return out;
 }
 
 function mergeProvenancedKeys(
@@ -667,177 +846,165 @@ function mergeProvenancedKeys(
 }
 
 /**
- * Server-side Cookie focus guard (v0.8.2 C5):
- * For browser Cookie sessions (`authKind === "cookie"`), every `focus` item must provably
- * resolve to an entity owned by `targetRealmId` (the pulse's writable landing realm).
- * Items that resolve to another realm (e.g. a descendant realm `/personal` or descendant
- * object/entry while landing on `/`) or cannot be verified as owned by `targetRealmId`
- * are silently dropped — never 403 and never persisted/broadcast.
+ * Server-side Cookie cursor target guard (v0.8.17):
+ * For browser Cookie sessions (`authKind === "cookie"`), an optional `cursorRef` (or
+ * legacy `focus[0]` from cached v0.8.16 Studio shells) must provably resolve to a
+ * non-confidential, non-secret, unredacted entity owned by `targetRealmId` (within the
+ * caller's read scope). Returns a canonical normalized ref + assetClass, or `null` to
+ * silently downgrade to a realm-only cursor (never 400/403 and never leaking cross-realm
+ * or confidential refs).
  */
-function filterCookieFocusForRealm(params: {
+function resolveCookieCursorRefForRealm(params: {
   db: DbPort;
   orgId: string;
   realms: Realm[];
   scope: AccessScope;
   targetRealmId: string;
-  focus: ReadonlyArray<string>;
-}): string[] {
-  const { db, orgId, realms, scope, targetRealmId, focus } = params;
-  if (focus.length === 0) return [];
+  rawRef: string | null | undefined;
+}): { targetRef: string; assetClass: PulseAssetClass } | null {
+  const { db, orgId, realms, scope, targetRealmId, rawRef } = params;
+  const sanitized = sanitizeTargetRef(rawRef);
+  if (!sanitized) return null;
 
-  let targetRealmObjects: MindObject[] | null = null;
-  let targetRealmAliases: Map<string, Set<string>> | null = null;
-  const loadTargetObjects = (): {
-    objects: MindObject[];
-    aliasesByObjectId: Map<string, Set<string>>;
-  } => {
-    if (targetRealmObjects === null) {
-      targetRealmObjects = db.listObjects({
-        orgId,
-        realmIds: [targetRealmId],
-      });
-      targetRealmAliases = new Map();
-      if (targetRealmObjects.length > 0) {
-        const aliases = db.listObjectAliases(
-          targetRealmObjects.map((o) => o.id),
-        );
-        for (const a of aliases) {
-          if (a.aliasNorm.startsWith("/")) continue;
-          let set = targetRealmAliases.get(a.objectId);
-          if (!set) {
-            set = new Set();
-            targetRealmAliases.set(a.objectId, set);
-          }
-          set.add(a.aliasNorm);
+  let parsed: ParsedRef;
+  try {
+    parsed = parseRefSyntax(sanitized);
+  } catch {
+    return null;
+  }
+
+  // Realm refs (including legacy v0.8.16 `focus: [pulseRealm]` or cross-realm paths)
+  // downgrade cleanly to realm-only cursor (cursor.realmId already identifies the realm).
+  if (parsed.kind === "realm") {
+    return null;
+  }
+
+  if (parsed.kind === "entry") {
+    const id = parsed.entryId;
+    if (id.startsWith("rec_")) {
+      const rec = db.getRecord(id);
+      if (
+        rec &&
+        rec.orgId === orgId &&
+        rec.realmId === targetRealmId &&
+        rec.sensitivity !== "secret" &&
+        rec.sensitivity !== "confidential" &&
+        rec.redactedAt === null
+      ) {
+        return { targetRef: rec.id, assetClass: "ledger" };
+      }
+      return null;
+    }
+    if (id.startsWith("sea_")) {
+      const sea = db.getSeabedEntry(id);
+      if (
+        sea &&
+        sea.orgId === orgId &&
+        sea.realmId === targetRealmId &&
+        sea.sensitivity !== "secret" &&
+        sea.sensitivity !== "confidential" &&
+        sea.redactedAt === null
+      ) {
+        return { targetRef: sea.id, assetClass: "ledger" };
+      }
+      return null;
+    }
+    if (id.startsWith("dist_")) {
+      const dist = db.getDistillation(id);
+      if (dist && dist.realmId === targetRealmId && dist.status !== "retracted") {
+        return { targetRef: dist.id, assetClass: "ledger" };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  if (parsed.kind === "object") {
+    if (parsed.objectId) {
+      const obj = db.getObject(parsed.objectId);
+      if (obj && obj.orgId === orgId && obj.realmId === targetRealmId) {
+        const canonical = sanitizeTargetRef(`${obj.kind}:${obj.name}`);
+        if (canonical) {
+          return { targetRef: canonical, assetClass: "ledger" };
         }
       }
+      return null;
     }
-    return {
-      objects: targetRealmObjects,
-      aliasesByObjectId: targetRealmAliases!,
-    };
-  };
-
-  const kept: string[] = [];
-  for (const rawItem of focus) {
-    let parsed: ParsedRef;
-    try {
-      parsed = parseRefSyntax(rawItem);
-    } catch {
-      continue;
-    }
-
-    if (parsed.kind === "realm") {
+    if (parsed.realmRef) {
       try {
-        const resolved = resolveVisibleRealm({
+        const objRealm = resolveVisibleRealm({
           realms,
           orgId,
           ref: parsed.realmRef,
           scope,
         });
-        if (resolved.id === targetRealmId) {
-          kept.push(rawItem);
+        if (objRealm.id !== targetRealmId) {
+          return null;
         }
       } catch {
-        // Unresolvable or invisible realm (including path aliases): drop silently
+        return null;
       }
-      continue;
     }
-
-    if (parsed.kind === "entry") {
-      const id = parsed.entryId;
-      if (id.startsWith("rec_")) {
-        const rec = db.getRecord(id);
-        if (
-          rec &&
-          rec.orgId === orgId &&
-          rec.realmId === targetRealmId &&
-          rec.sensitivity !== "secret" &&
-          rec.redactedAt === null
-        ) {
-          kept.push(rawItem);
-        }
-      } else if (id.startsWith("sea_")) {
-        const sea = db.getSeabedEntry(id);
-        if (
-          sea &&
-          sea.orgId === orgId &&
-          sea.realmId === targetRealmId &&
-          sea.sensitivity !== "secret" &&
-          sea.redactedAt === null
-        ) {
-          kept.push(rawItem);
-        }
-      } else if (id.startsWith("dist_")) {
-        const dist = db.getDistillation(id);
-        if (dist && dist.realmId === targetRealmId) {
-          kept.push(rawItem);
-        }
-      }
-      continue;
+    if (!parsed.objectKind || !parsed.objectName) {
+      return null;
     }
+    const kindLower = parsed.objectKind.toLowerCase();
+    const nameLower = parsed.objectName.toLowerCase();
+    const nameNorm = normalizeAlias(parsed.objectName);
+    const objects = db.listObjects({ orgId, realmIds: [targetRealmId] });
+    const aliasesByObjectId = new Map<string, Set<string>>();
+    if (objects.length > 0) {
+      const aliases = db.listObjectAliases(objects.map((o) => o.id));
+      for (const a of aliases) {
+        if (a.aliasNorm.startsWith("/")) continue;
+        let set = aliasesByObjectId.get(a.objectId);
+        if (!set) {
+          set = new Set();
+          aliasesByObjectId.set(a.objectId, set);
+        }
+        set.add(a.aliasNorm);
+      }
+    }
+    const matched = objects.find((o) => {
+      if (o.kind.toLowerCase() !== kindLower) return false;
+      if (o.name.toLowerCase() === nameLower) return true;
+      if (nameNorm && normalizeAlias(o.name) === nameNorm) return true;
+      const aliasSet = aliasesByObjectId.get(o.id);
+      return Boolean(nameNorm && aliasSet?.has(nameNorm));
+    });
+    if (matched) {
+      const canonical = sanitizeTargetRef(`${matched.kind}:${matched.name}`);
+      if (canonical) {
+        return { targetRef: canonical, assetClass: "ledger" };
+      }
+    }
+    return null;
+  }
 
-    if (parsed.kind === "object") {
-      if (parsed.objectId) {
-        const obj = db.getObject(parsed.objectId);
-        if (obj && obj.orgId === orgId && obj.realmId === targetRealmId) {
-          kept.push(rawItem);
-        }
-        continue;
-      }
-      if (parsed.realmRef) {
-        try {
-          const objRealm = resolveVisibleRealm({
-            realms,
-            orgId,
-            ref: parsed.realmRef,
-            scope,
-          });
-          if (objRealm.id !== targetRealmId) {
-            continue;
-          }
-        } catch {
-          continue;
-        }
-      }
-      if (!parsed.objectKind || !parsed.objectName) {
-        continue;
-      }
-      const kindLower = parsed.objectKind.toLowerCase();
-      const nameLower = parsed.objectName.toLowerCase();
-      const nameNorm = normalizeAlias(parsed.objectName);
-      const { objects, aliasesByObjectId } = loadTargetObjects();
-      const matchedInTarget = objects.some((o) => {
-        if (o.kind.toLowerCase() !== kindLower) return false;
-        if (o.name.toLowerCase() === nameLower) return true;
-        if (nameNorm && normalizeAlias(o.name) === nameNorm) return true;
-        const aliasSet = aliasesByObjectId.get(o.id);
-        return Boolean(nameNorm && aliasSet?.has(nameNorm));
+  if (parsed.kind === "file") {
+    try {
+      const resolved = resolveFileRef({
+        realms,
+        orgId,
+        ref: sanitized,
+        scope,
       });
-      if (matchedInTarget) {
-        kept.push(rawItem);
-      }
-      continue;
-    }
-
-    if (parsed.kind === "file") {
-      try {
-        const resolved = resolveFileRef({
-          realms,
-          orgId,
-          ref: rawItem,
-          scope,
-        });
-        if (resolved.realm.id === targetRealmId) {
-          kept.push(rawItem);
+      if (
+        resolved.realm.id === targetRealmId &&
+        db.getDriveFileMeta(targetRealmId, resolved.relPath)
+      ) {
+        const baseName = resolved.relPath.split("/").pop() || "file";
+        const canonical = sanitizeTargetRef(`file:${baseName}`);
+        if (canonical) {
+          return { targetRef: canonical, assetClass: "drive" };
         }
-      } catch {
-        // Drop unverified file focus
       }
+    } catch {
+      // Drop unverified file cursor
     }
   }
 
-  return kept;
+  return null;
 }
 
 /**
@@ -870,6 +1037,14 @@ export class MindPulseStore {
     return `ps_${hash}`;
   }
 
+  private toOpaqueTargetHmac(rawTargetId: string): string {
+    return crypto
+      .createHmac("sha256", this.idSalt)
+      .update(`opaque-target\0${rawTargetId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24);
+  }
+
   private buildKey(principal: Principal, normalizedTag: string): {
     principalNamespace: string;
     compositeKey: string;
@@ -884,16 +1059,37 @@ export class MindPulseStore {
     };
   }
 
+  private retentionTtl(entry: StoredPulse): number {
+    return entry.turnPhase === "turn_ended"
+      ? TURN_ENDED_EVICT_MS
+      : STALE_EVICT_MS;
+  }
+
   private isExpired(entry: StoredPulse, nowMs: number): boolean {
-    const ttl =
-      entry.turnPhase === "turn_ended" ? TURN_ENDED_EVICT_MS : STALE_EVICT_MS;
-    return nowMs - entry.lastSeenMs > ttl;
+    return nowMs - entry.lastSeenMs > this.retentionTtl(entry);
   }
 
   private prune(nowMs: number): void {
     for (const [key, entry] of this.entries.entries()) {
       if (this.isExpired(entry, nowMs)) {
         this.entries.delete(key);
+        continue;
+      }
+      const ttl = this.retentionTtl(entry);
+      for (const [bKey, list] of Object.entries(entry.trailBuckets)) {
+        if (list.some((it) => nowMs - it.atMs > ttl)) {
+          const kept = list.filter((it) => nowMs - it.atMs <= ttl);
+          if (kept.length > 0) {
+            entry.trailBuckets[bKey] = kept;
+          } else {
+            delete entry.trailBuckets[bKey];
+          }
+        }
+      }
+      for (const [lwKey, lw] of Object.entries(entry.lastWriteBuckets)) {
+        if (nowMs - lw.atMs > ttl) {
+          delete entry.lastWriteBuckets[lwKey];
+        }
       }
     }
   }
@@ -943,17 +1139,18 @@ export class MindPulseStore {
   }
 
   private computeSessionState(
-    stored: StoredPulse,
+    turnPhase: TurnPhase,
+    heartbeat: boolean,
     mode: PulseMode,
     ageMs: number,
   ): PulseSessionState {
-    if (stored.turnPhase === "turn_ended") {
+    if (turnPhase === "turn_ended") {
       return "turn_ended";
     }
-    if (stored.turnPhase === "in_turn") {
+    if (turnPhase === "in_turn") {
       return ageMs <= SILENT_WINDOW_MS ? "working" : "silent";
     }
-    if (stored.heartbeat && mode === "working" && ageMs <= SILENT_WINDOW_MS) {
+    if (heartbeat && mode === "working" && ageMs <= SILENT_WINDOW_MS) {
       return "working";
     }
     return ageMs <= ACTIVE_PEER_WINDOW_MS ? "active" : "quiet";
@@ -961,14 +1158,18 @@ export class MindPulseStore {
 
   private entryLastActionMs(entry: StoredPulse): number | null {
     let latest: number | null = null;
-    for (const ts of [
-      entry.trail[0]?.atMs ?? null,
-      entry.lastWrite?.atMs ?? null,
-      entry.declaredMs,
-    ]) {
-      if (ts !== null && (latest === null || ts > latest)) {
+    const consider = (ts: number | null | undefined) => {
+      if (ts !== null && ts !== undefined && (latest === null || ts > latest)) {
         latest = ts;
       }
+    };
+    consider(entry.declaredMs);
+    consider(entry.intentSeenMs);
+    for (const list of Object.values(entry.trailBuckets)) {
+      consider(list[0]?.atMs);
+    }
+    for (const lw of Object.values(entry.lastWriteBuckets)) {
+      consider(lw.atMs);
     }
     return latest;
   }
@@ -981,9 +1182,13 @@ export class MindPulseStore {
     if (entry.turnPhase === "turn_ended") {
       return { tier: 0, primaryMs: entry.lastSeenMs, secondaryMs: entry.lastSeenMs };
     }
-    const hasRecentWrite =
-      entry.lastWrite !== null &&
-      (entry.declaredMs === null || entry.lastWrite.atMs >= entry.declaredMs);
+    let hasRecentWrite = false;
+    for (const lw of Object.values(entry.lastWriteBuckets)) {
+      if (entry.declaredMs === null || lw.atMs >= entry.declaredMs) {
+        hasRecentWrite = true;
+        break;
+      }
+    }
     const isWorking = entry.declaredMode === "working" || hasRecentWrite;
     if (!isWorking) {
       const actionMs = this.entryLastActionMs(entry);
@@ -1000,10 +1205,71 @@ export class MindPulseStore {
     incomingKey: string,
     incomingNamespace: string,
     nowMs: number,
+    isCookie = false,
+    incomingTrailItems?: number,
   ): void {
+    this.prune(nowMs);
+
+    // Per-principal-namespace stored-trail-items budget (explicit capacity-eviction
+    // declassification boundary: evicts oldest whole session in incomingNamespace,
+    // NEVER evicting cross-bucket inside a surviving session).
+    const existingItemCount = this.entries.has(incomingKey)
+      ? countTrailItemsInBuckets(this.entries.get(incomingKey)!.trailBuckets)
+      : 0;
+    const projectedIncomingCount = incomingTrailItems ?? existingItemCount;
+    while (true) {
+      let nsTrailTotal = projectedIncomingCount;
+      let victimKey: string | null = null;
+      let victimRank: { tier: 0 | 1 | 2; primaryMs: number; secondaryMs: number } | null =
+        null;
+      for (const [k, entry] of this.entries.entries()) {
+        if (entry.principalNamespace !== incomingNamespace) continue;
+        if (k === incomingKey) continue;
+        nsTrailTotal += countTrailItemsInBuckets(entry.trailBuckets);
+        const rank = this.evictionRank(entry);
+        if (
+          victimRank === null ||
+          rank.tier < victimRank.tier ||
+          (rank.tier === victimRank.tier &&
+            (rank.primaryMs < victimRank.primaryMs ||
+              (rank.primaryMs === victimRank.primaryMs &&
+                rank.secondaryMs < victimRank.secondaryMs)))
+        ) {
+          victimRank = rank;
+          victimKey = k;
+        }
+      }
+      if (nsTrailTotal <= MAX_TRAIL_ITEMS_PER_NAMESPACE || !victimKey) {
+        break;
+      }
+      this.entries.delete(victimKey);
+    }
+
     if (this.entries.has(incomingKey)) return;
 
-    this.prune(nowMs);
+    if (isCookie) {
+      while (true) {
+        let cookieCount = 0;
+        let oldestKey: string | null = null;
+        let oldestSeenMs = Infinity;
+        for (const [k, entry] of this.entries.entries()) {
+          if (
+            entry.principalNamespace === incomingNamespace &&
+            entry.authKind === "cookie"
+          ) {
+            cookieCount += 1;
+            if (k !== incomingKey && entry.lastSeenMs < oldestSeenMs) {
+              oldestSeenMs = entry.lastSeenMs;
+              oldestKey = k;
+            }
+          }
+        }
+        if (cookieCount < MAX_COOKIE_SESSIONS_PER_PRINCIPAL || !oldestKey) {
+          break;
+        }
+        this.entries.delete(oldestKey);
+      }
+    }
 
     while (this.entries.size >= this.maxTotalSessions) {
       // Cross-principal noisy-neighbor fair eviction: restrict the candidate pool
@@ -1051,21 +1317,21 @@ export class MindPulseStore {
   }
 
   /**
-   * Projects a stored pulse strictly through the viewer's ledger & drive readability
-   * (`ledgerSet`, `driveSet`), using `sanitizedMap` ONLY for sanitized display realm paths
-   * (e.g. `@mounted/<alias>`).
-   * - Home fields (`note`, `focus`, `declaredKeys`, `declaredMs`) and navigation realm are
-   *   gated strictly on `ledgerSet.has(realmId)`.
-   * - Every trail item and `lastWrite` is gated on `driveSet.has(item.realmId)` when
-   *   `assetClass === "drive"`, and on `ledgerSet.has(item.realmId)` otherwise.
-   * - Every provenanced object key with non-null `ownerRealmId` is additionally gated on
-   *   `ledgerSet.has(k.ownerRealmId)` so cross-tree ledger mounts NEVER leak ancestor objects.
+   * Pure viewer-scoped projection satisfying Non-Interference:
+   * - NEVER reads global `stored.lastSeenMs` (strictly a RAM GC / eviction watermark).
+   * - Projects exclusively from per-equivalence-class buckets (`trailBuckets`, `lastWriteBuckets`,
+   *   `cursor.seenMs`, and home-anchored Bearer `intentSeenMs` / `declaredMs` / `turnPhase`).
+   * - Enforces intersection audience `Readers(R) ∩ Legal(S)`, live human stealth
+   *   (`pulseVisibility: "private"`), viewer-scoped `turn_ended` resume & TTL, and provenanced keys.
    */
   private projectForViewer(
     stored: StoredPulse,
     sanitizedMap: Map<string, Realm>,
     ledgerSet: ReadonlySet<string>,
     driveSet: ReadonlySet<string>,
+    realmById: Map<string, Realm>,
+    viewerPrincipal: Principal,
+    isActorPrivate: (actorId: string) => boolean,
     nowMs: number,
   ): PulseEntry | null {
     const filterVisibleKeys = (
@@ -1081,28 +1347,200 @@ export class MindPulseStore {
       return out;
     };
 
+    const legal = ledgerSet.has(stored.boundRealmId);
+    const passesStealth =
+      viewerPrincipal.actor.id.toLowerCase() === stored.actorId.toLowerCase() ||
+      getAncestorIds(realmById, stored.boundRealmId).includes(
+        viewerPrincipal.boundRealmId,
+      );
+    const stealth =
+      stored.actorKind === "human" &&
+      isActorPrivate(stored.actorId) &&
+      !passesStealth;
+    const behaviorVisible = legal && !stealth;
+
+    const realmOk = (id: string, cls: PulseAssetClass): boolean =>
+      cls === "drive" ? driveSet.has(id) : ledgerSet.has(id);
+
     const isTrailItemReadable = (item: StoredTrailItem): boolean =>
-      item.assetClass === "drive"
-        ? driveSet.has(item.realmId)
-        : ledgerSet.has(item.realmId);
+      realmOk(item.realmId, item.assetClass) &&
+      (isWriteActionKind(item.kind) || behaviorVisible);
 
     const homeRealm = ledgerSet.has(stored.homeRealmId)
       ? (sanitizedMap.get(stored.homeRealmId) ?? null)
       : null;
     const homeReadable = homeRealm !== null;
+    const homeCounts =
+      stored.authKind !== "cookie" &&
+      homeReadable &&
+      (!stealth || stored.declaredMs !== null);
+    const turnStateVisible = homeCounts && stored.authKind !== "cookie";
+
+    // Determine viewer's effective turn_ended status & TTL strictly from viewer-visible candidates
+    const maxTtl =
+      turnStateVisible &&
+      stored.turnPhase === "turn_ended" &&
+      stored.turnEndedMs !== null
+        ? TURN_ENDED_EVICT_MS
+        : STALE_EVICT_MS;
+
+    const rawCursorVisible =
+      stored.cursor !== null &&
+      behaviorVisible &&
+      realmOk(stored.cursor.realmId, stored.cursor.assetClass) &&
+      sanitizedMap.has(stored.cursor.realmId) &&
+      nowMs - stored.cursor.seenMs <= maxTtl;
+
+    let newestRawTrailMs: number | null = null;
+    for (const list of Object.values(stored.trailBuckets)) {
+      for (const item of list) {
+        if (nowMs - item.atMs > maxTtl) continue;
+        if (!isTrailItemReadable(item)) continue;
+        if (!sanitizedMap.has(item.realmId)) continue;
+        if (newestRawTrailMs === null || item.atMs > newestRawTrailMs) {
+          newestRawTrailMs = item.atMs;
+        }
+      }
+    }
+
+    let newestRawLastWriteMs: number | null = null;
+    for (const lw of Object.values(stored.lastWriteBuckets)) {
+      if (nowMs - lw.atMs > maxTtl) continue;
+      if (!isTrailItemReadable(lw)) continue;
+      if (!sanitizedMap.has(lw.realmId)) continue;
+      if (newestRawLastWriteMs === null || lw.atMs > newestRawLastWriteMs) {
+        newestRawLastWriteMs = lw.atMs;
+      }
+    }
+
+    let effectiveTurnPhase: TurnPhase = "none";
+    let effectiveTurnEndedMs: number | null = null;
+    let viewerTtlMs = STALE_EVICT_MS;
+
+    if (turnStateVisible) {
+      if (stored.turnPhase === "turn_ended" && stored.turnEndedMs !== null) {
+        const turnEndedMs = stored.turnEndedMs;
+        const resumedForViewer =
+          (rawCursorVisible && stored.cursor!.seenMs > turnEndedMs) ||
+          (stored.intentSeenMs !== null && stored.intentSeenMs > turnEndedMs) ||
+          (stored.declaredMs !== null && stored.declaredMs > turnEndedMs) ||
+          (newestRawTrailMs !== null && newestRawTrailMs > turnEndedMs) ||
+          (newestRawLastWriteMs !== null && newestRawLastWriteMs > turnEndedMs);
+        if (resumedForViewer) {
+          effectiveTurnPhase = "in_turn";
+          effectiveTurnEndedMs = null;
+          viewerTtlMs = STALE_EVICT_MS;
+        } else {
+          effectiveTurnPhase = "turn_ended";
+          effectiveTurnEndedMs = turnEndedMs;
+          viewerTtlMs = TURN_ENDED_EVICT_MS;
+        }
+      } else {
+        effectiveTurnPhase = stored.turnPhase;
+        effectiveTurnEndedMs = null;
+        viewerTtlMs = STALE_EVICT_MS;
+      }
+    }
+
+    let rawHomeIntentLastMs: number | null = null;
+    if (homeCounts) {
+      for (const ts of [
+        turnStateVisible ? stored.intentSeenMs : null,
+        stored.declaredMs,
+        effectiveTurnPhase === "turn_ended" ? effectiveTurnEndedMs : null,
+      ]) {
+        if (
+          ts !== null &&
+          (rawHomeIntentLastMs === null || ts > rawHomeIntentLastMs)
+        ) {
+          rawHomeIntentLastMs = ts;
+        }
+      }
+    }
+    const homeIntentLive =
+      homeCounts &&
+      rawHomeIntentLastMs !== null &&
+      nowMs - rawHomeIntentLastMs <= viewerTtlMs;
+
+    if (!homeIntentLive) {
+      effectiveTurnPhase = "none";
+      effectiveTurnEndedMs = null;
+    }
+
+    // Filter cursor strictly by viewer visibility & viewerTtlMs
+    const visibleCursor: PulseCursor | null = (() => {
+      if (!stored.cursor) return null;
+      if (
+        !behaviorVisible ||
+        !realmOk(stored.cursor.realmId, stored.cursor.assetClass)
+      ) {
+        return null;
+      }
+      if (nowMs - stored.cursor.seenMs > viewerTtlMs) {
+        return null;
+      }
+      const cRealm = sanitizedMap.get(stored.cursor.realmId);
+      if (!cRealm) return null;
+      return {
+        realmId: stored.cursor.realmId,
+        realmPath: cRealm.path,
+        at: new Date(stored.cursor.atMs).toISOString(),
+        ...(stored.cursor.targetRef ? { targetRef: stored.cursor.targetRef } : {}),
+      };
+    })();
+
+    // Flatten readable non-expired trailBuckets, sort desc, and slice to MAX_TRAIL_ITEMS
+    const trailCandidates: Array<{
+      bucketKey: string;
+      idx: number;
+      item: StoredTrailItem;
+      realmPath: string;
+    }> = [];
+    for (const [bKey, list] of Object.entries(stored.trailBuckets)) {
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i]!;
+        if (nowMs - item.atMs > viewerTtlMs) continue;
+        if (!isTrailItemReadable(item)) continue;
+        const itemRealm = sanitizedMap.get(item.realmId);
+        if (!itemRealm) continue;
+        trailCandidates.push({
+          bucketKey: bKey,
+          idx: i,
+          item,
+          realmPath: itemRealm.path,
+        });
+      }
+    }
+    trailCandidates.sort((a, b) => {
+      if (a.item.atMs !== b.item.atMs) return b.item.atMs - a.item.atMs;
+      if (a.bucketKey !== b.bucketKey) {
+        return a.bucketKey.localeCompare(b.bucketKey);
+      }
+      return a.idx - b.idx;
+    });
 
     const visibleTrail: PulseTrailItem[] = [];
     let newestTrailMs: number | null = null;
-    for (const item of stored.trail) {
-      if (!isTrailItemReadable(item)) continue;
-      const itemRealm = sanitizedMap.get(item.realmId);
-      if (!itemRealm) continue;
+    let newestWriteScopeTrail: {
+      realmId: string;
+      realmPath: string;
+      atMs: number;
+    } | null = null;
+    for (const cand of trailCandidates.slice(0, MAX_TRAIL_ITEMS)) {
+      const { item, realmPath } = cand;
       if (newestTrailMs === null) {
         newestTrailMs = item.atMs;
       }
+      if (newestWriteScopeTrail === null && item.inWriteScope) {
+        newestWriteScopeTrail = {
+          realmId: item.realmId,
+          realmPath,
+          atMs: item.atMs,
+        };
+      }
       visibleTrail.push({
         realmId: item.realmId,
-        realmPath: itemRealm.path,
+        realmPath,
         at: new Date(item.atMs).toISOString(),
         kind: item.kind,
         summary: item.summary,
@@ -1112,40 +1550,85 @@ export class MindPulseStore {
       });
     }
 
+    // Pick newest readable non-expired lastWrite across lastWriteBuckets
     let visibleLastWrite: PulseTrailItem | null = null;
     let visibleLastWriteMs: number | null = null;
-    if (stored.lastWrite && isTrailItemReadable(stored.lastWrite)) {
-      const lwRealm = sanitizedMap.get(stored.lastWrite.realmId);
-      if (lwRealm) {
-        visibleLastWriteMs = stored.lastWrite.atMs;
+    let visibleLastWriteBucketKey = "";
+    for (const [bKey, lw] of Object.entries(stored.lastWriteBuckets)) {
+      if (nowMs - lw.atMs > viewerTtlMs) continue;
+      if (!isTrailItemReadable(lw)) continue;
+      const lwRealm = sanitizedMap.get(lw.realmId);
+      if (!lwRealm) continue;
+      if (
+        visibleLastWriteMs === null ||
+        lw.atMs > visibleLastWriteMs ||
+        (lw.atMs === visibleLastWriteMs &&
+          bKey.localeCompare(visibleLastWriteBucketKey) < 0)
+      ) {
+        visibleLastWriteMs = lw.atMs;
+        visibleLastWriteBucketKey = bKey;
         visibleLastWrite = {
-          realmId: stored.lastWrite.realmId,
+          realmId: lw.realmId,
           realmPath: lwRealm.path,
-          at: new Date(stored.lastWrite.atMs).toISOString(),
-          kind: stored.lastWrite.kind,
-          summary: stored.lastWrite.summary,
-          ...(stored.lastWrite.detail ? { detail: stored.lastWrite.detail } : {}),
-          keys: filterVisibleKeys(stored.lastWrite.keys),
-          ...(stored.lastWrite.targetRef
-            ? { targetRef: stored.lastWrite.targetRef }
-            : {}),
+          at: new Date(lw.atMs).toISOString(),
+          kind: lw.kind,
+          summary: lw.summary,
+          ...(lw.detail ? { detail: lw.detail } : {}),
+          keys: filterVisibleKeys(lw.keys),
+          ...(lw.targetRef ? { targetRef: lw.targetRef } : {}),
         };
       }
     }
 
-    // Visibility gate: viewer must be able to read homeRealmId OR >= 1 trail item OR lastWrite
-    if (!homeReadable && visibleTrail.length === 0 && !visibleLastWrite) {
+    const visibleIntentSeenMs =
+      homeIntentLive && turnStateVisible ? stored.intentSeenMs : null;
+    const visibleDeclaredMs = homeIntentLive ? stored.declaredMs : null;
+    const visibleTurnEndedMs =
+      homeIntentLive && effectiveTurnPhase === "turn_ended"
+        ? effectiveTurnEndedMs
+        : null;
+
+    let effectiveLastSeenMs: number | null = null;
+    for (const ts of [
+      visibleCursor ? stored.cursor!.seenMs : null,
+      visibleIntentSeenMs,
+      visibleDeclaredMs,
+      visibleTurnEndedMs,
+      newestTrailMs,
+      visibleLastWriteMs,
+    ]) {
+      if (
+        ts !== null &&
+        (effectiveLastSeenMs === null || ts > effectiveLastSeenMs)
+      ) {
+        effectiveLastSeenMs = ts;
+      }
+    }
+
+    if (effectiveLastSeenMs === null) {
+      return null;
+    }
+    if (
+      !homeIntentLive &&
+      !visibleCursor &&
+      visibleTrail.length === 0 &&
+      !visibleLastWrite
+    ) {
       return null;
     }
 
-    const visibleFocus = homeReadable ? [...stored.focus] : [];
-    const visibleNote = homeReadable ? stored.note : null;
-    const visibleDeclaredKeys = homeReadable
+    const ageMs = Math.max(0, nowMs - effectiveLastSeenMs);
+    if (ageMs > viewerTtlMs) {
+      return null;
+    }
+
+    const visibleFocus = homeIntentLive ? [...stored.focus] : [];
+    const visibleNote = homeIntentLive ? stored.note : null;
+    const visibleDeclaredKeys = homeIntentLive
       ? filterVisibleKeys(stored.declaredKeys)
       : [];
-    const visibleDeclaredMs = homeReadable ? stored.declaredMs : null;
 
-    // Aggregate keys strictly from viewer-visible provenanced sources (feeds inFlight index!)
+    // Aggregate keys strictly from viewer-visible provenanced sources (cursor never contributes keys)
     const keySet = new Set<string>();
     const appendKeys = (list: ReadonlyArray<string>) => {
       for (const k of list) {
@@ -1173,58 +1656,89 @@ export class MindPulseStore {
     const lastActionAt =
       lastActionMs !== null ? new Date(lastActionMs).toISOString() : null;
 
-    const visibleNavRealm =
-      stored.lastNavRealmId && ledgerSet.has(stored.lastNavRealmId)
-        ? (sanitizedMap.get(stored.lastNavRealmId) ?? null)
-        : null;
-
     let displayRealmId: string;
     let displayRealmPath: string;
-    if (homeReadable) {
-      if (
-        visibleTrail.length > 0 &&
-        (visibleDeclaredMs === null ||
-          (newestTrailMs !== null && newestTrailMs >= visibleDeclaredMs))
-      ) {
+    if (stored.authKind === "cookie" && visibleCursor) {
+      displayRealmId = visibleCursor.realmId;
+      displayRealmPath = visibleCursor.realmPath;
+    } else if (stored.authKind === "cookie") {
+      if (visibleTrail.length > 0) {
         displayRealmId = visibleTrail[0]!.realmId;
         displayRealmPath = visibleTrail[0]!.realmPath;
+      } else {
+        displayRealmId = visibleLastWrite!.realmId;
+        displayRealmPath = visibleLastWrite!.realmPath;
+      }
+    } else if (homeCounts) {
+      if (
+        newestWriteScopeTrail !== null &&
+        (visibleDeclaredMs === null ||
+          newestWriteScopeTrail.atMs >= visibleDeclaredMs)
+      ) {
+        displayRealmId = newestWriteScopeTrail.realmId;
+        displayRealmPath = newestWriteScopeTrail.realmPath;
       } else if (visibleDeclaredMs !== null) {
         displayRealmId = stored.homeRealmId;
         displayRealmPath = homeRealm!.path;
       } else if (visibleLastWrite) {
         displayRealmId = visibleLastWrite.realmId;
         displayRealmPath = visibleLastWrite.realmPath;
-      } else if (visibleNavRealm) {
-        displayRealmId = visibleNavRealm.id;
-        displayRealmPath = visibleNavRealm.path;
+      } else if (visibleCursor && stored.cursor?.inWriteScope) {
+        displayRealmId = visibleCursor.realmId;
+        displayRealmPath = visibleCursor.realmPath;
       } else {
         displayRealmId = stored.homeRealmId;
         displayRealmPath = homeRealm!.path;
       }
+    } else if (newestWriteScopeTrail !== null) {
+      displayRealmId = newestWriteScopeTrail.realmId;
+      displayRealmPath = newestWriteScopeTrail.realmPath;
+    } else if (visibleLastWrite) {
+      displayRealmId = visibleLastWrite.realmId;
+      displayRealmPath = visibleLastWrite.realmPath;
     } else if (visibleTrail.length > 0) {
       displayRealmId = visibleTrail[0]!.realmId;
       displayRealmPath = visibleTrail[0]!.realmPath;
     } else {
-      displayRealmId = visibleLastWrite!.realmId;
-      displayRealmPath = visibleLastWrite!.realmPath;
+      displayRealmId = visibleCursor!.realmId;
+      displayRealmPath = visibleCursor!.realmPath;
     }
 
     const hasRecentVisibleWrite =
       visibleLastWriteMs !== null &&
       (visibleDeclaredMs === null || visibleLastWriteMs >= visibleDeclaredMs);
     const mode: PulseMode =
-      (homeReadable && stored.declaredMode === "working") ||
+      (homeIntentLive && stored.declaredMode === "working") ||
       hasRecentVisibleWrite
         ? "working"
         : "observing";
 
-    const ageMs = Math.max(0, nowMs - stored.lastSeenMs);
-    const { parentSessionId, rootSessionId } = this.resolveTreeLinks(stored);
-    const state = this.computeSessionState(stored, mode, ageMs);
+    const projectedHeartbeat =
+      stored.authKind === "cookie"
+        ? visibleCursor !== null && stored.heartbeat
+        : homeIntentLive && turnStateVisible && stored.heartbeat;
+
     const online =
-      stored.heartbeat &&
-      stored.turnPhase !== "turn_ended" &&
-      ageMs <= ONLINE_WINDOW_MS;
+      stored.authKind === "cookie"
+        ? visibleCursor !== null &&
+          stored.heartbeat &&
+          nowMs - stored.cursor!.seenMs <= ONLINE_WINDOW_MS
+        : homeIntentLive &&
+          turnStateVisible &&
+          stored.heartbeat &&
+          effectiveTurnPhase !== "turn_ended" &&
+          ((visibleIntentSeenMs !== null &&
+            nowMs - visibleIntentSeenMs <= ONLINE_WINDOW_MS) ||
+            (visibleCursor !== null &&
+              nowMs - stored.cursor!.seenMs <= ONLINE_WINDOW_MS));
+
+    const { parentSessionId, rootSessionId } = this.resolveTreeLinks(stored);
+    const state = this.computeSessionState(
+      effectiveTurnPhase,
+      projectedHeartbeat,
+      mode,
+      ageMs,
+    );
     const active =
       state === "working" ||
       state === "active" ||
@@ -1233,7 +1747,10 @@ export class MindPulseStore {
 
     return {
       sessionId: stored.externalSessionId,
-      sessionTag: sanitizeExposedSessionTag(stored.sessionTag),
+      sessionTag:
+        stored.authKind === "cookie"
+          ? null
+          : sanitizeExposedSessionTag(stored.sessionTag),
       parentSessionId,
       rootSessionId,
       orgId: stored.orgId,
@@ -1250,16 +1767,24 @@ export class MindPulseStore {
       lastActionAt,
       trail: visibleTrail,
       lastWrite: visibleLastWrite,
+      cursor: visibleCursor,
       mode,
       state,
-      source: stored.source,
+      source:
+        stored.authKind === "cookie"
+          ? visibleCursor !== null
+            ? stored.source
+            : "observed"
+          : homeIntentLive
+            ? stored.source
+            : "observed",
       turnEndedAt:
-        stored.turnEndedMs !== null
-          ? new Date(stored.turnEndedMs).toISOString()
+        visibleTurnEndedMs !== null
+          ? new Date(visibleTurnEndedMs).toISOString()
           : null,
-      lastSeenAt: new Date(stored.lastSeenMs).toISOString(),
+      lastSeenAt: new Date(effectiveLastSeenMs).toISOString(),
       ageSeconds: Math.floor(ageMs / 1000),
-      heartbeat: stored.heartbeat,
+      heartbeat: projectedHeartbeat,
       online,
       active,
     };
@@ -1421,12 +1946,249 @@ export class MindPulseStore {
    * Writes caller session first, then immediately computes visible `overlaps` + `unkeyedPeers`
    * in the same single-threaded handler (guaranteeing linearizable overlap detection with zero locks).
    */
+  /**
+   * Cookie-only cursor declaration (`POST /v1/pulse` when `principal.authKind === "cookie"`).
+   * Enforces strict zero-intent-layer isolation for browser sessions:
+   * - Validates `realmRef` strictly against caller's READ scope (never requires write access).
+   * - Validates optional `cursorRef` (or legacy v0.8.16 `focus[0]`) against `targetRealm.id`,
+   *   silently downgrading cross-realm / confidential / secret / redacted / invalid refs to realm-only.
+   * - Silently strips `note`, `keys`, remaining `focus`, `mode`, `source`, `parentSessionId`, `event`.
+   * - Enforces `MAX_COOKIE_SESSIONS_PER_PRINCIPAL = 16` per principal namespace.
+   * - Returns `sessionTag: null`, `overlaps: []`, `unkeyedPeers: 0` (zero cross-branch oracle).
+   */
+  private declareCursorOnly(params: {
+    db: DbPort;
+    principal: Principal;
+    sessionId?: unknown;
+    realmRef?: unknown;
+    cursorRef?: unknown;
+    cursorSeq?: unknown;
+    focus?: unknown;
+    clientHint?: unknown;
+    nowMs?: number;
+  }): PulseDeclareResult {
+    const nowMs = params.nowMs ?? Date.now();
+    this.prune(nowMs);
+
+    const normalizedTag =
+      typeof params.sessionId === "string"
+        ? normalizeSessionTagStrict(params.sessionId)
+        : "default";
+    const org = params.db.getOrg(params.principal.orgId);
+    if (!org) {
+      throw new MindError(
+        "NOT_FOUND",
+        `Organization not found: ${params.principal.orgId}`,
+      );
+    }
+    const realms = params.db.listRealms();
+    const mounts = params.db.listMounts();
+    const realmById = new Map(realms.map((r) => [r.id, r]));
+    const scope = resolveAccessScope({
+      realms,
+      mounts,
+      viewerRealmId: params.principal.boundRealmId,
+      orgPolicy: org.policy,
+      includeDescendantSeabed: false,
+    });
+    const ledgerSet = new Set(scope.readableLedgerIds);
+    const driveSet = new Set(scope.readableDriveIds);
+
+    const trimmedRealmRef =
+      typeof params.realmRef === "string" ? params.realmRef.trim() : "";
+    const targetRealm = trimmedRealmRef
+      ? resolveVisibleRealm({
+          realms,
+          orgId: org.id,
+          ref: trimmedRealmRef,
+          scope,
+        })
+      : realms.find((r) => r.id === params.principal.boundRealmId);
+    if (!targetRealm || !ledgerSet.has(targetRealm.id)) {
+      throw new MindError("NOT_FOUND", "Realm not found");
+    }
+
+    const rawCursorRef =
+      typeof params.cursorRef === "string"
+        ? params.cursorRef
+        : params.cursorRef === undefined &&
+            Array.isArray(params.focus) &&
+            typeof params.focus[0] === "string"
+          ? params.focus[0]
+          : null;
+    const validatedCursor = resolveCookieCursorRefForRealm({
+      db: params.db,
+      orgId: org.id,
+      realms,
+      scope,
+      targetRealmId: targetRealm.id,
+      rawRef: rawCursorRef,
+    });
+
+    const validSeq =
+      typeof params.cursorSeq === "number" &&
+      Number.isSafeInteger(params.cursorSeq) &&
+      params.cursorSeq > 0
+        ? params.cursorSeq
+        : null;
+
+    const { principalNamespace, compositeKey, externalSessionId } = this.buildKey(
+      params.principal,
+      normalizedTag,
+    );
+    const existing = this.entries.get(compositeKey);
+    const sanitizedMap = sanitizeRealmsForScope(realms, scope);
+
+    // Monotonic cursorSeq gate: reject out-of-order delayed POSTs strictly BEFORE
+    // enforceCapacity or any mutation, returning the current projected session untouched (200).
+    if (validSeq !== null && existing && validSeq < existing.lastCursorSeq) {
+      const currentEntry = this.projectForViewer(
+        existing,
+        sanitizedMap,
+        ledgerSet,
+        driveSet,
+        realmById,
+        params.principal,
+        () => false,
+        nowMs,
+      );
+      if (currentEntry) {
+        return {
+          ...currentEntry,
+          sessionTag: null,
+          overlaps: [],
+          unkeyedPeers: 0,
+        };
+      }
+    }
+
+    const nextCursorTargetRef = validatedCursor?.targetRef;
+    const nextCursorAssetClass: PulseAssetClass =
+      validatedCursor?.assetClass ?? "ledger";
+    const existingCursorLive =
+      existing?.cursor !== null &&
+      existing?.cursor !== undefined &&
+      nowMs - existing.cursor.seenMs <= STALE_EVICT_MS;
+    const sameCursor =
+      existingCursorLive &&
+      existing!.cursor!.realmId === targetRealm.id &&
+      existing!.cursor!.assetClass === nextCursorAssetClass &&
+      (existing!.cursor!.targetRef ?? "") === (nextCursorTargetRef ?? "");
+    const nextCursor: StoredPulseCursor = {
+      realmId: targetRealm.id,
+      assetClass: nextCursorAssetClass,
+      atMs: sameCursor ? existing!.cursor!.atMs : nowMs,
+      seenMs: nowMs,
+      ...(nextCursorTargetRef ? { targetRef: nextCursorTargetRef } : {}),
+      inWriteScope: false,
+    };
+
+    const nextTrailBuckets = existing
+      ? cloneTrailBuckets(existing.trailBuckets)
+      : (Object.create(null) as Record<string, StoredTrailItem[]>);
+    const nextLastWriteBuckets = existing
+      ? cloneWriteBuckets(existing.lastWriteBuckets)
+      : (Object.create(null) as Record<string, StoredTrailItem>);
+
+    this.enforceCapacity(
+      compositeKey,
+      principalNamespace,
+      nowMs,
+      true,
+      countTrailItemsInBuckets(nextTrailBuckets),
+    );
+
+    // Cookie browser sessions are always pinned to clientHint = "browser"
+    const clientHint = "browser";
+    // If the cursor explicitly moved to a verified public target, bind activeReadTarget to it
+    // (clearing any prior confidential/public reader target). If realm-only (e.g., modal search
+    // or confidential cursor downgrade), keep the server-tracked foreground activeReadTarget.
+    const nextActiveReadTarget = nextCursorTargetRef
+      ? {
+          realmId: targetRealm.id,
+          assetClass: nextCursorAssetClass,
+          targetRef: nextCursorTargetRef,
+        }
+      : (existing?.activeReadTarget ?? null);
+    const nextActiveSearchTarget = nextCursorTargetRef
+      ? null
+      : (existing?.activeSearchTarget ?? null);
+
+    const stored: StoredPulse = {
+      compositeKey,
+      principalNamespace,
+      sessionTag: normalizedTag,
+      parentSessionTag: null,
+      externalSessionId,
+      orgId: org.id,
+      boundRealmId: params.principal.boundRealmId,
+      authKind: "cookie",
+      homeRealmId: params.principal.boundRealmId,
+      cursor: nextCursor,
+      lastCursorSeq:
+        validSeq !== null
+          ? Math.max(existing?.lastCursorSeq ?? 0, validSeq)
+          : (existing?.lastCursorSeq ?? 0),
+      actorId: params.principal.actor.id,
+      actorDisplayName: sanitizeActorDisplayName(
+        params.principal.actor.displayName ?? null,
+      ),
+      actorKind: params.principal.actor.kind,
+      clientHint,
+      focus: [],
+      declaredKeys: [],
+      note: null,
+      declaredMs: null,
+      intentSeenMs: null,
+      declaredMode: "observing",
+      trailBuckets: nextTrailBuckets,
+      lastWriteBuckets: nextLastWriteBuckets,
+      activeReadTarget: nextActiveReadTarget,
+      activeSearchTarget: nextActiveSearchTarget,
+      source: "declared",
+      turnPhase: "none",
+      turnEndedMs: null,
+      heartbeat: true,
+      lastSeenMs: nowMs,
+    };
+    this.entries.set(compositeKey, stored);
+
+    const selfEntry = this.projectForViewer(
+      stored,
+      sanitizedMap,
+      ledgerSet,
+      driveSet,
+      realmById,
+      params.principal,
+      () => false,
+      nowMs,
+    );
+    if (!selfEntry) {
+      throw new MindError("NOT_FOUND", "Bound realm not found");
+    }
+
+    return {
+      ...selfEntry,
+      sessionTag: null,
+      overlaps: [],
+      unkeyedPeers: 0,
+    };
+  }
+
+  /**
+   * Explicit handshake / heartbeat (`POST /v1/pulse`).
+   * Cookie sessions branch strictly into `declareCursorOnly` (cursor-only, zero intent layer).
+   * Bearer sessions write caller session first, then immediately compute visible `overlaps` +
+   * `unkeyedPeers` in the same single-threaded handler (linearizable overlap detection with zero locks).
+   */
   declare(params: {
     db: DbPort;
     principal: Principal;
     sessionId?: string;
     parentSessionId?: string | null;
     realmRef?: string;
+    cursorRef?: string | null;
+    cursorSeq?: unknown;
     focus?: string[];
     keys?: string[];
     note?: string | null;
@@ -1441,6 +2203,9 @@ export class MindPulseStore {
         "ACCESS_DENIED",
         "Tokens minted with --no-pulse cannot declare MindPulse presence.",
       );
+    }
+    if (params.principal.authKind === "cookie") {
+      return this.declareCursorOnly(params);
     }
     const nowMs = params.nowMs ?? Date.now();
     this.prune(nowMs);
@@ -1502,6 +2267,7 @@ export class MindPulseStore {
     }
     const realms = params.db.listRealms();
     const mounts = params.db.listMounts();
+    const realmById = new Map(realms.map((r) => [r.id, r]));
     const scope = resolveAccessScope({
       realms,
       mounts,
@@ -1510,11 +2276,20 @@ export class MindPulseStore {
       includeDescendantSeabed: false,
     });
 
-    const targetRealm = params.realmRef?.trim()
+    if (
+      params.realmRef !== undefined &&
+      params.realmRef !== null &&
+      typeof params.realmRef !== "string"
+    ) {
+      throw new MindError("INVALID_INPUT", "Pulse realmRef must be a string");
+    }
+    const trimmedBearerRealmRef =
+      typeof params.realmRef === "string" ? params.realmRef.trim() : "";
+    const targetRealm = trimmedBearerRealmRef
       ? resolveVisibleRealm({
           realms,
           orgId: org.id,
-          ref: params.realmRef.trim(),
+          ref: trimmedBearerRealmRef,
           scope,
         })
       : realms.find((r) => r.id === params.principal.boundRealmId);
@@ -1522,7 +2297,7 @@ export class MindPulseStore {
       throw new MindError("NOT_FOUND", "Bound realm not found");
     }
 
-    // Hard security invariant: Presence follows WRITE permission (prevents tree-mode cross-branch covert channel)
+    // Hard security invariant: Bearer intent declaration follows WRITE permission
     const access = resolveWriteAccess({
       realms,
       mounts,
@@ -1546,117 +2321,48 @@ export class MindPulseStore {
       normalizedTag,
     );
     const existing = this.entries.get(compositeKey);
-    const sameHomeRealm = existing?.homeRealmId === targetRealm.id;
-
-    // Server-side Cookie focus & keys guard (v0.8.2 C5 + R1 hardening): silently drop
-    // cross-realm or unverified focus/keys refs for Cookie sessions (never 403, never broadcast)
-    const isCookie = params.principal.authKind === "cookie";
-    const safeFocus = isCookie
-      ? filterCookieFocusForRealm({
-          db: params.db,
-          orgId: org.id,
-          realms,
-          scope,
-          targetRealmId: targetRealm.id,
-          focus,
-        })
-      : focus;
-    const safeKeysRaw = isCookie
-      ? filterCookieFocusForRealm({
-          db: params.db,
-          orgId: org.id,
-          realms,
-          scope,
-          targetRealmId: targetRealm.id,
-          focus: keysRaw.map((k) => String(k ?? "").trim()).filter(Boolean),
-        })
-      : keysRaw.map((k) => String(k ?? ""));
+    const existingHomeTtl =
+      existing?.turnPhase === "turn_ended"
+        ? TURN_ENDED_EVICT_MS
+        : STALE_EVICT_MS;
+    const existingHomeLastMs = existing
+      ? Math.max(
+          existing.intentSeenMs ?? -1,
+          existing.declaredMs ?? -1,
+          existing.turnPhase === "turn_ended"
+            ? (existing.turnEndedMs ?? -1)
+            : -1,
+        )
+      : -1;
+    const existingHomeLive =
+      existing !== undefined &&
+      existingHomeLastMs >= 0 &&
+      nowMs - existingHomeLastMs <= existingHomeTtl;
+    const sameHomeRealm =
+      existingHomeLive && existing!.homeRealmId === targetRealm.id;
 
     // Extract deterministic keys from explicit keys, focus, and sanitized note (e.g. `meru-mind@fix/eng-42`)
     const extractedFromNote = sanitizedNote
       ? extractDeterministicKeysFromText(sanitizedNote)
       : [];
     const candidateKeys = [
-      ...safeKeysRaw,
-      ...safeFocus,
+      ...keysRaw.map((k) => String(k ?? "")),
+      ...focus,
       ...(sanitizedNote ? [sanitizedNote.split(" · ")[0] ?? ""] : []),
       ...extractedFromNote,
     ];
     const incomingKeys = normalizeProvenancedKeys(candidateKeys);
-    const replaceCookieFocusKeys =
-      isCookie &&
-      (params.focus !== undefined || params.keys !== undefined) &&
-      safeKeysRaw.length === 0;
     const nextDeclaredKeys =
-      reqEvent === "turn_start" || replaceCookieFocusKeys
+      reqEvent === "turn_start"
         ? incomingKeys
         : sameHomeRealm && existing
           ? mergeProvenancedKeys(existing.declaredKeys, incomingKeys)
           : incomingKeys;
 
-    // Derive monotonic turn state & mode anchored to homeRealmId
-    let nextTurnPhase: TurnPhase = existing?.turnPhase ?? "none";
-    let nextTurnEndedMs: number | null = existing?.turnEndedMs ?? null;
-    if (reqEvent === "turn_start") {
-      nextTurnPhase = "in_turn";
-      nextTurnEndedMs = null;
-    } else if (reqEvent === "turn_end") {
-      nextTurnPhase = "turn_ended";
-      nextTurnEndedMs = nowMs;
-    } else if (reqEvent === "heartbeat") {
-      if (nextTurnPhase !== "in_turn") {
-        nextTurnPhase = "in_turn";
-      }
-      nextTurnEndedMs = null;
-    }
-
-    const existingWasWorking =
-      existing !== undefined &&
-      sameHomeRealm &&
-      (existing.declaredMode === "working" ||
-        (existing.lastWrite !== null &&
-          existing.lastWrite.realmId === targetRealm.id));
-
-    let nextDeclaredMode: PulseMode;
-    if (reqEvent === "turn_start") {
-      nextDeclaredMode = reqMode ?? "observing";
-    } else if (reqEvent === "turn_end") {
-      nextDeclaredMode = reqMode ?? (existingWasWorking ? "working" : (existing?.declaredMode ?? "working"));
-    } else if (reqMode === "working") {
-      nextDeclaredMode = "working";
-    } else if (existingWasWorking && reqMode !== "observing") {
-      // Monotonic during an active turn: heartbeats never downgrade `working` back to `observing`
-      nextDeclaredMode = "working";
-    } else {
-      nextDeclaredMode = reqMode ?? (existing && sameHomeRealm ? existing.declaredMode : "observing");
-    }
-
-    const nextSource: PulseSource =
-      reqSource ??
-      (reqEvent ? "hook" : existing?.source && existing.source !== "observed" ? existing.source : "declared");
-
-    this.enforceCapacity(compositeKey, principalNamespace, nowMs);
-
-    const clientHint =
-      params.clientHint !== undefined
-        ? sanitizeClientHint(params.clientHint)
-        : (existing?.clientHint ?? null);
-
     const retainedExistingFocus =
-      sameHomeRealm && existing
-        ? isCookie
-          ? filterCookieFocusForRealm({
-              db: params.db,
-              orgId: org.id,
-              realms,
-              scope,
-              targetRealmId: targetRealm.id,
-              focus: existing.focus,
-            })
-          : [...existing.focus]
-        : [];
+      sameHomeRealm && existing ? [...existing.focus] : [];
     const nextFocus =
-      params.focus !== undefined ? safeFocus : retainedExistingFocus;
+      params.focus !== undefined ? focus : retainedExistingFocus;
     const nextNote =
       params.note !== undefined
         ? sanitizedNote
@@ -1664,46 +2370,144 @@ export class MindPulseStore {
           ? (existing?.note ?? null)
           : null;
 
+    const hasLiveHomeWrite =
+      existing !== undefined &&
+      Object.values(existing.lastWriteBuckets).some(
+        (lw) =>
+          lw.realmId === targetRealm.id && nowMs - lw.atMs <= existingHomeTtl,
+      );
+    const existingWasWorking =
+      sameHomeRealm &&
+      (existing!.declaredMode === "working" || hasLiveHomeWrite);
+
+    let nextDeclaredMode: PulseMode;
+    if (reqEvent === "turn_start") {
+      nextDeclaredMode = reqMode ?? "observing";
+    } else if (reqEvent === "turn_end") {
+      nextDeclaredMode =
+        reqMode ??
+        (existingWasWorking
+          ? "working"
+          : sameHomeRealm
+            ? existing!.declaredMode
+            : "working");
+    } else if (reqMode === "working") {
+      nextDeclaredMode = "working";
+    } else if (existingWasWorking && reqMode !== "observing") {
+      // Monotonic during an active turn: heartbeats never downgrade `working` back to `observing`
+      nextDeclaredMode = "working";
+    } else {
+      nextDeclaredMode =
+        reqMode ?? (sameHomeRealm ? existing!.declaredMode : "observing");
+    }
+
     const isLifecycleEvent = reqEvent === "turn_start" || reqEvent === "turn_end";
-    const fieldsChanged =
-      !existing ||
-      !sameHomeRealm ||
-      existing.note !== nextNote ||
-      !arraysEqual(existing.focus, nextFocus) ||
-      !sameStoredKeySet(existing.declaredKeys, nextDeclaredKeys) ||
-      existing.declaredMode !== nextDeclaredMode;
     const hasSubstantiveDeclaration =
       nextNote !== null ||
       nextFocus.length > 0 ||
       nextDeclaredKeys.length > 0 ||
       isLifecycleEvent ||
       nextDeclaredMode === "working";
-    // Keepalive heartbeats with unchanged note/focus/keys/mode refresh `lastSeenMs` ONLY
+    const priorSubstantiveHome =
+      sameHomeRealm && existing!.declaredMs !== null;
+
+    // Derive monotonic turn state anchored to homeRealmId.
+    // A bare `heartbeat` without any substantive declaration (or live prior substantive
+    // declaration) stays in `turnPhase: "none"` so hidden bare presence under human stealth
+    // can never latch `in_turn` state into a subsequent substantive declaration.
+    let nextTurnPhase: TurnPhase = existingHomeLive
+      ? existing!.turnPhase
+      : "none";
+    let nextTurnEndedMs: number | null = existingHomeLive
+      ? existing!.turnEndedMs
+      : null;
+    if (reqEvent === "turn_start") {
+      nextTurnPhase = "in_turn";
+      nextTurnEndedMs = null;
+    } else if (reqEvent === "turn_end") {
+      nextTurnPhase = "turn_ended";
+      nextTurnEndedMs = nowMs;
+    } else if (reqEvent === "heartbeat") {
+      if (hasSubstantiveDeclaration || priorSubstantiveHome) {
+        if (nextTurnPhase !== "in_turn") {
+          nextTurnPhase = "in_turn";
+        }
+        nextTurnEndedMs = null;
+      }
+    }
+
+    const nextSource: PulseSource =
+      reqSource ??
+      (reqEvent
+        ? "hook"
+        : existing?.source && existing.source !== "observed"
+          ? existing.source
+          : "declared");
+
+    const nextTrailBuckets = existing
+      ? cloneTrailBuckets(existing.trailBuckets)
+      : (Object.create(null) as Record<string, StoredTrailItem[]>);
+    const nextLastWriteBuckets = existing
+      ? cloneWriteBuckets(existing.lastWriteBuckets)
+      : (Object.create(null) as Record<string, StoredTrailItem>);
+
+    this.enforceCapacity(
+      compositeKey,
+      principalNamespace,
+      nowMs,
+      false,
+      countTrailItemsInBuckets(nextTrailBuckets),
+    );
+
+    // Session client identity and parent link stay immutable across cross-realm declarations
+    // so hidden-realm declares cannot mutate fields already visible to unrelated viewers.
+    const clientHint = existing
+      ? sameHomeRealm && params.clientHint !== undefined
+        ? sanitizeClientHint(params.clientHint)
+        : existing.clientHint
+      : params.clientHint !== undefined
+        ? sanitizeClientHint(params.clientHint)
+        : null;
+
+    const fieldsChanged =
+      !existingHomeLive ||
+      !sameHomeRealm ||
+      existing!.note !== nextNote ||
+      !arraysEqual(existing!.focus, nextFocus) ||
+      !sameStoredKeySet(existing!.declaredKeys, nextDeclaredKeys) ||
+      existing!.declaredMode !== nextDeclaredMode;
+    // Keepalive heartbeats with unchanged note/focus/keys/mode refresh `intentSeenMs` ONLY
     // without advancing `declaredMs` (preserving `lastActionAt` ranking and cross-realm `workingRoots`).
     const declarationChanged =
       fieldsChanged ||
       isLifecycleEvent ||
-      (reqEvent !== "heartbeat" && existing.declaredMs === null);
+      (reqEvent !== "heartbeat" && (!existingHomeLive || existing!.declaredMs === null));
     const nextDeclaredMs = hasSubstantiveDeclaration
       ? declarationChanged
         ? nowMs
-        : (existing?.declaredMs ?? null)
+        : (existing!.declaredMs ?? null)
       : sameHomeRealm
-        ? (existing?.declaredMs ?? null)
+        ? (existing!.declaredMs ?? null)
         : null;
 
     const stored: StoredPulse = {
       compositeKey,
       principalNamespace,
       sessionTag: normalizedTag,
-      parentSessionTag:
-        params.parentSessionId !== undefined
+      parentSessionTag: existing
+        ? sameHomeRealm && params.parentSessionId !== undefined
           ? parentSessionTag
-          : (existing?.parentSessionTag ?? null),
+          : existing.parentSessionTag
+        : params.parentSessionId !== undefined
+          ? parentSessionTag
+          : null,
       externalSessionId,
       orgId: org.id,
+      boundRealmId: params.principal.boundRealmId,
+      authKind: "bearer",
       homeRealmId: targetRealm.id,
-      lastNavRealmId: sameHomeRealm ? (existing?.lastNavRealmId ?? null) : null,
+      cursor: existing?.cursor ?? null,
+      lastCursorSeq: existing?.lastCursorSeq ?? 0,
       actorId: params.principal.actor.id,
       actorDisplayName: sanitizeActorDisplayName(
         params.principal.actor.displayName ?? null,
@@ -1714,9 +2518,10 @@ export class MindPulseStore {
       declaredKeys: nextDeclaredKeys,
       note: nextNote,
       declaredMs: nextDeclaredMs,
+      intentSeenMs: nowMs,
       declaredMode: nextDeclaredMode,
-      trail: existing ? [...existing.trail] : [],
-      lastWrite: existing?.lastWrite ?? null,
+      trailBuckets: nextTrailBuckets,
+      lastWriteBuckets: nextLastWriteBuckets,
       source: nextSource,
       turnPhase: nextTurnPhase,
       turnEndedMs: nextTurnEndedMs,
@@ -1733,6 +2538,9 @@ export class MindPulseStore {
       sanitizedMap,
       ledgerSet,
       driveSet,
+      realmById,
+      params.principal,
+      () => false,
       nowMs,
     );
     if (!selfEntry) {
@@ -1762,13 +2570,10 @@ export class MindPulseStore {
 
   /**
    * Passive server-side activity observation invoked STRICTLY AFTER successful MindSurface calls.
-   * Never throws into caller flows; enforces write-permission invariant so reading a shared ancestor
-   * or @mounted realm in `tree` mode NEVER publishes presence, keys, or activity to siblings.
-   *
-   * Home realm fields (`note`, `focus`, `declaredKeys`, `declaredMs`) stay permanently anchored
-   * to `homeRealmId` and NEVER drift on passive observation in another realm.
-   * Navigation calls (omitting `actionKind` and `activity`) refresh liveness (`lastSeenMs`) ONLY
-   * and NEVER push into `trail` or evict pinned `lastWrite`.
+   * Never throws into caller flows. Stores every observed action strictly in its own
+   * per-equivalence-class bucket (`trailBuckets` / `lastWriteBuckets`), NEVER mutates
+   * `turnPhase` / `turnEndedMs`, NEVER moves or refreshes Cookie `cursor.seenMs`, and
+   * recognizes Cookie open-cursor background WS revalidation in place without bumping `atMs`.
    */
   observe(params: {
     db: DbPort;
@@ -1787,8 +2592,14 @@ export class MindPulseStore {
     fallbackActivity?: string | null;
     keys?: ReadonlyArray<string | PulseKeyInput>;
     targetRef?: string | null;
+    /** Optional non-projected confidential/redacted entity ID hashed in RAM only */
+    opaqueTargetId?: string | null;
     mode?: PulseMode;
-    /** Optional decoded intent note from `X-Meru-Pulse-Note` (anchored strictly to Home Realm) */
+    /** When true on a non-Cookie session, advances `stored.cursor` to `resolvedTargetRealmId` (+ optional `targetRef`) */
+    updateCursor?: boolean;
+    /** Cookie-only background WS revalidation hint (server-verified against existing non-expired bucket item; ignored for Bearer) */
+    revalidating?: boolean;
+    /** Optional decoded intent note from `X-Meru-Pulse-Note` (anchored strictly to Home Realm; ignored on Cookie) */
     pulseNote?: string | null;
     nowMs?: number;
   }): void {
@@ -1802,6 +2613,7 @@ export class MindPulseStore {
     const realms = params.db.listRealms();
     const mounts = params.db.listMounts();
     const realmById = new Map(realms.map((r) => [r.id, r]));
+    const isCookie = params.principal.authKind === "cookie";
 
     const normalizedTag = normalizeSessionTagSafe(params.sessionTag);
     const { principalNamespace, compositeKey, externalSessionId } = this.buildKey(
@@ -1809,7 +2621,9 @@ export class MindPulseStore {
       normalizedTag,
     );
     const existing = this.entries.get(compositeKey);
-    const safeHeaderNote = sanitizePulseNoteText(params.pulseNote);
+    const safeHeaderNote = isCookie
+      ? null
+      : sanitizePulseNoteText(params.pulseNote);
     const hasStructuredAction =
       params.action !== undefined && params.action !== null;
     const settledAction = hasStructuredAction
@@ -1835,16 +2649,41 @@ export class MindPulseStore {
       return;
     }
 
+    const scope = resolveAccessScope({
+      realms,
+      mounts,
+      viewerRealmId: params.principal.boundRealmId,
+      orgPolicy: org.policy,
+      includeDescendantSeabed: false,
+    });
+    const ledgerSet = new Set(scope.readableLedgerIds);
+    const driveSet = new Set(scope.readableDriveIds);
+
+    const writeScope = effectiveWriteScope(params.principal);
+    const itemAssetClass: PulseAssetClass =
+      settledAction?.assetClass ??
+      rawActionMeta?.assetClass ??
+      (params.assetClass === "drive" ? "drive" : "ledger");
+    const effectiveMode: PulseMode | undefined =
+      settledAction?.mode ?? params.mode;
+
+    const isReadable = (
+      candidateId: string | null | undefined,
+      assetKind: PulseAssetClass = "ledger",
+    ): candidateId is string => {
+      if (!candidateId || !realmById.has(candidateId)) return false;
+      return assetKind === "drive"
+        ? driveSet.has(candidateId)
+        : ledgerSet.has(candidateId);
+    };
+
     let resolvedTargetRealmId: string | null = params.realmId ?? null;
-    if (!resolvedTargetRealmId && params.realmRef?.trim()) {
+    if (
+      !resolvedTargetRealmId &&
+      typeof params.realmRef === "string" &&
+      params.realmRef.trim()
+    ) {
       try {
-        const scope = resolveAccessScope({
-          realms,
-          mounts,
-          viewerRealmId: params.principal.boundRealmId,
-          orgPolicy: org.policy,
-          includeDescendantSeabed: false,
-        });
         const targetRealm = resolveVisibleRealm({
           realms,
           orgId: org.id,
@@ -1856,14 +2695,10 @@ export class MindPulseStore {
         resolvedTargetRealmId = null;
       }
     }
+    if (!isReadable(resolvedTargetRealmId, itemAssetClass)) {
+      resolvedTargetRealmId = null;
+    }
 
-    const writeScope = effectiveWriteScope(params.principal);
-    const itemAssetClass: PulseAssetClass =
-      settledAction?.assetClass ??
-      rawActionMeta?.assetClass ??
-      (params.assetClass === "drive" ? "drive" : "ledger");
-    const effectiveMode: PulseMode | undefined =
-      settledAction?.mode ?? params.mode;
     const isWritable = (
       candidateId: string | null | undefined,
       assetKind: PulseAssetClass = "ledger",
@@ -1887,32 +2722,71 @@ export class MindPulseStore {
       ? resolvedTargetRealmId
       : null;
 
-    // Home realm is anchored: never move an existing session's homeRealmId on passive observation.
-    // When a brand-new session carries X-Meru-Pulse-Note, anchor homeRealmId to the principal's
-    // bound realm so dispatcher-injected task intent consistently lives at the principal's home.
+    // Home realm is anchored: Cookie always anchors to boundRealmId; Bearer keeps existing
+    // homeRealmId and otherwise anchors to boundRealmId first (so hidden child writes never
+    // hijack homeRealmId away from boundRealmId).
     let homeRealmId: string | null = null;
-    if (existing && realmById.has(existing.homeRealmId)) {
+    if (isCookie) {
+      homeRealmId = realmById.has(params.principal.boundRealmId)
+        ? params.principal.boundRealmId
+        : null;
+    } else if (existing && realmById.has(existing.homeRealmId)) {
       homeRealmId = existing.homeRealmId;
-    } else if (safeHeaderNote && isWritable(params.principal.boundRealmId)) {
+    } else if (isWritable(params.principal.boundRealmId)) {
       homeRealmId = params.principal.boundRealmId;
     } else if (writableTargetRealmId) {
       homeRealmId = writableTargetRealmId;
-    } else if (isWritable(params.principal.boundRealmId)) {
-      homeRealmId = params.principal.boundRealmId;
     }
     if (!homeRealmId) return;
 
-    let nextTrail = existing ? [...existing.trail] : [];
-    let nextLastWrite = existing?.lastWrite ?? null;
-    let nextLastNavRealmId = existing?.lastNavRealmId ?? null;
+    const nextTrailBuckets = existing
+      ? cloneTrailBuckets(existing.trailBuckets)
+      : (Object.create(null) as Record<string, StoredTrailItem[]>);
+    const nextLastWriteBuckets = existing
+      ? cloneWriteBuckets(existing.lastWriteBuckets)
+      : (Object.create(null) as Record<string, StoredTrailItem>);
+    let nextCursor = existing?.cursor ?? null;
 
-    if (inferredActionKind === null) {
-      // Navigation / liveness-only observation (tree, ls, show <realm>)
-      if (writableTargetRealmId) {
-        nextLastNavRealmId = writableTargetRealmId;
-      }
-    } else if (writableTargetRealmId) {
-      // Substantive action in a writable realm: record with explicit realm & assetClass provenance
+    const sanitizedTargetRef = sanitizeTargetRef(params.targetRef);
+    const internalTargetHmac =
+      !sanitizedTargetRef &&
+      typeof params.opaqueTargetId === "string" &&
+      params.opaqueTargetId.trim()
+        ? this.toOpaqueTargetHmac(params.opaqueTargetId.trim())
+        : undefined;
+
+    // Bearer-only cursor update on explicit `show` observations (Cookie cursor moves ONLY via POST /v1/pulse)
+    if (!isCookie && params.updateCursor === true && resolvedTargetRealmId !== null) {
+      const cursorAssetClass: PulseAssetClass =
+        itemAssetClass === "drive" ||
+        (sanitizedTargetRef !== undefined && /^file:/i.test(sanitizedTargetRef))
+          ? "drive"
+          : "ledger";
+      const existingCursorLive =
+        existing?.cursor !== null &&
+        existing?.cursor !== undefined &&
+        nowMs - existing.cursor.seenMs <= STALE_EVICT_MS;
+      const sameCursor =
+        existingCursorLive &&
+        existing!.cursor!.realmId === resolvedTargetRealmId &&
+        existing!.cursor!.assetClass === cursorAssetClass &&
+        (existing!.cursor!.targetRef ?? "") === (sanitizedTargetRef ?? "");
+      nextCursor = {
+        realmId: resolvedTargetRealmId,
+        assetClass: cursorAssetClass,
+        atMs: sameCursor ? existing!.cursor!.atMs : nowMs,
+        seenMs: nowMs,
+        ...(sanitizedTargetRef ? { targetRef: sanitizedTargetRef } : {}),
+        inWriteScope: writableTargetRealmId !== null,
+      };
+    }
+
+    const bucketTtl =
+      existing?.turnPhase === "turn_ended" ? TURN_ENDED_EVICT_MS : STALE_EVICT_MS;
+    let nextActiveReadTarget = existing?.activeReadTarget ?? null;
+    let nextActiveSearchTarget = existing?.activeSearchTarget ?? null;
+
+    if (inferredActionKind !== null && resolvedTargetRealmId !== null) {
       const safeSummary = hasStructuredAction
         ? (settledAction?.summary ?? null)
         : (sanitizeObservedActivity(params.activity) ??
@@ -1921,48 +2795,273 @@ export class MindPulseStore {
         const itemKeys = params.keys?.length
           ? normalizeProvenancedKeys(params.keys)
           : [];
-        const targetRef = sanitizeTargetRef(params.targetRef);
         const trailItem: StoredTrailItem = {
-          realmId: writableTargetRealmId,
+          realmId: resolvedTargetRealmId,
           assetClass: itemAssetClass,
           atMs: nowMs,
           kind: inferredActionKind,
           summary: safeSummary,
           ...(settledAction ? { detail: settledAction.detail } : {}),
           keys: itemKeys,
-          ...(targetRef ? { targetRef } : {}),
+          ...(sanitizedTargetRef ? { targetRef: sanitizedTargetRef } : {}),
+          ...(internalTargetHmac ? { internalTargetHmac } : {}),
+          inWriteScope: writableTargetRealmId !== null,
         };
-        nextTrail = [trailItem, ...nextTrail].slice(0, MAX_TRAIL_ITEMS);
-        if (isWriteActionKind(inferredActionKind) || effectiveMode === "working") {
-          nextLastWrite = trailItem;
+
+        const isWrite = isWriteActionKind(inferredActionKind);
+        const bKey = trailBucketKey(resolvedTargetRealmId, itemAssetClass, isWrite);
+        const bucket = (nextTrailBuckets[bKey] ?? []).filter(
+          (it) => nowMs - it.atMs <= bucketTtl,
+        );
+
+        const matchesSameTrailTarget = (
+          existingItem: StoredTrailItem,
+          incomingItem: StoredTrailItem,
+        ): boolean => {
+          if (existingItem.kind !== incomingItem.kind) return false;
+          if (incomingItem.targetRef) {
+            return existingItem.targetRef === incomingItem.targetRef;
+          }
+          if (incomingItem.internalTargetHmac) {
+            return (
+              !existingItem.targetRef &&
+              existingItem.internalTargetHmac === incomingItem.internalTargetHmac
+            );
+          }
+          return (
+            !existingItem.targetRef &&
+            !existingItem.internalTargetHmac &&
+            existingItem.summary === incomingItem.summary
+          );
+        };
+
+        if (!isWrite) {
+          if (isCookie) {
+            if (params.revalidating === true) {
+              // Server-verified Cookie background revalidation ONLY:
+              // Must match BOTH the single server-confirmed active reader/search target AND an
+              // existing non-expired item in this bucket. Switching to another entry (e.g. C1 -> C2)
+              // invalidates C1's activeReadTarget so a spoofed revalidation of C1 ALWAYS records fresh!
+              const matchesActiveTarget =
+                inferredActionKind === "read"
+                  ? nextActiveReadTarget !== null &&
+                    nextActiveReadTarget.realmId === resolvedTargetRealmId &&
+                    nextActiveReadTarget.assetClass === itemAssetClass &&
+                    (sanitizedTargetRef
+                      ? nextActiveReadTarget.targetRef === sanitizedTargetRef
+                      : internalTargetHmac
+                        ? !nextActiveReadTarget.targetRef &&
+                          nextActiveReadTarget.internalTargetHmac ===
+                            internalTargetHmac
+                        : !nextActiveReadTarget.targetRef &&
+                          !nextActiveReadTarget.internalTargetHmac)
+                  : inferredActionKind === "search"
+                    ? nextActiveSearchTarget !== null &&
+                      nextActiveSearchTarget.realmId ===
+                        resolvedTargetRealmId &&
+                      nextActiveSearchTarget.summary === trailItem.summary
+                    : false;
+
+              const matchIdx = matchesActiveTarget
+                ? bucket.findIndex((it) =>
+                    matchesSameTrailTarget(it, trailItem),
+                  )
+                : -1;
+              if (matchIdx >= 0) {
+                const prev = bucket[matchIdx]!;
+                bucket[matchIdx] = {
+                  ...prev,
+                  summary: trailItem.summary,
+                  ...(trailItem.detail ? { detail: trailItem.detail } : {}),
+                  keys: trailItem.keys,
+                  inWriteScope: trailItem.inWriteScope,
+                };
+                nextTrailBuckets[bKey] = bucket.slice(0, MAX_TRAIL_ITEMS);
+              } else {
+                // Unrecorded, expired, or non-active target: NEVER suppress! Record fresh and
+                // bind active target to this newly read item.
+                const deduped = bucket.filter(
+                  (it) => !matchesSameTrailTarget(it, trailItem),
+                );
+                nextTrailBuckets[bKey] = [trailItem, ...deduped].slice(
+                  0,
+                  MAX_TRAIL_ITEMS,
+                );
+                if (inferredActionKind === "read") {
+                  nextActiveReadTarget = {
+                    realmId: resolvedTargetRealmId,
+                    assetClass: itemAssetClass,
+                    ...(sanitizedTargetRef ? { targetRef: sanitizedTargetRef } : {}),
+                    ...(internalTargetHmac ? { internalTargetHmac } : {}),
+                  };
+                  nextActiveSearchTarget = null;
+                } else if (inferredActionKind === "search") {
+                  nextActiveSearchTarget = {
+                    realmId: resolvedTargetRealmId,
+                    summary: trailItem.summary,
+                  };
+                }
+              }
+            } else {
+              // Foreground Cookie user read/search (click, search, Back/Forward):
+              // Always record with fresh `atMs = nowMs` at the head of its bucket, deduplicating
+              // any older entry for the exact same target inside that bucket so manual reopens
+              // cleanly promote above intervening searches/reads in ANY realm without spam.
+              const deduped = bucket.filter(
+                (it) => !matchesSameTrailTarget(it, trailItem),
+              );
+              nextTrailBuckets[bKey] = [trailItem, ...deduped].slice(
+                0,
+                MAX_TRAIL_ITEMS,
+              );
+              if (inferredActionKind === "read") {
+                nextActiveReadTarget = {
+                  realmId: resolvedTargetRealmId,
+                  assetClass: itemAssetClass,
+                  ...(sanitizedTargetRef ? { targetRef: sanitizedTargetRef } : {}),
+                  ...(internalTargetHmac ? { internalTargetHmac } : {}),
+                };
+                nextActiveSearchTarget = null;
+              } else if (inferredActionKind === "search") {
+                nextActiveSearchTarget = {
+                  realmId: resolvedTargetRealmId,
+                  summary: trailItem.summary,
+                };
+              }
+            }
+          } else {
+            // Bearer / CLI / MCP non-write: preserve consecutive bucket-head dedup.
+            const head = bucket[0];
+            const isDuplicateHead =
+              head !== undefined &&
+              head.kind === trailItem.kind &&
+              (head.targetRef ?? "") === (trailItem.targetRef ?? "") &&
+              head.summary === trailItem.summary &&
+              (head.internalTargetHmac ?? "") ===
+                (trailItem.internalTargetHmac ?? "");
+
+            if (isDuplicateHead) {
+              nextTrailBuckets[bKey] = bucket.slice(0, MAX_TRAIL_ITEMS);
+            } else {
+              nextTrailBuckets[bKey] = [trailItem, ...bucket].slice(
+                0,
+                MAX_TRAIL_ITEMS,
+              );
+            }
+          }
+        } else {
+          nextTrailBuckets[bKey] = [trailItem, ...bucket].slice(
+            0,
+            MAX_TRAIL_ITEMS,
+          );
+        }
+
+        if (
+          writableTargetRealmId !== null &&
+          (isWrite || effectiveMode === "working")
+        ) {
+          const lwKey = writeBucketKey(resolvedTargetRealmId, itemAssetClass);
+          nextLastWriteBuckets[lwKey] = trailItem;
         }
       }
     }
 
-    let nextNote = existing ? existing.note : null;
-    let nextDeclaredKeys = existing ? [...existing.declaredKeys] : [];
-    let nextDeclaredMs = existing ? existing.declaredMs : null;
+    const existingHomeTtl =
+      existing?.turnPhase === "turn_ended"
+        ? TURN_ENDED_EVICT_MS
+        : STALE_EVICT_MS;
+    const existingHomeLastMs = existing
+      ? Math.max(
+          existing.intentSeenMs ?? -1,
+          existing.declaredMs ?? -1,
+          existing.turnPhase === "turn_ended"
+            ? (existing.turnEndedMs ?? -1)
+            : -1,
+        )
+      : -1;
+    const existingHomeLive =
+      !isCookie &&
+      existing !== undefined &&
+      existingHomeLastMs >= 0 &&
+      nowMs - existingHomeLastMs <= existingHomeTtl;
 
-    if (safeHeaderNote && isWritable(homeRealmId)) {
+    let nextNote = isCookie ? null : existingHomeLive ? existing!.note : null;
+    const nextFocus = isCookie
+      ? []
+      : existingHomeLive
+        ? [...existing!.focus]
+        : [];
+    let nextDeclaredKeys = isCookie
+      ? []
+      : existingHomeLive
+        ? [...existing!.declaredKeys]
+        : [];
+    let nextDeclaredMs = isCookie
+      ? null
+      : existingHomeLive
+        ? existing!.declaredMs
+        : null;
+    let nextIntentSeenMs = isCookie
+      ? null
+      : existingHomeLive
+        ? existing!.intentSeenMs
+        : null;
+    const nextDeclaredMode: PulseMode = isCookie
+      ? "observing"
+      : existingHomeLive
+        ? existing!.declaredMode
+        : "observing";
+    // observe() NEVER mutates turnPhase or turnEndedMs (only Bearer declare() sets them)
+    const nextTurnPhase: TurnPhase = isCookie
+      ? "none"
+      : existingHomeLive
+        ? existing!.turnPhase
+        : "none";
+    const nextTurnEndedMs: number | null = isCookie
+      ? null
+      : existingHomeLive
+        ? existing!.turnEndedMs
+        : null;
+    const nextHeartbeat = isCookie
+      ? (existing?.heartbeat ?? false)
+      : existingHomeLive
+        ? existing!.heartbeat
+        : false;
+
+    if (safeHeaderNote && !isCookie && isWritable(homeRealmId)) {
       const extracted = extractDeterministicKeysFromText(safeHeaderNote);
       const headerKeys = normalizeProvenancedKeys([
         safeHeaderNote.split(" · ")[0] ?? "",
         ...extracted,
       ]);
-      const noteChanged = existing?.note !== safeHeaderNote;
+      const noteChanged = nextNote !== safeHeaderNote;
       nextNote = safeHeaderNote;
       nextDeclaredKeys = mergeProvenancedKeys(nextDeclaredKeys, headerKeys);
       if (noteChanged || nextDeclaredMs === null) {
         nextDeclaredMs = nowMs;
+        nextIntentSeenMs = nowMs;
       }
     }
 
-    const nextParentTag =
-      params.parentSessionTag?.trim()
-        ? normalizeSessionTagSafe(params.parentSessionTag)
-        : (existing?.parentSessionTag ?? null);
+    // Non-Interference: once a session exists, passive observations (which may occur in hidden
+    // realms invisible to existing viewers) MUST NOT mutate session-level `parentSessionTag` or
+    // `clientHint`.
+    const nextParentTag = isCookie
+      ? null
+      : existing
+        ? existing.parentSessionTag
+        : typeof params.parentSessionTag === "string" &&
+            params.parentSessionTag.trim()
+          ? normalizeSessionTagSafe(params.parentSessionTag)
+          : null;
 
-    this.enforceCapacity(compositeKey, principalNamespace, nowMs);
+    this.enforceCapacity(
+      compositeKey,
+      principalNamespace,
+      nowMs,
+      isCookie,
+      countTrailItemsInBuckets(nextTrailBuckets),
+    );
 
     const sanitizedHint = sanitizeClientHint(params.clientHint);
     const stored: StoredPulse = {
@@ -1972,35 +3071,43 @@ export class MindPulseStore {
       parentSessionTag: nextParentTag,
       externalSessionId,
       orgId: org.id,
+      boundRealmId: params.principal.boundRealmId,
+      authKind: isCookie ? "cookie" : "bearer",
       homeRealmId,
-      lastNavRealmId: nextLastNavRealmId,
+      cursor: nextCursor,
+      lastCursorSeq: existing?.lastCursorSeq ?? 0,
       actorId: params.principal.actor.id,
       actorDisplayName: sanitizeActorDisplayName(
         params.principal.actor.displayName ?? null,
       ),
       actorKind: params.principal.actor.kind,
-      clientHint: sanitizedHint ?? existing?.clientHint ?? null,
-      focus: existing ? [...existing.focus] : [],
+      clientHint: isCookie
+        ? "browser"
+        : existing
+          ? existing.clientHint
+          : (sanitizedHint ?? null),
+      focus: nextFocus,
       declaredKeys: nextDeclaredKeys,
       note: nextNote,
       declaredMs: nextDeclaredMs,
-      declaredMode: existing ? existing.declaredMode : "observing",
-      trail: nextTrail,
-      lastWrite: nextLastWrite,
+      intentSeenMs: nextIntentSeenMs,
+      declaredMode: nextDeclaredMode,
+      trailBuckets: nextTrailBuckets,
+      lastWriteBuckets: nextLastWriteBuckets,
+      activeReadTarget: isCookie ? nextActiveReadTarget : null,
+      activeSearchTarget: isCookie ? nextActiveSearchTarget : null,
       source: existing?.source ?? "observed",
-      turnPhase:
-        existing?.turnPhase === "turn_ended" ? "in_turn" : (existing?.turnPhase ?? "none"),
-      turnEndedMs: null,
-      heartbeat: existing?.heartbeat ?? false,
+      turnPhase: nextTurnPhase,
+      turnEndedMs: nextTurnEndedMs,
+      heartbeat: nextHeartbeat,
       lastSeenMs: nowMs,
     };
     this.entries.set(compositeKey, stored);
   }
 
   /**
-   * Lists visible pulses strictly filtered per viewer via `sanitizeRealmsForScope`
-   * so hidden ancestor paths under `@mounted/<alias>` and unreadable child realms
-   * NEVER leak titles, notes, focus, keys, or trail items.
+   * Lists visible pulses strictly filtered per viewer via `sanitizeRealmsForScope`,
+   * intersection audience `Readers(R) ∩ Legal(S)`, and live human `pulseVisibility`.
    * Sessions are ranked by action recency (`lastActionAt` desc, falling back to `lastSeenAt` desc).
    */
   listVisibleWithNow(params: {
@@ -2022,6 +3129,7 @@ export class MindPulseStore {
     }
     const realms = params.db.listRealms();
     const mounts = params.db.listMounts();
+    const realmById = new Map(realms.map((r) => [r.id, r]));
     const scope = resolveAccessScope({
       realms,
       mounts,
@@ -2033,6 +3141,17 @@ export class MindPulseStore {
     const ledgerSet = new Set(scope.readableLedgerIds);
     const driveSet = new Set(scope.readableDriveIds);
 
+    const privateCache = new Map<string, boolean>();
+    const isActorPrivate = (actorId: string): boolean => {
+      const key = actorId.trim().toLowerCase();
+      const cached = privateCache.get(key);
+      if (cached !== undefined) return cached;
+      const isPrivate =
+        getActorPulseVisibility(params.db, org.id, key) === "private";
+      privateCache.set(key, isPrivate);
+      return isPrivate;
+    };
+
     const out: PulseEntry[] = [];
     for (const stored of this.entries.values()) {
       if (stored.orgId !== org.id) continue;
@@ -2041,6 +3160,9 @@ export class MindPulseStore {
         sanitizedMap,
         ledgerSet,
         driveSet,
+        realmById,
+        params.principal,
+        isActorPrivate,
         nowMs,
       );
       if (!projected) continue;
@@ -2165,6 +3287,7 @@ export class MindPulseStore {
       lastActionAt: entry.lastActionAt,
       trail: entry.trail,
       lastWrite: entry.lastWrite,
+      cursor: entry.cursor,
       mode: entry.mode,
       state: entry.state,
       source: entry.source,
@@ -2315,6 +3438,7 @@ export class MindPulseStore {
     const target = ref.trim();
     if (!target) return 0;
     const targetLower = target.toLowerCase();
+    const targetOpaqueHmac = this.toOpaqueTargetHmac(target);
 
     const titleNeedleSet = new Set<string>();
     if (opts?.redactedTitles) {
@@ -2360,6 +3484,12 @@ export class MindPulseStore {
     const matchesTrail = (item: StoredTrailItem): boolean => {
       if (purgeSearch && item.kind === "search") return true;
       if (
+        item.internalTargetHmac !== undefined &&
+        item.internalTargetHmac === targetOpaqueHmac
+      ) {
+        return true;
+      }
+      if (
         matchesRef(item.targetRef) ||
         item.keys.some((k) => matchesRef(k.key))
       ) {
@@ -2395,17 +3525,28 @@ export class MindPulseStore {
       if (entry.orgId !== orgId) continue;
       let changed = false;
 
-      const nextTrail = entry.trail.filter((item) => !matchesTrail(item));
-      if (nextTrail.length !== entry.trail.length) {
-        purgedCount += entry.trail.length - nextTrail.length;
-        changed = true;
+      const nextTrailBuckets: Record<string, StoredTrailItem[]> =
+        Object.create(null);
+      for (const [bKey, list] of Object.entries(entry.trailBuckets)) {
+        const kept = list.filter((item) => !matchesTrail(item));
+        if (kept.length !== list.length) {
+          purgedCount += list.length - kept.length;
+          changed = true;
+        }
+        if (kept.length > 0) {
+          nextTrailBuckets[bKey] = kept;
+        }
       }
 
-      let nextLastWrite = entry.lastWrite;
-      if (nextLastWrite && matchesTrail(nextLastWrite)) {
-        nextLastWrite = null;
-        purgedCount += 1;
-        changed = true;
+      const nextLastWriteBuckets: Record<string, StoredTrailItem> =
+        Object.create(null);
+      for (const [lwKey, lw] of Object.entries(entry.lastWriteBuckets)) {
+        if (matchesTrail(lw)) {
+          purgedCount += 1;
+          changed = true;
+        } else {
+          nextLastWriteBuckets[lwKey] = lw;
+        }
       }
 
       let nextNote = entry.note;
@@ -2444,11 +3585,47 @@ export class MindPulseStore {
         changed = true;
       }
 
+      let nextCursor = entry.cursor;
+      if (
+        nextCursor?.targetRef &&
+        (matchesRef(nextCursor.targetRef) ||
+          containsTargetId(nextCursor.targetRef))
+      ) {
+        const { targetRef: _omit, ...restCursor } = nextCursor;
+        nextCursor = {
+          ...restCursor,
+          assetClass: "ledger",
+        };
+        purgedCount += 1;
+        changed = true;
+      }
+
+      let nextActiveReadTarget = entry.activeReadTarget ?? null;
+      if (
+        nextActiveReadTarget &&
+        ((nextActiveReadTarget.targetRef &&
+          (matchesRef(nextActiveReadTarget.targetRef) ||
+            containsTargetId(nextActiveReadTarget.targetRef))) ||
+          (nextActiveReadTarget.internalTargetHmac !== undefined &&
+            nextActiveReadTarget.internalTargetHmac === targetOpaqueHmac))
+      ) {
+        nextActiveReadTarget = null;
+        changed = true;
+      }
+      let nextActiveSearchTarget = entry.activeSearchTarget ?? null;
+      if (purgeSearch && nextActiveSearchTarget) {
+        nextActiveSearchTarget = null;
+        changed = true;
+      }
+
       if (changed) {
         this.entries.set(compositeKey, {
           ...entry,
-          trail: nextTrail,
-          lastWrite: nextLastWrite,
+          cursor: nextCursor,
+          trailBuckets: nextTrailBuckets,
+          lastWriteBuckets: nextLastWriteBuckets,
+          activeReadTarget: nextActiveReadTarget,
+          activeSearchTarget: nextActiveSearchTarget,
           note: nextNote,
           focus: nextFocus,
           declaredKeys: nextDeclaredKeys,
@@ -2465,9 +3642,38 @@ export class MindPulseStore {
    */
   saveSnapshot(filePath: string, nowMs = Date.now()): void {
     this.prune(nowMs);
+    const stripRamOnlyItem = (item: StoredTrailItem): StoredTrailItem => {
+      if (item.internalTargetHmac === undefined) return item;
+      const { internalTargetHmac: _omitHmac, ...clean } = item;
+      return clean;
+    };
     const entries = Array.from(this.entries.values())
       .filter((entry) => !entry.sessionTag.startsWith("~derived:"))
-      .map(({ externalSessionId: _omit, ...rest }) => rest);
+      .map(
+        ({
+          externalSessionId: _omit,
+          activeReadTarget: _omitActiveRead,
+          activeSearchTarget: _omitActiveSearch,
+          trailBuckets,
+          lastWriteBuckets,
+          ...rest
+        }) => {
+        const cleanTrailBuckets: Record<string, StoredTrailItem[]> =
+          Object.create(null);
+        for (const [bKey, list] of Object.entries(trailBuckets)) {
+          cleanTrailBuckets[bKey] = list.map(stripRamOnlyItem);
+        }
+        const cleanLastWriteBuckets: Record<string, StoredTrailItem> =
+          Object.create(null);
+        for (const [lwKey, lw] of Object.entries(lastWriteBuckets)) {
+          cleanLastWriteBuckets[lwKey] = stripRamOnlyItem(lw);
+        }
+        return {
+          ...rest,
+          trailBuckets: cleanTrailBuckets,
+          lastWriteBuckets: cleanLastWriteBuckets,
+        };
+      });
     const payload: SnapshotPayload = {
       version: PULSE_SNAPSHOT_VERSION,
       savedAt: new Date(nowMs).toISOString(),
@@ -2484,10 +3690,26 @@ export class MindPulseStore {
   }
 
   /**
-   * Reloads non-expired sessions from a previous clean shutdown snapshot (v3 only).
-   * Silently discards missing, corrupt, or older-version snapshots (disposable telemetry only).
+   * Reloads non-expired sessions from a previous clean shutdown snapshot (v5 only).
+   * Validates identity namespace consistency (`orgId\0actorId\0tokenId\0authKind`),
+   * `compositeKey`, and (when `db` is provided) authoritative token/OIDC identity
+   * ownership (`orgId`, `actorId`, `actorKind`, `boundRealmId`, active/non-disabled/non-noPulse),
+   * org/realm existence, cursor target validity & `seenMs` & non-secret/non-confidential/non-redacted
+   * invariants, and per-equivalence-class `trailBuckets` / `lastWriteBuckets` (re-keyed canonically).
+   * Silently discards missing, corrupt, or older-version (v4 and earlier) snapshots.
    */
-  loadSnapshot(filePath: string, nowMs = Date.now()): number {
+  loadSnapshot(
+    filePath: string,
+    nowOrOpts?: number | { db?: DbPort; nowMs?: number },
+  ): number {
+    const nowMs =
+      typeof nowOrOpts === "number"
+        ? nowOrOpts
+        : (nowOrOpts?.nowMs ?? Date.now());
+    const db =
+      typeof nowOrOpts === "object" && nowOrOpts !== null
+        ? nowOrOpts.db
+        : undefined;
     try {
       if (!fs.existsSync(filePath)) return 0;
       const raw = fs.readFileSync(filePath, "utf8");
@@ -2495,6 +3717,66 @@ export class MindPulseStore {
       if (parsed.version !== PULSE_SNAPSHOT_VERSION || !Array.isArray(parsed.entries)) {
         return 0;
       }
+
+      const allRealms = db ? db.listRealms() : [];
+      const allMounts = db ? db.listMounts() : [];
+      const realmById = new Map(allRealms.map((r) => [r.id, r]));
+      const rootRealmIdByOrg = new Map<string, string>();
+      for (const r of allRealms) {
+        if (r.path === "/") {
+          rootRealmIdByOrg.set(r.orgId, r.id);
+        }
+      }
+      const orgCache = new Map<string, ReturnType<DbPort["getOrg"]>>();
+      const scopeCache = new Map<
+        string,
+        { scope: AccessScope; ledgerSet: Set<string>; driveSet: Set<string> }
+      >();
+      const driveBaseNamesByRealm = new Map<string, Map<string, string>>();
+
+      const getCachedOrg = (orgId: string) => {
+        if (!db) return null;
+        if (orgCache.has(orgId)) return orgCache.get(orgId) ?? null;
+        const found = db.getOrg(orgId);
+        orgCache.set(orgId, found);
+        return found;
+      };
+      const getCachedScope = (orgId: string, boundRealmId: string, policy: "open" | "tree") => {
+        const key = `${orgId}\0${boundRealmId}`;
+        const existing = scopeCache.get(key);
+        if (existing) return existing;
+        const scope = resolveAccessScope({
+          realms: allRealms,
+          mounts: allMounts,
+          viewerRealmId: boundRealmId,
+          orgPolicy: policy,
+          includeDescendantSeabed: false,
+        });
+        const built = {
+          scope,
+          ledgerSet: new Set(scope.readableLedgerIds),
+          driveSet: new Set(scope.readableDriveIds),
+        };
+        scopeCache.set(key, built);
+        return built;
+      };
+      const getRealmDriveBaseNames = (realmId: string): Map<string, string> => {
+        const existing = driveBaseNamesByRealm.get(realmId);
+        if (existing) return existing;
+        const map = new Map<string, string>();
+        if (db) {
+          for (const meta of db.listDriveFilesMeta([realmId])) {
+            const base = meta.relPath.split("/").pop();
+            if (base) {
+              map.set(base.toLowerCase(), base);
+            }
+            map.set(meta.relPath.toLowerCase(), base ?? meta.relPath);
+          }
+        }
+        driveBaseNamesByRealm.set(realmId, map);
+        return map;
+      };
+
       let loaded = 0;
       for (const item of parsed.entries) {
         if (
@@ -2502,73 +3784,439 @@ export class MindPulseStore {
           typeof item.compositeKey !== "string" ||
           typeof item.principalNamespace !== "string" ||
           typeof item.orgId !== "string" ||
+          !item.orgId ||
+          typeof item.actorId !== "string" ||
+          !item.actorId.trim() ||
+          typeof item.boundRealmId !== "string" ||
+          !item.boundRealmId ||
           typeof item.homeRealmId !== "string" ||
           !item.homeRealmId ||
           !isValidEpochMs(item.lastSeenMs)
         ) {
           continue;
         }
+        if (
+          item.authKind !== undefined &&
+          item.authKind !== "cookie" &&
+          item.authKind !== "bearer"
+        ) {
+          continue;
+        }
+        const restoredAuthKind: PulseAuthKind =
+          item.authKind === "cookie" ? "cookie" : "bearer";
+        const isCookie = restoredAuthKind === "cookie";
         const restoredSessionTag =
-          typeof item.sessionTag === "string" ? item.sessionTag : "default";
+          typeof item.sessionTag === "string" && item.sessionTag.length > 0
+            ? item.sessionTag
+            : "default";
         if (restoredSessionTag.startsWith("~derived:")) {
           continue;
         }
-        const trail: StoredTrailItem[] = [];
-        if (Array.isArray(item.trail)) {
-          for (const rawItem of item.trail) {
-            if (trail.length >= MAX_TRAIL_ITEMS) break;
-            const parsedItem = sanitizeTrailItemFromSnapshot(rawItem);
-            if (parsedItem) trail.push(parsedItem);
+
+        // Strict structural identity verification: principalNamespace MUST match
+        // `buildPrincipalNamespace`: `${orgId}\0${actorId}\0${tokenId}\0${authKind}`
+        // and compositeKey MUST match `${principalNamespace}\0${sessionTag}`.
+        const nsParts = item.principalNamespace.split("\0");
+        const nsTokenId = nsParts[2] ?? "";
+        if (
+          nsParts.length !== 4 ||
+          nsParts[0] !== item.orgId ||
+          nsParts[1] !== item.actorId ||
+          !nsTokenId ||
+          nsParts[3] !== restoredAuthKind ||
+          item.compositeKey !== `${item.principalNamespace}\0${restoredSessionTag}`
+        ) {
+          continue;
+        }
+        if (
+          item.actorKind !== "human" &&
+          item.actorKind !== "agent" &&
+          item.actorKind !== "system"
+        ) {
+          continue;
+        }
+        const restoredActorKind = item.actorKind;
+
+        const effectiveHomeRealmId = isCookie
+          ? item.boundRealmId
+          : item.homeRealmId;
+
+        let dbScope: {
+          scope: AccessScope;
+          ledgerSet: Set<string>;
+          driveSet: Set<string>;
+        } | null = null;
+        let verifiedOrg: ReturnType<DbPort["getOrg"]> = null;
+        let verifiedWriteScope: "self" | "subtree" = "self";
+        let verifiedActorRole: "admin" | "member" = "member";
+        if (db) {
+          const org = getCachedOrg(item.orgId);
+          if (!org) continue;
+          verifiedOrg = org;
+          const boundRealm = realmById.get(item.boundRealmId);
+          const homeRealm = realmById.get(effectiveHomeRealmId);
+          if (
+            !boundRealm ||
+            boundRealm.orgId !== item.orgId ||
+            !homeRealm ||
+            homeRealm.orgId !== item.orgId
+          ) {
+            continue;
+          }
+          if (db.isActorDisabled(item.orgId, item.actorId)) {
+            continue;
+          }
+          const actorIdentities = db.listIdentitiesByActor(item.orgId, item.actorId);
+          if (
+            actorIdentities.length > 0 &&
+            actorIdentities.every((id) => id.disabledAt !== null)
+          ) {
+            continue;
+          }
+          const orgRootRealmId = rootRealmIdByOrg.get(item.orgId) ?? null;
+          verifiedActorRole =
+            db.getActor(item.orgId, item.actorId)?.role ?? "member";
+          if (nsTokenId !== "none") {
+            const tok = db.getToken(nsTokenId);
+            if (!tok) continue;
+            if (
+              tok.orgId !== item.orgId ||
+              tok.actorId.toLowerCase() !== item.actorId.toLowerCase() ||
+              tok.actorKind !== restoredActorKind ||
+              tok.revokedAt !== null ||
+              tok.noPulse === true
+            ) {
+              continue;
+            }
+            if (tok.expiresAt !== null) {
+              const expMs = Date.parse(tok.expiresAt);
+              if (!Number.isFinite(expMs) || expMs <= nowMs) {
+                continue;
+              }
+            }
+            const expectedBoundRealmId = tok.boundRealmId ?? orgRootRealmId;
+            if (
+              !expectedBoundRealmId ||
+              expectedBoundRealmId !== item.boundRealmId
+            ) {
+              continue;
+            }
+            verifiedWriteScope = isCookie
+              ? "self"
+              : tok.writeScope === "subtree"
+                ? "subtree"
+                : "self";
+          } else {
+            // No-token sessions in server mode are exclusively OIDC Cookie sessions
+            if (!isCookie) continue;
+            const matchedIdentity = actorIdentities.find((id) => {
+              if (id.disabledAt !== null) return false;
+              if (id.orgId !== item.orgId) return false;
+              if (id.actorId.toLowerCase() !== item.actorId.toLowerCase()) {
+                return false;
+              }
+              if (id.actorKind !== restoredActorKind) return false;
+              const expectedBoundRealmId = id.boundRealmId ?? orgRootRealmId;
+              return Boolean(
+                expectedBoundRealmId &&
+                  expectedBoundRealmId === item.boundRealmId,
+              );
+            });
+            if (!matchedIdentity) continue;
+          }
+
+          if (!isCookie) {
+            const homeWriteAccess = resolveWriteAccess({
+              realms: allRealms,
+              mounts: allMounts,
+              actor: {
+                id: item.actorId,
+                kind: restoredActorKind,
+                role: verifiedActorRole,
+              },
+              viewerRealmId: item.boundRealmId,
+              targetRealmId: effectiveHomeRealmId,
+              assetKind: "ledger",
+              orgPolicy: org.policy,
+              writeScope: verifiedWriteScope,
+              category: "content",
+            });
+            if (homeWriteAccess !== "write") {
+              continue;
+            }
+          }
+
+          dbScope = getCachedScope(item.orgId, item.boundRealmId, org.policy);
+        }
+
+        const restoredTurnPhase: TurnPhase =
+          !isCookie &&
+          (item.turnPhase === "in_turn" || item.turnPhase === "turn_ended")
+            ? item.turnPhase
+            : "none";
+        const restoredTrailTtlMs =
+          restoredTurnPhase === "turn_ended"
+            ? TURN_ENDED_EVICT_MS
+            : STALE_EVICT_MS;
+
+        // Re-key trailBuckets strictly by canonical `${realmId}\0${assetClass}\0${w|r}` (never trusting raw JSON keys)
+        const trailBuckets: Record<string, StoredTrailItem[]> =
+          Object.create(null);
+        const rawTrailBuckets = item.trailBuckets;
+        if (
+          rawTrailBuckets &&
+          typeof rawTrailBuckets === "object" &&
+          !Array.isArray(rawTrailBuckets)
+        ) {
+          for (const rawList of Object.values(rawTrailBuckets)) {
+            if (!Array.isArray(rawList)) continue;
+            for (const rawItem of rawList) {
+              const parsedItem = sanitizeTrailItemFromSnapshot(rawItem);
+              if (!parsedItem) continue;
+              if (nowMs - parsedItem.atMs > restoredTrailTtlMs) continue;
+              if (db && dbScope && verifiedOrg) {
+                const tiRealm = realmById.get(parsedItem.realmId);
+                if (!tiRealm || tiRealm.orgId !== item.orgId) continue;
+                const readable =
+                  parsedItem.assetClass === "drive"
+                    ? dbScope.driveSet.has(parsedItem.realmId)
+                    : dbScope.ledgerSet.has(parsedItem.realmId);
+                if (!readable) continue;
+                const tiWritable =
+                  resolveWriteAccess({
+                    realms: allRealms,
+                    mounts: allMounts,
+                    actor: {
+                      id: item.actorId,
+                      kind: restoredActorKind,
+                      role: verifiedActorRole,
+                    },
+                    viewerRealmId: item.boundRealmId,
+                    targetRealmId: parsedItem.realmId,
+                    assetKind: parsedItem.assetClass,
+                    orgPolicy: verifiedOrg.policy,
+                    writeScope: verifiedWriteScope,
+                    category: "content",
+                  }) === "write";
+                parsedItem.inWriteScope = tiWritable;
+              }
+              const canonicalKey = trailBucketKey(
+                parsedItem.realmId,
+                parsedItem.assetClass,
+                isWriteActionKind(parsedItem.kind),
+              );
+              const list = trailBuckets[canonicalKey] ?? [];
+              list.push(parsedItem);
+              trailBuckets[canonicalKey] = list;
+            }
+          }
+          for (const [bKey, list] of Object.entries(trailBuckets)) {
+            list.sort((a, b) => b.atMs - a.atMs);
+            trailBuckets[bKey] = list.slice(0, MAX_TRAIL_ITEMS);
           }
         }
-        const rawLastWrite = sanitizeTrailItemFromSnapshot(item.lastWrite);
-        const lastWrite =
-          rawLastWrite && isWriteActionKind(rawLastWrite.kind)
-            ? rawLastWrite
-            : null;
+
+        // Re-key lastWriteBuckets strictly by canonical `${realmId}\0${assetClass}`
+        const lastWriteBuckets: Record<string, StoredTrailItem> =
+          Object.create(null);
+        const rawLastWriteBuckets = item.lastWriteBuckets;
+        if (
+          rawLastWriteBuckets &&
+          typeof rawLastWriteBuckets === "object" &&
+          !Array.isArray(rawLastWriteBuckets)
+        ) {
+          for (const rawLw of Object.values(rawLastWriteBuckets)) {
+            const parsedLw = sanitizeTrailItemFromSnapshot(rawLw);
+            if (!parsedLw || !isWriteActionKind(parsedLw.kind)) continue;
+            if (nowMs - parsedLw.atMs > restoredTrailTtlMs) continue;
+            if (db && dbScope && verifiedOrg) {
+              const lwRealm = realmById.get(parsedLw.realmId);
+              const readable =
+                lwRealm !== undefined &&
+                lwRealm.orgId === item.orgId &&
+                (parsedLw.assetClass === "drive"
+                  ? dbScope.driveSet.has(parsedLw.realmId)
+                  : dbScope.ledgerSet.has(parsedLw.realmId));
+              const writable =
+                readable &&
+                resolveWriteAccess({
+                  realms: allRealms,
+                  mounts: allMounts,
+                  actor: {
+                    id: item.actorId,
+                    kind: restoredActorKind,
+                    role: verifiedActorRole,
+                  },
+                  viewerRealmId: item.boundRealmId,
+                  targetRealmId: parsedLw.realmId,
+                  assetKind: parsedLw.assetClass,
+                  orgPolicy: verifiedOrg.policy,
+                  writeScope: verifiedWriteScope,
+                  category: "content",
+                }) === "write";
+              if (!writable) continue;
+              parsedLw.inWriteScope = true;
+            }
+            const canonicalLwKey = writeBucketKey(
+              parsedLw.realmId,
+              parsedLw.assetClass,
+            );
+            const prev = lastWriteBuckets[canonicalLwKey];
+            if (!prev || parsedLw.atMs > prev.atMs) {
+              lastWriteBuckets[canonicalLwKey] = parsedLw;
+            }
+          }
+        }
+
         const safeNote =
-          typeof item.note === "string"
+          !isCookie && typeof item.note === "string"
             ? sanitizePulseNoteText(item.note)
             : null;
+        let restoredCursor = sanitizeCursorFromSnapshot(item.cursor);
+        if (restoredCursor && db && dbScope && verifiedOrg) {
+          const cursorRealm = realmById.get(restoredCursor.realmId);
+          if (!cursorRealm || cursorRealm.orgId !== item.orgId) {
+            restoredCursor = null;
+          } else {
+            const cursorReadable =
+              restoredCursor.assetClass === "drive"
+                ? dbScope.driveSet.has(restoredCursor.realmId)
+                : dbScope.ledgerSet.has(restoredCursor.realmId);
+            if (!cursorReadable) {
+              restoredCursor = null;
+            } else {
+              restoredCursor.inWriteScope =
+                !isCookie &&
+                resolveWriteAccess({
+                  realms: allRealms,
+                  mounts: allMounts,
+                  actor: {
+                    id: item.actorId,
+                    kind: restoredActorKind,
+                    role: verifiedActorRole,
+                  },
+                  viewerRealmId: item.boundRealmId,
+                  targetRealmId: restoredCursor.realmId,
+                  assetKind: restoredCursor.assetClass,
+                  orgPolicy: verifiedOrg.policy,
+                  writeScope: verifiedWriteScope,
+                  category: "content",
+                }) === "write";
+              if (restoredCursor.targetRef) {
+                let validated: {
+                  targetRef: string;
+                  assetClass: PulseAssetClass;
+                } | null = null;
+                const filePrefixMatch = /^file:(.+)$/i.exec(
+                  restoredCursor.targetRef,
+                );
+                if (filePrefixMatch) {
+                  if (dbScope.driveSet.has(restoredCursor.realmId)) {
+                    const candidate = filePrefixMatch[1]!.trim().toLowerCase();
+                    const baseMap = getRealmDriveBaseNames(restoredCursor.realmId);
+                    const matchedBase = baseMap.get(candidate);
+                    if (matchedBase) {
+                      const canonical = sanitizeTargetRef(`file:${matchedBase}`);
+                      if (canonical) {
+                        validated = { targetRef: canonical, assetClass: "drive" };
+                      }
+                    }
+                  }
+                  if (!validated) {
+                    validated = resolveCookieCursorRefForRealm({
+                      db,
+                      orgId: item.orgId,
+                      realms: allRealms,
+                      scope: dbScope.scope,
+                      targetRealmId: restoredCursor.realmId,
+                      rawRef: restoredCursor.targetRef,
+                    });
+                  }
+                } else {
+                  validated = resolveCookieCursorRefForRealm({
+                    db,
+                    orgId: item.orgId,
+                    realms: allRealms,
+                    scope: dbScope.scope,
+                    targetRealmId: restoredCursor.realmId,
+                    rawRef: restoredCursor.targetRef,
+                  });
+                }
+
+                if (validated) {
+                  restoredCursor = {
+                    ...restoredCursor,
+                    targetRef: validated.targetRef,
+                    assetClass: validated.assetClass,
+                  };
+                } else if (dbScope.ledgerSet.has(restoredCursor.realmId)) {
+                  const { targetRef: _omit, ...restCursor } = restoredCursor;
+                  restoredCursor = {
+                    ...restCursor,
+                    assetClass: "ledger",
+                  };
+                } else {
+                  restoredCursor = null;
+                }
+              }
+            }
+          }
+        }
+        const restoredLastCursorSeq =
+          typeof item.lastCursorSeq === "number" &&
+          Number.isSafeInteger(item.lastCursorSeq) &&
+          item.lastCursorSeq >= 0
+            ? item.lastCursorSeq
+            : 0;
         const restored: StoredPulse = {
           compositeKey: item.compositeKey,
           principalNamespace: item.principalNamespace,
           sessionTag: restoredSessionTag,
           parentSessionTag:
-            typeof item.parentSessionTag === "string" ? item.parentSessionTag : null,
+            !isCookie && typeof item.parentSessionTag === "string"
+              ? item.parentSessionTag
+              : null,
           externalSessionId: this.toExternalSessionId(item.compositeKey),
           orgId: item.orgId,
-          homeRealmId: item.homeRealmId,
-          lastNavRealmId:
-            typeof item.lastNavRealmId === "string" && item.lastNavRealmId
-              ? item.lastNavRealmId
-              : null,
-          actorId: typeof item.actorId === "string" ? item.actorId : "unknown",
+          boundRealmId: item.boundRealmId,
+          authKind: restoredAuthKind,
+          homeRealmId: effectiveHomeRealmId,
+          cursor: restoredCursor,
+          lastCursorSeq: restoredLastCursorSeq,
+          actorId: item.actorId,
           actorDisplayName: sanitizeActorDisplayName(
             typeof item.actorDisplayName === "string"
               ? item.actorDisplayName
               : null,
           ),
-          actorKind:
-            item.actorKind === "human" ||
-            item.actorKind === "agent" ||
-            item.actorKind === "system"
-              ? item.actorKind
-              : "agent",
-          clientHint: sanitizeClientHint(item.clientHint),
-          focus: Array.isArray(item.focus)
-            ? item.focus
-                .filter((x): x is string => typeof x === "string")
-                .map((x) => sanitizeFocusItem(x))
-                .filter((x): x is string => x !== null)
-                .slice(0, MAX_FOCUS_REFS)
-            : [],
-          declaredKeys: sanitizeStoredKeysFromSnapshot(item.declaredKeys),
+          actorKind: restoredActorKind,
+          clientHint: isCookie ? "browser" : sanitizeClientHint(item.clientHint),
+          focus:
+            !isCookie && Array.isArray(item.focus)
+              ? item.focus
+                  .filter((x): x is string => typeof x === "string")
+                  .map((x) => sanitizeFocusItem(x))
+                  .filter((x): x is string => x !== null)
+                  .slice(0, MAX_FOCUS_REFS)
+              : [],
+          declaredKeys: isCookie
+            ? []
+            : sanitizeStoredKeysFromSnapshot(item.declaredKeys),
           note: safeNote,
-          declaredMs: isValidEpochMs(item.declaredMs) ? item.declaredMs : null,
-          declaredMode: item.declaredMode === "working" ? "working" : "observing",
-          trail,
-          lastWrite,
+          declaredMs:
+            !isCookie && isValidEpochMs(item.declaredMs)
+              ? item.declaredMs
+              : null,
+          intentSeenMs:
+            !isCookie && isValidEpochMs(item.intentSeenMs)
+              ? item.intentSeenMs
+              : null,
+          declaredMode:
+            !isCookie && item.declaredMode === "working"
+              ? "working"
+              : "observing",
+          trailBuckets,
+          lastWriteBuckets,
           source:
             item.source === "observed" ||
             item.source === "hook" ||
@@ -2576,11 +4224,11 @@ export class MindPulseStore {
             item.source === "declared"
               ? item.source
               : "declared",
-          turnPhase:
-            item.turnPhase === "in_turn" || item.turnPhase === "turn_ended"
-              ? item.turnPhase
-              : "none",
-          turnEndedMs: isValidEpochMs(item.turnEndedMs) ? item.turnEndedMs : null,
+          turnPhase: restoredTurnPhase,
+          turnEndedMs:
+            !isCookie && isValidEpochMs(item.turnEndedMs)
+              ? item.turnEndedMs
+              : null,
           heartbeat: Boolean(item.heartbeat),
           lastSeenMs: item.lastSeenMs,
         };
@@ -2589,6 +4237,8 @@ export class MindPulseStore {
           restored.compositeKey,
           restored.principalNamespace,
           nowMs,
+          isCookie,
+          countTrailItemsInBuckets(restored.trailBuckets),
         );
         this.entries.set(restored.compositeKey, restored);
         loaded += 1;

@@ -50,6 +50,7 @@ import {
   type OidcConfig,
   type OrgPolicy,
   type Principal,
+  type PulseVisibility,
   type Sensitivity,
   type TokenWriteScope,
   type VerifyImportInput,
@@ -70,9 +71,11 @@ import {
   toPublicInvite,
 } from "./oidc.js";
 import {
+  getActorPulseVisibility,
   MindPulseStore,
   sanitizeClientHint,
   sanitizePulseHeaderNote,
+  setActorPulseVisibility,
 } from "./pulse.js";
 import { queryActorActivity } from "./actor-activity.js";
 import { ChangeWakeBus } from "./pump.js";
@@ -622,7 +625,7 @@ export async function startMindServer(
       options.workRegistry ?? WorkProviderRegistry.createDefault();
     const pulseStore = new MindPulseStore();
     const pulseSnapshotPath = path.join(homeDir, "pulse-snapshot.json");
-    pulseStore.loadSnapshot(pulseSnapshotPath);
+    pulseStore.loadSnapshot(pulseSnapshotPath, { db: engine.db });
     const touchThrottle = new TokenTouchThrottle();
     const inFlightImportTokens = new Set<string>();
     const uiSessions = new UiSessionManager();
@@ -721,6 +724,7 @@ export async function startMindServer(
       parentSessionTag: string | null;
       clientHint: string | null;
       pulseNote: string | null;
+      pulseRevalidate: boolean;
     } => {
       const rawClient = req.headers["x-meru-client"];
       const clientHint = sanitizeClientHint(
@@ -738,6 +742,12 @@ export async function startMindServer(
         principal.authKind !== "cookie" && typeof rawPulseNote === "string"
           ? sanitizePulseHeaderNote(rawPulseNote)
           : null;
+      const rawRevalidate = req.headers["x-meru-pulse-revalidate"];
+      const pulseRevalidate =
+        principal.authKind === "cookie" &&
+        typeof rawRevalidate === "string" &&
+        (rawRevalidate.trim() === "1" ||
+          rawRevalidate.trim().toLowerCase() === "true");
       const rawSession =
         req.headers["x-meru-session-id"] ??
         req.headers["mcp-session-id"] ??
@@ -754,6 +764,7 @@ export async function startMindServer(
           parentSessionTag,
           clientHint,
           pulseNote,
+          pulseRevalidate,
         };
       }
       if (workspaceHint) {
@@ -770,6 +781,7 @@ export async function startMindServer(
           parentSessionTag,
           clientHint,
           pulseNote,
+          pulseRevalidate,
         };
       }
       if (clientHint) {
@@ -778,6 +790,7 @@ export async function startMindServer(
           parentSessionTag,
           clientHint,
           pulseNote,
+          pulseRevalidate,
         };
       }
       return {
@@ -785,6 +798,7 @@ export async function startMindServer(
         parentSessionTag,
         clientHint,
         pulseNote,
+        pulseRevalidate,
       };
     };
 
@@ -808,13 +822,18 @@ export async function startMindServer(
         },
         ownsEngine: false,
       });
-      const { sessionTag, parentSessionTag, clientHint, pulseNote } =
-        extractPulseMeta(
-          req,
-          principal,
-          workspaceHint,
-          surfaceOpts?.fallbackSessionId,
-        );
+      const {
+        sessionTag,
+        parentSessionTag,
+        clientHint,
+        pulseNote,
+        pulseRevalidate,
+      } = extractPulseMeta(
+        req,
+        principal,
+        workspaceHint,
+        surfaceOpts?.fallbackSessionId,
+      );
       return withLivePulse(localSurface, {
         db: engine!.db,
         pulseStore,
@@ -823,6 +842,7 @@ export async function startMindServer(
         parentSessionTag,
         clientHint,
         pulseNote,
+        pulseRevalidate,
       });
     };
 
@@ -948,37 +968,83 @@ export async function startMindServer(
               return;
             }
 
-            // ---- v0.6.1 Editable Profile Display Name (Human Bearer OR Cookie with CSRF check) ----
+            // ---- v0.6.1 / v0.8.17 Editable Profile (displayName & pulseVisibility; Human Bearer OR Cookie with CSRF check) ----
             if (method === "POST" && pathname === "/v1/me/profile") {
               if (principal.actor.kind !== "human") {
                 throw new MindError(
                   "ACCESS_DENIED",
-                  "Only human principals can update their profile display name.",
+                  "Only human principals can update their profile.",
                 );
               }
               const body = await readJsonBody(req);
+              if (!body || typeof body !== "object" || Array.isArray(body)) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  "Request body must be a JSON object with displayName and/or pulseVisibility",
+                );
+              }
+              const rec = body as Record<string, unknown>;
+              const hasDisplayName = "displayName" in rec;
+              const hasPulseVisibility = "pulseVisibility" in rec;
+              if (!hasDisplayName && !hasPulseVisibility) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  "At least one of displayName or pulseVisibility must be provided",
+                );
+              }
               if (
-                !body ||
-                typeof body !== "object" ||
-                Array.isArray(body) ||
-                !("displayName" in body) ||
-                (body.displayName !== null && typeof body.displayName !== "string")
+                hasDisplayName &&
+                rec.displayName !== null &&
+                typeof rec.displayName !== "string"
               ) {
                 throw new MindError(
                   "INVALID_INPUT",
                   "displayName must be a string or null",
                 );
               }
-              const sanitized = sanitizeDisplayName(body.displayName);
-              const updated = engine!.db.setActorDisplayName(
-                orgId,
-                principal.actor.id,
-                sanitized,
-              );
+              if (
+                hasPulseVisibility &&
+                rec.pulseVisibility !== "scoped" &&
+                rec.pulseVisibility !== "private"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'pulseVisibility must be "scoped" or "private"',
+                );
+              }
+              let displayName: string | null;
+              let role: ActorRole;
+              if (hasDisplayName) {
+                const sanitized = sanitizeDisplayName(rec.displayName);
+                const updated = engine!.db.setActorDisplayName(
+                  orgId,
+                  principal.actor.id,
+                  sanitized,
+                );
+                displayName = updated.displayName;
+                role = updated.role;
+              } else {
+                const existingActor = engine!.db.getActor(orgId, principal.actor.id);
+                displayName =
+                  existingActor?.displayName ?? principal.actor.displayName ?? null;
+                role = existingActor?.role ?? principal.actor.role ?? "member";
+              }
+              const pulseVisibility: PulseVisibility = hasPulseVisibility
+                ? setActorPulseVisibility(
+                    engine!.db,
+                    orgId,
+                    principal.actor.id,
+                    rec.pulseVisibility as PulseVisibility,
+                  )
+                : getActorPulseVisibility(engine!.db, orgId, principal.actor.id);
+              if (hasPulseVisibility) {
+                detachWs?.broadcastPulseRefresh(orgId);
+              }
               sendJson(res, 200, {
                 actorId: principal.actor.id,
-                displayName: updated.displayName,
-                role: updated.role,
+                displayName,
+                role,
+                pulseVisibility,
               });
               return;
             }
@@ -2200,6 +2266,8 @@ export async function startMindServer(
                 sessionId?: string;
                 parentSessionId?: string | null;
                 realmRef?: string;
+                cursorRef?: string | null;
+                cursorSeq?: unknown;
                 focus?: string[];
                 keys?: string[];
                 note?: string | null;
@@ -2231,7 +2299,10 @@ export async function startMindServer(
               if (body.event === "session_end") {
                 const out = pulseStore.removeForPrincipal({
                   principal,
-                  sessionId: body.sessionId ?? headerSession,
+                  sessionId:
+                    typeof body.sessionId === "string"
+                      ? body.sessionId
+                      : headerSession,
                 });
                 sendJson(res, 200, out);
                 return;
@@ -2240,12 +2311,26 @@ export async function startMindServer(
               const pulse = pulseStore.declare({
                 db: engine!.db,
                 principal,
-                sessionId: body.sessionId ?? headerSession,
+                sessionId:
+                  body.sessionId !== undefined
+                    ? typeof body.sessionId === "string"
+                      ? body.sessionId
+                      : principal.authKind === "cookie"
+                        ? headerSession
+                        : (body.sessionId as string)
+                    : headerSession,
                 parentSessionId:
                   body.parentSessionId !== undefined
                     ? body.parentSessionId
                     : headerParent,
                 realmRef: body.realmRef,
+                cursorRef:
+                  body.cursorRef !== undefined
+                    ? typeof body.cursorRef === "string"
+                      ? body.cursorRef
+                      : null
+                    : undefined,
+                cursorSeq: body.cursorSeq,
                 focus: body.focus,
                 keys: body.keys,
                 note:
@@ -2253,7 +2338,11 @@ export async function startMindServer(
                     ? body.note
                     : (headerPulseNote ?? undefined),
                 clientHint:
-                  body.clientHint !== undefined ? body.clientHint : headerClient,
+                  body.clientHint !== undefined
+                    ? typeof body.clientHint === "string"
+                      ? body.clientHint
+                      : null
+                    : headerClient,
                 mode: body.mode,
                 source: body.source,
                 event: body.event,
@@ -2272,7 +2361,10 @@ export async function startMindServer(
               const querySession = sp.get("sessionId") ?? undefined;
               const out = pulseStore.removeForPrincipal({
                 principal,
-                sessionId: body.sessionId ?? querySession ?? headerSession,
+                sessionId:
+                  typeof body.sessionId === "string"
+                    ? body.sessionId
+                    : (querySession ?? headerSession),
               });
               sendJson(res, 200, out);
               return;

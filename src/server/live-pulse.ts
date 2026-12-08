@@ -23,6 +23,8 @@ export interface LivePulseSessionContext {
   clientHint: string | null;
   /** Optional sanitized Home Realm intent note decoded from `X-Meru-Pulse-Note` */
   pulseNote?: string | null;
+  /** Cookie-only Studio background revalidation hint decoded from `X-Meru-Pulse-Revalidate` */
+  pulseRevalidate?: boolean;
 }
 
 /**
@@ -46,6 +48,8 @@ export function withLivePulse(
     action?: PulseActionDetail | null;
     keys?: ReadonlyArray<string | PulseKeyInput>;
     targetRef?: string | null;
+    opaqueTargetId?: string | null;
+    updateCursor?: boolean;
   }): void => {
     if (ctx.principal.noPulse === true) return;
     try {
@@ -60,6 +64,9 @@ export function withLivePulse(
         action: opts?.action ?? null,
         keys: opts?.keys,
         targetRef: opts?.targetRef ?? null,
+        opaqueTargetId: opts?.opaqueTargetId ?? null,
+        updateCursor: opts?.updateCursor === true,
+        revalidating: ctx.pulseRevalidate === true,
         pulseNote: ctx.pulseNote ?? null,
       });
     } catch {
@@ -302,7 +309,7 @@ export function withLivePulse(
     async show(params): Promise<ShowResult> {
       const out = await inner.show(params);
       if (out.refType === "realm") {
-        safeObserve({ realmId: out.brief.realm.id });
+        safeObserve({ realmId: out.brief.realm.id, updateCursor: true });
         try {
           const activePeers = ctx.pulseStore.listActivePeersForRealm({
             db: ctx.db,
@@ -327,6 +334,7 @@ export function withLivePulse(
             action: { op: "inspect_object", target: objKey },
             keys: [{ key: objKey, ownerRealmId: out.card.object.realmId }],
             targetRef: objKey,
+            updateCursor: true,
           });
         } else {
           safeObserve();
@@ -361,13 +369,19 @@ export function withLivePulse(
                 ? extractDeterministicKeysFromText(entry.record.title)
                 : undefined,
             targetRef: safe ? entry.record.id : undefined,
+            opaqueTargetId: !safe ? entry.record.id : undefined,
+            updateCursor: true,
           });
         } else if (entry.kind === "seabed") {
+          const safe = isPublicOrInternal(entry.seabed.sensitivity);
           safeObserve({
             realmId: entry.seabed.realmId,
-            action: isPublicOrInternal(entry.seabed.sensitivity)
+            action: safe
               ? { op: "read_raw", rawKind: entry.seabed.kind }
               : { op: "read_raw" },
+            targetRef: safe ? entry.seabed.id : undefined,
+            opaqueTargetId: !safe ? entry.seabed.id : undefined,
+            updateCursor: true,
           });
         } else if (entry.kind === "distillation") {
           safeObserve({
@@ -377,6 +391,7 @@ export function withLivePulse(
               periodKey: entry.distillation.periodKey,
             },
             targetRef: entry.distillation.id,
+            updateCursor: true,
           });
         } else {
           safeObserve();
@@ -390,6 +405,7 @@ export function withLivePulse(
           action: { op: "read_file", target: baseName },
           keys: [`file:${baseName}`],
           targetRef: `file:${baseName}`,
+          updateCursor: true,
         });
         return out;
       }

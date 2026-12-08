@@ -852,7 +852,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
   });
 
   it("4. Snapshot v3 compatibility, round-trip, tamper overwrite, unknown op strip, and invalid known op drop", async () => {
-    expect(PULSE_SNAPSHOT_VERSION).toBe(3);
+    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     const srv = await startMindServer({
       homeDir: makeTempDir("meru-v087-snapshot-"),
@@ -907,7 +907,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       version: number;
       entries: Array<Record<string, unknown>>;
     };
-    expect(rawSnap.version).toBe(3);
+    expect(rawSnap.version).toBe(5);
 
     const store2 = new MindPulseStore();
     expect(store2.loadSnapshot(snapPath, t0 + 3000)).toBe(1);
@@ -927,66 +927,70 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     });
 
     // 4b. Mutate snapshot JSON to test all 4 reload edge cases in one shot:
-    //  - item 0: legacy v3 item WITHOUT `detail` -> keeps sanitized `summary`
-    //  - item 1: valid known `detail` with TAMPERED `summary`, `kind`, and `assetClass` -> overwritten from `detail`!
+    //  - item 0: legacy item WITHOUT `detail` -> keeps sanitized `summary`
+    //  - item 1: valid known `detail` with TAMPERED `summary`, `kind`, and `assetClass` -> overwritten from `detail` & re-keyed!
     //  - item 2: UNKNOWN future `op` -> strips `detail`, keeps sanitized `summary`
     //  - item 3: KNOWN `op` failing sanitization (secret query / invalid enum) -> DROPPED completely!
     const fakeSecret = ["sk", "proj", "TamperedSnapshotSecret999999"].join("-");
     const entry = rawSnap.entries[0]!;
-    entry.trail = [
-      {
-        realmId: rootRealm.id,
-        assetClass: "ledger",
-        atMs: t0 + 5000,
-        kind: "read",
-        summary: "legacy v0.8.6 summary",
-        keys: [],
-      },
-      {
-        realmId: rootRealm.id,
-        assetClass: "ledger", // tampered (read_file MUST force drive!)
-        atMs: t0 + 4000,
-        kind: "write", // tampered (read_file MUST force read!)
-        summary: "SPOOFED TAMPERED SUMMARY",
-        detail: { op: "read_file", target: "spec.md" },
-        keys: [],
-      },
-      {
-        realmId: rootRealm.id,
-        assetClass: "ledger",
-        atMs: t0 + 3000,
-        kind: "object",
-        summary: "future v0.9 action summary",
-        detail: { op: "future_v09_magic", target: "service:x" },
-        keys: [],
-      },
-      {
+    entry.trailBuckets = {
+      [`${rootRealm.id}\0ledger\0r`]: [
+        {
+          realmId: rootRealm.id,
+          assetClass: "ledger",
+          atMs: t0 + 5000,
+          kind: "read",
+          summary: "legacy v0.8.6 summary",
+          keys: [],
+        },
+        {
+          realmId: rootRealm.id,
+          assetClass: "ledger", // tampered (read_file MUST force drive!)
+          atMs: t0 + 4000,
+          kind: "write", // tampered (read_file MUST force read!)
+          summary: "SPOOFED TAMPERED SUMMARY",
+          detail: { op: "read_file", target: "spec.md" },
+          keys: [],
+        },
+        {
+          realmId: rootRealm.id,
+          assetClass: "ledger",
+          atMs: t0 + 3000,
+          kind: "object",
+          summary: "future v0.9 action summary",
+          detail: { op: "future_v09_magic", target: "service:x" },
+          keys: [],
+        },
+        {
+          realmId: rootRealm.id,
+          assetClass: "ledger",
+          atMs: t0 + 2000,
+          kind: "search",
+          summary: "innocent looking summary",
+          detail: { op: "search", query: fakeSecret },
+          keys: [],
+        },
+        {
+          realmId: rootRealm.id,
+          assetClass: "ledger",
+          atMs: t0 + 1000,
+          kind: "object",
+          summary: "bad state summary",
+          detail: { op: "set_object_state", target: "service:api", state: "corrupted" },
+          keys: [],
+        },
+      ],
+    };
+    entry.lastWriteBuckets = {
+      [`${rootRealm.id}\0ledger`]: {
         realmId: rootRealm.id,
         assetClass: "ledger",
         atMs: t0 + 2000,
-        kind: "search",
-        summary: "innocent looking summary",
-        detail: { op: "search", query: fakeSecret },
-        keys: [],
-      },
-      {
-        realmId: rootRealm.id,
-        assetClass: "ledger",
-        atMs: t0 + 1000,
         kind: "object",
-        summary: "bad state summary",
-        detail: { op: "set_object_state", target: "service:api", state: "corrupted" },
+        summary: "tampered lw",
+        detail: { op: "inspect_object", target: `service:${fakeSecret}` },
         keys: [],
       },
-    ];
-    entry.lastWrite = {
-      realmId: rootRealm.id,
-      assetClass: "ledger",
-      atMs: t0 + 2000,
-      kind: "object",
-      summary: "tampered lw",
-      detail: { op: "inspect_object", target: `service:${fakeSecret}` },
-      keys: [],
     };
     fs.writeFileSync(snapPath, JSON.stringify(rawSnap), "utf8");
 
@@ -1635,6 +1639,16 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       actorKind: "agent",
       boundRealmRef: "/beta",
     });
+    const dosTok = srv1.createToken({
+      actorId: "dos-bot",
+      actorKind: "agent",
+      boundRealmId: teamA.id,
+    });
+    const alphaTok = srv1.createToken({
+      actorId: "alpha-bot",
+      actorKind: "agent",
+      boundRealmId: teamA.id,
+    });
     await admin.close();
     await srv1.close();
 
@@ -1656,13 +1670,16 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       savedAt: new Date(nowMs).toISOString(),
       entries: [
         {
-          compositeKey: `${org.id}\0dos-bot\0tok_bad\0bearer\0s1`,
-          principalNamespace: `${org.id}\0dos-bot\0tok_bad\0bearer`,
+          compositeKey: `${org.id}\0dos-bot\0${dosTok.record.id}\0bearer\0s1`,
+          principalNamespace: `${org.id}\0dos-bot\0${dosTok.record.id}\0bearer`,
           sessionTag: "s1",
           parentSessionTag: null,
           orgId: org.id,
+          boundRealmId: teamA.id,
+          authKind: "bearer",
           homeRealmId: teamA.id,
-          lastNavRealmId: null,
+          cursor: null,
+          lastCursorSeq: 0,
           actorId: "dos-bot",
           actorDisplayName: "DoS Bot",
           actorKind: "agent",
@@ -1671,9 +1688,10 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
           declaredKeys: [],
           note: null,
           declaredMs: nowMs,
+          intentSeenMs: nowMs,
           declaredMode: "observing",
-          trail: [],
-          lastWrite: null,
+          trailBuckets: {},
+          lastWriteBuckets: {},
           source: "observed",
           turnPhase: "none",
           turnEndedMs: null,
@@ -1681,13 +1699,16 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
           lastSeenMs: 8_640_000_000_000_001, // Date.prototype.toISOString RangeError DoS probe!
         },
         {
-          compositeKey: `${org.id}\0alpha-bot\0tok_ok\0bearer\0s2`,
-          principalNamespace: `${org.id}\0alpha-bot\0tok_ok\0bearer`,
+          compositeKey: `${org.id}\0alpha-bot\0${alphaTok.record.id}\0bearer\0s2`,
+          principalNamespace: `${org.id}\0alpha-bot\0${alphaTok.record.id}\0bearer`,
           sessionTag: "s2",
           parentSessionTag: null,
           orgId: org.id,
+          boundRealmId: teamA.id,
+          authKind: "bearer",
           homeRealmId: teamA.id,
-          lastNavRealmId: null,
+          cursor: null,
+          lastCursorSeq: 0,
           actorId: "alpha-bot",
           actorDisplayName: "Alpha Bot",
           actorKind: "agent",
@@ -1696,70 +1717,75 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
           declaredKeys: [],
           note: "note \ud800 probe",
           declaredMs: 8_640_000_000_000_001, // must clamp to null
+          intentSeenMs: nowMs,
           declaredMode: "observing",
-          trail: [
-            {
+          trailBuckets: {
+            [`${teamA.id}\0ledger\0r`]: [
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: 8_640_000_000_000_001,
+                kind: "read",
+                summary: "out of range trail timestamp",
+                keys: [],
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: -10,
+                kind: "read",
+                summary: "negative trail timestamp",
+                keys: [],
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 500,
+                kind: "write",
+                summary: "forged action from malformed op",
+                detail: { op: 4 },
+                keys: [],
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 600,
+                kind: "write",
+                summary: "forged action from array detail",
+                detail: ["not-an-object"],
+                keys: [],
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // spoofed! must be clamped to "drive"
+                atMs: nowMs - 700,
+                kind: "read",
+                summary: "reading file:runbook.md",
+                detail: { op: "future_file_read", target: "runbook.md" },
+                targetRef: "file:runbook.md",
+                keys: [{ key: "file:runbook.md", ownerRealmId: null }],
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 800,
+                kind: "read",
+                summary: "inspecting service:alpha",
+                detail: { op: "inspect_object", target: "service:alpha" },
+                keys: [],
+              },
+            ],
+          },
+          lastWriteBuckets: {
+            [`${teamA.id}\0ledger`]: {
               realmId: teamA.id,
               assetClass: "ledger",
-              atMs: 8_640_000_000_000_001,
-              kind: "read",
-              summary: "out of range trail timestamp",
+              atMs: nowMs - 400,
+              kind: "write", // forged! settlePulseAction yields kind="search" -> MUST drop lastWrite!
+              summary: "forged lastWrite",
+              detail: { op: "search", query: "not a write" },
               keys: [],
             },
-            {
-              realmId: teamA.id,
-              assetClass: "ledger",
-              atMs: -10,
-              kind: "read",
-              summary: "negative trail timestamp",
-              keys: [],
-            },
-            {
-              realmId: teamA.id,
-              assetClass: "ledger",
-              atMs: nowMs - 500,
-              kind: "write",
-              summary: "forged action from malformed op",
-              detail: { op: 4 },
-              keys: [],
-            },
-            {
-              realmId: teamA.id,
-              assetClass: "ledger",
-              atMs: nowMs - 600,
-              kind: "write",
-              summary: "forged action from array detail",
-              detail: ["not-an-object"],
-              keys: [],
-            },
-            {
-              realmId: teamA.id,
-              assetClass: "ledger", // spoofed! must be clamped to "drive"
-              atMs: nowMs - 700,
-              kind: "read",
-              summary: "reading file:runbook.md",
-              detail: { op: "future_file_read", target: "runbook.md" },
-              targetRef: "file:runbook.md",
-              keys: [{ key: "file:runbook.md", ownerRealmId: null }],
-            },
-            {
-              realmId: teamA.id,
-              assetClass: "ledger",
-              atMs: nowMs - 800,
-              kind: "read",
-              summary: "inspecting service:alpha",
-              detail: { op: "inspect_object", target: "service:alpha" },
-              keys: [],
-            },
-          ],
-          lastWrite: {
-            realmId: teamA.id,
-            assetClass: "ledger",
-            atMs: nowMs - 400,
-            kind: "write", // forged! settlePulseAction yields kind="search" -> MUST drop lastWrite!
-            summary: "forged lastWrite",
-            detail: { op: "search", query: "not a write" },
-            keys: [],
           },
           source: "observed",
           turnPhase: "none",
@@ -2048,8 +2074,9 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     const readSess = pulseJson.pulses.find((p) => p.sessionTag === "sess-fffd-read")!;
     expect(readSess.trail[0]?.summary).toBe("reading entry");
     expect(readSess.trail[0]?.detail).toEqual({ op: "read_entry" });
-    const searchSess = pulseJson.pulses.find((p) => p.sessionTag === "sess-fffd-search")!;
-    expect(searchSess.trail).toEqual([]);
+    // Dropped secret search emits zero trail items and zero empty ghost session row
+    const searchSess = pulseJson.pulses.find((p) => p.sessionTag === "sess-fffd-search");
+    expect(searchSess).toBeUndefined();
 
     await admin.close();
   });
@@ -2175,8 +2202,8 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(afterRaw).not.toContain(written.record.id);
 
     const afterPulse = JSON.parse(afterRaw) as PulseListResult;
-    const afterB = afterPulse.pulses.find((p) => p.actorId === "agent-b")!;
-    expect(afterB.trail).toEqual([]);
+    // Agent B had ONLY the purged search item (no cursor/declaration) -> cleanly absent (zero ghost row)
+    expect(afterPulse.pulses.find((p) => p.actorId === "agent-b")).toBeUndefined();
     const afterC = afterPulse.pulses.find((p) => p.actorId === "agent-c")!;
     expect(afterC.note).toBeNull();
 
@@ -2259,6 +2286,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       actorKind: "agent",
       boundRealmRef: "/ledger-only",
     });
+    const srcBotTok = srv1.createToken({
+      actorId: "src-bot",
+      actorKind: "agent",
+      boundRealmId: teamA.id,
+    });
     await admin.close();
     await srv1.close();
 
@@ -2268,13 +2300,16 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       savedAt: new Date(nowMs).toISOString(),
       entries: [
         {
-          compositeKey: `${org.id}\0src-bot\0tok_src\0bearer\0s1`,
-          principalNamespace: `${org.id}\0src-bot\0tok_src\0bearer`,
+          compositeKey: `${org.id}\0src-bot\0${srcBotTok.record.id}\0bearer\0s1`,
+          principalNamespace: `${org.id}\0src-bot\0${srcBotTok.record.id}\0bearer`,
           sessionTag: "s1",
           parentSessionTag: null,
           orgId: org.id,
+          boundRealmId: teamA.id,
+          authKind: "bearer",
           homeRealmId: teamA.id,
-          lastNavRealmId: null,
+          cursor: null,
+          lastCursorSeq: 0,
           actorId: "src-bot",
           actorDisplayName: "Src Bot",
           actorKind: "agent",
@@ -2283,21 +2318,46 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
           declaredKeys: [],
           note: null,
           declaredMs: null,
+          intentSeenMs: null,
           declaredMode: "observing",
-          trail: [
-            {
-              // Forged known object op with file: target -> dropped by settlePulseAction
-              realmId: teamA.id,
-              assetClass: "ledger",
-              atMs: nowMs - 100,
-              kind: "read",
-              summary: "inspecting file:runbook.md",
-              detail: { op: "inspect_object", target: "file:runbook.md" },
-              targetRef: "file:runbook.md",
-              keys: [{ key: "file:runbook.md", ownerRealmId: null }],
-            },
-            {
-              // Forged known write_entry with file: targetRef/keys & spoofed assetClass="ledger" -> clamped to "drive"
+          trailBuckets: {
+            [`${teamA.id}\0ledger\0r`]: [
+              {
+                // Forged known object op with file: target -> dropped by settlePulseAction
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 100,
+                kind: "read",
+                summary: "inspecting file:runbook.md",
+                detail: { op: "inspect_object", target: "file:runbook.md" },
+                targetRef: "file:runbook.md",
+                keys: [{ key: "file:runbook.md", ownerRealmId: null }],
+              },
+              {
+                // Forged known write_entry with file: targetRef/keys & spoofed assetClass="ledger" -> clamped to "drive"
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 200,
+                kind: "write",
+                summary: 'wrote finding: "Normal note"',
+                detail: { op: "write_entry", recordKind: "finding", title: "Normal note" },
+                targetRef: "file:secret-roadmap.md",
+                keys: [{ key: "file:secret-roadmap.md", ownerRealmId: null }],
+              },
+              {
+                // Clean ledger item that SHOULD remain visible to ledger-only mount
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 300,
+                kind: "read",
+                summary: "inspecting service:core",
+                detail: { op: "inspect_object", target: "service:core" },
+                keys: [],
+              },
+            ],
+          },
+          lastWriteBuckets: {
+            [`${teamA.id}\0ledger`]: {
               realmId: teamA.id,
               assetClass: "ledger",
               atMs: nowMs - 200,
@@ -2307,26 +2367,6 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
               targetRef: "file:secret-roadmap.md",
               keys: [{ key: "file:secret-roadmap.md", ownerRealmId: null }],
             },
-            {
-              // Clean ledger item that SHOULD remain visible to ledger-only mount
-              realmId: teamA.id,
-              assetClass: "ledger",
-              atMs: nowMs - 300,
-              kind: "read",
-              summary: "inspecting service:core",
-              detail: { op: "inspect_object", target: "service:core" },
-              keys: [],
-            },
-          ],
-          lastWrite: {
-            realmId: teamA.id,
-            assetClass: "ledger",
-            atMs: nowMs - 200,
-            kind: "write",
-            summary: 'wrote finding: "Normal note"',
-            detail: { op: "write_entry", recordKind: "finding", title: "Normal note" },
-            targetRef: "file:secret-roadmap.md",
-            keys: [{ key: "file:secret-roadmap.md", ownerRealmId: null }],
           },
           source: "observed",
           turnPhase: "none",
@@ -2558,10 +2598,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(afterRaw).toContain("Review 网关 capacity");
 
     const afterPulse = JSON.parse(afterRaw) as PulseListResult;
-    expect(afterPulse.pulses.find((p) => p.actorId === "c6-searcher")!.trail).toEqual([]);
+    // Search-only sessions whose search trails were purged emit zero empty ghost rows
+    expect(afterPulse.pulses.find((p) => p.actorId === "c6-searcher")).toBeUndefined();
     expect(
-      afterPulse.pulses.find((p) => p.actorId === "c6-shifted-searcher")!.trail,
-    ).toEqual([]);
+      afterPulse.pulses.find((p) => p.actorId === "c6-shifted-searcher"),
+    ).toBeUndefined();
     const bystanderAfter = afterPulse.pulses.find((p) => p.actorId === "c6-bystander")!;
     expect(bystanderAfter.note).toBeNull();
     expect(bystanderAfter.focus).toEqual(["/cases", "service:网关"]);
@@ -2632,6 +2673,11 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       actorKind: "agent",
       boundRealmRef: "/ledger-mount",
     });
+    const ownerBotTok = srv1.createToken({
+      actorId: "owner-bot",
+      actorKind: "agent",
+      boundRealmId: srcRealm.id,
+    });
     await admin.close();
     await srv1.close();
 
@@ -2641,13 +2687,16 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       savedAt: new Date(nowMs).toISOString(),
       entries: [
         {
-          compositeKey: `${org.id}\0owner-bot\0tok_own\0bearer\0s1`,
-          principalNamespace: `${org.id}\0owner-bot\0tok_own\0bearer`,
+          compositeKey: `${org.id}\0owner-bot\0${ownerBotTok.record.id}\0bearer\0s1`,
+          principalNamespace: `${org.id}\0owner-bot\0${ownerBotTok.record.id}\0bearer`,
           sessionTag: "s1",
           parentSessionTag: null,
           orgId: org.id,
+          boundRealmId: srcRealm.id,
+          authKind: "bearer",
           homeRealmId: srcRealm.id,
-          lastNavRealmId: null,
+          cursor: null,
+          lastCursorSeq: 0,
           actorId: "owner-bot",
           actorDisplayName: "Owner Bot",
           actorKind: "agent",
@@ -2656,68 +2705,71 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
           declaredKeys: [],
           note: null,
           declaredMs: null,
+          intentSeenMs: null,
           declaredMode: "observing",
-          trail: [
-            {
-              realmId: srcRealm.id,
-              assetClass: "ledger", // spoofed!
-              atMs: nowMs - 100,
-              kind: "read",
-              summary: "Opened private-drive-marker.md", // omits `file:`!
-              detail: {
-                op: "future_read_file",
-                target: "file:private-drive-marker.md",
+          trailBuckets: {
+            [`${srcRealm.id}\0ledger\0r`]: [
+              {
+                realmId: srcRealm.id,
+                assetClass: "ledger", // spoofed!
+                atMs: nowMs - 100,
+                kind: "read",
+                summary: "Opened private-drive-marker.md", // omits `file:`!
+                detail: {
+                  op: "future_read_file",
+                  target: "file:private-drive-marker.md",
+                },
+                keys: [], // empty, no targetRef!
               },
-              keys: [], // empty, no targetRef!
-            },
-            {
-              realmId: srcRealm.id,
-              assetClass: "ledger", // spoofed with nested object/array `file:`!
-              atMs: nowMs - 150,
-              kind: "read",
-              summary: "Opened deep-drive.md",
-              detail: {
-                op: "future_valid_operation",
-                meta: { source: ["file:deep-drive.md"] },
+              {
+                realmId: srcRealm.id,
+                assetClass: "ledger", // spoofed with nested object/array `file:`!
+                atMs: nowMs - 150,
+                kind: "read",
+                summary: "Opened deep-drive.md",
+                detail: {
+                  op: "future_valid_operation",
+                  meta: { source: ["file:deep-drive.md"] },
+                },
+                keys: [],
               },
-              keys: [],
-            },
-            {
-              realmId: srcRealm.id,
-              assetClass: "ledger", // spoofed at depth > 8 -> fail-closed to drive!
-              atMs: nowMs - 160,
-              kind: "read",
-              summary: "Opened depth10-drive.md",
-              detail: {
-                op: "future_read",
-                nested: { v: { v: { v: { v: { v: { v: { v: { v: "file:depth10-drive.md" } } } } } } } },
+              {
+                realmId: srcRealm.id,
+                assetClass: "ledger", // spoofed at depth > 8 -> fail-closed to drive!
+                atMs: nowMs - 160,
+                kind: "read",
+                summary: "Opened depth10-drive.md",
+                detail: {
+                  op: "future_read",
+                  nested: { v: { v: { v: { v: { v: { v: { v: { v: "file:depth10-drive.md" } } } } } } } },
+                },
+                keys: [],
               },
-              keys: [],
-            },
-            {
-              realmId: srcRealm.id,
-              assetClass: "ledger", // known op with extra raw file: provenance field -> fail-closed to drive!
-              atMs: nowMs - 170,
-              kind: "read",
-              summary: "inspecting service:extra-ref",
-              detail: {
-                op: "inspect_object",
-                target: "service:extra-ref",
-                sourceRef: "file:/qa/runbook.md",
+              {
+                realmId: srcRealm.id,
+                assetClass: "ledger", // known op with extra raw file: provenance field -> fail-closed to drive!
+                atMs: nowMs - 170,
+                kind: "read",
+                summary: "inspecting service:extra-ref",
+                detail: {
+                  op: "inspect_object",
+                  target: "service:extra-ref",
+                  sourceRef: "file:/qa/runbook.md",
+                },
+                keys: [],
               },
-              keys: [],
-            },
-            {
-              realmId: srcRealm.id,
-              assetClass: "ledger",
-              atMs: nowMs - 200,
-              kind: "read",
-              summary: "inspecting service:visible",
-              detail: { op: "inspect_object", target: "service:visible" },
-              keys: [],
-            },
-          ],
-          lastWrite: null,
+              {
+                realmId: srcRealm.id,
+                assetClass: "ledger",
+                atMs: nowMs - 200,
+                kind: "read",
+                summary: "inspecting service:visible",
+                detail: { op: "inspect_object", target: "service:visible" },
+                keys: [],
+              },
+            ],
+          },
+          lastWriteBuckets: {},
           source: "observed",
           turnPhase: "none",
           turnEndedMs: null,

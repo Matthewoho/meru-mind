@@ -1190,15 +1190,15 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
   });
 
   it("4. v0.8.12 release invariants: version parity, Schema v17 (31 tables, 37 indexes, 0 sqlite_stat%), MCP 7 tools <= 6000, TOP_LEVEL_HELP <= 30, SKILL.md 25 lines unchanged & OSS hygiene", async () => {
-    expect(PULSE_SNAPSHOT_VERSION).toBe(3);
+    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.8.16");
-    expect(MERU_MIND_VERSION).toBe("0.8.16");
+    expect(pkg.version).toBe("0.8.17");
+    expect(MERU_MIND_VERSION).toBe("0.8.17");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.8.16"',
+      'return "0.8.17"',
     );
 
     for (const rel of [
@@ -1208,7 +1208,8 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       "docs/deployment-and-frontend.md",
     ]) {
       const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.16}");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.17}");
+      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.16");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.13");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.12");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.11");
@@ -1218,18 +1219,20 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       "## [0.8.12] - 2026-12-04",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain(
-      "Known Limitations (`v0.8.16`)",
+      "Known Limitations (`v0.8.17`)",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.12`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.13`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.16`**:");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.17`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.14`**:");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain(
-      "已知局限（`v0.8.16`）",
+      "已知局限（`v0.8.17`）",
     );
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.12`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.13`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.16`**：");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.17`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.14`**：");
 
     // Schema v17, 31 tables, 37 indexes, 0 sqlite_stat%

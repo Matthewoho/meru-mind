@@ -41,6 +41,7 @@ import {
 import { UNFILED_RECORD_KINDS_SET } from "./engine/unfiled.js";
 import { buildWriteRecordPayload } from "./engine/content-hash.js";
 import { ChangeWakeBus, MindPump } from "./server/pump.js";
+import { getActorPulseVisibility } from "./server/pulse.js";
 import {
   createAuthToken,
   isPrincipalTokenActive,
@@ -336,6 +337,14 @@ export class LocalMindSurface implements MindSurface {
     if (res.latestSeq > this.lastReadSeq) {
       this.lastReadSeq = res.latestSeq;
     }
+    const pulseVisibility =
+      this.principal.actor.kind === "human"
+        ? getActorPulseVisibility(
+            this.engine.db,
+            this.principal.orgId,
+            this.principal.actor.id,
+          )
+        : "scoped";
     return {
       ...res,
       store: {
@@ -352,6 +361,7 @@ export class LocalMindSurface implements MindSurface {
           this.principal.authKind !== "cookie",
       },
       ...(this.principal.noPulse ? { noPulse: true } : {}),
+      ...(pulseVisibility === "private" ? { pulseVisibility: "private" as const } : {}),
       ...(this.principal.strictAbout ? { strictAbout: true } : {}),
       ...(this.principal.requireAbout ? { requireAbout: true } : {}),
     };

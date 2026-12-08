@@ -238,7 +238,9 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
     });
     expect([403, 404]).toContain(declSibling.status);
 
-    // 4. Subtree agent passively reading ancestor (/) or @mount MUST NOT record into those realms
+    // 4. Subtree agent passively reading ancestor (/) or @mount stays anchored to /ops;
+    //    authorized Readers(R) ∩ Legal(/ops) (e.g. root admin) see the read trail & cursor,
+    //    while unrelated sibling /external sees ZERO covert channel!
     const subtreeReader = await RemoteMindSurface.connect({
       baseUrl: srv.url,
       token: subtreeTok.token,
@@ -259,10 +261,25 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
     expect(readerRow).toBeDefined();
     expect(readerRow!.realmId).toBe(ops.id);
     expect(readerRow!.realmId).not.toBe(mountedLeaf.id);
-    expect(JSON.stringify(readerRow)).not.toContain("ROOT_ANCESTOR_FINDING_C1");
-    expect(JSON.stringify(readerRow)).not.toContain("MOUNTED_LEAF_SECRET_C1");
+    expect(readerRow!.cursor?.realmId).toBe(mountedLeaf.id);
+    expect(readerRow!.trail.some((t) => t.summary.includes("ROOT_ANCESTOR_FINDING_C1"))).toBe(true);
+    expect(readerRow!.trail.some((t) => t.summary.includes("MOUNTED_LEAF_SECRET_C1"))).toBe(true);
 
-    // 5. Self-token bound to /ops MUST be rejected (403) on child declare & MUST NOT record child observe
+    // Unrelated sibling /external/shared viewer MUST NOT see /ops agent (fails Legal(/ops))
+    const mountedView = (await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${mountedTok.token}` },
+      })
+    ).json()) as PulseListResult;
+    expect(
+      mountedView.pulses.some((p) => p.actorId === "ops-subtree-agent"),
+    ).toBe(false);
+    expect(
+      mountedView.pulses.some((p) => p.sessionTag === "subtree-reader"),
+    ).toBe(false);
+
+    // 5. Self-token bound to /ops MUST still be rejected (403) on child Bearer declare;
+    //    passive read of /ops/sub keeps realmId anchored to /ops and stays hidden from /ops/other
     const selfDeclChild = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: {
@@ -291,7 +308,20 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
     );
     expect(selfRow).toBeDefined();
     expect(selfRow!.realmId).toBe(ops.id);
-    expect(JSON.stringify(selfRow)).not.toContain("Subtree child deployment check");
+    expect(selfRow!.cursor?.realmId).toBe(opsSub.id);
+
+    const otherSiblingTok = await admin.createToken({
+      actorId: "ops-other-viewer",
+      actorKind: "agent",
+      boundRealmRef: "/ops/other",
+    });
+    const otherSiblingRaw = await (
+      await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${otherSiblingTok.token}` },
+      })
+    ).text();
+    expect(otherSiblingRaw).not.toContain("Subtree child deployment check");
+    expect(otherSiblingRaw).not.toContain("/ops/sub");
 
     await mountedSurf.close();
     await subtreeSurf.close();
@@ -349,7 +379,8 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
 
     const cookiePair = await mintCookiePair(srv.url, opsHumanTok.token);
 
-    // HTTP Cookie declare on /ops/sub MUST return 403 (downgraded to self)
+    // HTTP Cookie cursor-only POST on readable read-only child /ops/sub succeeds (200) with zero intent layer,
+    // while actual Cookie write to /ops/sub still fails 403 (effectiveWriteScope stays downgraded to self)
     const cookieDeclSub = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: {
@@ -357,11 +388,28 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
         Origin: srv.url,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ sessionId: "cookie-sess", realmRef: "/ops/sub" }),
+      body: JSON.stringify({
+        sessionId: "cookie-sess",
+        realmRef: "/ops/sub",
+        note: "should-be-stripped",
+        mode: "working",
+      }),
     });
-    expect(cookieDeclSub.status).toBe(403);
+    expect(cookieDeclSub.status).toBe(200);
+    const cookieDeclSubJson = (await cookieDeclSub.json()) as {
+      realmPath: string;
+      sessionTag: string | null;
+      note: string | null;
+      mode: string;
+      cursor: { realmPath: string } | null;
+    };
+    expect(cookieDeclSubJson.realmPath).toBe("/ops/sub");
+    expect(cookieDeclSubJson.cursor?.realmPath).toBe("/ops/sub");
+    expect(cookieDeclSubJson.sessionTag).toBeNull();
+    expect(cookieDeclSubJson.note).toBeNull();
+    expect(cookieDeclSubJson.mode).toBe("observing");
 
-    // HTTP Cookie declare on bound /ops succeeds (200)
+    // HTTP Cookie cursor-only POST on bound /ops succeeds (200)
     const cookieDeclSelf = await fetch(`${srv.url}/v1/pulse`, {
       method: "POST",
       headers: {
@@ -374,7 +422,8 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
     expect(cookieDeclSelf.status).toBe(200);
 
     // Direct defense-in-depth test: even if a Cookie Principal object still carries writeScope: "subtree",
-    // effectiveWriteScope() downgrades it to "self" and MindPulseStore rejects child declare & observe!
+    // effectiveWriteScope() downgrades it to "self", Cookie declare stays cursor-only (strips intent),
+    // and passive Cookie observe never moves cursor or leaks to unreadable siblings!
     const forgedCookiePrincipal: Principal = {
       tokenId: opsHumanTok.record.id,
       orgId: srv.orgId,
@@ -387,14 +436,20 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
     expect(effectiveWriteScope(forgedCookiePrincipal)).toBe("self");
 
     const store = new MindPulseStore();
-    expect(() =>
-      store.declare({
-        db: srv.engine.db,
-        principal: forgedCookiePrincipal,
-        sessionId: "forged-cookie-decl",
-        realmRef: "/ops/sub",
-      }),
-    ).toThrow(/read-only realm/i);
+    const directCookieDecl = store.declare({
+      db: srv.engine.db,
+      principal: forgedCookiePrincipal,
+      sessionId: "forged-cookie-decl",
+      realmRef: "/ops/sub",
+      note: "stripped-note",
+      keys: ["ENG-999"],
+      mode: "working",
+    });
+    expect(directCookieDecl.cursor?.realmId).toBe(opsSub.id);
+    expect(directCookieDecl.note).toBeNull();
+    expect(directCookieDecl.keys).toEqual([]);
+    expect(directCookieDecl.mode).toBe("observing");
+    expect(directCookieDecl.sessionTag).toBeNull();
 
     store.observe({
       db: srv.engine.db,
@@ -403,18 +458,20 @@ describe("v0.8.2 Track 1 C1 — Pulse unified resolveWriteAccess & shared effect
       realmId: opsSub.id,
       activity: `reading "${subEntry.record.title}"`,
       keys: ["service:secret-sub"],
+      updateCursor: true,
     });
     const visible = store.listVisible({
       db: srv.engine.db,
       principal: forgedCookiePrincipal,
     });
-    const obsRow = visible.find((p) => p.sessionTag === "forged-cookie-obs");
+    const obsRow = visible.find(
+      (p) => p.actorId === "ops-lead" && p.cursor === null,
+    );
     expect(obsRow).toBeDefined();
-    expect(obsRow!.realmId).toBe(ops.id);
-    expect(obsRow!.activity).toBeNull();
-    expect(obsRow!.keys).toEqual([]);
-    expect(JSON.stringify(obsRow)).not.toContain("SUB_ONLY_COOKIE_GUARD_C1");
-    expect(JSON.stringify(obsRow)).not.toContain("service:secret-sub");
+    expect(obsRow!.sessionTag).toBeNull();
+    // Cookie passive observe MUST NEVER move cursor
+    expect(obsRow!.cursor).toBeNull();
+    expect(obsRow!.trail.some((t) => t.summary.includes("SUB_ONLY_COOKIE_GUARD_C1"))).toBe(true);
 
     await opsHumanSurf.close();
     await admin.close();
@@ -543,7 +600,9 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
     expect(siblingRow!.realmPath).toBe("/ops");
     expect(siblingRow!.note).toBeNull();
     expect(siblingRow!.focus).toEqual([]);
-    expect(siblingRow!.lastWrite).toBeNull();
+    // Under per-equivalence-class lastWriteBuckets, the hidden /ops/sub write NEVER clobbers /ops's visible lastWrite!
+    expect(siblingRow!.lastWrite?.realmPath).toBe("/ops");
+    expect(siblingRow!.lastWrite?.summary).toContain("SHARED_PARENT_NOTICE");
     expect(siblingRow!.trail.every((t) => t.realmPath === "/ops")).toBe(true);
     expect(siblingRow!.trail.some((t) => t.summary.includes("SHARED_PARENT_NOTICE"))).toBe(true);
 
@@ -627,9 +686,19 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
     expect(pinRow1.lastWrite?.kind).toBe("write");
     expect(pinRow1.activity).toContain("Pinned write decision");
 
-    // Perform 6 substantive reads (pushes the write out of 5-item trail, but lastWrite MUST stay pinned!)
-    for (let i = 0; i < 6; i += 1) {
-      await worker.show({ ref: written.record.id });
+    // Perform 6 distinct substantive reads (pushes the write out of 5-item trail, while lastWrite stays pinned!)
+    const distinctIds: string[] = [written.record.id];
+    for (let i = 0; i < 5; i += 1) {
+      const seeded = await admin.write({
+        in: "/ops",
+        kind: "finding",
+        title: `Readable ops note ${i}`,
+        body: `Seeded entry ${i}.`,
+      });
+      distinctIds.push(seeded.record.id);
+    }
+    for (const entryId of distinctIds) {
+      await worker.show({ ref: entryId });
     }
     const afterReads = (await (
       await fetch(`${srv.url}/v1/pulse`, {
@@ -685,11 +754,30 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
       mode: "working",
       nowMs: t0 + 10 * 60_000,
     });
-    // Session A runs navigation-only `ls` at t=+20m
+    // Session A runs navigation-only `ls` (no cursor update) at t=+20m: does NOT move lastSeenAt or lastActionAt
     store.observe({
       db: srv.engine.db,
       principal: pA,
       sessionTag: "sess-a",
+      nowMs: t0 + 20 * 60_000,
+    });
+    const afterBareLs = store.listVisible({
+      db: srv.engine.db,
+      principal: pA,
+      nowMs: t0 + 20 * 60_000,
+    });
+    const rowABare = afterBareLs.find((p) => p.sessionTag === "sess-a")!;
+    expect(rowABare.lastSeenAt).toBe(new Date(t0).toISOString());
+    expect(rowABare.lastActionAt).toBe(new Date(t0).toISOString());
+
+    // Session A runs explicit `show /ops` cursor refresh (`updateCursor: true`) at t=+20m:
+    // refreshes cursor.seenMs -> lastSeenAt without freshening lastActionAt or outranking Session B!
+    store.observe({
+      db: srv.engine.db,
+      principal: pA,
+      sessionTag: "sess-a",
+      realmId: ops.id,
+      updateCursor: true,
       nowMs: t0 + 20 * 60_000,
     });
 
@@ -830,7 +918,7 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
       version: number;
     };
     expect(savedRaw.version).toBe(PULSE_SNAPSHOT_VERSION);
-    expect(savedRaw.version).toBe(3);
+    expect(savedRaw.version).toBe(5);
 
     const store2 = new MindPulseStore();
     expect(store2.loadSnapshot(snapPath, t0 + 20_000)).toBe(1);
