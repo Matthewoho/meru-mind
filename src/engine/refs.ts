@@ -307,7 +307,7 @@ export function parseRefSyntax(rawInput: string): ParsedRef {
   if (!raw || /\s/.test(raw)) {
     throw new MindError(
       "INVALID_REF",
-      `Invalid reference "${rawInput}". Expected /realm, @mounted/<alias>, <kind>:<name>, rec_.../sea_..., or file:/<realm>/<path>.`,
+      `Invalid reference "${rawInput}". Expected /realm, @mounted/<alias>, <kind>:<name>, rec_.../sea_.../att_..., or file:/<realm>/<path>.`,
       { try: "meru-mind tree /" },
     );
   }
@@ -499,7 +499,7 @@ export function parseRefSyntax(rawInput: string): ParsedRef {
 
   throw new MindError(
     "INVALID_REF",
-    `Invalid reference "${raw}". Expected /realm, @mounted/<alias>, <kind>:<name>, rec_.../sea_..., or file:/<realm>/<path>.`,
+    `Invalid reference "${raw}". Expected /realm, @mounted/<alias>, <kind>:<name>, rec_.../sea_.../att_..., or file:/<realm>/<path>.`,
     { try: "meru-mind tree /" },
   );
 }

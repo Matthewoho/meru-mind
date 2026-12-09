@@ -7926,6 +7926,37 @@ export class SqliteDb implements DbPort {
     return out;
   }
 
+  countActiveAttachmentsByEntryIds(
+    orgId: string,
+    entryIds: string[],
+  ): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!orgId || entryIds.length === 0) return out;
+    const unique = Array.from(
+      new Set(entryIds.filter((id) => typeof id === "string" && id.length > 0)),
+    );
+    if (unique.length === 0) return out;
+    const CHUNK = 400;
+    for (let i = 0; i < unique.length; i += CHUNK) {
+      const chunk = unique.slice(i, i + CHUNK);
+      const rows = this.db
+        .prepare(
+          `SELECT entry_id, COUNT(*) AS cnt
+           FROM entry_blobs
+           WHERE org_id = ? AND redacted_at IS NULL AND entry_id IN (${placeholders(chunk.length)})
+           GROUP BY entry_id`,
+        )
+        .all(orgId, ...chunk) as Array<{ entry_id: string; cnt: number }>;
+      for (const r of rows) {
+        const cnt = Number(r.cnt ?? 0);
+        if (Number.isInteger(cnt) && cnt > 0) {
+          out.set(String(r.entry_id), cnt);
+        }
+      }
+    }
+    return out;
+  }
+
   getEntryBlobById(attId: string): EntryAttachmentRecord | null {
     const row = this.db
       .prepare(`SELECT * FROM entry_blobs WHERE id = ?`)

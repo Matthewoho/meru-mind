@@ -270,6 +270,7 @@ const VOCAB = {
 
     // Attachments
     attachmentsLabel: "Attachments",
+    attachmentsCountTooltip: (n) => n === 1 ? "1 attachment" : (String(n) + " attachments"),
     attachmentDownload: "Download",
     attachmentOpenNewTab: "Open in new tab",
     attachmentClosePreview: "Close preview (Esc)",
@@ -851,6 +852,7 @@ const VOCAB = {
 
     // Attachments
     attachmentsLabel: "附件",
+    attachmentsCountTooltip: (n) => String(n) + " 个附件",
     attachmentDownload: "下载",
     attachmentOpenNewTab: "在新标签页打开",
     attachmentClosePreview: "关闭预览 (Esc)",
@@ -1414,6 +1416,9 @@ const ICONS = {
     "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z",
     "M14 3v5h5",
   ], size),
+  paperclip: (size = 12) => makeSvg([
+    "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48",
+  ], size),
   download: (size = 15) => makeSvg([
     "M12 4v11",
     "M7.5 10.5L12 15l4.5-4.5",
@@ -1872,6 +1877,34 @@ function entryAttachmentsSignature(entry) {
     .join("|");
 }
 
+function entryChainSignature(chain) {
+  if (!chain || !Array.isArray(chain.nodes)) return "";
+  return JSON.stringify({
+    currentHeadId: chain.currentHeadId || null,
+    orphanSuperseded: Boolean(chain.orphanSuperseded),
+    nodes: chain.nodes.map((n) => [
+      n?.id || "",
+      n?.status || "",
+      n?.redactedAt || "",
+      n?.title || "",
+      Number.isInteger(n?.attachmentCount) && n.attachmentCount > 0 ? n.attachmentCount : 0,
+    ]),
+  });
+}
+
+function stripChainAttachmentCounts(chain) {
+  if (!chain || !Array.isArray(chain.nodes)) return chain;
+  return {
+    ...chain,
+    nodes: chain.nodes.map((n) => {
+      if (!n || !("attachmentCount" in n)) return n;
+      const next = { ...n };
+      delete next.attachmentCount;
+      return next;
+    }),
+  };
+}
+
 function formatBytes(rawBytes) {
   const n = Number(rawBytes);
   if (!Number.isFinite(n) || n < 0) return "0 B";
@@ -2203,6 +2236,23 @@ function buildAttachmentStrip(entry, surface = "reader") {
   return strip.childElementCount > 0 ? strip : null;
 }
 
+function buildAttachmentCountBadge(count) {
+  if (!(Number.isInteger(count) && count > 0)) return null;
+  const badge = document.createElement("span");
+  badge.className = "att-count-badge";
+  badge.dataset.ui = "attachment-count-badge";
+  badge.dataset.count = String(count);
+  const label = st("attachmentsCountTooltip", count);
+  badge.title = label;
+  badge.setAttribute("aria-label", label);
+  badge.appendChild(ICONS.paperclip(12));
+  const num = document.createElement("span");
+  num.className = "att-count-num";
+  num.textContent = String(count);
+  badge.appendChild(num);
+  return badge;
+}
+
 function getEntryObjectChips(item) {
   const chips = [];
   const seen = new Set();
@@ -2289,6 +2339,8 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
     const dateText = item.occurredAt
       ? String(item.occurredAt).slice(0, 10)
       : st("searchUndated");
+    const metaWrap = document.createElement("span");
+    metaWrap.className = "search-result-meta-wrap";
     const tag = document.createElement("span");
     tag.className = "origin-tag";
     tag.dataset.ui = "search-result-meta";
@@ -2296,8 +2348,14 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
     if (item.occurredAt) {
       tag.title = formatStamp(item.occurredAt);
     }
+    metaWrap.appendChild(tag);
+    const isItemRedacted = Boolean(item.redactedAt) || item.status === "retracted";
+    if (!isItemRedacted && typeof buildAttachmentCountBadge === "function") {
+      const attBadge = buildAttachmentCountBadge(item.attachmentCount);
+      if (attBadge) metaWrap.appendChild(attBadge);
+    }
     top.appendChild(leftTitle);
-    top.appendChild(tag);
+    top.appendChild(metaWrap);
     row.appendChild(top);
 
     const objChips = getEntryObjectChips(item).slice(0, 2);
@@ -3350,10 +3408,13 @@ const state = {
   objectSyncedChangeGen: -1,
   pulseSyncedChangeGen: -1,
   readerSyncedChangeGen: -1,
+  readerSyncedEntryId: null,
   readerRevalidatingError: null,
   readerRevalidateSeq: 0,
   focusedRevalidateSeq: 0,
   focusedRevalGen: 0,
+  focusedSyncedChangeGen: -1,
+  focusedSyncedEntryId: null,
   actorActivity: null, // null | { actorId, displayName, actorKind, focusSessionId, items, nextCursor, hasMore, kindFilter, status, error, desiredCount, syncedChangeGen, syncInFlight, syncDirty, syncDebounceTimer }
   openEntry: null, // entry opened full-width in Center Document Reader
   focusedEntryId: null, // list row focused via J/K (or matching openEntry)
@@ -7080,16 +7141,19 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.activeTab = "entries";
     }
 
-    const shouldCheckOpenEntry = Boolean(keepReaderNow && state.openEntry && prevRealm === realmPath);
+    const shouldCheckOpenEntry = Boolean(
+      !opts.skipEntryRevalidate && keepReaderNow && state.openEntry && prevRealm === realmPath,
+    );
     const openEntryIdBefore = shouldCheckOpenEntry ? state.openEntry.id : null;
     const openEntryDiveBefore = shouldCheckOpenEntry ? Boolean(state.openEntry?.includeDescendantSeabed) : false;
     const shouldCheckFocusedEntry = Boolean(
-      isBg && !shouldCheckOpenEntry && !state.openEntry && state.focusedEntry?.id && prevRealm === realmPath,
+      !opts.skipEntryRevalidate && isBg && !shouldCheckOpenEntry && !state.openEntry && state.focusedEntry?.id && prevRealm === realmPath,
     );
     const focusedEntryIdBefore = shouldCheckFocusedEntry ? state.focusedEntry.id : null;
     const focusedEntryDiveBefore = shouldCheckFocusedEntry ? Boolean(state.focusedEntry?.includeDescendantSeabed) : false;
 
     let showRes = null;
+    let briefErr = null;
     let objRes = null;
     let inboxRes = null;
     let openEntryCheck = null;
@@ -7100,8 +7164,9 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     for (let attempt = 0; attempt < 4; attempt++) {
       syncedGen = state.serverChangeGen;
       startFocusedRevalGen = state.focusedRevalGen || 0;
+      briefErr = null;
       [showRes, objRes, inboxRes, openEntryCheck, focusedEntryCheck] = await Promise.all([
-        client.brief(realmPath),
+        client.brief(realmPath).catch((err) => ({ __briefError: err })),
         client.ls({ ref: realmPath, only: "objects", limit: 120 }).catch(() => ({ objects: [] })),
         realmPath === "/inbox"
           ? client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }))
@@ -7112,6 +7177,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
               includeDescendantSeabed: openEntryDiveBefore,
             }).catch((err) => ({
               notFound: err?.status === 404 || err?.status === 403,
+              error: err,
             }))
           : Promise.resolve(null),
         focusedEntryIdBefore
@@ -7125,6 +7191,11 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           : Promise.resolve(null),
       ]);
       if (isStaleRealm()) return;
+      if (showRes && showRes.__briefError) {
+        briefErr = showRes.__briefError;
+        showRes = null;
+        break;
+      }
 
       entriesRes = await loadRealmEntries(realmPath, true, {
         preserveLoadedCount: Boolean(opts.preserveLoadedCount),
@@ -7133,46 +7204,104 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       if (isStaleRealm()) return;
       if (
         state.serverChangeGen === syncedGen &&
-        (!shouldCheckFocusedEntry || (state.focusedRevalGen || 0) === startFocusedRevalGen)
+        (
+          openEntryCheck?.notFound ||
+          focusedEntryCheck?.notFound ||
+          !shouldCheckFocusedEntry ||
+          (state.focusedRevalGen || 0) === startFocusedRevalGen
+        )
       ) break;
     }
 
-    state.brief = showRes?.refType === "realm" ? showRes.brief : null;
-    state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
-    cacheObjectScopesFromBriefAndRealm();
-    if (inboxRes) state.inboxEntries = inboxRes.items || [];
-    if (entriesRes && entriesRes.ok) {
-      state.realmSyncedChangeGen = syncedGen;
-    }
-    if (state.unfiledTriageOpen) {
-      await loadUnfiledEntries(realmPath, true, { preserveStatus: isBg });
-      if (isStaleRealm()) return;
-    }
-    state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    let briefDirtiedRealm = false;
+    if (briefErr) {
+      if (state.realmEntriesRevalidating) {
+        state.realmEntries = [];
+        state.realmEntriesTotal = null;
+        state.realmEntriesCursor = null;
+        state.realmEntriesHasMore = false;
+        state.realmEntriesRevalidating = false;
+        state.realmEntriesError = briefErr?.message || st("loadEntryFailed");
+        briefDirtiedRealm = true;
+      }
+    } else {
+      state.brief = showRes?.refType === "realm" ? showRes.brief : null;
+      state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
+      cacheObjectScopesFromBriefAndRealm();
+      if (inboxRes) state.inboxEntries = inboxRes.items || [];
+      if (entriesRes && entriesRes.ok) {
+        state.realmSyncedChangeGen = syncedGen;
+      }
+      if (state.unfiledTriageOpen) {
+        await loadUnfiledEntries(realmPath, true, { preserveStatus: isBg });
+        if (isStaleRealm()) return;
+      }
+      state.lastSyncedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-    if (!isBg && !opts.skipCursorSync && state.whoami?.noPulse !== true) {
-      await syncStudioSelfCursor({ refreshList: false, preferredRealmPath: realmPath });
+      if (!isBg && !opts.skipCursorSync && state.whoami?.noPulse !== true) {
+        await syncStudioSelfCursor({ refreshList: false, preferredRealmPath: realmPath });
+        if (isStaleRealm()) return;
+      }
+      const pulseReqSeq = ++state.pulseListSeq;
+      const pulseStartGen = state.serverChangeGen;
+      const pulseTargetRefreshSeq = state.pumpPulseRefreshSeq || 0;
+      const pulseRes = await client.pulse.list().catch(() => null);
       if (isStaleRealm()) return;
-    }
-    const pulseReqSeq = ++state.pulseListSeq;
-    const pulseStartGen = state.serverChangeGen;
-    const pulseTargetRefreshSeq = state.pumpPulseRefreshSeq || 0;
-    const pulseRes = await client.pulse.list().catch(() => null);
-    if (isStaleRealm()) return;
-    if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
-      applyPulsePayload(pulseRes, isBg, pulseStartGen, pulseTargetRefreshSeq);
-    }
-    if (!opts.skipUrlSync) {
-      syncUrlFromState(Boolean(opts.replaceUrl));
+      if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
+        applyPulsePayload(pulseRes, isBg, pulseStartGen, pulseTargetRefreshSeq);
+      }
+      if (!opts.skipUrlSync) {
+        syncUrlFromState(Boolean(opts.replaceUrl));
+      }
     }
 
     if (progressToken !== null) {
       stopWorkspaceNavProgress(progressToken);
     }
 
+    const chainSig = (chain) => (
+      typeof entryChainSignature === "function"
+        ? entryChainSignature(chain)
+        : (!chain || !Array.isArray(chain.nodes)
+            ? ""
+            : JSON.stringify({
+                currentHeadId: chain.currentHeadId || null,
+                orphanSuperseded: Boolean(chain.orphanSuperseded),
+                nodes: chain.nodes.map((n) => [
+                  n?.id || "",
+                  n?.status || "",
+                  n?.redactedAt || "",
+                  n?.title || "",
+                  Number.isInteger(n?.attachmentCount) && n.attachmentCount > 0 ? n.attachmentCount : 0,
+                ]),
+              }))
+    );
+    const clearChainCounts = (chain) => (
+      typeof stripChainAttachmentCounts === "function"
+        ? stripChainAttachmentCounts(chain)
+        : (chain && Array.isArray(chain.nodes)
+            ? {
+                ...chain,
+                nodes: chain.nodes.map((n) => {
+                  if (!n || !("attachmentCount" in n)) return n;
+                  const next = { ...n };
+                  delete next.attachmentCount;
+                  return next;
+                }),
+              }
+            : chain)
+    );
+
+    let entryRevalMutated = false;
     if (shouldCheckOpenEntry && state.openEntry && state.openEntry.id === openEntryIdBefore) {
+      const alreadyVerifiedForGen = Boolean(
+        !state.readerRevalidatingError &&
+        state.readerSyncedEntryId === openEntryIdBefore &&
+        (state.readerSyncedChangeGen ?? -1) >= syncedGen,
+      );
       if (state.serverChangeGen !== syncedGen) {
-        replaceSidebarInPlace();
+        if (!briefErr) replaceSidebarInPlace();
+        else if (briefDirtiedRealm) render();
         return;
       }
       const readerMounted = document.querySelector(
@@ -7184,53 +7313,91 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       }
       const nextFlat = openEntryCheck?.flat || null;
       if (!nextFlat) {
-        replaceSidebarInPlace();
-        return;
+        if (alreadyVerifiedForGen) {
+          if (!briefErr) replaceSidebarInPlace();
+          else if (briefDirtiedRealm) render();
+          return;
+        }
+        if (openEntryCheck?.error) {
+          if (typeof closeAttachmentPreviewIfStale === "function") {
+            closeAttachmentPreviewIfStale(openEntryIdBefore);
+          }
+          state.readerRevalidatingError = openEntryCheck.error?.message || st("loadEntryFailed");
+          state.openEntry = {
+            ...state.openEntry,
+            title: "",
+            body: "",
+            snippet: "",
+            attachments: [],
+          };
+          state.focusedEntry = state.openEntry;
+          state.selectedChain = clearChainCounts(state.selectedChain);
+          entryRevalMutated = true;
+        } else {
+          if (!briefErr) replaceSidebarInPlace();
+          else if (briefDirtiedRealm) render();
+          return;
+        }
+      } else {
+        const entryUnchanged = Boolean(
+          readerMounted &&
+          !state.readerRevalidatingError &&
+          nextFlat.body === state.openEntry.body &&
+          nextFlat.title === state.openEntry.title &&
+          nextFlat.status === state.openEntry.status &&
+          nextFlat.redactedAt === state.openEntry.redactedAt &&
+          nextFlat.updatedAt === state.openEntry.updatedAt &&
+          entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry) &&
+          (typeof entryAttachmentsSignature !== "function" ||
+            entryAttachmentsSignature(nextFlat) === entryAttachmentsSignature(state.openEntry)),
+        );
+        const chainChanged = chainSig(openEntryCheck.chainRes) !== chainSig(state.selectedChain);
+        state.readerSyncedChangeGen = syncedGen;
+        state.readerSyncedEntryId = openEntryIdBefore;
+        state.readerRevalidatingError = null;
+        if (entryUnchanged && !chainChanged) {
+          if (!briefErr) replaceSidebarInPlace();
+          else if (briefDirtiedRealm) render();
+          return;
+        }
+        if (!entryUnchanged) {
+          if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
+            closeAttachmentPreviewIfStale(openEntryIdBefore);
+          }
+          state.openEntry = nextFlat;
+          state.focusedEntry = nextFlat;
+        }
+        state.selectedChain = openEntryCheck.chainRes;
+        entryRevalMutated = true;
       }
-      const entryUnchanged = Boolean(
-        readerMounted &&
-        !state.readerRevalidatingError &&
-        nextFlat.body === state.openEntry.body &&
-        nextFlat.title === state.openEntry.title &&
-        nextFlat.status === state.openEntry.status &&
-        nextFlat.redactedAt === state.openEntry.redactedAt &&
-        nextFlat.updatedAt === state.openEntry.updatedAt &&
-        entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry) &&
-        (typeof entryAttachmentsSignature !== "function" ||
-          entryAttachmentsSignature(nextFlat) === entryAttachmentsSignature(state.openEntry)),
-      );
-      state.readerSyncedChangeGen = syncedGen;
-      state.readerRevalidatingError = null;
-      if (entryUnchanged) {
-        replaceSidebarInPlace();
-        return;
-      }
-      if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
-        closeAttachmentPreviewIfStale(openEntryIdBefore);
-      }
-      state.openEntry = nextFlat;
-      state.focusedEntry = nextFlat;
-      state.selectedChain = openEntryCheck.chainRes;
     } else if (
       shouldCheckFocusedEntry &&
       !state.openEntry &&
       state.focusedEntry &&
       state.focusedEntry.id === focusedEntryIdBefore
     ) {
-      if (
-        state.serverChangeGen !== syncedGen ||
-        (state.focusedRevalGen || 0) !== startFocusedRevalGen
-      ) {
-        replaceSidebarInPlace();
+      const focusedAlreadyVerified = Boolean(
+        state.focusedSyncedEntryId === focusedEntryIdBefore &&
+        (state.focusedSyncedChangeGen ?? -1) >= syncedGen,
+      );
+      if (state.serverChangeGen !== syncedGen) {
+        if (!briefErr) replaceSidebarInPlace();
+        else if (briefDirtiedRealm) render();
         return;
       }
       if (focusedEntryCheck?.notFound) {
         if (typeof closeAttachmentPreviewIfStale === "function") {
           closeAttachmentPreviewIfStale(focusedEntryIdBefore);
         }
+        state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
         state.focusedEntry = null;
         state.focusedEntryId = null;
         state.selectedChain = null;
+        entryRevalMutated = true;
+      } else if ((state.focusedRevalGen || 0) !== startFocusedRevalGen) {
+        if (!briefErr) replaceSidebarInPlace();
+        else if (briefDirtiedRealm) render();
+        return;
       } else if (focusedEntryCheck?.flat) {
         const nextFocused = focusedEntryCheck.flat;
         const isRedacted = Boolean(nextFocused.redactedAt) || nextFocused.status === "retracted";
@@ -7242,9 +7409,17 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         ) {
           closeAttachmentPreviewIfStale(focusedEntryIdBefore);
         }
+        state.focusedSyncedChangeGen = syncedGen;
+        state.focusedSyncedEntryId = focusedEntryIdBefore;
         state.focusedEntry = isRedacted ? { ...nextFocused, attachments: [] } : nextFocused;
         state.selectedChain = focusedEntryCheck.chainRes;
+        entryRevalMutated = true;
       } else if (focusedEntryCheck?.error) {
+        if (focusedAlreadyVerified) {
+          if (!briefErr) replaceSidebarInPlace();
+          else if (briefDirtiedRealm) render();
+          return;
+        }
         if (typeof closeAttachmentPreviewIfStale === "function") {
           closeAttachmentPreviewIfStale(focusedEntryIdBefore);
         }
@@ -7255,9 +7430,17 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           snippet: "",
           attachments: [],
         };
+        state.selectedChain = clearChainCounts(state.selectedChain);
+        entryRevalMutated = true;
       }
+    } else if (briefErr) {
+      if (briefDirtiedRealm) render();
+      return;
     } else if (isBg && (state.openEntry || state.canvasSearch.active)) {
       replaceSidebarInPlace();
+      return;
+    }
+    if (briefErr && !entryRevalMutated && !briefDirtiedRealm) {
       return;
     }
     if (isBg && state.actorActivity && !state.openEntry && !state.selectedObject) {
@@ -8244,6 +8427,7 @@ async function openEntryInCenter(entryId, opts = {}) {
     }
     state.openEntry = flat;
     state.readerSyncedChangeGen = fetchedGen;
+    state.readerSyncedEntryId = flat.id;
     state.readerRevalidatingError = null;
     state.focusedEntryId = flat.id;
     state.focusedEntry = flat;
@@ -8307,6 +8491,7 @@ function closeReaderToList(opts = {}) {
   state.openEntry = null;
   state.readerRevalidatingError = null;
   state.readerSyncedChangeGen = -1;
+  state.readerSyncedEntryId = null;
   state.focusedEntryId = null;
   state.focusedEntry = null;
   state.selectedChain = null;
@@ -8972,9 +9157,9 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
   const reqSeq = ++state.focusedRevalidateSeq;
   state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
   const includeDescendantSeabed = Boolean(state.focusedEntry?.includeDescendantSeabed);
+  let startGen = state.serverChangeGen;
   try {
     let fetched = null;
-    let startGen = state.serverChangeGen;
     for (let attempt = 0; attempt < 3; attempt++) {
       startGen = state.serverChangeGen;
       fetched = await fetchFlatEntry(entryId, {
@@ -8999,6 +9184,23 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
     }
     const nextFlat = fetched.flat;
     const isRedacted = Boolean(nextFlat.redactedAt) || nextFlat.status === "retracted";
+    const chainSig = (chain) => (
+      typeof entryChainSignature === "function"
+        ? entryChainSignature(chain)
+        : (!chain || !Array.isArray(chain.nodes)
+            ? ""
+            : JSON.stringify({
+                currentHeadId: chain.currentHeadId || null,
+                orphanSuperseded: Boolean(chain.orphanSuperseded),
+                nodes: chain.nodes.map((n) => [
+                  n?.id || "",
+                  n?.status || "",
+                  n?.redactedAt || "",
+                  n?.title || "",
+                  Number.isInteger(n?.attachmentCount) && n.attachmentCount > 0 ? n.attachmentCount : 0,
+                ]),
+              }))
+    );
     const changed =
       nextFlat.body !== state.focusedEntry.body ||
       nextFlat.title !== state.focusedEntry.title ||
@@ -9008,33 +9210,58 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
       entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.focusedEntry) ||
       (typeof entryAttachmentsSignature === "function" &&
         entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.focusedEntry));
-    if (changed || isRedacted) {
-      if (
-        (isRedacted ||
-          (typeof entryAttachmentsSignature === "function" &&
-            entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.focusedEntry))) &&
-        typeof closeAttachmentPreviewIfStale === "function"
-      ) {
-        closeAttachmentPreviewIfStale(entryId);
+    const chainChanged = chainSig(fetched.chainRes) !== chainSig(state.selectedChain);
+    state.focusedSyncedChangeGen = startGen;
+    state.focusedSyncedEntryId = entryId;
+    if (changed || isRedacted || chainChanged) {
+      if (changed || isRedacted) {
+        if (
+          (isRedacted ||
+            (typeof entryAttachmentsSignature === "function" &&
+              entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.focusedEntry))) &&
+          typeof closeAttachmentPreviewIfStale === "function"
+        ) {
+          closeAttachmentPreviewIfStale(entryId);
+        }
+        state.focusedEntry = isRedacted ? { ...nextFlat, attachments: [] } : nextFlat;
       }
       state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
-      state.focusedEntry = isRedacted ? { ...nextFlat, attachments: [] } : nextFlat;
       state.selectedChain = fetched.chainRes;
       render();
     }
   } catch (err) {
     if (reqSeq !== state.focusedRevalidateSeq || state.openEntry || state.focusedEntry?.id !== entryId) return;
-    if (typeof closeAttachmentPreviewIfStale === "function") {
-      closeAttachmentPreviewIfStale(entryId);
-    }
-    state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
     if (err?.status === 404 || err?.status === 403) {
+      if (typeof closeAttachmentPreviewIfStale === "function") {
+        closeAttachmentPreviewIfStale(entryId);
+      }
+      state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
       state.focusedEntry = null;
       state.focusedEntryId = null;
       state.selectedChain = null;
       render();
       return;
     }
+    if (state.focusedSyncedEntryId === entryId && (state.focusedSyncedChangeGen ?? -1) >= startGen) return;
+    if (typeof closeAttachmentPreviewIfStale === "function") {
+      closeAttachmentPreviewIfStale(entryId);
+    }
+    state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+    const clearChainCounts = (chain) => (
+      typeof stripChainAttachmentCounts === "function"
+        ? stripChainAttachmentCounts(chain)
+        : (chain && Array.isArray(chain.nodes)
+            ? {
+                ...chain,
+                nodes: chain.nodes.map((n) => {
+                  if (!n || !("attachmentCount" in n)) return n;
+                  const next = { ...n };
+                  delete next.attachmentCount;
+                  return next;
+                }),
+              }
+            : chain)
+    );
     state.focusedEntry = {
       ...state.focusedEntry,
       title: "",
@@ -9042,6 +9269,7 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
       snippet: "",
       attachments: [],
     };
+    state.selectedChain = clearChainCounts(state.selectedChain);
     render();
   }
 }
@@ -9050,9 +9278,9 @@ async function revalidateOpenEntryOnWsChange(entryId) {
   if (!entryId || state.openEntry?.id !== entryId) return;
   const reqSeq = ++state.readerRevalidateSeq;
   const includeDescendantSeabed = Boolean(state.openEntry?.includeDescendantSeabed);
+  let startGen = state.serverChangeGen;
   try {
     let fetched = null;
-    let startGen = state.serverChangeGen;
     for (let attempt = 0; attempt < 3; attempt++) {
       startGen = state.serverChangeGen;
       fetched = await fetchFlatEntry(entryId, {
@@ -9069,6 +9297,23 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       return;
     }
     const nextFlat = fetched.flat;
+    const chainSig = (chain) => (
+      typeof entryChainSignature === "function"
+        ? entryChainSignature(chain)
+        : (!chain || !Array.isArray(chain.nodes)
+            ? ""
+            : JSON.stringify({
+                currentHeadId: chain.currentHeadId || null,
+                orphanSuperseded: Boolean(chain.orphanSuperseded),
+                nodes: chain.nodes.map((n) => [
+                  n?.id || "",
+                  n?.status || "",
+                  n?.redactedAt || "",
+                  n?.title || "",
+                  Number.isInteger(n?.attachmentCount) && n.attachmentCount > 0 ? n.attachmentCount : 0,
+                ]),
+              }))
+    );
     const changed =
       Boolean(state.readerRevalidatingError) ||
       nextFlat.body !== state.openEntry.body ||
@@ -9079,14 +9324,18 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.openEntry) ||
       (typeof entryAttachmentsSignature === "function" &&
         entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.openEntry));
+    const chainChanged = chainSig(fetched.chainRes) !== chainSig(state.selectedChain);
     state.readerSyncedChangeGen = startGen;
+    state.readerSyncedEntryId = entryId;
     state.readerRevalidatingError = null;
-    if (changed) {
-      if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
-        closeAttachmentPreviewIfStale(entryId);
+    if (changed || chainChanged) {
+      if (changed) {
+        if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
+          closeAttachmentPreviewIfStale(entryId);
+        }
+        state.openEntry = nextFlat;
+        state.focusedEntry = nextFlat;
       }
-      state.openEntry = nextFlat;
-      state.focusedEntry = nextFlat;
       state.selectedChain = fetched.chainRes;
       render();
     }
@@ -9096,10 +9345,26 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       closeReaderToList({ silent: true });
       return;
     }
-    // Revalidation failed after WS change (e.g. 503): strip unverified title/body/attachments so redacted text cannot persist.
+    if (!state.readerRevalidatingError && state.readerSyncedEntryId === entryId && (state.readerSyncedChangeGen ?? -1) >= startGen) return;
+    // Revalidation failed after WS change (e.g. 503): strip unverified title/body/attachments and cached chain counts so redacted state cannot persist.
     if (typeof closeAttachmentPreviewIfStale === "function") {
       closeAttachmentPreviewIfStale(entryId);
     }
+    const clearChainCounts = (chain) => (
+      typeof stripChainAttachmentCounts === "function"
+        ? stripChainAttachmentCounts(chain)
+        : (chain && Array.isArray(chain.nodes)
+            ? {
+                ...chain,
+                nodes: chain.nodes.map((n) => {
+                  if (!n || !("attachmentCount" in n)) return n;
+                  const next = { ...n };
+                  delete next.attachmentCount;
+                  return next;
+                }),
+              }
+            : chain)
+    );
     state.readerRevalidatingError = err?.message || st("loadEntryFailed");
     state.openEntry = {
       ...state.openEntry,
@@ -9109,6 +9374,7 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       attachments: [],
     };
     state.focusedEntry = state.openEntry;
+    state.selectedChain = clearChainCounts(state.selectedChain);
     render();
   }
 }
@@ -9180,6 +9446,7 @@ async function refreshAll(opts = {}) {
       skipUrlSync: Boolean(opts.skipUrlSync),
       replaceUrl: Boolean(opts.replaceUrl),
       background: Boolean(opts.background),
+      skipEntryRevalidate: Boolean(opts.skipEntryRevalidate),
     },
   );
   if (opts.background && state.foregroundRealmInFlight > 0) return;
@@ -9478,6 +9745,13 @@ function buildStudioEntryRow(item, opts = {}) {
     timeEl.textContent = formatRelativeTime(tsIso);
     metaLine.appendChild(sep2);
     metaLine.appendChild(timeEl);
+  }
+
+  if (!isRedacted && typeof buildAttachmentCountBadge === "function") {
+    const attBadge = buildAttachmentCountBadge(item.attachmentCount);
+    if (attBadge) {
+      metaLine.appendChild(attBadge);
+    }
   }
 
   const objChips = !isRedacted ? getEntryObjectChips(item) : [];
@@ -13313,6 +13587,12 @@ function buildObjectBriefSummaryRow(item, kindFallback) {
   title.textContent = titleText;
   row.appendChild(title);
 
+  const isItemRedacted = Boolean(item.redactedAt) || item.status === "retracted";
+  if (!isItemRedacted && typeof buildAttachmentCountBadge === "function") {
+    const attBadge = buildAttachmentCountBadge(item.attachmentCount);
+    if (attBadge) row.appendChild(attBadge);
+  }
+
   const metaParts = [];
   const tsIso = item.occurredAt || item.createdAt;
   if (tsIso) metaParts.push(formatRelativeTime(tsIso));
@@ -14991,6 +15271,11 @@ function buildUnfiledTriageView() {
         realmPill.className = "origin-tag";
         realmPill.textContent = item.realmPath;
         metaRow.appendChild(realmPill);
+      }
+      const isUnfiledRedacted = Boolean(item.redactedAt) || item.status === "retracted";
+      if (!isUnfiledRedacted && typeof buildAttachmentCountBadge === "function") {
+        const attBadge = buildAttachmentCountBadge(item.attachmentCount);
+        if (attBadge) metaRow.appendChild(attBadge);
       }
       bodyBtn.appendChild(metaRow);
       bodyBtn.addEventListener("click", () => {
@@ -16820,11 +17105,6 @@ function buildInspector() {
         scroll.appendChild(ex);
       }
 
-      if (!isRedacted && typeof buildAttachmentStrip === "function") {
-        const attStrip = buildAttachmentStrip(e, "inspector");
-        if (attStrip) scroll.appendChild(attStrip);
-      }
-
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.className = "meru-btn rail-open-btn";
@@ -16871,6 +17151,28 @@ function buildInspector() {
           }
         : null,
     ]));
+
+    // Attachments — pinned in the right properties rail for both full entry view and quick-peek focus
+    if (!isRedacted && typeof buildAttachmentStrip === "function") {
+      const railAttStrip = buildAttachmentStrip(e, "inspector");
+      if (railAttStrip) {
+        const sec = document.createElement("div");
+        sec.className = "rail-section";
+        sec.dataset.ui = "inspector-attachments";
+
+        const headRow = document.createElement("div");
+        headRow.className = "rail-section-head";
+        const hLeft = document.createElement("span");
+        hLeft.textContent = st("attachmentsLabel");
+        const hRight = document.createElement("span");
+        hRight.textContent = String(railAttStrip.childElementCount);
+        headRow.appendChild(hLeft);
+        headRow.appendChild(hRight);
+        sec.appendChild(headRow);
+        sec.appendChild(railAttStrip);
+        scroll.appendChild(sec);
+      }
+    }
 
     // Linked Objects & Resource Tags — hidden when empty
     const objRefItems = Array.isArray(e.objectRefs) && e.objectRefs.length > 0
@@ -16934,7 +17236,8 @@ function buildInspector() {
       rail.className = "chain-rail";
       for (const n of state.selectedChain.nodes) {
         const nKm = kindMeta(n.extKind || n.kind);
-        const nSm = statusMeta(n.status, Boolean(n.redactedAt) || n.status === "retracted");
+        const nRedacted = Boolean(n.redactedAt) || n.status === "retracted";
+        const nSm = statusMeta(n.status, nRedacted);
         const node = document.createElement("button");
         node.type = "button";
         const isHead = n.id === state.selectedChain.currentHeadId;
@@ -16945,11 +17248,19 @@ function buildInspector() {
         nt.textContent = n.title || st("kindEntry");
         const nm = document.createElement("div");
         nm.className = "chain-node-meta";
-        nm.textContent = [
+        const nmText = document.createElement("span");
+        nmText.textContent = [
           isHead ? st("headTag") : null,
           nKm.label,
           nSm.notable ? nSm.label : null,
         ].filter(Boolean).join(" · ");
+        nm.appendChild(nmText);
+        if (!nRedacted && typeof buildAttachmentCountBadge === "function") {
+          const nAttBadge = buildAttachmentCountBadge(n.attachmentCount);
+          if (nAttBadge) {
+            nm.appendChild(nAttBadge);
+          }
+        }
         node.appendChild(nt);
         node.appendChild(nm);
         node.addEventListener("click", () => { void openEntryInCenter(n.id); });
@@ -20358,12 +20669,17 @@ client.pump.subscribe((snap) => {
     if (state.actorActivity) {
       state.actorActivity.syncDirty = true;
     }
+    const wsEntryRevalidated = Boolean(state.openEntry?.id || state.focusedEntry?.id);
     if (state.openEntry?.id) {
       void revalidateOpenEntryOnWsChange(state.openEntry.id);
     } else if (state.focusedEntry?.id) {
       void revalidateFocusedEntryOnWsChange(state.focusedEntry.id);
     }
-    void refreshAll({ skipUrlSync: true, background: true }).catch(() => {});
+    void refreshAll({
+      skipUrlSync: true,
+      background: true,
+      skipEntryRevalidate: wsEntryRevalidated,
+    }).catch(() => {});
   }
   if (pulseRefreshAdvanced) {
     void studioPulseListPollTick();

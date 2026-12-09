@@ -139,7 +139,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.9.0`）
+### 已知局限（`v0.9.1`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -169,7 +169,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.9.0`）
+## 已交付能力演进（`v0.2.0` → `v0.9.1`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -206,6 +206,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.8.16`**：零迁移 Studio `.tab-ink` 光条抗锯齿热修——将 `1px × 2px` GPU 合成 `.tab-ink` 改为 `border-radius: 0`，彻底消除 WAAPI 横向 `scaleX` 拉伸时圆角抗锯齿被放大导致的阶梯锯齿。
 - **`v0.8.17`**：零迁移 MindPulse 无干扰重构、游标/意图拆分、人类隐私开关与权威快照 `v5`（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——对观察态 `cursor` 与读类 `trail` 严格执行交集受众 `Readers(R) ∩ Legal(S)` 并按等价类物理分桶（`trailBuckets` 按 `realmId|assetClass|r/w` 独立留存每桶 `MAX_TRAIL_ITEMS = 5` 条，单会话内零跨桶挤出，命名空间级总预算 `MAX_TRAIL_ITEMS_PER_NAMESPACE = 1024`；`lastWriteBuckets` 按 `(realmId, assetClass)` 分桶），投影全程零读取全局 `lastSeenMs` 并按查看者独立派生 `turn_ended` 复工与过期寿命，杜绝隐藏浏览移动旁支 `lastSeenAt`/`online`、挤掉可见轨迹、覆盖 `lastWrite` 或续命过期行；在 `POST /v1/me/profile` 新增可配人类 `pulseVisibility`（`"scoped" | "private"`）并即时广播 WebSocket `pulse_refresh` 撤销；将浏览器 Cookie `POST /v1/pulse` 收敛为零意图 `declareCursorOnly`、单调 `cursorSeq` 防乱序覆盖与单主理人 `16` 标签页上限；快照升级至 `v5` 并在重启恢复时对照 SQLite 权威校验 Token/OIDC 身份、启用状态与绑定识界；Studio 同步上线按文档实例独立内存 Tab ID、导航/搜索/前进后退统一游标同步、基于已打开游标的后台 WS 重验结构识别（覆盖记录、seabed 与机密条目），以及悬停安全全场景即时撤回（左侧在线面板、弹层、成员活动页、识界「当前在线」、右栏检查器「同域活跃会话」与对象页活跃同行条/抽屉）。
 - **`v0.9.0`**：不可变条目附件、两阶段流式存储与旧版 Drive 冻结加固（Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`，迁移前自动生成 `pre-v18-from-v17` `VACUUM INTO` 备份；`src/policy.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——纯增量引入 `entry_blobs` 与 `pending_uploads` 两张表，附件可见性恒等于所属条目（不透明 `404`、零新增 `AssetKind`、拒收 `sensitivity: "secret"`、单条目上限 10 个、单主体未消费限额 20 个 / 1 GiB、通过单一共享 `entryAttachmentText()` 同步进入写入 FTS5 / `rebuild()` / `syncEmbeddings()`、`exportSlice()` 仅导出元数据卡片、`redact` 撤回支持失败残留记录与 `sweepAttachments()` 重试清理）；引入 `AttachmentStoragePort` 与零配置本机签名流式适配器 `LocalSignedAttachmentAdapter`（仅 Bearer `POST /v1/uploads`、`PUT /_meru/content/:id?t=` 流式校验 `Content-Length` 与 SHA-256、HTTP `206` 单段 Range、强制 HTTP `Content-Security-Policy: sandbox`、回环与 `publicBaseUrl` 失败关闭 `sandboxAllowed` 判定、零存在性泄露 `/_meru/file/:id` 跨站 Strict-Cookie bounce）；CLI 新增 `--attach` / `--attach-caption` 与 `show att_... --out [--force]`；Studio 新增按需换票附件条（图片灯箱、原生音视频播放器、单文件自包含 HTML 沙箱预览 iframe 与直接下载）；服务端默认启用 `FrozenDriveAdapter` 冻结旧版 Drive 读写并修复 `redact` `countBlobReferences` 跨识界路径泄露。
+- **`v0.9.1`**：零迁移附件可见性、统一 `attachmentCount` 与冷启动可发现性对齐（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——修复默认 CLI `show rec_...` Markdown 输出在首窗渲染 `## Attachments (N)`（含 `att_id`、转义文件名、可读体积与单行转义说明，续页窗口省略）；通过批量聚合 `countActiveAttachmentsByEntryIds()` 与父条目可见/非撤回/非机密守卫在 `ls`、`search`（全阶段）、`show <realm>` 简报、`show <object>`、`show --history`/`--context` 与 `/v1/entry/:id/chain` 统一返回正整数 `attachmentCount`（0 值省略、支持被取代历史条目）；Studio 右侧属性栏常驻 `Attachments (N)`（`[data-ui="inspector-attachments"]`）并在识界/对象记录行、`⌘K`/画布搜索结果与右栏取代链节点增加纯 `1.5px` 线性 SVG 回形针计数徽标（`[data-ui="attachment-count-badge"]`，零预取票据、零 emoji）；同步对齐 `TOP_LEVEL_HELP`、子命令帮助、`refs.ts` 报错、stdio/HTTP `mind_write` 描述（`For files use CLI write --attach.`）与 25 行通用 `skills/meru-mind/SKILL.md`。
 
 ## 开源协议
 

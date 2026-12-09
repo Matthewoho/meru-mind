@@ -2,6 +2,20 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.9.1] - 2026-12-09
+
+Zero SQLite schema migration release (Schema stays `v18`: `33` core tables, `38` core indexes, `0` `sqlite_stat%` rows; `src/policy.ts` 0-byte diff; `PULSE_SNAPSHOT_VERSION = 5`; MCP strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` strictly `25` lines).
+
+### Kernel, CLI & Markdown — Direct Attachment Visibility & Unified `attachmentCount`
+- **P0 Fix — Default CLI `show rec_...` Markdown Renders `## Attachments (N)` (`src/format/markdown.ts`, `src/engine/sea.ts`)**: `formatShowMarkdown()` and `formatCatMarkdown()` now append a `## Attachments (N)` section on non-continuation windows listing each direct attachment's `att_<id>`, code-span-escaped filename, human-readable size, and sanitized single-line escaped caption (omitted on paginated continuation windows `--cursor` where `start > 0`).
+- **Unified Batched Positive `attachmentCount` Across All Discovery Surfaces (`src/adapters/sqlite-db.ts`, `src/ports.ts`, `src/types.ts`, `src/engine/sea.ts`, `src/surface-local.ts`, `src/format/markdown.ts`)**: Added chunked O(1)-batch `DbPort.countActiveAttachmentsByEntryIds()` and authoritative `isRecordEligibleForAttachments()` / `isSeabedEligibleForAttachments()` parent-eligibility gates (strictly requiring same-org, visible, non-redacted, non-retracted, non-`secret` parents while keeping `superseded` parents eligible so historical attachments stay discoverable). Surfaces positive `attachmentCount` (omitted when 0) in JSON and `[N attachment(s)]` badges in Markdown across `ls`, `search` (all stages: FTS, exact-ID, filter-only), `show <realm>` brief, `show <object>`, `show --history` / `--context`, and `GET /v1/entry/:id/chain`.
+
+### Studio UI — Inspector Attachments Section & Linear SVG Paperclip Badges
+- **Right Properties Rail & Monochromatic Count Badges (`src/ui/shell/app.js`, `src/ui/shell/styles.css`, `src/server/ui-shell.generated.ts`)**: Added a pinned `Attachments (N)` section (`[data-ui="inspector-attachments"]`) inside the right properties rail alongside the center document attachment strip, plus pure `1.5px` linear SVG paperclip count badges (`[data-ui="attachment-count-badge"]`, `buildAttachmentCountBadge`) across Realm/Object entry rows, `⌘K` and Canvas search results, and right-rail supersede history nodes (zero eager ticket fetches, zero emojis, omitted on redacted/retracted entries).
+
+### Discoverability — Layer 1 CLI/MCP Help & Layer 2 Official Skill Alignment
+- **CLI Help, Invalid-Ref Guidance, Synchronized MCP & 25-Line `SKILL.md` (`src/cli.ts`, `src/engine/refs.ts`, `src/mcp.ts`, `src/server/mcp-http.ts`, `skills/meru-mind/SKILL.md`)**: Updated `TOP_LEVEL_HELP` (exact `30` lines) to surface `att_...` refs and `--attach <path> --attach-caption <text>` on `write`, refreshed subcommand helps (`write`, `show`, `search`, `ls`) and `refs.ts` invalid-ref messages to include `att_`, synchronized stdio & HTTP `mind_write` descriptions (`For files use CLI write --attach.`, `4,257 / 6,000` wire JSON chars, exact `10` input fields), and updated generic `skills/meru-mind/SKILL.md` (strictly `25` lines) with concise attachment binding and MCP-vs-CLI guidance.
+
 ## [0.9.0] - 2026-12-08
 
 Additive Schema `v18` release (`33` core tables, `38` core indexes, `0` `sqlite_stat%` rows, automatic pre-migration `VACUUM INTO` backup `pre-v18-from-v17-*.sqlite`; `src/policy.ts` 0-byte diff; `PULSE_SNAPSHOT_VERSION = 5`; MCP strictly `7` tools `<= 6000` wire JSON chars; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` 0-byte diff at strictly `25` lines).

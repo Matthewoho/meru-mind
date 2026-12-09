@@ -419,7 +419,7 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
       .trimEnd()
       .split("\n");
     expect(skillLines.length).toBeLessThanOrEqual(25);
-    expect(skillLines[19]).toContain("`finding` superseding `claim`/`proposal`");
+    expect(skillLines[19]).toMatch(/`finding` (?:superseding|over) `claim`\/`proposal`/);
 
     const homeDir = makeTempDir("meru-v085-c2-");
     const engine = await createMindEngine({ homeDir, enableVector: false });

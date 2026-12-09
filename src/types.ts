@@ -393,6 +393,8 @@ export interface LedgerRecordSummary {
   supersedesId: string | null;
   supersedesIds: string[];
   supersededById: string | null;
+  /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
+  attachmentCount?: number;
 }
 
 export interface SupersedeChainResult {
@@ -467,6 +469,18 @@ export interface BriefObjectIndexGroup {
   items: BriefObjectIndexItem[];
 }
 
+/** Presentation extension of `LedgerRecord` for `BriefOutput` sections without altering persisted storage types. */
+export type BriefLedgerRecord = LedgerRecord & {
+  /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
+  attachmentCount?: number;
+};
+
+/** Presentation extension of `SeabedEntry` for `BriefOutput` sections without altering persisted storage types. */
+export type BriefSeabedEntry = SeabedEntry & {
+  /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
+  attachmentCount?: number;
+};
+
 export interface BriefOutput {
   realm: Realm;
   realmArchived?: boolean;
@@ -483,22 +497,22 @@ export interface BriefOutput {
   unfiledCount?: number;
   /** Display string for `unfiledCount` (e.g. "42" or "1000+"; omitted when 0). */
   unfiledCountDisplay?: string;
-  recentConclusions: BriefSection<LedgerRecord>;
+  recentConclusions: BriefSection<BriefLedgerRecord>;
   omittedChildRealmsCount: number;
   surface: {
-    recentMessages: BriefSection<SeabedEntry>;
+    recentMessages: BriefSection<BriefSeabedEntry>;
   };
   upperLedger: {
     /** Recent unresolved proposals within `windowDays` (30d); canonical field (v0.8.5+). */
-    recentProposals: RecentProposalsBriefSection<LedgerRecord>;
+    recentProposals: RecentProposalsBriefSection<BriefLedgerRecord>;
     /** Backward-compatible mirror of `recentProposals` (includes `olderCount` and `windowDays`). */
-    pendingQuestions: RecentProposalsBriefSection<LedgerRecord>;
-    activeThings: BriefSection<LedgerRecord>;
-    activeDecisions: BriefSection<LedgerRecord>;
+    pendingQuestions: RecentProposalsBriefSection<BriefLedgerRecord>;
+    activeThings: BriefSection<BriefLedgerRecord>;
+    activeDecisions: BriefSection<BriefLedgerRecord>;
     /** Count of active decisions in visible ancestor realms (folded out of default L1; only rules bind downward) */
     inheritedDecisionsCount?: number;
     /** Recent findings in the target realm (L1 clean signal, excluding bulk claims) */
-    recentFindings?: BriefSection<LedgerRecord>;
+    recentFindings?: BriefSection<BriefLedgerRecord>;
   };
   middleMind: {
     realmCard: Distillation | null;
@@ -614,6 +628,8 @@ export interface RecallItem {
   inactive?: string[];
   /** True when the entry's realm (or an ancestor realm) is archived; omitted when active */
   realmArchived?: boolean;
+  /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
+  attachmentCount?: number;
 }
 
 export interface RecallResult {
@@ -982,6 +998,8 @@ export interface LsEntry {
   /** True when a record was explicitly declared no-object (`--about none` / `--to none`); omitted when false. */
   aboutExplicitNone?: boolean;
   inactive?: string[];
+  /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
+  attachmentCount?: number;
 }
 
 export type LsOnlyFilter = "realms" | "objects" | "entries" | "files";
@@ -1113,6 +1131,8 @@ export interface ObjectBriefEntrySummary {
   occurredAt: string | null;
   createdAt: string;
   status: RecordStatus;
+  /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
+  attachmentCount?: number;
 }
 
 export interface ObjectBriefSection<T> {

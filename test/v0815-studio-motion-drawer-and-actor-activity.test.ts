@@ -803,16 +803,16 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     expect(api.buildUrlFromState()).toBe("/eng?actor=bot-alice");
   });
 
-  it("3. Release hard-budget gate: Schema v18 (33 core tables, 38 core indexes, 0 sqlite_stat%), PULSE_SNAPSHOT_VERSION=5, MCP 7 tools <= 6000 chars, SKILL.md 25 lines, version 0.9.0 parity", async () => {
+  it("3. Release hard-budget gate: Schema v18 (33 core tables, 38 core indexes, 0 sqlite_stat%), PULSE_SNAPSHOT_VERSION=5, MCP 7 tools <= 6000 chars, SKILL.md 25 lines, version 0.9.1 parity", async () => {
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.9.0");
-    expect(MERU_MIND_VERSION).toBe("0.9.0");
+    expect(pkg.version).toBe("0.9.1");
+    expect(MERU_MIND_VERSION).toBe("0.9.1");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.0"',
+      'return "0.9.1"',
     );
 
     const homeDir = makeTempDir("meru-v0815-schema-");

@@ -10,6 +10,7 @@ import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
 import {
   isObjectInactive,
+  type AttachmentCard,
   type AuthTokenPublic,
   type BehaviorClass,
   type BriefOutput,
@@ -51,6 +52,86 @@ export function formatBehaviorBadge(
 
 function formatDateLabel(occurredAt: string | null): string {
   return occurredAt ?? "undated";
+}
+
+function formatAttachmentCountBadge(count?: number): string {
+  if (!count || count <= 0) return "";
+  return count === 1 ? " [1 attachment]" : ` [${count} attachments]`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) {
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  const mb = kb / 1024;
+  if (mb < 1024) {
+    return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  }
+  const gb = mb / 1024;
+  return `${gb < 10 ? gb.toFixed(1) : Math.round(gb)} GB`;
+}
+
+const ATTACHMENT_LINE_CAPTION_MAX = 160;
+const ATTACHMENT_CTRL_STRIP_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function formatMarkdownCodeSpan(raw: string): string {
+  const clean = raw
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(ATTACHMENT_CTRL_STRIP_RE, "")
+    .trim();
+  if (!clean) return "`(unnamed)`";
+  let maxRun = 0;
+  for (const m of clean.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  const needsPad =
+    clean.startsWith("`") ||
+    clean.endsWith("`") ||
+    (clean.startsWith(" ") && clean.endsWith(" ") && clean.trim().length > 0);
+  return needsPad ? `${fence} ${clean} ${fence}` : `${fence}${clean}${fence}`;
+}
+
+function formatAttachmentShortCaption(raw: string): string {
+  const collapsed = raw
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(ATTACHMENT_CTRL_STRIP_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!collapsed) return "";
+  let clipped = collapsed;
+  if (clipped.length > ATTACHMENT_LINE_CAPTION_MAX) {
+    let end = ATTACHMENT_LINE_CAPTION_MAX - 1;
+    const code = clipped.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+    clipped = `${clipped.slice(0, end)}…`;
+  }
+  return clipped
+    .replace(/([\\`[\]<>|*_~&:@])/g, "\\$1")
+    .replace(/\b(www)\./gi, "$1\\.");
+}
+
+function formatAttachmentMarkdownLines(
+  attachments: ReadonlyArray<AttachmentCard>,
+): string[] {
+  if (attachments.length === 0) return [];
+  return [
+    "",
+    `## Attachments (${attachments.length})`,
+    ...attachments.map((a) => {
+      const safeName = formatMarkdownCodeSpan(a.filename);
+      const size = formatBytes(a.bytes);
+      const caption = formatAttachmentShortCaption(a.caption);
+      const captionPart = caption ? ` — ${caption}` : "";
+      return `- \`${a.id}\` ${safeName} (${size})${captionPart}`;
+    }),
+  ];
 }
 
 function formatCountsTag(counts: RealmTreeCounts, collapsedChildren: number): string {
@@ -222,8 +303,9 @@ function formatLsEntryLine(item: LsEntry): string {
     item.status !== "active" && item.status !== "evidence"
       ? ` (${item.status})`
       : "";
+  const attBadge = formatAttachmentCountBadge(item.attachmentCount);
   const inactiveSuffix = formatInactiveBadgesMarkdown(item.inactive);
-  return `- ${badge} \`${item.id}\` ${item.title}${ext}${statusTag} — ${item.realmPath} @ ${formatDateLabel(item.occurredAt)}${tags}${inactiveSuffix}`;
+  return `- ${badge} \`${item.id}\` ${item.title}${ext}${statusTag} — ${item.realmPath} @ ${formatDateLabel(item.occurredAt)}${tags}${attBadge}${inactiveSuffix}`;
 }
 
 export function formatLsMarkdown(res: LsResult): string {
@@ -338,6 +420,10 @@ export function formatCatMarkdown(res: CatResult): string {
     if (r.refs.length > 0)
       lines.push(`- **Refs**: ${r.refs.map((ref) => `\`${ref}\``).join(", ")}`);
 
+    if (res.attachments && res.attachments.length > 0) {
+      lines.push(...formatAttachmentMarkdownLines(res.attachments));
+    }
+
     const body =
       typeof r.payload.body === "string" && r.payload.body.trim()
         ? r.payload.body.trim()
@@ -381,6 +467,9 @@ export function formatCatMarkdown(res: CatResult): string {
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,
       );
+    if (res.attachments && res.attachments.length > 0) {
+      lines.push(...formatAttachmentMarkdownLines(res.attachments));
+    }
     lines.push("", "## Content", "", s.text);
     return lines.join("\n");
   }
@@ -471,8 +560,9 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
     lines.push("- _(none)_");
   } else {
     for (const d of brief.upperLedger.activeDecisions.items) {
+      const attBadge = formatAttachmentCountBadge(d.attachmentCount);
       lines.push(
-        `- [conclusion/decision] \`${d.id}\` ${d.title} @ ${formatDateLabel(d.occurredAt)}`,
+        `- [conclusion/decision] \`${d.id}\` ${d.title} @ ${formatDateLabel(d.occurredAt)}${attBadge}`,
       );
     }
     if (brief.upperLedger.activeDecisions.omittedCount > 0) {
@@ -500,8 +590,9 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
         : "## Recent Proposals",
     );
     for (const q of propSec.items) {
+      const attBadge = formatAttachmentCountBadge(q.attachmentCount);
       lines.push(
-        `- [conclusion/proposal] \`${q.id}\` ${q.title} @ ${formatDateLabel(q.occurredAt)}`,
+        `- [conclusion/proposal] \`${q.id}\` ${q.title} @ ${formatDateLabel(q.occurredAt)}${attBadge}`,
       );
     }
     if (propSec.omittedCount > 0) {
@@ -527,8 +618,9 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
       lines.push("- _(none)_");
     } else {
       for (const f of findingsSec.items) {
+        const attBadge = formatAttachmentCountBadge(f.attachmentCount);
         lines.push(
-          `- [conclusion/finding] \`${f.id}\` ${f.title} @ ${formatDateLabel(f.occurredAt)}`,
+          `- [conclusion/finding] \`${f.id}\` ${f.title} @ ${formatDateLabel(f.occurredAt)}${attBadge}`,
         );
       }
       if (findingsSec.omittedCount > 0) {
@@ -561,6 +653,22 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
   }
   if (foldedHints.length > 0) {
     lines.push("", `Folded L2 inventory: ${foldedHints.join(" · ")}`);
+  }
+  const attachedRecentMessages = brief.surface.recentMessages.items.filter(
+    (m) => (m.attachmentCount ?? 0) > 0,
+  );
+  if (attachedRecentMessages.length > 0) {
+    lines.push(
+      "",
+      `## Recent Messages with Attachments (${attachedRecentMessages.length})`,
+    );
+    for (const m of attachedRecentMessages) {
+      const preview = formatAttachmentShortCaption(m.text);
+      const attBadge = formatAttachmentCountBadge(m.attachmentCount);
+      lines.push(
+        `- [raw/${m.kind}] \`${m.id}\`${preview ? ` ${preview}` : ""} @ ${formatDateLabel(m.occurredAt)}${attBadge}`,
+      );
+    }
   }
 
   if (brief.middleMind.realmCard) {
@@ -667,8 +775,10 @@ export function formatReplayMarkdown(
   if (res.supersedeChain.length > 1) {
     lines.push("", `## Supersede Chain (${res.supersedeChain.length})`);
     for (const node of res.supersedeChain) {
+      const attCount =
+        "attachmentCount" in node ? node.attachmentCount : undefined;
       lines.push(
-        `- \`${node.id}\` (${node.status}) ${node.title} @ ${formatDateLabel(node.occurredAt)}`,
+        `- \`${node.id}\` (${node.status}) ${node.title} @ ${formatDateLabel(node.occurredAt)}${formatAttachmentCountBadge(attCount)}`,
       );
     }
   }
@@ -721,9 +831,10 @@ export function formatRecallMarkdown(res: RecallResult): string {
           ? ` -> head:\`${item.currentHeadId ?? "none"}\``
           : "";
       const archivedSuffix = item.realmArchived ? " [archived]" : "";
+      const attBadge = formatAttachmentCountBadge(item.attachmentCount);
       const inactiveSuffix = formatInactiveBadgesMarkdown(item.inactive);
       lines.push(
-        `- ${badge} \`${item.id}\` **${item.title}**${archivedSuffix} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${inactiveSuffix}`,
+        `- ${badge} \`${item.id}\` **${item.title}**${archivedSuffix} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${attBadge}${inactiveSuffix}`,
       );
     }
     if (res.omittedCount > 0) {
@@ -1203,7 +1314,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       );
       for (const d of c.activeDecisions.items) {
         lines.push(
-          `- [decision] \`${d.id}\` **${d.title}** (${d.realmPath} @ ${formatDateLabel(d.occurredAt)})`,
+          `- [decision] \`${d.id}\` **${d.title}** (${d.realmPath} @ ${formatDateLabel(d.occurredAt)})${formatAttachmentCountBadge(d.attachmentCount)}`,
         );
       }
       if (c.activeDecisions.totalCount > c.activeDecisions.items.length) {
@@ -1229,7 +1340,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       );
       for (const p of objPropSec.items) {
         lines.push(
-          `- [proposal] \`${p.id}\` **${p.title}** (${p.realmPath} @ ${formatDateLabel(p.occurredAt)})`,
+          `- [proposal] \`${p.id}\` **${p.title}** (${p.realmPath} @ ${formatDateLabel(p.occurredAt)})${formatAttachmentCountBadge(p.attachmentCount)}`,
         );
       }
       if (objPropSec.totalCount > objPropSec.items.length) {
@@ -1253,7 +1364,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       );
       for (const f of c.recentFindings.items) {
         lines.push(
-          `- [finding] \`${f.id}\` **${f.title}** (${f.realmPath} @ ${formatDateLabel(f.occurredAt)})`,
+          `- [finding] \`${f.id}\` **${f.title}** (${f.realmPath} @ ${formatDateLabel(f.occurredAt)})${formatAttachmentCountBadge(f.attachmentCount)}`,
         );
       }
     }
@@ -1371,7 +1482,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       return lines.join("\n");
     }
     const lines: string[] = [
-      `# [attachment/${a.channel}] \`${a.id}\` — ${a.filename}`,
+      `# [attachment/${a.channel}] \`${a.id}\` — ${formatMarkdownCodeSpan(a.filename)}`,
       "",
       `- **Entry**: \`${a.entryId}\``,
       `- **Realm**: \`${a.realmPath}\` (\`${a.realmId}\`)`,
@@ -1413,6 +1524,15 @@ export function formatShowMarkdown(res: ShowResult): string {
     headerLines[0] = `${headerLines[0]!}${inactiveSuffix}`;
   }
   const sections: string[] = [...headerLines];
+  const entryAttachments =
+    res.attachments && res.attachments.length > 0
+      ? res.attachments
+      : res.entry.kind === "record" || res.entry.kind === "seabed"
+        ? res.entry.attachments
+        : undefined;
+  if (entryAttachments && entryAttachments.length > 0) {
+    sections.push(...formatAttachmentMarkdownLines(entryAttachments));
+  }
   if (w.around && w.aroundMatched === false) {
     sections.push(
       "",
@@ -1439,7 +1559,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       `## History (${res.history.nodes.length}, head: \`${res.history.currentHeadId ?? "none"}\`)`,
       ...res.history.nodes.map(
         (n) =>
-          `- \`${n.id}\` (${n.status}) ${n.title} @ ${formatDateLabel(n.occurredAt)}`,
+          `- \`${n.id}\` (${n.status}) ${n.title} @ ${formatDateLabel(n.occurredAt)}${formatAttachmentCountBadge(n.attachmentCount)}`,
       ),
     );
   }
@@ -1521,9 +1641,10 @@ export function formatSearchMarkdown(res: SearchResult): string {
       if (item.truncated) {
         anyTruncated = true;
       }
+      const attBadge = formatAttachmentCountBadge(item.attachmentCount);
       const inactiveSuffix = formatInactiveBadgesMarkdown(item.inactive);
       lines.push(
-        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${truncBadge}${inactiveSuffix}`,
+        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${truncBadge}${attBadge}${inactiveSuffix}`,
       );
     }
     if (res.omittedCount > 0 && res.nextCursor) {

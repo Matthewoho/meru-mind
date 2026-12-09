@@ -500,7 +500,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_write",
-    "[write] Record a conclusion (decision|finding|claim|proposal|verdict; rule forbidden). Optional in auto-routes via bound/marker/about->/inbox.",
+    "[write] Record a conclusion (decision|finding|claim|proposal|verdict; rule forbidden). Omit in to auto-route. For files use CLI write --attach.",
     {
       in: z.string().optional(),
       title: z.string(),

@@ -41,9 +41,11 @@ import {
   type AttachmentPreviewMode,
   type BehaviorClass,
   type BriefBudget,
+  type BriefLedgerRecord,
   type BriefObjectIndexGroup,
   type BriefObjectIndexItem,
   type BriefOutput,
+  type BriefSeabedEntry,
   type CatResult,
   type ChangeLogEntry,
   type ChangesResult,
@@ -89,6 +91,7 @@ import {
   type ShowResult,
   type ShowSupersedeChainResult,
   type ShowWindow,
+  type SupersedeChainResult,
   type SyncEmbeddingsResult,
   type TokenWriteScope,
   type TreeResult,
@@ -163,6 +166,44 @@ export interface ResolveVisibleAttachmentResult {
   parentRealmId: string;
   parentRealmPath: string;
   previewMode: AttachmentPreviewMode;
+}
+
+/**
+ * Authoritative parent eligibility gate for record attachments across all read surfaces.
+ * Rejects redacted, retracted, secret, cross-org, or invisible parent records BEFORE
+ * querying `entry_blobs`. Superseded records remain eligible so historical attachments stay discoverable.
+ */
+export function isRecordEligibleForAttachments(
+  rec: LedgerRecord | null | undefined,
+  orgId: string,
+  canSeeRecord: (r: LedgerRecord) => boolean,
+): rec is LedgerRecord {
+  return Boolean(
+    rec &&
+      rec.orgId === orgId &&
+      rec.redactedAt === null &&
+      rec.status !== "retracted" &&
+      rec.sensitivity !== "secret" &&
+      canSeeRecord(rec),
+  );
+}
+
+/**
+ * Authoritative parent eligibility gate for seabed attachments across all read surfaces.
+ * Enforces non-redacted, non-secret, same-org, and viewer seabed visibility (`includeDescendantSeabed`).
+ */
+export function isSeabedEligibleForAttachments(
+  sea: SeabedEntry | null | undefined,
+  orgId: string,
+  canSeeSeabed: (s: SeabedEntry) => boolean,
+): sea is SeabedEntry {
+  return Boolean(
+    sea &&
+      sea.orgId === orgId &&
+      sea.redactedAt === null &&
+      sea.sensitivity !== "secret" &&
+      canSeeSeabed(sea),
+  );
 }
 
 const VALID_DISTILLATION_LAYERS = new Set<string>([
@@ -905,10 +946,47 @@ export class SeaEngine {
         })
       : { count: 0, capped: false };
 
+    const eligibleBriefAttachmentIds: string[] = [];
+    for (const r of [
+      ...pendingQuestionsRes.items,
+      ...thingsRes.items,
+      ...decisionsRes.items,
+      ...recentFindingsRes.items,
+      ...recentConclusionsRes.items,
+    ]) {
+      if (isRecordEligibleForAttachments(r, targetRealm.orgId, vis.canSeeRecord)) {
+        eligibleBriefAttachmentIds.push(r.id);
+      }
+    }
+    for (const m of msgRes.items) {
+      if (isSeabedEligibleForAttachments(m, targetRealm.orgId, vis.canSeeSeabed)) {
+        eligibleBriefAttachmentIds.push(m.id);
+      }
+    }
+    const briefAttachmentCounts =
+      eligibleBriefAttachmentIds.length > 0
+        ? this.db.countActiveAttachmentsByEntryIds(
+            targetRealm.orgId,
+            eligibleBriefAttachmentIds,
+          )
+        : new Map<string, number>();
+
+    const toBriefRecord = (rec: LedgerRecord): BriefLedgerRecord => {
+      const clean = vis.sanitizeRecord(rec);
+      const cnt = briefAttachmentCounts.get(clean.id);
+      return cnt && cnt > 0 ? { ...clean, attachmentCount: cnt } : clean;
+    };
+
+    const toBriefSeabed = (sea: SeabedEntry): BriefSeabedEntry => {
+      const clean = vis.sanitizeSeabed(sea);
+      const cnt = briefAttachmentCounts.get(clean.id);
+      return cnt && cnt > 0 ? { ...clean, attachmentCount: cnt } : clean;
+    };
+
     const sanitizedRecentProposals = pendingQuestionsRes.items.map(
-      vis.sanitizeRecord,
+      toBriefRecord,
     );
-    const recentProposalsSection: RecentProposalsBriefSection<LedgerRecord> = {
+    const recentProposalsSection: RecentProposalsBriefSection<BriefLedgerRecord> = {
       items: sanitizedRecentProposals,
       totalCount: pendingQuestionsRes.total,
       omittedCount: Math.max(
@@ -939,7 +1017,7 @@ export class SeaEngine {
           }
         : {}),
       recentConclusions: {
-        items: recentConclusionsRes.items.map(vis.sanitizeRecord),
+        items: recentConclusionsRes.items.map(toBriefRecord),
         totalCount: recentConclusionsRes.total,
         omittedCount: Math.max(
           0,
@@ -949,7 +1027,7 @@ export class SeaEngine {
       omittedChildRealmsCount,
       surface: {
         recentMessages: {
-          items: msgRes.items.map(vis.sanitizeSeabed),
+          items: msgRes.items.map(toBriefSeabed),
           totalCount: msgRes.total,
           omittedCount: Math.max(0, msgRes.total - msgRes.items.length),
         },
@@ -961,12 +1039,12 @@ export class SeaEngine {
           items: [...sanitizedRecentProposals],
         },
         activeThings: {
-          items: thingsRes.items.map(vis.sanitizeRecord),
+          items: thingsRes.items.map(toBriefRecord),
           totalCount: thingsRes.total,
           omittedCount: Math.max(0, thingsRes.total - thingsRes.items.length),
         },
         activeDecisions: {
-          items: decisionsRes.items.map(vis.sanitizeRecord),
+          items: decisionsRes.items.map(toBriefRecord),
           totalCount: decisionsRes.total,
           omittedCount: Math.max(
             0,
@@ -975,7 +1053,7 @@ export class SeaEngine {
         },
         inheritedDecisionsCount,
         recentFindings: {
-          items: recentFindingsRes.items.map(vis.sanitizeRecord),
+          items: recentFindingsRes.items.map(toBriefRecord),
           totalCount: recentFindingsRes.total,
           omittedCount: Math.max(
             0,
@@ -1294,6 +1372,7 @@ export class SeaEngine {
         visibleObjById?: Map<string, MindObject>;
         recordsById?: Map<string, LedgerRecord>;
         seabedById?: Map<string, SeabedEntry>;
+        attachmentsByEntry?: Map<string, EntryAttachmentRecord[]>;
       },
     ): RecallItem[] => {
       if (items.length === 0 || !viewerRealm) return items;
@@ -1469,6 +1548,63 @@ export class SeaEngine {
                 visibleObjectKeySet.has(normalizeObjectTagKey(t)),
               )
             : false;
+        }
+      }
+
+      const eligibleAttachmentIds: string[] = [];
+      for (const it of items) {
+        if (it.sourceType === "record") {
+          const rec = preloaded?.recordsById?.get(it.id);
+          if (
+            isRecordEligibleForAttachments(
+              rec,
+              viewerRealm.orgId,
+              vis.canSeeRecord,
+            )
+          ) {
+            eligibleAttachmentIds.push(it.id);
+          }
+        } else if (it.sourceType === "seabed") {
+          const sea = preloaded?.seabedById?.get(it.id);
+          if (
+            isSeabedEligibleForAttachments(
+              sea,
+              viewerRealm.orgId,
+              vis.canSeeSeabed,
+            )
+          ) {
+            eligibleAttachmentIds.push(it.id);
+          }
+        }
+      }
+      if (eligibleAttachmentIds.length > 0) {
+        let attachmentCountsByEntry: Map<string, number>;
+        if (preloaded?.attachmentsByEntry) {
+          attachmentCountsByEntry = new Map<string, number>();
+          for (const id of eligibleAttachmentIds) {
+            const blobs = preloaded.attachmentsByEntry.get(id);
+            if (!blobs || blobs.length === 0) continue;
+            let cnt = 0;
+            for (const b of blobs) {
+              if (b.orgId === viewerRealm.orgId && b.redactedAt === null) {
+                cnt += 1;
+              }
+            }
+            if (cnt > 0) {
+              attachmentCountsByEntry.set(id, cnt);
+            }
+          }
+        } else {
+          attachmentCountsByEntry = this.db.countActiveAttachmentsByEntryIds(
+            viewerRealm.orgId,
+            eligibleAttachmentIds,
+          );
+        }
+        for (const it of items) {
+          const cnt = attachmentCountsByEntry.get(it.id);
+          if (cnt && cnt > 0) {
+            it.attachmentCount = cnt;
+          }
         }
       }
 
@@ -3069,6 +3205,7 @@ export class SeaEngine {
         visibleObjById: stepBVisibleObjById,
         recordsById: pageRecordsById,
         seabedById: pageSeabedById,
+        attachmentsByEntry: hydratedAttachments,
       },
     );
 
@@ -3153,6 +3290,213 @@ export class SeaEngine {
     return { refById, preloadedInactiveObjects, rawScopeObjects };
   }
 
+  private buildLsEntryFromRecord(params: {
+    rec: LedgerRecord;
+    vis: VisibilityHelpers;
+    objectIds: string[];
+    objectRefs: EntryLinkedObjectRef[];
+    resourceTags: string[];
+    inactiveResolver: ReturnType<typeof createInactiveBadgeResolver>;
+    attachmentCount?: number;
+  }): LsEntry {
+    const clean = params.vis.sanitizeRecord(params.rec);
+    const bodySnippet = buildSnippet({
+      payload: clean.payload,
+      maxLen: 400,
+    });
+    const snippet = buildSnippet({
+      title: clean.title,
+      text: bodySnippet ? `${clean.title} — ${bodySnippet}` : clean.title,
+    });
+    const inactive = params.inactiveResolver
+      ? params.inactiveResolver.resolveForItem({
+          itemId: clean.id,
+          linkedObjectIds: params.objectIds,
+          text: `${clean.title}\n${snippet}`,
+        })
+      : [];
+    const attCount = params.attachmentCount;
+    return {
+      id: clean.id,
+      behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
+      sourceType: "record",
+      kind: clean.kind,
+      extKind: clean.extKind,
+      realmId: clean.realmId,
+      realmPath: params.vis.getSanitizedRealmPath(clean.realmId),
+      status: clean.status,
+      title: clean.title,
+      snippet,
+      authorId: clean.authorId,
+      confirmedByHuman: clean.confirmedByHuman,
+      occurredAt: clean.occurredAt,
+      createdAt: clean.createdAt,
+      externalRef: clean.externalRef,
+      sourceRef: clean.sourceRef,
+      refs: clean.refs,
+      supersedesId: clean.supersedesId,
+      supersedesIds: clean.supersedesIds,
+      supersededById: clean.supersededById,
+      objectIds: params.objectIds,
+      ...(params.objectRefs.length > 0 ? { objectRefs: params.objectRefs } : {}),
+      resourceTags: params.resourceTags,
+      ...(clean.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
+      ...(inactive.length > 0 ? { inactive } : {}),
+      ...(attCount && attCount > 0 ? { attachmentCount: attCount } : {}),
+    };
+  }
+
+  private buildLsEntryFromSeabed(params: {
+    sea: SeabedEntry;
+    vis: VisibilityHelpers;
+    objectIds: string[];
+    objectRefs: EntryLinkedObjectRef[];
+    resourceTags: string[];
+    inactiveResolver: ReturnType<typeof createInactiveBadgeResolver>;
+    attachmentCount?: number;
+  }): LsEntry {
+    const clean = params.vis.sanitizeSeabed(params.sea);
+    const canonicalSourceRef = formatStoredSourceRef(
+      clean.sourceRef,
+      params.vis.getSanitizedRealmPath,
+    );
+    const title = `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`;
+    const snippet = buildSnippet({ text: clean.text });
+    const inactive = params.inactiveResolver
+      ? params.inactiveResolver.resolveForItem({
+          itemId: clean.id,
+          linkedObjectIds: params.objectIds,
+          text: `${title}\n${snippet}`,
+        })
+      : [];
+    const attCount = params.attachmentCount;
+    return {
+      id: clean.id,
+      behaviorClass: "raw",
+      sourceType: "seabed",
+      kind: clean.kind,
+      extKind: null,
+      realmId: clean.realmId,
+      realmPath: params.vis.getSanitizedRealmPath(clean.realmId),
+      status: clean.redactedAt ? "retracted" : "evidence",
+      title,
+      snippet,
+      authorId: clean.authorId,
+      confirmedByHuman: clean.authorKind === "human",
+      occurredAt: clean.occurredAt,
+      createdAt: clean.createdAt,
+      externalRef: null,
+      sourceRef: canonicalSourceRef,
+      refs: canonicalSourceRef ? [canonicalSourceRef] : [],
+      supersedesId: null,
+      supersedesIds: [],
+      supersededById: null,
+      objectIds: params.objectIds,
+      ...(params.objectRefs.length > 0 ? { objectRefs: params.objectRefs } : {}),
+      resourceTags: params.resourceTags,
+      ...(inactive.length > 0 ? { inactive } : {}),
+      ...(attCount && attCount > 0 ? { attachmentCount: attCount } : {}),
+    };
+  }
+
+  private hydrateAuthorizedReplayAnchor(params: {
+    orgId: string;
+    anchorRec: LedgerRecord | null;
+    anchorSea: SeabedEntry | null;
+    vis: VisibilityHelpers;
+    readableLedgerSet: Set<string>;
+  }): LsEntry {
+    const entryId = params.anchorRec ? params.anchorRec.id : params.anchorSea!.id;
+    const objIdsByEntry = this.db.listObjectIdsByEntryIds(params.orgId, [entryId]);
+    const tagsByEntry = this.db.listResourceTagsByEntryIds(params.orgId, [entryId]);
+    const rawObjIds = objIdsByEntry.get(entryId) ?? [];
+    const visibleObjs =
+      rawObjIds.length > 0
+        ? this.db
+            .getObjectsByIds(rawObjIds)
+            .filter(
+              (o) =>
+                o.orgId === params.orgId &&
+                params.readableLedgerSet.has(o.realmId),
+            )
+        : [];
+    const visibleObjSet = new Set(visibleObjs.map((o) => o.id));
+    const readableLedgerIds = Array.from(params.readableLedgerSet);
+    const {
+      refById: visibleObjRefById,
+      preloadedInactiveObjects,
+    } = this.resolveEntryObjectRefMap({
+      orgId: params.orgId,
+      visibleObjects: visibleObjs,
+      readableLedgerIds,
+      vis: params.vis,
+    });
+
+    const refsToPreload: string[] = [];
+    if (params.anchorRec) {
+      refsToPreload.push(...params.anchorRec.refs);
+      if (params.anchorRec.supersedesId) refsToPreload.push(params.anchorRec.supersedesId);
+      if (params.anchorRec.supersedesIds) refsToPreload.push(...params.anchorRec.supersedesIds);
+      if (params.anchorRec.supersededById) refsToPreload.push(params.anchorRec.supersededById);
+    } else if (params.anchorSea?.sourceRef) {
+      refsToPreload.push(params.anchorSea.sourceRef);
+    }
+    params.vis.preloadRefs(refsToPreload);
+
+    const inactiveResolver = createInactiveBadgeResolver(
+      this.db,
+      params.orgId,
+      readableLedgerIds,
+      preloadedInactiveObjects,
+    );
+    const objectIds = rawObjIds.filter((oid) => visibleObjSet.has(oid));
+    const objectRefs = objectIds
+      .map((oid) => visibleObjRefById.get(oid))
+      .filter((x): x is EntryLinkedObjectRef => Boolean(x));
+    const resourceTags = tagsByEntry.get(entryId) ?? [];
+
+    if (params.anchorRec) {
+      const attCount = isRecordEligibleForAttachments(
+        params.anchorRec,
+        params.orgId,
+        params.vis.canSeeRecord,
+      )
+        ? this.db
+            .countActiveAttachmentsByEntryIds(params.orgId, [params.anchorRec.id])
+            .get(params.anchorRec.id)
+        : undefined;
+      return this.buildLsEntryFromRecord({
+        rec: params.anchorRec,
+        vis: params.vis,
+        objectIds,
+        objectRefs,
+        resourceTags,
+        inactiveResolver,
+        attachmentCount: attCount,
+      });
+    }
+
+    const sea = params.anchorSea!;
+    const attCount = isSeabedEligibleForAttachments(
+      sea,
+      params.orgId,
+      params.vis.canSeeSeabed,
+    )
+      ? this.db
+          .countActiveAttachmentsByEntryIds(params.orgId, [sea.id])
+          .get(sea.id)
+      : undefined;
+    return this.buildLsEntryFromSeabed({
+      sea,
+      vis: params.vis,
+      objectIds,
+      objectRefs,
+      resourceTags,
+      inactiveResolver,
+      attachmentCount: attCount,
+    });
+  }
+
   private hydrateLsPage(params: {
     orgId: string;
     refs: UnifiedEntryRef[];
@@ -3228,6 +3572,40 @@ export class SeaEngine {
       preloadedInactiveObjects,
     );
 
+    const eligibleAttachmentIds: string[] = [];
+    for (const ref of params.refs) {
+      if (ref.sourceType === "record") {
+        const rec = recsMap.get(ref.id);
+        if (
+          isRecordEligibleForAttachments(
+            rec,
+            params.orgId,
+            params.vis.canSeeRecord,
+          )
+        ) {
+          eligibleAttachmentIds.push(rec.id);
+        }
+      } else {
+        const sea = seasMap.get(ref.id);
+        if (
+          isSeabedEligibleForAttachments(
+            sea,
+            params.orgId,
+            params.vis.canSeeSeabed,
+          )
+        ) {
+          eligibleAttachmentIds.push(sea.id);
+        }
+      }
+    }
+    const attachmentCountsByEntry =
+      eligibleAttachmentIds.length > 0
+        ? this.db.countActiveAttachmentsByEntryIds(
+            params.orgId,
+            eligibleAttachmentIds,
+          )
+        : new Map<string, number>();
+
     const out: LsEntry[] = [];
     for (const ref of params.refs) {
       const objectIds = (objIdsByEntry.get(ref.id) ?? []).filter((oid) =>
@@ -3243,94 +3621,33 @@ export class SeaEngine {
         if (!rec || rec.sensitivity === "secret" || !params.vis.canSeeRecord(rec)) {
           continue;
         }
-        const clean = params.vis.sanitizeRecord(rec);
-        const bodySnippet = buildSnippet({
-          payload: clean.payload,
-          maxLen: 400,
-        });
-        const snippet = buildSnippet({
-          title: clean.title,
-          text: bodySnippet ? `${clean.title} — ${bodySnippet}` : clean.title,
-        });
-        const inactive = inactiveResolver
-          ? inactiveResolver.resolveForItem({
-              itemId: clean.id,
-              linkedObjectIds: objectIds,
-              text: `${clean.title}\n${snippet}`,
-            })
-          : [];
-        out.push({
-          id: clean.id,
-          behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
-          sourceType: "record",
-          kind: clean.kind,
-          extKind: clean.extKind,
-          realmId: clean.realmId,
-          realmPath: params.vis.getSanitizedRealmPath(clean.realmId),
-          status: clean.status,
-          title: clean.title,
-          snippet,
-          authorId: clean.authorId,
-          confirmedByHuman: clean.confirmedByHuman,
-          occurredAt: clean.occurredAt,
-          createdAt: clean.createdAt,
-          externalRef: clean.externalRef,
-          sourceRef: clean.sourceRef,
-          refs: clean.refs,
-          supersedesId: clean.supersedesId,
-          supersedesIds: clean.supersedesIds,
-          supersededById: clean.supersededById,
-          objectIds,
-          ...(objectRefs.length > 0 ? { objectRefs } : {}),
-          resourceTags,
-          ...(clean.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
-          ...(inactive.length > 0 ? { inactive } : {}),
-        });
+        out.push(
+          this.buildLsEntryFromRecord({
+            rec,
+            vis: params.vis,
+            objectIds,
+            objectRefs,
+            resourceTags,
+            inactiveResolver,
+            attachmentCount: attachmentCountsByEntry.get(rec.id),
+          }),
+        );
       } else {
         const sea = seasMap.get(ref.id);
         if (!sea || sea.sensitivity === "secret" || !params.vis.canSeeSeabed(sea)) {
           continue;
         }
-        const clean = params.vis.sanitizeSeabed(sea);
-        const canonicalSourceRef = formatStoredSourceRef(
-          clean.sourceRef,
-          params.vis.getSanitizedRealmPath,
+        out.push(
+          this.buildLsEntryFromSeabed({
+            sea,
+            vis: params.vis,
+            objectIds,
+            objectRefs,
+            resourceTags,
+            inactiveResolver,
+            attachmentCount: attachmentCountsByEntry.get(sea.id),
+          }),
         );
-        const title = `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`;
-        const snippet = buildSnippet({ text: clean.text });
-        const inactive = inactiveResolver
-          ? inactiveResolver.resolveForItem({
-              itemId: clean.id,
-              linkedObjectIds: objectIds,
-              text: `${title}\n${snippet}`,
-            })
-          : [];
-        out.push({
-          id: clean.id,
-          behaviorClass: "raw",
-          sourceType: "seabed",
-          kind: clean.kind,
-          extKind: null,
-          realmId: clean.realmId,
-          realmPath: params.vis.getSanitizedRealmPath(clean.realmId),
-          status: clean.redactedAt ? "retracted" : "evidence",
-          title,
-          snippet,
-          authorId: clean.authorId,
-          confirmedByHuman: clean.authorKind === "human",
-          occurredAt: clean.occurredAt,
-          createdAt: clean.createdAt,
-          externalRef: null,
-          sourceRef: canonicalSourceRef,
-          refs: canonicalSourceRef ? [canonicalSourceRef] : [],
-          supersedesId: null,
-          supersedesIds: [],
-          supersededById: null,
-          objectIds,
-          ...(objectRefs.length > 0 ? { objectRefs } : {}),
-          resourceTags,
-          ...(inactive.length > 0 ? { inactive } : {}),
-        });
       }
     }
     return out;
@@ -4431,9 +4748,18 @@ export class SeaEngine {
       ]);
       const clean = vis.sanitizeRecord(rec);
       const linked = resolveVisibleLinkedObjects(clean.id, clean.orgId);
-      const recordAttachments = this.db
-        .listEntryBlobsByEntryId(clean.id)
-        .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)));
+      const recordAttachments = isRecordEligibleForAttachments(
+        rec,
+        viewerRealm.orgId,
+        vis.canSeeRecord,
+      )
+        ? this.db
+            .listEntryBlobsByEntryId(clean.id)
+            .filter(
+              (b) => b.orgId === viewerRealm.orgId && b.redactedAt === null,
+            )
+            .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)))
+        : [];
       return {
         kind: "record",
         behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
@@ -4508,9 +4834,18 @@ export class SeaEngine {
       if (sea.sourceRef) vis.preloadRefs([sea.sourceRef]);
       const clean = vis.sanitizeSeabed(sea);
       const linked = resolveVisibleLinkedObjects(clean.id, clean.orgId);
-      const seabedAttachments = this.db
-        .listEntryBlobsByEntryId(clean.id)
-        .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)));
+      const seabedAttachments = isSeabedEligibleForAttachments(
+        sea,
+        viewerRealm.orgId,
+        vis.canSeeSeabed,
+      )
+        ? this.db
+            .listEntryBlobsByEntryId(clean.id)
+            .filter(
+              (b) => b.orgId === viewerRealm.orgId && b.redactedAt === null,
+            )
+            .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)))
+        : [];
       return {
         kind: "seabed",
         behaviorClass: "raw",
@@ -4785,15 +5120,28 @@ export class SeaEngine {
 
     const beforeRefs = collectWindowRefs("before");
     const afterRefs = collectWindowRefs("after");
+    const isSecretAnchor = anchorRec
+      ? anchorRec.sensitivity === "secret"
+      : anchorSea!.sensitivity === "secret";
     const hydratedAll = this.hydrateLsPage({
       orgId: viewerRealm.orgId,
-      refs: [...beforeRefs, anchorRef, ...afterRefs],
+      refs: isSecretAnchor
+        ? [...beforeRefs, ...afterRefs]
+        : [...beforeRefs, anchorRef, ...afterRefs],
       vis,
       readableLedgerSet,
     });
     const hydratedById = new Map(hydratedAll.map((e) => [e.id, e]));
 
-    const anchorEntry = hydratedById.get(entryId)!;
+    const anchorEntry =
+      (!isSecretAnchor ? hydratedById.get(entryId) : undefined) ??
+      this.hydrateAuthorizedReplayAnchor({
+        orgId: viewerRealm.orgId,
+        anchorRec,
+        anchorSea,
+        vis,
+        readableLedgerSet,
+      });
     const before = beforeRefs
       .map((r) => hydratedById.get(r.id))
       .filter((e): e is LsEntry => Boolean(e));
@@ -5524,7 +5872,11 @@ export class SeaEngine {
               )
           : [];
 
-      const toSummary = (r: LedgerRecord) => {
+      const toSummary = (
+        r: LedgerRecord,
+        attachmentCounts?: ReadonlyMap<string, number>,
+      ): ObjectBriefEntrySummary => {
+        const cnt = attachmentCounts?.get(r.id);
         return {
           id: r.id,
           kind: r.kind,
@@ -5540,6 +5892,7 @@ export class SeaEngine {
           occurredAt: r.occurredAt,
           createdAt: r.createdAt,
           status: r.status,
+          ...(cnt && cnt > 0 ? { attachmentCount: cnt } : {}),
         };
       };
 
@@ -5602,16 +5955,7 @@ export class SeaEngine {
         }
         return b.id.localeCompare(a.id);
       });
-      const recentProposalSummaries = recentUnresolvedProposals
-        .slice(0, 5)
-        .map(toSummary);
-      const objectRecentProposals: ObjectBriefProposalsSection<ObjectBriefEntrySummary> =
-        {
-          items: recentProposalSummaries,
-          totalCount: recentUnresolvedProposals.length,
-          olderCount: olderProposalsCount,
-          windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
-        };
+      const recentProposalSlice = recentUnresolvedProposals.slice(0, 5);
 
       // Active Decisions: shared authoritative collector (cap 20 + totalCount)
       const allActiveDecisions = collectActiveDecisionHeads({
@@ -5621,11 +5965,44 @@ export class SeaEngine {
         vis,
         allowedRealmIds: readableLedgerSet,
       });
+      const activeDecisionSlice = allActiveDecisions.slice(0, 20);
 
       // Recent Findings: active findings sorted desc (cap 10 + totalCount)
       const allFindings = primaryRecords
         .filter((r) => r.kind === "finding" && r.supersededById === null)
         .sort(compareEntriesDesc);
+      const recentFindingSlice = allFindings.slice(0, 10);
+
+      const eligibleCardSummaryIds: string[] = [];
+      for (const r of [
+        ...recentProposalSlice,
+        ...activeDecisionSlice,
+        ...recentFindingSlice,
+      ]) {
+        if (
+          isRecordEligibleForAttachments(r, viewerRealm.orgId, vis.canSeeRecord)
+        ) {
+          eligibleCardSummaryIds.push(r.id);
+        }
+      }
+      const cardSummaryAttachmentCounts =
+        eligibleCardSummaryIds.length > 0
+          ? this.db.countActiveAttachmentsByEntryIds(
+              viewerRealm.orgId,
+              eligibleCardSummaryIds,
+            )
+          : new Map<string, number>();
+
+      const recentProposalSummaries = recentProposalSlice.map((r) =>
+        toSummary(r, cardSummaryAttachmentCounts),
+      );
+      const objectRecentProposals: ObjectBriefProposalsSection<ObjectBriefEntrySummary> =
+        {
+          items: recentProposalSummaries,
+          totalCount: recentUnresolvedProposals.length,
+          olderCount: olderProposalsCount,
+          windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
+        };
 
       // Direct visible `within` children
       const children: ObjectCard["children"] = resolved.object
@@ -5854,11 +6231,15 @@ export class SeaEngine {
           items: [...recentProposalSummaries],
         },
         activeDecisions: {
-          items: allActiveDecisions.slice(0, 20).map(toSummary),
+          items: activeDecisionSlice.map((r) =>
+            toSummary(r, cardSummaryAttachmentCounts),
+          ),
           totalCount: allActiveDecisions.length,
         },
         recentFindings: {
-          items: allFindings.slice(0, 10).map(toSummary),
+          items: recentFindingSlice.map((r) =>
+            toSummary(r, cardSummaryAttachmentCounts),
+          ),
           totalCount: allFindings.length,
         },
         children,
@@ -6146,21 +6527,28 @@ export class SeaEngine {
     }
 
     const isContinuation = params.cursor !== undefined && showWindow.start > 0;
-    const toRecordSummary = (r: LedgerRecord): LedgerRecordSummary => ({
-      id: r.id,
-      realmId: r.realmId,
-      kind: r.kind,
-      status: r.status,
-      title: r.title,
-      occurredAt: r.occurredAt,
-      createdAt: r.createdAt,
-      authorId: r.authorId,
-      authorKind: r.authorKind,
-      sensitivity: r.sensitivity,
-      supersedesId: r.supersedesId,
-      supersedesIds: r.supersedesIds,
-      supersededById: r.supersededById,
-    });
+    const toRecordSummary = (
+      r: LedgerRecord,
+      attachmentCounts?: ReadonlyMap<string, number>,
+    ): LedgerRecordSummary => {
+      const cnt = attachmentCounts?.get(r.id);
+      return {
+        id: r.id,
+        realmId: r.realmId,
+        kind: r.kind,
+        status: r.status,
+        title: r.title,
+        occurredAt: r.occurredAt,
+        createdAt: r.createdAt,
+        authorId: r.authorId,
+        authorKind: r.authorKind,
+        sensitivity: r.sensitivity,
+        supersedesId: r.supersedesId,
+        supersedesIds: r.supersedesIds,
+        supersededById: r.supersededById,
+        ...(cnt && cnt > 0 ? { attachmentCount: cnt } : {}),
+      };
+    };
     const capContextEntry = (e: LsEntry): LsEntry =>
       !isFull && e.snippet.length > 500
         ? {
@@ -6169,27 +6557,22 @@ export class SeaEngine {
           }
         : e;
 
-    let historyResult: ShowSupersedeChainResult | undefined;
+    let historyDag: SupersedeChainResult | undefined;
     if (!isContinuation && params.history && catRes.kind === "record") {
       const rawRec = this.db.getRecord(parsed.entryId);
       if (rawRec && vis.canSeeRecord(rawRec)) {
-        const dag = vis.traverseSupersedeDag(rawRec);
-        historyResult = {
-          nodes: dag.nodes.map(toRecordSummary),
-          currentHeadId: dag.currentHeadId,
-          orphanSuperseded: dag.orphanSuperseded,
-        };
+        historyDag = vis.traverseSupersedeDag(rawRec);
       }
     }
 
-    let contextResult: ShowContextResult | undefined;
+    let rawReplay: ReplayResult | undefined;
     if (
       !isContinuation &&
       params.context !== undefined &&
       params.context > 0 &&
       (catRes.kind === "record" || catRes.kind === "seabed")
     ) {
-      const rawReplay = this.replay({
+      rawReplay = this.replay({
         actor: params.actor,
         viewerRealmId: viewerRealm.id,
         entryId: parsed.entryId,
@@ -6197,14 +6580,56 @@ export class SeaEngine {
         includeDescendantSeabed,
         scopeCeiling: scope,
       });
-      contextResult = {
-        ...rawReplay,
-        supersedeChain: rawReplay.supersedeChain.map(toRecordSummary),
-        before: rawReplay.before.map(capContextEntry),
-        anchor: capContextEntry(rawReplay.anchor),
-        after: rawReplay.after.map(capContextEntry),
-      };
     }
+
+    const summaryEligibleIds: string[] = [];
+    if (historyDag) {
+      for (const r of historyDag.nodes) {
+        if (
+          isRecordEligibleForAttachments(r, viewerRealm.orgId, vis.canSeeRecord)
+        ) {
+          summaryEligibleIds.push(r.id);
+        }
+      }
+    }
+    if (rawReplay) {
+      for (const r of rawReplay.supersedeChain) {
+        if (
+          isRecordEligibleForAttachments(r, viewerRealm.orgId, vis.canSeeRecord)
+        ) {
+          summaryEligibleIds.push(r.id);
+        }
+      }
+    }
+    const summaryAttachmentCounts =
+      summaryEligibleIds.length > 0
+        ? this.db.countActiveAttachmentsByEntryIds(
+            viewerRealm.orgId,
+            summaryEligibleIds,
+          )
+        : new Map<string, number>();
+
+    const historyResult: ShowSupersedeChainResult | undefined = historyDag
+      ? {
+          nodes: historyDag.nodes.map((r) =>
+            toRecordSummary(r, summaryAttachmentCounts),
+          ),
+          currentHeadId: historyDag.currentHeadId,
+          orphanSuperseded: historyDag.orphanSuperseded,
+        }
+      : undefined;
+
+    const contextResult: ShowContextResult | undefined = rawReplay
+      ? {
+          ...rawReplay,
+          supersedeChain: rawReplay.supersedeChain.map((r) =>
+            toRecordSummary(r, summaryAttachmentCounts),
+          ),
+          before: rawReplay.before.map(capContextEntry),
+          anchor: capContextEntry(rawReplay.anchor),
+          after: rawReplay.after.map(capContextEntry),
+        }
+      : undefined;
 
     const inactiveResolver = createInactiveBadgeResolver(
       this.db,

@@ -4047,6 +4047,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 }
 
 .chain-node-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-top: 3px;
   font-size: 11px;
   color: var(--meru-fg-muted);
@@ -4809,6 +4813,13 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 3px;
+}
+
+.search-result-meta-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .search-result-title-wrap {
@@ -6795,10 +6806,20 @@ mark.meru-hl {
 }
 
 .reader-attachments-strip.is-inspector {
-  margin: 0 0 12px;
+  flex-direction: column;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  margin: 0;
   padding-top: 0;
   border-top: none;
   gap: 5px;
+}
+
+.reader-attachments-strip.is-inspector .attachment-chip {
+  width: 100%;
+  justify-content: flex-start;
+  height: 30px;
+  padding: 0 9px;
 }
 
 .attachment-chip {
@@ -6857,7 +6878,9 @@ mark.meru-hl {
 }
 
 .reader-attachments-strip.is-inspector .attachment-chip-name {
-  max-width: 156px;
+  flex: 1 1 auto;
+  max-width: none;
+  text-align: left;
 }
 
 .attachment-chip-size {
@@ -6867,6 +6890,40 @@ mark.meru-hl {
   color: var(--meru-fg-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.att-count-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--meru-border);
+  background: var(--meru-surface-control);
+  color: var(--meru-fg-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 110ms ease, border-color 110ms ease;
+}
+
+.att-count-badge svg {
+  flex-shrink: 0;
+}
+
+.att-count-num {
+  line-height: 1;
+}
+
+.studio-entry-row:hover .att-count-badge,
+.search-result-row:hover .att-count-badge,
+.object-brief-row:hover .att-count-badge,
+.chain-node:hover .att-count-badge {
+  color: var(--meru-fg-secondary);
 }
 
 .modal-backdrop.attachment-preview-backdrop {

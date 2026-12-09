@@ -373,7 +373,7 @@ afterEach(async () => {
 });
 
 describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Drive Hardening", () => {
-  it("1. Schema v18 migration from authentic v17 fixture + hard budgets, version 0.9.0 parity & 0-diff invariants", async () => {
+  it("1. Schema v18 migration from authentic v17 fixture + hard budgets, version 0.9.1 parity & 0-diff invariants", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
@@ -391,7 +391,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     expect(healthRes.status).toBe(200);
     const healthJson = (await healthRes.json()) as { ok: boolean; version: string };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.0");
+    expect(healthJson.version).toBe("0.9.1");
 
     const rootRealm = srv1.engine.db.getRealmByPath(srv1.orgId, "/")!;
     const legacyRec = await srv1.engine.ledger.appendRecord({
@@ -501,7 +501,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       checkUpgraded.close();
     }
 
-    // 1c. Hard budgets: TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines, policy.ts & SKILL.md 0 diff vs v0.8.17
+    // 1c. Hard budgets: TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines, policy.ts 0 diff vs v0.8.17
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
     expect(helpMatch).not.toBeNull();
@@ -515,7 +515,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
 
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.0");
+    expect(cliVer.stdout.trim()).toContain("0.9.1");
 
     const skillLines = fs
       .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
@@ -536,13 +536,8 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
         "src/policy.ts",
       ]);
       expect(policyDiff).toBe("");
-      const { stdout: skillDiff } = await execFileAsync("git", [
-        "diff",
-        "v0.8.17",
-        "--",
-        "skills/meru-mind/SKILL.md",
-      ]);
-      expect(skillDiff).toBe("");
+      // Note: v0.9.1 intentionally updated skills/meru-mind/SKILL.md for attachment guidance
+      // while retaining the strict 25-line budget verified above.
     }
 
     // 1d. MCP stdio & HTTP strictly 7 tools <= 6000 wire JSON chars, ZERO new args on mind_write
@@ -585,6 +580,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     expect(localTools).toHaveLength(7);
     expect(httpTools).toHaveLength(7);
     expect(localTools.map((t) => t.name)).toEqual(httpTools.map((t) => t.name));
+    expect(localTools).toEqual(httpTools);
     expect(JSON.stringify(localTools).length).toBeLessThanOrEqual(6000);
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
 
@@ -612,14 +608,14 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       expect(propKeys).not.toContain("attach");
     }
 
-    // 1e. Version 0.9.0 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, ARCHITECTURE, THREAT_MODEL, READMEs & OSS check
+    // 1e. Version 0.9.1 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, ARCHITECTURE, THREAT_MODEL, READMEs & OSS check
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.9.0");
-    expect(MERU_MIND_VERSION).toBe("0.9.0");
+    expect(pkg.version).toBe("0.9.1");
+    expect(MERU_MIND_VERSION).toBe("0.9.1");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.0"',
+      'return "0.9.1"',
     );
     for (const rel of [
       "deploy/docker-compose.yml",
@@ -629,10 +625,14 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     ]) {
       const txt = fs.readFileSync(path.resolve(rel), "utf8");
       expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.0}",
+        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.1}",
       );
+      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.0");
       expect(txt).not.toContain("MERU_MIND_TAG:-v0.8.17");
     }
+    expect(fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8")).toContain(
+      "## [0.9.1] - 2026-12-09",
+    );
     expect(fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8")).toContain(
       "## [0.9.0] - 2026-12-08",
     );
@@ -2739,6 +2739,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     // Studio shell uses client.attachments.ticket, mounts sandboxed HTML iframe, supports new tab & redaction removal
     expect(DEFAULT_SHELL_JS).toContain("attachments.ticket");
     expect(DEFAULT_SHELL_JS).toContain("entry-attachments-strip");
+    expect(DEFAULT_SHELL_JS).toContain("inspector-attachments");
     expect(DEFAULT_SHELL_JS).toContain("attachment-chip");
     expect(DEFAULT_SHELL_JS).toContain("attachment-html-iframe");
     expect(DEFAULT_SHELL_JS).toContain('iframe.setAttribute("sandbox", "allow-scripts")');

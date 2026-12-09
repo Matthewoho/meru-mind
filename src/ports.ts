@@ -869,6 +869,10 @@ export interface DbPort {
     entryIds: string[],
     includeRedacted?: boolean,
   ): Map<string, EntryAttachmentRecord[]>;
+  countActiveAttachmentsByEntryIds(
+    orgId: string,
+    entryIds: string[],
+  ): Map<string, number>;
   getEntryBlobById(attId: string): EntryAttachmentRecord | null;
   redactEntryBlobsForEntry(
     entryId: string,

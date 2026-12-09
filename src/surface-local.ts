@@ -42,6 +42,7 @@ import {
   assertValidIdempotencyKeyChars,
   sweepAttachments,
 } from "./engine/ledger.js";
+import { isRecordEligibleForAttachments } from "./engine/sea.js";
 import { assertNoAccidentalSecret } from "./engine/secret-guard.js";
 import {
   assertRequireAboutDeclared,
@@ -1097,22 +1098,48 @@ export class LocalMindSurface implements MindSurface {
       recordId: entryId,
       scopeCeiling: ctx.scope,
     });
+    const vis = createVisibilityHelpers({
+      db: this.engine.db,
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      scope: ctx.scope,
+      includeDescendantSeabed: false,
+    });
+    const eligibleIds: string[] = [];
+    for (const r of chain.nodes) {
+      if (isRecordEligibleForAttachments(r, ctx.org.id, vis.canSeeRecord)) {
+        eligibleIds.push(r.id);
+      }
+    }
+    const attachmentCounts =
+      eligibleIds.length > 0
+        ? this.engine.db.countActiveAttachmentsByEntryIds(
+            ctx.org.id,
+            eligibleIds,
+          )
+        : new Map<string, number>();
     return {
-      nodes: chain.nodes.map((r) => ({
-        id: r.id,
-        realmId: r.realmId,
-        kind: r.kind,
-        status: r.status,
-        title: r.title,
-        occurredAt: r.occurredAt,
-        createdAt: r.createdAt,
-        authorId: r.authorId,
-        authorKind: r.authorKind,
-        sensitivity: r.sensitivity,
-        supersedesId: r.supersedesId,
-        supersedesIds: r.supersedesIds,
-        supersededById: r.supersededById,
-      })),
+      nodes: chain.nodes.map((r) => {
+        const cnt = attachmentCounts.get(r.id);
+        return {
+          id: r.id,
+          realmId: r.realmId,
+          kind: r.kind,
+          status: r.status,
+          title: r.title,
+          occurredAt: r.occurredAt,
+          createdAt: r.createdAt,
+          authorId: r.authorId,
+          authorKind: r.authorKind,
+          sensitivity: r.sensitivity,
+          supersedesId: r.supersedesId,
+          supersedesIds: r.supersedesIds,
+          supersededById: r.supersededById,
+          ...(cnt && cnt > 0 ? { attachmentCount: cnt } : {}),
+        };
+      }),
       currentHeadId: chain.currentHeadId,
       orphanSuperseded: chain.orphanSuperseded,
     };

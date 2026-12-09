@@ -445,21 +445,21 @@ START HERE:
   meru-mind whoami                     Show org, actor, bound realm, counts & next step
   meru-mind tree /                     Browse visible realms & objects (-L 1 default)
   meru-mind ls <ref>                   List a realm or entries about an object
-  meru-mind show <ref>                 Inspect any realm, object, entry, or file
+  meru-mind show <ref>                 Inspect a realm, object, entry, or attachment
   meru-mind search "<words>"           Ranked full-text + vector search
 
 REFS (any ref printed in output can be pasted back as input):
   /path | @mounted/<alias>             Realm (e.g. /, /ops/cicd, @mounted/shared)
   <kind>:<name> | /<realm>/<k>:<n>     Object (e.g. service:api, /ops/service:api)
   rec_... | sea_...                    Entry ID
-  file:/<realm>/<rel-path>             Shared drive file (e.g. file:/ops/sop.md)
+  att_...                              Immutable entry attachment
 
 READ [read]:
   whoami | tree [ref] | ls [ref] | show <ref> | search <query> | changes
 
 RECORD [write]:
   write [--in <realm>] --title T --body B [--kind decision|finding|claim|proposal|verdict]
-        [--about <obj>]... [--supersedes <entry>]... [--because <ref>]...
+        [--about <obj>]... [--supersedes <entry>]... [--because <ref>]... [--attach <path> --attach-caption <text>]...
         [--occurred-at <iso|none>] [--sensitivity public|internal|confidential|secret]
 
 MANAGE [write / human] (experimental: file, raw, settle):
@@ -498,7 +498,7 @@ Examples:
 When to use: List sub-realms, objects, entries, and files in a realm, or all entries about an object.
 Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--unfiled [--include-imported | --declared-none] | --mentions] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
 Flags:
-  --only <type>          Filter output to realms, objects, entries, or files
+  --only <type>          Filter output to realms, objects, entries, or files (legacy Drive files)
   --unfiled              List active non-rule/thing records in a realm with no visible object link or matching tag (excludes imported & --about none by default)
   --include-imported     With --unfiled, include imported records (source_ref IS NOT NULL)
   --declared-none        With --unfiled, list records explicitly declared no-object (--about none / --to none)
@@ -510,13 +510,13 @@ Flags:
   --limit <n>            Page size (default: 20, max: 200)
   --cursor <c>           Pagination cursor from previous page
 Examples:
-  meru-mind ls /ops --only files
+  meru-mind ls /ops --only entries
   meru-mind ls /ops --unfiled
   meru-mind ls service:payment-api --mentions
   meru-mind ls /ops/service:api --history
 `,
   show: `Risk: read
-When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief), rec_/sea_ (entry), att_ (attachment), or file:/realm/path.
+When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief), rec_/sea_ (entry), att_ (metadata and caption; --out saves bytes), or legacy file:/realm/path.
 Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--out <path> [--force]] [--include-descendant-seabed]
 Flags:
   --with <objRef>        Repeatable object ref to merge rules with (max 10; object refs only)
@@ -537,7 +537,7 @@ Examples:
   meru-mind show file:/ops/cicd/sop.md
 `,
   search: `Risk: read
-When to use: Ranked full-text (CJK-bigram FTS5) and vector search across visible memory.
+When to use: Ranked full-text (CJK-bigram FTS5) and vector search across visible memory. Search includes attachment filenames and captions; hits identify the owning entry.
 Usage: meru-mind search <query> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
 Flags:
   --in <realm>           Narrow search to visible realm subtree (tree: scope(in) ∩ scope(bound))
@@ -576,7 +576,7 @@ Flags:
   --strict-about         Reject unresolved or ambiguous --about refs before routing (zero side effects; also enabled via MERU_MIND_STRICT_ABOUT=1)
   --supersedes <entryId> Repeatable active record ID(s) to supersede atomically
   --because <ref>        Repeatable evidence/entry reference IDs
-  --attach <path>        Repeatable local file to attach (must pair 1:1 with --attach-caption; max 10)
+  --attach <path>        Repeatable local file to attach (must pair 1:1 with --attach-caption; max 10). Binds to the new entry at write time.
   --attach-caption <txt> Required searchable caption for the paired --attach file (1–20,000 chars)
   --occurred-at <iso|none> Declared ISO timestamp or 'none' for undated (default: now)
   --sensitivity <level>  public|internal|confidential|secret (default: internal; secret rejects --attach)
