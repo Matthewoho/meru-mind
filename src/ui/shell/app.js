@@ -268,6 +268,19 @@ const VOCAB = {
     mermaidRenderFailed: "Mermaid syntax error — showing source: ",
     mermaidTimeout: "Mermaid render timed out — showing source.",
 
+    // Attachments
+    attachmentsLabel: "Attachments",
+    attachmentDownload: "Download",
+    attachmentOpenNewTab: "Open in new tab",
+    attachmentClosePreview: "Close preview (Esc)",
+    attachmentLoading: "Opening…",
+    attachmentLoadFailed: "Could not open attachment.",
+    attachmentNotFound: "Attachment not found or no longer accessible.",
+    attachmentForbidden: "You do not have permission to access this attachment.",
+    attachmentMediaError: "Could not load attachment media.",
+    attachmentParentEntry: "Parent entry",
+    attachmentTicketUnavailable: "Attachment preview requires an updated client runtime.",
+
     // Right Inspector
     properties: "Properties",
     realmProperties: "Realm",
@@ -836,6 +849,19 @@ const VOCAB = {
     mermaidRenderFailed: "Mermaid 渲染失败，已显示源码：",
     mermaidTimeout: "Mermaid 渲染超时，已显示源码",
 
+    // Attachments
+    attachmentsLabel: "附件",
+    attachmentDownload: "下载",
+    attachmentOpenNewTab: "在新标签页打开",
+    attachmentClosePreview: "关闭预览 (Esc)",
+    attachmentLoading: "正在打开…",
+    attachmentLoadFailed: "无法打开附件。",
+    attachmentNotFound: "附件不存在或已不可访问。",
+    attachmentForbidden: "你没有权限访问该附件。",
+    attachmentMediaError: "无法加载附件媒体内容。",
+    attachmentParentEntry: "所属记录",
+    attachmentTicketUnavailable: "当前客户端运行时未启用附件换票接口。",
+
     // Right Inspector
     properties: "属性",
     realmProperties: "识界属性",
@@ -1362,6 +1388,42 @@ const ICONS = {
   sparkle: (size = 12) => makeSvg([
     "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z",
   ], size),
+  // Attachment type & preview toolbar glyphs (1.5px linear SVG)
+  attImage: (size = 14) => makeSvg([
+    { tag: "rect", attrs: { x: 3, y: 4, width: 18, height: 16, rx: 2 } },
+    { tag: "circle", attrs: { cx: 8.5, cy: 9.5, r: 1.5 } },
+    "M21 15l-4.5-4.5L7 20",
+  ], size),
+  attVideo: (size = 14) => makeSvg([
+    { tag: "rect", attrs: { x: 3, y: 5, width: 18, height: 14, rx: 2 } },
+    "M10 9.5l5 2.5-5 2.5v-5Z",
+  ], size),
+  attAudio: (size = 14) => makeSvg([
+    "M4 10v4",
+    "M8 7v10",
+    "M12 4v16",
+    "M16 7v10",
+    "M20 10v4",
+  ], size),
+  attHtml: (size = 14) => makeSvg([
+    "M8 8l-4 4 4 4",
+    "M16 8l4 4-4 4",
+    "M13.5 5.5l-3 13",
+  ], size),
+  attFile: (size = 14) => makeSvg([
+    "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z",
+    "M14 3v5h5",
+  ], size),
+  download: (size = 15) => makeSvg([
+    "M12 4v11",
+    "M7.5 10.5L12 15l4.5-4.5",
+    "M4 19h16",
+  ], size),
+  externalLink: (size = 15) => makeSvg([
+    "M14 4h6v6",
+    "M10 14L20 4",
+    "M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5",
+  ], size),
 };
 
 function kindMeta(rawKind) {
@@ -1801,6 +1863,344 @@ function entryObjectLinkSignature(entry) {
     ? entry.objectIds.map((id) => String(id || "")).sort().join(",")
     : "";
   return ids + "|" + refs + "|" + (entry.aboutExplicitNone ? "1" : "0");
+}
+
+function entryAttachmentsSignature(entry) {
+  if (!entry || !Array.isArray(entry.attachments) || entry.attachments.length === 0) return "";
+  return entry.attachments
+    .map((a) => [a?.id || "", a?.filename || "", a?.bytes ?? "", a?.previewMode || "", a?.caption || ""].join(":"))
+    .join("|");
+}
+
+function formatBytes(rawBytes) {
+  const n = Number(rawBytes);
+  if (!Number.isFinite(n) || n < 0) return "0 B";
+  if (n < 1024) return Math.round(n) + " B";
+  if (n < 1024 * 1024) {
+    const kb = n / 1024;
+    return (kb >= 100 ? kb.toFixed(0) : kb.toFixed(1).replace(/\.0$/, "")) + " KB";
+  }
+  if (n < 1024 * 1024 * 1024) {
+    const mb = n / (1024 * 1024);
+    return (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1).replace(/\.0$/, "")) + " MB";
+  }
+  const gb = n / (1024 * 1024 * 1024);
+  return gb.toFixed(1).replace(/\.0$/, "") + " GB";
+}
+
+function iconForAttachment(att, size = 14) {
+  const mode = String(att?.previewMode || "").trim().toLowerCase();
+  if (mode === "image") return ICONS.attImage(size);
+  if (mode === "video") return ICONS.attVideo(size);
+  if (mode === "audio") return ICONS.attAudio(size);
+  if (mode === "html-sandbox") return ICONS.attHtml(size);
+  const mime = String(att?.mime || "").trim().toLowerCase();
+  if (mime === "text/html" || mime === "application/xhtml+xml") return ICONS.attHtml(size);
+  if (mime.startsWith("image/")) return ICONS.attImage(size);
+  if (mime.startsWith("video/")) return ICONS.attVideo(size);
+  if (mime.startsWith("audio/")) return ICONS.attAudio(size);
+  return ICONS.attFile(size);
+}
+
+function isSafeAttachmentUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return false;
+  if (s.startsWith("/")) return !s.startsWith("//");
+  try {
+    const origin = (typeof window !== "undefined" && window.location && window.location.origin)
+      ? window.location.origin
+      : "http://127.0.0.1";
+    const u = new URL(s, origin);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function teardownAttachmentPreviewMedia(container) {
+  const root = container || (typeof document !== "undefined" ? document.getElementById("meru-modal-layer") : null);
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const media of root.querySelectorAll("video, audio")) {
+    try {
+      if (typeof media.pause === "function") media.pause();
+    } catch {}
+    try {
+      media.removeAttribute("src");
+      if (typeof media.load === "function") media.load();
+    } catch {}
+  }
+  for (const frame of root.querySelectorAll('iframe[data-ui="attachment-html-iframe"]')) {
+    try {
+      frame.removeAttribute("src");
+    } catch {}
+  }
+}
+
+function invalidateAttachmentPreview(entryId = null) {
+  state.attachmentTicketSeq = (state.attachmentTicketSeq || 0) + 1;
+  state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+  if (state.attachmentLoadingIds && typeof state.attachmentLoadingIds.clear === "function") {
+    state.attachmentLoadingIds.clear();
+  }
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    for (const el of document.querySelectorAll('[data-ui="attachment-chip"].is-loading')) {
+      el.disabled = false;
+      el.classList.remove("is-loading");
+      el.removeAttribute("aria-busy");
+    }
+  }
+  if (state.modal !== "attachment-preview") return;
+  if (entryId && state.attachmentPreview?.entryId && state.attachmentPreview.entryId !== entryId) return;
+  closeModal({ restoreFocus: false });
+}
+
+function closeAttachmentPreviewIfStale(entryId = null) {
+  invalidateAttachmentPreview(entryId);
+}
+
+function triggerAttachmentDownload(url, filename) {
+  if (!isSafeAttachmentUrl(url)) {
+    showToast(st("attachmentLoadFailed"));
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = url;
+  if (filename) a.download = String(filename);
+  a.rel = "noopener noreferrer";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  try {
+    a.click();
+  } finally {
+    if (a.parentNode) a.parentNode.removeChild(a);
+  }
+}
+
+async function requestAttachmentTicket(attId, opts = {}) {
+  const reqOpts = {};
+  if (opts && opts.includeDescendantSeabed) {
+    reqOpts.includeDescendantSeabed = true;
+  }
+  if (opts && opts.download) {
+    reqOpts.download = true;
+  }
+  const finalOpts = Object.keys(reqOpts).length > 0 ? reqOpts : undefined;
+  if (client?.attachments && typeof client.attachments.ticket === "function") {
+    return client.attachments.ticket(attId, finalOpts);
+  }
+  if (typeof client?.attachmentTicket === "function") {
+    return client.attachmentTicket(attId, finalOpts);
+  }
+  throw new Error(st("attachmentTicketUnavailable"));
+}
+
+async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) {
+  const attId = String(att?.id || "").trim();
+  if (!attId) return;
+  if (state.attachmentLoadingIds.has(attId)) return;
+  const activeEntryBefore = state.openEntry || state.focusedEntry || null;
+  const includeDescendantSeabed = Boolean(
+    opts?.includeDescendantSeabed ||
+      (activeEntryBefore &&
+        (!entryId || activeEntryBefore.id === entryId) &&
+        activeEntryBefore.includeDescendantSeabed),
+  );
+  state.attachmentLoadingIds.add(attId);
+  if (triggerEl) {
+    triggerEl.disabled = true;
+    triggerEl.classList.add("is-loading");
+    triggerEl.setAttribute("aria-busy", "true");
+  }
+  const myNavEpoch = state.navEpoch;
+  const reqSeq = ++state.attachmentTicketSeq;
+  try {
+    const ticket = await requestAttachmentTicket(attId, { includeDescendantSeabed });
+    if (reqSeq !== state.attachmentTicketSeq || state.navEpoch !== myNavEpoch) return;
+    const activeEntry = state.openEntry || state.focusedEntry || null;
+    if (entryId) {
+      if (!activeEntry || activeEntry.id !== entryId) return;
+      if (activeEntry.redactedAt || activeEntry.status === "retracted") return;
+    }
+    if (!ticket || !isSafeAttachmentUrl(ticket.url)) {
+      showToast(st("attachmentLoadFailed"));
+      return;
+    }
+    const mode = String(ticket.previewMode || "download");
+    const filename = String(ticket.filename || att.filename || attId);
+    if (mode === "image" || mode === "video" || mode === "audio" || mode === "html-sandbox") {
+      closePopover();
+      state.attachmentPreview = {
+        entryId: entryId || null,
+        includeDescendantSeabed,
+        attachment: att,
+        ticket: {
+          url: ticket.url,
+          expiresAt: ticket.expiresAt || null,
+          mime: ticket.mime || att.mime || "",
+          filename,
+          bytes: Number.isFinite(Number(ticket.bytes)) ? Number(ticket.bytes) : Number(att.bytes || 0),
+          previewMode: mode,
+        },
+        openedByEl: triggerEl || document.activeElement || null,
+      };
+      state.modal = "attachment-preview";
+      renderModalLayer(true);
+      requestAnimationFrame(() => {
+        const closeBtn = document.querySelector('#meru-modal-layer [data-ui="attachment-preview-close"]');
+        if (closeBtn && typeof closeBtn.focus === "function") {
+          try { closeBtn.focus(); } catch {}
+        }
+      });
+    } else {
+      triggerAttachmentDownload(ticket.url, filename);
+    }
+  } catch (err) {
+    if (reqSeq !== state.attachmentTicketSeq || state.navEpoch !== myNavEpoch) return;
+    const activeEntry = state.openEntry || state.focusedEntry || null;
+    if (entryId && (!activeEntry || activeEntry.id !== entryId)) return;
+    const status = Number(err?.status || 0);
+    const code = String(err?.code || "").trim().toLowerCase();
+    if (status === 404 || code === "not_found") {
+      showToast(st("attachmentNotFound"));
+    } else if (status === 403 || status === 401 || code === "forbidden") {
+      showToast(st("attachmentForbidden"));
+    } else {
+      showToast(err?.message || st("attachmentLoadFailed"));
+    }
+  } finally {
+    state.attachmentLoadingIds.delete(attId);
+    const clearChipLoading = (el) => {
+      if (!el) return;
+      el.disabled = false;
+      el.classList.remove("is-loading");
+      el.removeAttribute("aria-busy");
+    };
+    clearChipLoading(triggerEl);
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      for (const el of document.querySelectorAll('[data-ui="attachment-chip"]')) {
+        if (el.dataset?.attachmentId === attId) clearChipLoading(el);
+      }
+    }
+  }
+}
+
+async function downloadAttachmentByClick(att, entryId, triggerEl = null, opts = {}) {
+  const attId = String(att?.id || "").trim();
+  if (!attId) return;
+  if (triggerEl && triggerEl.disabled) return;
+  const activeEntryBefore = state.openEntry || state.focusedEntry || null;
+  const includeDescendantSeabed = Boolean(
+    opts?.includeDescendantSeabed ||
+      (activeEntryBefore &&
+        (!entryId || activeEntryBefore.id === entryId) &&
+        activeEntryBefore.includeDescendantSeabed),
+  );
+  if (triggerEl) {
+    triggerEl.disabled = true;
+    triggerEl.classList.add("is-loading");
+    triggerEl.setAttribute("aria-busy", "true");
+  }
+  const myNavEpoch = state.navEpoch;
+  const reqSeq = ++state.attachmentTicketSeq;
+  try {
+    const dlTicket = await requestAttachmentTicket(attId, {
+      download: true,
+      includeDescendantSeabed,
+    });
+    if (reqSeq !== state.attachmentTicketSeq || state.navEpoch !== myNavEpoch) return;
+    const activeEntry = state.openEntry || state.focusedEntry || null;
+    if (entryId) {
+      if (!activeEntry || activeEntry.id !== entryId) return;
+      if (activeEntry.redactedAt || activeEntry.status === "retracted") return;
+    }
+    if (!dlTicket || !isSafeAttachmentUrl(dlTicket.url)) {
+      showToast(st("attachmentLoadFailed"));
+      return;
+    }
+    const dlFilename = String(dlTicket.filename || att?.filename || attId);
+    triggerAttachmentDownload(dlTicket.url, dlFilename);
+  } catch (err) {
+    if (reqSeq !== state.attachmentTicketSeq || state.navEpoch !== myNavEpoch) return;
+    const activeEntry = state.openEntry || state.focusedEntry || null;
+    if (entryId && (!activeEntry || activeEntry.id !== entryId)) return;
+    const status = Number(err?.status || 0);
+    const code = String(err?.code || "").trim().toLowerCase();
+    if (status === 404 || code === "not_found") {
+      showToast(st("attachmentNotFound"));
+    } else if (status === 403 || status === 401 || code === "forbidden") {
+      showToast(st("attachmentForbidden"));
+    } else {
+      showToast(err?.message || st("attachmentLoadFailed"));
+    }
+  } finally {
+    if (triggerEl) {
+      triggerEl.disabled = false;
+      triggerEl.classList.remove("is-loading");
+      triggerEl.removeAttribute("aria-busy");
+    }
+  }
+}
+
+function buildAttachmentStrip(entry, surface = "reader") {
+  if (!entry) return null;
+  const isRedacted = Boolean(entry.redactedAt) || entry.status === "retracted";
+  if (isRedacted || !Array.isArray(entry.attachments) || entry.attachments.length === 0) {
+    return null;
+  }
+  const strip = document.createElement("div");
+  strip.className = "reader-attachments-strip" + (surface === "inspector" ? " is-inspector" : "");
+  strip.dataset.ui = "entry-attachments-strip";
+  strip.dataset.surface = surface;
+  strip.setAttribute("role", "region");
+  strip.setAttribute("aria-label", st("attachmentsLabel"));
+
+  for (const att of entry.attachments) {
+    if (!att || !att.id) continue;
+    const filename = String(att.filename || att.id);
+    const sizeText = formatBytes(att.bytes);
+    const caption = String(att.caption || "").trim();
+    const isLoading = Boolean(state.attachmentLoadingIds && state.attachmentLoadingIds.has(att.id));
+
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "attachment-chip" + (isLoading ? " is-loading" : "");
+    chip.dataset.ui = "attachment-chip";
+    chip.dataset.attachmentId = String(att.id);
+    chip.dataset.previewMode = String(att.previewMode || "download");
+    if (isLoading) {
+      chip.disabled = true;
+      chip.setAttribute("aria-busy", "true");
+    }
+    chip.title = caption
+      ? (filename + " (" + sizeText + ")\n" + caption)
+      : (filename + " (" + sizeText + ")");
+    chip.setAttribute("aria-label", caption ? (filename + ", " + sizeText + " — " + caption) : (filename + ", " + sizeText));
+
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "attachment-chip-icon";
+    iconWrap.appendChild(iconForAttachment(att, 14));
+    chip.appendChild(iconWrap);
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "attachment-chip-name";
+    nameSpan.textContent = filename;
+    chip.appendChild(nameSpan);
+
+    const sizeSpan = document.createElement("span");
+    sizeSpan.className = "attachment-chip-size";
+    sizeSpan.textContent = sizeText;
+    chip.appendChild(sizeSpan);
+
+    chip.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void openAttachmentByClick(att, entry.id, chip, {
+        includeDescendantSeabed: Boolean(entry.includeDescendantSeabed),
+      });
+    });
+    strip.appendChild(chip);
+  }
+
+  return strip.childElementCount > 0 ? strip : null;
 }
 
 function getEntryObjectChips(item) {
@@ -2952,6 +3352,8 @@ const state = {
   readerSyncedChangeGen: -1,
   readerRevalidatingError: null,
   readerRevalidateSeq: 0,
+  focusedRevalidateSeq: 0,
+  focusedRevalGen: 0,
   actorActivity: null, // null | { actorId, displayName, actorKind, focusSessionId, items, nextCursor, hasMore, kindFilter, status, error, desiredCount, syncedChangeGen, syncInFlight, syncDirty, syncDebounceTimer }
   openEntry: null, // entry opened full-width in Center Document Reader
   focusedEntryId: null, // list row focused via J/K (or matching openEntry)
@@ -3003,7 +3405,10 @@ const state = {
   pumpCursorSeq: 0,
   pumpPulseRefreshSeq: 0,
   lastSyncedAt: null,
-  modal: null, // null | "search" | "write" | "settings" | "create-object"
+  modal: null, // null | "search" | "write" | "settings" | "create-object" | "attachment-preview"
+  attachmentPreview: null, // null | { entryId, attachment, ticket, openedByEl }
+  attachmentLoadingIds: new Set(),
+  attachmentTicketSeq: 0,
   settingsTab: "appearance",
   search: createEmptySearchState(),
   canvasSearch: createEmptySearchState(),
@@ -3229,6 +3634,11 @@ function currentModalKey() {
   if (state.modal === "search") {
     return "search|" + state.lang;
   }
+  if (state.modal === "attachment-preview") {
+    const p = state.attachmentPreview;
+    if (!p || !p.ticket) return "";
+    return "attachment-preview|" + state.lang + "|" + String(p.attachment?.id || "") + "|" + String(p.ticket.url || "");
+  }
   return state.modal + "|" + state.lang + "|" + state.settingsTab + "|" + state.activeRealmPath;
 }
 
@@ -3237,6 +3647,12 @@ function renderModalLayer(force = true) {
   const nextKey = currentModalKey();
   if (!force && nextKey === renderedModalKey) {
     return;
+  }
+  if (typeof teardownAttachmentPreviewMedia === "function") {
+    teardownAttachmentPreviewMedia(layer);
+  }
+  if (state.modal !== "attachment-preview" && state.attachmentPreview) {
+    state.attachmentPreview = null;
   }
   let searchCaret = null;
   if (state.modal === "search") {
@@ -3280,6 +3696,8 @@ function closeModal(opts = {}) {
   const o = opts && !(opts instanceof Event) ? opts : {};
   if (!state.modal && !renderedModalKey) return;
   const wasSearch = state.modal === "search";
+  const wasAttachmentPreview = state.modal === "attachment-preview";
+  const attachmentOpenerEl = wasAttachmentPreview ? (state.attachmentPreview?.openedByEl || null) : null;
   if (wasSearch) {
     const prevBody = document.querySelector('#meru-modal-layer [data-ui="search-modal-body"]');
     if (prevBody) {
@@ -3294,7 +3712,11 @@ function closeModal(opts = {}) {
       syncLegacySearchFields(state.search);
     }
   }
+  if (typeof teardownAttachmentPreviewMedia === "function") {
+    teardownAttachmentPreviewMedia();
+  }
   activeSearchModalUpdater = null;
+  state.attachmentPreview = null;
   state.modal = null;
   renderedModalKey = "";
   renderModalLayer(true);
@@ -3306,6 +3728,10 @@ function closeModal(opts = {}) {
     }
   } else if (wasSearch) {
     lastSearchOpenerEl = null;
+  } else if (wasAttachmentPreview && o.restoreFocus !== false && attachmentOpenerEl && document.contains(attachmentOpenerEl)) {
+    if (typeof attachmentOpenerEl.focus === "function") {
+      try { attachmentOpenerEl.focus(); } catch {}
+    }
   }
   if (wasSearch && o.skipCursorSync !== true && (state.openEntry || state.selectedObject) && typeof syncStudioSelfCursor === "function") {
     void syncStudioSelfCursor({ refreshList: false });
@@ -3931,6 +4357,7 @@ function promoteSearchToCanvas() {
   }
 
   if (typeof advanceNavEpoch === "function") advanceNavEpoch();
+  if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
   if (state.openEntry) {
     teardownStudioReader();
     state.openEntry = null;
@@ -3959,6 +4386,7 @@ function exitCanvasSearch(opts = {}) {
   if (!opts.preserveNavEpoch && typeof advanceNavEpoch === "function") {
     advanceNavEpoch();
   }
+  if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
   invalidateSearchGeneration(state.canvasSearch);
   state.canvasSearch.active = false;
   activeCanvasSearchUpdater = null;
@@ -5223,6 +5651,9 @@ function normalizeActorKey(raw) {
 
 function advanceNavEpoch() {
   state.navEpoch += 1;
+  if (typeof invalidateAttachmentPreview === "function") {
+    invalidateAttachmentPreview();
+  }
   stopWorkspaceNavProgress();
   return state.navEpoch;
 }
@@ -5838,6 +6269,7 @@ function parseUrlState() {
     : "all";
   const searchHistory = sp.get("searchHistory") === "1" || sp.get("searchHistory") === "true";
   const searchSeabed = sp.get("searchSeabed") === "1" || sp.get("searchSeabed") === "true";
+  const entryDive = sp.get("entryDive") === "1" || sp.get("entryDive") === "true";
   return {
     realmPath,
     tab,
@@ -5850,6 +6282,7 @@ function parseUrlState() {
     searchKind,
     searchHistory,
     searchSeabed,
+    entryDive,
   };
 }
 
@@ -5901,6 +6334,9 @@ function buildUrlFromState() {
   }
   if (state.openEntry?.id) {
     sp.set("entry", state.openEntry.id);
+    if (state.openEntry.includeDescendantSeabed === true) {
+      sp.set("entryDive", "1");
+    }
     if (state.readerView && state.readerView !== "md") {
       sp.set("view", state.readerView);
     }
@@ -6572,6 +7008,9 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     }
     const keepReaderNow = isBg ? Boolean(state.openEntry) : Boolean(opts.keepReader);
     if (!keepReaderNow) {
+      if (!isBg && typeof invalidateAttachmentPreview === "function") {
+        invalidateAttachmentPreview();
+      }
       teardownStudioReader();
       state.openEntry = null;
       state.railCliCommand = null;
@@ -6603,6 +7042,9 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           state.inspectorOpen = false;
         }
       } else if (prevRealm !== realmPath) {
+        if (typeof invalidateAttachmentPreview === "function") {
+          invalidateAttachmentPreview();
+        }
         state.focusedEntryId = null;
         state.focusedEntry = null;
         state.focusedObjectRef = null;
@@ -6640,24 +7082,45 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
 
     const shouldCheckOpenEntry = Boolean(keepReaderNow && state.openEntry && prevRealm === realmPath);
     const openEntryIdBefore = shouldCheckOpenEntry ? state.openEntry.id : null;
+    const openEntryDiveBefore = shouldCheckOpenEntry ? Boolean(state.openEntry?.includeDescendantSeabed) : false;
+    const shouldCheckFocusedEntry = Boolean(
+      isBg && !shouldCheckOpenEntry && !state.openEntry && state.focusedEntry?.id && prevRealm === realmPath,
+    );
+    const focusedEntryIdBefore = shouldCheckFocusedEntry ? state.focusedEntry.id : null;
+    const focusedEntryDiveBefore = shouldCheckFocusedEntry ? Boolean(state.focusedEntry?.includeDescendantSeabed) : false;
 
     let showRes = null;
     let objRes = null;
     let inboxRes = null;
     let openEntryCheck = null;
+    let focusedEntryCheck = null;
     let entriesRes = null;
     let syncedGen = state.serverChangeGen;
+    let startFocusedRevalGen = state.focusedRevalGen || 0;
     for (let attempt = 0; attempt < 4; attempt++) {
       syncedGen = state.serverChangeGen;
-      [showRes, objRes, inboxRes, openEntryCheck] = await Promise.all([
+      startFocusedRevalGen = state.focusedRevalGen || 0;
+      [showRes, objRes, inboxRes, openEntryCheck, focusedEntryCheck] = await Promise.all([
         client.brief(realmPath),
         client.ls({ ref: realmPath, only: "objects", limit: 120 }).catch(() => ({ objects: [] })),
         realmPath === "/inbox"
           ? client.ls({ ref: "/inbox", only: "entries", limit: 50 }).catch(() => ({ items: [] }))
           : Promise.resolve(null),
         openEntryIdBefore
-          ? fetchFlatEntry(openEntryIdBefore, { revalidate: true }).catch((err) => ({
+          ? fetchFlatEntry(openEntryIdBefore, {
+              revalidate: true,
+              includeDescendantSeabed: openEntryDiveBefore,
+            }).catch((err) => ({
               notFound: err?.status === 404 || err?.status === 403,
+            }))
+          : Promise.resolve(null),
+        focusedEntryIdBefore
+          ? fetchFlatEntry(focusedEntryIdBefore, {
+              revalidate: true,
+              includeDescendantSeabed: focusedEntryDiveBefore,
+            }).catch((err) => ({
+              notFound: err?.status === 404 || err?.status === 403,
+              error: err,
             }))
           : Promise.resolve(null),
       ]);
@@ -6668,7 +7131,10 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         clearOnFailure: prevRealm !== realmPath || Boolean(state.realmEntriesRevalidating),
       });
       if (isStaleRealm()) return;
-      if (state.serverChangeGen === syncedGen) break;
+      if (
+        state.serverChangeGen === syncedGen &&
+        (!shouldCheckFocusedEntry || (state.focusedRevalGen || 0) === startFocusedRevalGen)
+      ) break;
     }
 
     state.brief = showRes?.refType === "realm" ? showRes.brief : null;
@@ -6729,7 +7195,9 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         nextFlat.status === state.openEntry.status &&
         nextFlat.redactedAt === state.openEntry.redactedAt &&
         nextFlat.updatedAt === state.openEntry.updatedAt &&
-        entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry),
+        entryObjectLinkSignature(nextFlat) === entryObjectLinkSignature(state.openEntry) &&
+        (typeof entryAttachmentsSignature !== "function" ||
+          entryAttachmentsSignature(nextFlat) === entryAttachmentsSignature(state.openEntry)),
       );
       state.readerSyncedChangeGen = syncedGen;
       state.readerRevalidatingError = null;
@@ -6737,9 +7205,57 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         replaceSidebarInPlace();
         return;
       }
+      if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
+        closeAttachmentPreviewIfStale(openEntryIdBefore);
+      }
       state.openEntry = nextFlat;
       state.focusedEntry = nextFlat;
       state.selectedChain = openEntryCheck.chainRes;
+    } else if (
+      shouldCheckFocusedEntry &&
+      !state.openEntry &&
+      state.focusedEntry &&
+      state.focusedEntry.id === focusedEntryIdBefore
+    ) {
+      if (
+        state.serverChangeGen !== syncedGen ||
+        (state.focusedRevalGen || 0) !== startFocusedRevalGen
+      ) {
+        replaceSidebarInPlace();
+        return;
+      }
+      if (focusedEntryCheck?.notFound) {
+        if (typeof closeAttachmentPreviewIfStale === "function") {
+          closeAttachmentPreviewIfStale(focusedEntryIdBefore);
+        }
+        state.focusedEntry = null;
+        state.focusedEntryId = null;
+        state.selectedChain = null;
+      } else if (focusedEntryCheck?.flat) {
+        const nextFocused = focusedEntryCheck.flat;
+        const isRedacted = Boolean(nextFocused.redactedAt) || nextFocused.status === "retracted";
+        if (
+          (isRedacted ||
+            (typeof entryAttachmentsSignature === "function" &&
+              entryAttachmentsSignature(nextFocused) !== entryAttachmentsSignature(state.focusedEntry))) &&
+          typeof closeAttachmentPreviewIfStale === "function"
+        ) {
+          closeAttachmentPreviewIfStale(focusedEntryIdBefore);
+        }
+        state.focusedEntry = isRedacted ? { ...nextFocused, attachments: [] } : nextFocused;
+        state.selectedChain = focusedEntryCheck.chainRes;
+      } else if (focusedEntryCheck?.error) {
+        if (typeof closeAttachmentPreviewIfStale === "function") {
+          closeAttachmentPreviewIfStale(focusedEntryIdBefore);
+        }
+        state.focusedEntry = {
+          ...state.focusedEntry,
+          title: "",
+          body: "",
+          snippet: "",
+          attachments: [],
+        };
+      }
     } else if (isBg && (state.openEntry || state.canvasSearch.active)) {
       replaceSidebarInPlace();
       return;
@@ -6868,6 +7384,7 @@ async function loadUnfiledEntries(realmPath, reset = true, opts = {}) {
 
 async function openUnfiledTriageView(opts = {}) {
   advanceNavEpoch();
+  if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
   teardownStudioReader();
   state.mobileNavOpen = false;
   closePopover();
@@ -7309,6 +7826,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         activeCanvasSearchUpdater = null;
       }
       if (!opts.keepReader) {
+        if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
         teardownStudioReader();
         state.openEntry = null;
         state.focusedEntryId = null;
@@ -7440,16 +7958,59 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
 
 async function fetchFlatEntry(entryId, opts = {}) {
   const showReqOpts = opts && opts.revalidate === true ? { revalidate: true } : undefined;
+  const includeDescendantSeabed = Boolean(opts && opts.includeDescendantSeabed);
+  const showParams = includeDescendantSeabed
+    ? { full: true, include_descendant_seabed: "true" }
+    : { full: true };
   const [showRes, chainRes] = await Promise.all([
-    client.show(entryId, { full: true }, showReqOpts),
+    client.show(entryId, showParams, showReqOpts),
     entryId.startsWith("rec_") ? client.chain(entryId).catch(() => null) : Promise.resolve(null),
   ]);
+  if (showRes?.refType === "attachment" && showRes.attachment) {
+    const a = showRes.attachment;
+    const captionText = String(showRes.content || "");
+    return {
+      flat: {
+        id: a.id,
+        kind: "attachment",
+        sourceType: "attachment",
+        status: "active",
+        title: a.filename || a.id,
+        body: captionText,
+        realmPath: a.realmPath || "/",
+        createdAt: a.createdAt || null,
+        authorId: a.createdBy || null,
+        parentEntryId: a.entryId || null,
+        ...(includeDescendantSeabed ? { includeDescendantSeabed: true } : {}),
+        objectIds: [],
+        objectRefs: [],
+        resourceTags: [],
+        aboutExplicitNone: false,
+        attachments: [
+          {
+            id: a.id,
+            filename: a.filename,
+            mime: a.mime,
+            bytes: a.bytes,
+            caption: captionText,
+            previewMode: a.previewMode,
+          },
+        ],
+      },
+      chainRes: null,
+    };
+  }
   if (showRes?.refType !== "entry") return null;
   const e = showRes.entry;
+  const rawAttachments = Array.isArray(showRes.attachments)
+    ? showRes.attachments
+    : (Array.isArray(e.attachments) ? e.attachments : []);
   const linkedMeta = {
     objectIds: Array.isArray(e.objectIds) ? e.objectIds : [],
     objectRefs: Array.isArray(e.objectRefs) ? e.objectRefs : [],
     resourceTags: Array.isArray(e.resourceTags) ? e.resourceTags : [],
+    attachments: rawAttachments,
+    ...(includeDescendantSeabed ? { includeDescendantSeabed: true } : {}),
   };
   const flat = e.kind === "record"
     ? {
@@ -7628,6 +8189,9 @@ function pickInitialReaderView(flat, requestedView) {
 }
 
 async function openEntryInCenter(entryId, opts = {}) {
+  if (entryId && state.openEntry?.id !== entryId && state.focusedEntryId !== entryId && typeof invalidateAttachmentPreview === "function") {
+    invalidateAttachmentPreview();
+  }
   const myNavEpoch = opts.expectedNavEpoch !== undefined
     ? opts.expectedNavEpoch
     : (opts.silent ? state.navEpoch : advanceNavEpoch());
@@ -7644,9 +8208,13 @@ async function openEntryInCenter(entryId, opts = {}) {
     }
     let fetched = null;
     let fetchedGen = state.serverChangeGen;
+    const includeDescendantSeabed = Boolean(opts.includeDescendantSeabed);
     for (let attempt = 0; attempt < 5; attempt++) {
       fetchedGen = state.serverChangeGen;
-      fetched = await fetchFlatEntry(entryId, { revalidate: attempt > 0 });
+      fetched = await fetchFlatEntry(entryId, {
+        revalidate: attempt > 0,
+        includeDescendantSeabed,
+      });
       if (state.navEpoch !== myNavEpoch) return;
       if (state.serverChangeGen === fetchedGen) break;
       // Intervening WS server change arrived while /v1/show was in flight: discard stale payload and re-fetch authoritative state.
@@ -7671,6 +8239,9 @@ async function openEntryInCenter(entryId, opts = {}) {
     }
     state.selectedObject = null;
     state.focusedObjectRef = null;
+    if (state.openEntry?.id && state.openEntry.id !== flat.id && typeof invalidateAttachmentPreview === "function") {
+      invalidateAttachmentPreview();
+    }
     state.openEntry = flat;
     state.readerSyncedChangeGen = fetchedGen;
     state.readerRevalidatingError = null;
@@ -7711,6 +8282,7 @@ function closeReaderToList(opts = {}) {
     advanceNavEpoch();
   }
   if (!state.openEntry) return;
+  if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
   teardownStudioReader();
   const returnObj = opts.ignorePreviousObject ? null : state.previousObject;
   state.previousObject = null;
@@ -8185,6 +8757,7 @@ async function openActorActivityInCenter(actorId, opts = {}) {
   state.canvasSearch.active = false;
   activeCanvasSearchUpdater = null;
   if (!opts.keepReader) {
+    if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
     teardownStudioReader();
     state.openEntry = null;
   }
@@ -8333,6 +8906,10 @@ async function refreshActorActivityBackground() {
 }
 
 async function focusEntryInList(entryId, summaryHint = null) {
+  if (state.focusedEntryId !== entryId && typeof invalidateAttachmentPreview === "function") {
+    invalidateAttachmentPreview();
+  }
+  state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
   state.focusedEntryId = entryId;
   state.selectedObject = null;
   state.focusedObjectRef = null;
@@ -8352,15 +8929,33 @@ async function focusEntryInList(entryId, summaryHint = null) {
   });
   try {
     let fetched = null;
+    let fetchStartGen = state.serverChangeGen;
+    let fetchStartRevalGen = state.focusedRevalGen || 0;
+    const includeDescendantSeabed = Boolean(summaryHint?.includeDescendantSeabed);
     for (let attempt = 0; attempt < 3; attempt++) {
-      const fetchStartGen = state.serverChangeGen;
-      fetched = await fetchFlatEntry(entryId, { revalidate: attempt > 0 });
+      fetchStartGen = state.serverChangeGen;
+      fetchStartRevalGen = state.focusedRevalGen || 0;
+      fetched = await fetchFlatEntry(entryId, {
+        revalidate: attempt > 0,
+        includeDescendantSeabed,
+      });
       if (state.focusedEntryId !== entryId) return;
-      if (state.serverChangeGen === fetchStartGen) break;
+      if (
+        state.serverChangeGen === fetchStartGen &&
+        (state.focusedRevalGen || 0) === fetchStartRevalGen
+      ) break;
       fetched = null;
     }
-    if (!fetched || state.focusedEntryId !== entryId) return;
-    state.focusedEntry = fetched.flat;
+    if (
+      !fetched ||
+      state.focusedEntryId !== entryId ||
+      state.serverChangeGen !== fetchStartGen ||
+      (state.focusedRevalGen || 0) !== fetchStartRevalGen
+    ) return;
+    const nextFlat = fetched.flat;
+    const isRedacted = Boolean(nextFlat.redactedAt) || nextFlat.status === "retracted";
+    state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+    state.focusedEntry = isRedacted ? { ...nextFlat, attachments: [] } : nextFlat;
     state.selectedChain = fetched.chainRes;
     render();
   } catch {
@@ -8372,15 +8967,98 @@ async function selectEntryById(entryId, _openInspector = true, fromObject = fals
   await openEntryInCenter(entryId, { fromObject });
 }
 
-async function revalidateOpenEntryOnWsChange(entryId) {
-  if (!entryId || state.openEntry?.id !== entryId) return;
-  const reqSeq = ++state.readerRevalidateSeq;
+async function revalidateFocusedEntryOnWsChange(entryId) {
+  if (!entryId || state.openEntry || state.focusedEntry?.id !== entryId) return;
+  const reqSeq = ++state.focusedRevalidateSeq;
+  state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+  const includeDescendantSeabed = Boolean(state.focusedEntry?.includeDescendantSeabed);
   try {
     let fetched = null;
     let startGen = state.serverChangeGen;
     for (let attempt = 0; attempt < 3; attempt++) {
       startGen = state.serverChangeGen;
-      fetched = await fetchFlatEntry(entryId, { revalidate: true });
+      fetched = await fetchFlatEntry(entryId, {
+        revalidate: true,
+        includeDescendantSeabed,
+      });
+      if (reqSeq !== state.focusedRevalidateSeq || state.openEntry || state.focusedEntry?.id !== entryId) return;
+      if (state.serverChangeGen === startGen) break;
+      fetched = null;
+    }
+    if (reqSeq !== state.focusedRevalidateSeq || state.openEntry || state.focusedEntry?.id !== entryId) return;
+    if (!fetched?.flat) {
+      if (typeof closeAttachmentPreviewIfStale === "function") {
+        closeAttachmentPreviewIfStale(entryId);
+      }
+      state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+      state.focusedEntry = null;
+      state.focusedEntryId = null;
+      state.selectedChain = null;
+      render();
+      return;
+    }
+    const nextFlat = fetched.flat;
+    const isRedacted = Boolean(nextFlat.redactedAt) || nextFlat.status === "retracted";
+    const changed =
+      nextFlat.body !== state.focusedEntry.body ||
+      nextFlat.title !== state.focusedEntry.title ||
+      nextFlat.status !== state.focusedEntry.status ||
+      nextFlat.redactedAt !== state.focusedEntry.redactedAt ||
+      nextFlat.updatedAt !== state.focusedEntry.updatedAt ||
+      entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.focusedEntry) ||
+      (typeof entryAttachmentsSignature === "function" &&
+        entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.focusedEntry));
+    if (changed || isRedacted) {
+      if (
+        (isRedacted ||
+          (typeof entryAttachmentsSignature === "function" &&
+            entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.focusedEntry))) &&
+        typeof closeAttachmentPreviewIfStale === "function"
+      ) {
+        closeAttachmentPreviewIfStale(entryId);
+      }
+      state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+      state.focusedEntry = isRedacted ? { ...nextFlat, attachments: [] } : nextFlat;
+      state.selectedChain = fetched.chainRes;
+      render();
+    }
+  } catch (err) {
+    if (reqSeq !== state.focusedRevalidateSeq || state.openEntry || state.focusedEntry?.id !== entryId) return;
+    if (typeof closeAttachmentPreviewIfStale === "function") {
+      closeAttachmentPreviewIfStale(entryId);
+    }
+    state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+    if (err?.status === 404 || err?.status === 403) {
+      state.focusedEntry = null;
+      state.focusedEntryId = null;
+      state.selectedChain = null;
+      render();
+      return;
+    }
+    state.focusedEntry = {
+      ...state.focusedEntry,
+      title: "",
+      body: "",
+      snippet: "",
+      attachments: [],
+    };
+    render();
+  }
+}
+
+async function revalidateOpenEntryOnWsChange(entryId) {
+  if (!entryId || state.openEntry?.id !== entryId) return;
+  const reqSeq = ++state.readerRevalidateSeq;
+  const includeDescendantSeabed = Boolean(state.openEntry?.includeDescendantSeabed);
+  try {
+    let fetched = null;
+    let startGen = state.serverChangeGen;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      startGen = state.serverChangeGen;
+      fetched = await fetchFlatEntry(entryId, {
+        revalidate: true,
+        includeDescendantSeabed,
+      });
       if (reqSeq !== state.readerRevalidateSeq || state.openEntry?.id !== entryId) return;
       if (state.serverChangeGen === startGen) break;
       fetched = null;
@@ -8398,10 +9076,15 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       nextFlat.status !== state.openEntry.status ||
       nextFlat.redactedAt !== state.openEntry.redactedAt ||
       nextFlat.updatedAt !== state.openEntry.updatedAt ||
-      entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.openEntry);
+      entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.openEntry) ||
+      (typeof entryAttachmentsSignature === "function" &&
+        entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.openEntry));
     state.readerSyncedChangeGen = startGen;
     state.readerRevalidatingError = null;
     if (changed) {
+      if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
+        closeAttachmentPreviewIfStale(entryId);
+      }
       state.openEntry = nextFlat;
       state.focusedEntry = nextFlat;
       state.selectedChain = fetched.chainRes;
@@ -8413,13 +9096,17 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       closeReaderToList({ silent: true });
       return;
     }
-    // Revalidation failed after WS change (e.g. 503): strip unverified title/body so redacted text cannot persist.
+    // Revalidation failed after WS change (e.g. 503): strip unverified title/body/attachments so redacted text cannot persist.
+    if (typeof closeAttachmentPreviewIfStale === "function") {
+      closeAttachmentPreviewIfStale(entryId);
+    }
     state.readerRevalidatingError = err?.message || st("loadEntryFailed");
     state.openEntry = {
       ...state.openEntry,
       title: "",
       body: "",
       snippet: "",
+      attachments: [],
     };
     state.focusedEntry = state.openEntry;
     render();
@@ -10645,6 +11332,78 @@ function syncDockStealthBadge() {
   }
 }
 
+function buildTopbarScopeCrumb() {
+  const nav = document.createElement("nav");
+  nav.className = "scope-crumb";
+  nav.dataset.ui = "scope-crumb";
+  nav.setAttribute("aria-label", "Breadcrumb");
+
+  const visiblePaths = new Set((state.realms || []).map((r) => r.path));
+  const activePath = state.activeRealmPath || "/";
+  const hasSubViewOpen = Boolean(
+    state.openEntry ||
+    state.selectedObject ||
+    state.actorActivity?.open ||
+    state.canvasSearch?.active,
+  );
+
+  const appendSep = () => {
+    const sep = document.createElement("span");
+    sep.className = "scope-crumb-sep";
+    sep.setAttribute("aria-hidden", "true");
+    sep.textContent = "/";
+    nav.appendChild(sep);
+  };
+
+  const appendItem = (label, targetPath, opts = {}) => {
+    const canNav = Boolean(targetPath && visiblePaths.has(targetPath) && !opts.plainText);
+    if (canNav) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "scope-crumb-btn" + (opts.isCurrent ? " is-current" : "");
+      btn.dataset.ui = "scope-crumb-btn";
+      btn.dataset.realmPath = targetPath;
+      btn.title = targetPath;
+      btn.textContent = label;
+      if (opts.isCurrent && !hasSubViewOpen) {
+        btn.setAttribute("aria-current", "page");
+      }
+      btn.addEventListener("click", () => {
+        void selectRealm(targetPath);
+      });
+      nav.appendChild(btn);
+      return;
+    }
+    const seg = document.createElement("span");
+    seg.className = "scope-crumb-text" + (opts.isCurrent ? " is-current" : "");
+    seg.textContent = label;
+    nav.appendChild(seg);
+  };
+
+  // Org root segment: on "/" render org name as plain text to avoid a duplicate "/" tab stop
+  if (activePath === "/") {
+    appendItem(getOrgName(), null, { plainText: true });
+    appendSep();
+    appendItem(st("rootRealm"), "/", { isCurrent: true });
+    return nav;
+  }
+
+  appendItem(getOrgName(), "/");
+
+  const isSlashPath = activePath.startsWith("/");
+  const segments = (isSlashPath ? activePath.slice(1) : activePath)
+    .split("/")
+    .filter(Boolean);
+  let acc = "";
+  for (let i = 0; i < segments.length; i += 1) {
+    const part = segments[i];
+    acc = isSlashPath ? acc + "/" + part : (acc ? acc + "/" + part : part);
+    appendSep();
+    appendItem(part, acc, { isCurrent: i === segments.length - 1 });
+  }
+  return nav;
+}
+
 function buildTopbar() {
   const header = document.createElement("header");
   header.className = "studio-topbar";
@@ -10662,10 +11421,7 @@ function buildTopbar() {
   menuBtn.setAttribute("aria-expanded", String(sidebarIsVisible));
   left.appendChild(menuBtn);
 
-  const crumb = document.createElement("span");
-  crumb.className = "scope-crumb";
-  crumb.textContent = getOrgName() + " / " + (state.activeRealmPath === "/" ? st("rootRealm") : state.activeRealmPath.slice(1));
-  left.appendChild(crumb);
+  left.appendChild(buildTopbarScopeCrumb());
 
   const searchBtn = document.createElement("button");
   searchBtn.type = "button";
@@ -12257,6 +13013,11 @@ function buildDocumentReader() {
 
   populateReaderBody(false);
   canvas.appendChild(bodyWrap);
+
+  if (!isRedacted && typeof buildAttachmentStrip === "function") {
+    const attStrip = buildAttachmentStrip(e, "reader");
+    if (attStrip) canvas.appendChild(attStrip);
+  }
 
   if (rawPayloadText) {
     const det = document.createElement("details");
@@ -14596,7 +15357,10 @@ function buildCanvasSearchView() {
         payload,
         (entryId) => {
           if (isSearchResultStale(cs)) return;
-          void openEntryInCenter(entryId, { fromSearch: true });
+          void openEntryInCenter(entryId, {
+            fromSearch: true,
+            includeDescendantSeabed: Boolean(cs.seabed),
+          });
         },
         { stale: isStale },
       );
@@ -16056,6 +16820,11 @@ function buildInspector() {
         scroll.appendChild(ex);
       }
 
+      if (!isRedacted && typeof buildAttachmentStrip === "function") {
+        const attStrip = buildAttachmentStrip(e, "inspector");
+        if (attStrip) scroll.appendChild(attStrip);
+      }
+
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.className = "meru-btn rail-open-btn";
@@ -16064,7 +16833,11 @@ function buildInspector() {
       const lbl = document.createElement("span");
       lbl.textContent = st("openDocument");
       openBtn.appendChild(lbl);
-      openBtn.addEventListener("click", () => { void openEntryInCenter(e.id); });
+      openBtn.addEventListener("click", () => {
+        void openEntryInCenter(e.id, {
+          includeDescendantSeabed: Boolean(e.includeDescendantSeabed),
+        });
+      });
       scroll.appendChild(openBtn);
     }
 
@@ -16085,6 +16858,18 @@ function buildInspector() {
         mono: true,
       },
       { label: st("propSource"), value: e.sourceRef || null, mono: true },
+      e.parentEntryId
+        ? {
+            label: st("attachmentParentEntry"),
+            value: e.parentEntryId,
+            mono: true,
+            onClick: () => {
+              void openEntryInCenter(e.parentEntryId, {
+                includeDescendantSeabed: Boolean(e.includeDescendantSeabed),
+              });
+            },
+          }
+        : null,
     ]));
 
     // Linked Objects & Resource Tags — hidden when empty
@@ -17279,6 +18064,7 @@ function renderPopover() {
     signOut.appendChild(t);
     signOut.addEventListener("click", async () => {
       closePopover();
+      if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
       teardownStudioReader();
       client.pump.stop();
       await client.logout();
@@ -18059,6 +18845,7 @@ function renderModal() {
         };
         const openPaletteEntry = (entryId) => {
           if (isSearchResultStale(state.search)) return;
+          const includeDescendantSeabed = Boolean(state.search.seabed);
           closeModal({ restoreFocus: false, skipCursorSync: true });
           if (
             state.canvasSearch.active &&
@@ -18068,7 +18855,10 @@ function renderModal() {
             state.canvasSearch.active = false;
             activeCanvasSearchUpdater = null;
           }
-          void openEntryInCenter(entryId, { fromSearch: true });
+          void openEntryInCenter(entryId, {
+            fromSearch: true,
+            includeDescendantSeabed,
+          });
         };
         const didRender = renderSearchEntryResults(
           entriesContainer,
@@ -18807,6 +19597,172 @@ function renderModal() {
 
     grid.appendChild(pane);
     panel.appendChild(grid);
+  } else if (state.modal === "attachment-preview" && state.attachmentPreview?.ticket) {
+    const { attachment, ticket } = state.attachmentPreview;
+    if (!isSafeAttachmentUrl(ticket.url)) return null;
+    const mode = String(ticket.previewMode || "download");
+    const filename = String(ticket.filename || attachment?.filename || attachment?.id || "");
+    const sizeText = formatBytes(ticket.bytes ?? attachment?.bytes);
+    const caption = String(attachment?.caption || "").trim();
+
+    backdrop.classList.add("attachment-preview-backdrop");
+    backdrop.dataset.ui = "attachment-preview-backdrop";
+    panel.classList.add("attachment-preview-panel");
+    panel.dataset.ui = "attachment-preview-modal";
+    panel.dataset.previewMode = mode;
+    panel.setAttribute("aria-label", filename || st("attachmentsLabel"));
+    if (mode === "image") {
+      panel.classList.add("attachment-preview-image");
+    } else if (mode === "video") {
+      panel.classList.add("attachment-preview-video");
+    } else if (mode === "audio") {
+      panel.classList.add("attachment-preview-audio");
+    } else if (mode === "html-sandbox") {
+      panel.classList.add("attachment-preview-html");
+    }
+
+    const header = document.createElement("div");
+    header.className = "attachment-preview-header";
+
+    const meta = document.createElement("div");
+    meta.className = "attachment-preview-meta";
+
+    const iconBox = document.createElement("span");
+    iconBox.className = "attachment-preview-icon";
+    iconBox.appendChild(iconForAttachment({ previewMode: mode, mime: ticket.mime }, 15));
+    meta.appendChild(iconBox);
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "attachment-preview-filename";
+    nameEl.dataset.ui = "attachment-preview-filename";
+    nameEl.textContent = filename;
+    nameEl.title = filename;
+    meta.appendChild(nameEl);
+
+    const sizeEl = document.createElement("span");
+    sizeEl.className = "attachment-preview-size";
+    sizeEl.textContent = sizeText;
+    meta.appendChild(sizeEl);
+
+    header.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "attachment-preview-actions";
+
+    if (
+      mode === "image" ||
+      mode === "video" ||
+      mode === "audio" ||
+      mode === "html-sandbox"
+    ) {
+      const previewEntryId = state.attachmentPreview?.entryId || null;
+      const previewDive = Boolean(state.attachmentPreview?.includeDescendantSeabed);
+      const dlBtn = makeIconBtn(
+        ICONS.download(15),
+        st("attachmentDownload"),
+        (ev) => {
+          void downloadAttachmentByClick(
+            attachment,
+            previewEntryId,
+            ev?.currentTarget || dlBtn,
+            { includeDescendantSeabed: previewDive },
+          );
+        },
+        "attachment-action-link",
+      );
+      dlBtn.dataset.ui = "attachment-preview-download";
+      actions.appendChild(dlBtn);
+    }
+
+    if (mode === "image" || mode === "html-sandbox") {
+      const tabLink = document.createElement("a");
+      tabLink.className = "meru-icon-btn attachment-action-link";
+      tabLink.dataset.ui = "attachment-preview-open-tab";
+      tabLink.href = ticket.url;
+      tabLink.target = "_blank";
+      tabLink.rel = "noopener noreferrer";
+      tabLink.title = st("attachmentOpenNewTab");
+      tabLink.setAttribute("aria-label", st("attachmentOpenNewTab"));
+      tabLink.appendChild(ICONS.externalLink(15));
+      actions.appendChild(tabLink);
+    }
+
+    const closeBtn = makeIconBtn(
+      ICONS.close(15),
+      st("attachmentClosePreview"),
+      () => { closeModal(); },
+      "attachment-preview-close-btn",
+    );
+    closeBtn.dataset.ui = "attachment-preview-close";
+    actions.appendChild(closeBtn);
+
+    header.appendChild(actions);
+    panel.appendChild(header);
+
+    const stage = document.createElement("div");
+    stage.className = "attachment-preview-stage";
+    const showStageError = () => {
+      clearEl(stage);
+      const errP = document.createElement("p");
+      errP.className = "attachment-preview-error";
+      errP.dataset.ui = "attachment-preview-error";
+      errP.setAttribute("role", "alert");
+      errP.textContent = st("attachmentMediaError");
+      stage.appendChild(errP);
+    };
+
+    if (mode === "image") {
+      stage.classList.add("attachment-stage-image");
+      const img = document.createElement("img");
+      img.className = "attachment-preview-img";
+      img.dataset.ui = "attachment-preview-img";
+      img.alt = filename;
+      img.setAttribute("referrerpolicy", "no-referrer");
+      img.addEventListener("error", showStageError, { once: true });
+      img.src = ticket.url;
+      stage.appendChild(img);
+    } else if (mode === "video") {
+      stage.classList.add("attachment-stage-video");
+      const video = document.createElement("video");
+      video.className = "attachment-preview-video-el";
+      video.dataset.ui = "attachment-preview-video";
+      video.controls = true;
+      video.playsInline = true;
+      video.setAttribute("playsinline", "");
+      video.preload = "metadata";
+      video.addEventListener("error", showStageError, { once: true });
+      video.src = ticket.url;
+      stage.appendChild(video);
+    } else if (mode === "audio") {
+      stage.classList.add("attachment-stage-audio");
+      const audio = document.createElement("audio");
+      audio.className = "attachment-preview-audio-el";
+      audio.dataset.ui = "attachment-preview-audio";
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.addEventListener("error", showStageError, { once: true });
+      audio.src = ticket.url;
+      stage.appendChild(audio);
+    } else if (mode === "html-sandbox") {
+      stage.classList.add("attachment-stage-html");
+      const iframe = document.createElement("iframe");
+      iframe.className = "attachment-html-iframe";
+      iframe.dataset.ui = "attachment-html-iframe";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("referrerpolicy", "no-referrer");
+      iframe.title = filename || st("attachmentsLabel");
+      iframe.src = ticket.url;
+      stage.appendChild(iframe);
+    }
+    panel.appendChild(stage);
+
+    if (caption) {
+      const cap = document.createElement("div");
+      cap.className = "attachment-preview-caption";
+      cap.dataset.ui = "attachment-preview-caption";
+      cap.textContent = caption;
+      panel.appendChild(cap);
+    }
   }
 
   backdrop.appendChild(panel);
@@ -18853,6 +19809,7 @@ function render() {
   state.sidebarResizing = false;
   if (!state.whoami) {
     closePopover();
+    if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
     closeModal();
     renderAuthScreen();
     return;
@@ -19079,6 +20036,7 @@ window.addEventListener("keydown", (ev) => {
     } else if (state.focusedEntryId || state.focusedObjectRef) {
       const hadSelectedObj = Boolean(state.selectedObject);
       advanceNavEpoch();
+      if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
       state.focusedEntryId = null;
       state.focusedEntry = null;
       state.focusedObjectRef = null;
@@ -19268,11 +20226,17 @@ async function applyUrlStateFromLocation() {
       });
       if (myNavEpoch !== state.navEpoch) return;
     }
-    if (state.openEntry?.id !== parsed.entryId || (parsed.view && parsed.view !== state.readerView)) {
+    const wantEntryDive = Boolean(parsed.entryDive || parsed.searchSeabed);
+    if (
+      state.openEntry?.id !== parsed.entryId ||
+      Boolean(state.openEntry?.includeDescendantSeabed) !== wantEntryDive ||
+      (parsed.view && parsed.view !== state.readerView)
+    ) {
       await openEntryInCenter(parsed.entryId, {
         fromObject: Boolean(parsed.objectRef),
         fromActor: Boolean(!parsed.objectRef && parsed.actorId),
         fromSearch: hasUrlSearch,
+        includeDescendantSeabed: wantEntryDive,
         requestedView: parsed.view,
         skipUrlSync: true,
         skipCursorSync: true,
@@ -19396,6 +20360,8 @@ client.pump.subscribe((snap) => {
     }
     if (state.openEntry?.id) {
       void revalidateOpenEntryOnWsChange(state.openEntry.id);
+    } else if (state.focusedEntry?.id) {
+      void revalidateFocusedEntryOnWsChange(state.focusedEntry.id);
     }
     void refreshAll({ skipUrlSync: true, background: true }).catch(() => {});
   }
@@ -19510,6 +20476,7 @@ async function boot() {
         await openEntryInCenter(initialUrl.entryId, {
           fromObject: Boolean(initialUrl.objectRef),
           fromSearch: true,
+          includeDescendantSeabed: Boolean(initialUrl.entryDive || initialUrl.searchSeabed),
           requestedView: initialUrl.view,
           replaceUrl: true,
         });
@@ -19535,6 +20502,7 @@ async function boot() {
       await openEntryInCenter(initialUrl.entryId, {
         fromObject: Boolean(initialUrl.objectRef),
         fromActor: Boolean(!initialUrl.objectRef && initialUrl.actorId),
+        includeDescendantSeabed: Boolean(initialUrl.entryDive || initialUrl.searchSeabed),
         requestedView: initialUrl.view,
         replaceUrl: true,
         silent: true,

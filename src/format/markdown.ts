@@ -1356,6 +1356,42 @@ export function formatShowMarkdown(res: ShowResult): string {
     if (footer) lines.push("", footer);
     return lines.join("\n");
   }
+  if (res.refType === "attachment") {
+    const a = res.attachment;
+    const w = res.window;
+    const isContinuation = w.start > 0 && w.around === undefined;
+    const footer = formatShowWindowFooter(res.ref, w);
+    if (isContinuation) {
+      const lines: string[] = [
+        `# ${res.ref} (continuation · chars ${w.start}–${w.end} of ${w.total})`,
+        "",
+        res.content,
+      ];
+      if (footer) lines.push("", footer);
+      return lines.join("\n");
+    }
+    const lines: string[] = [
+      `# [attachment/${a.channel}] \`${a.id}\` — ${a.filename}`,
+      "",
+      `- **Entry**: \`${a.entryId}\``,
+      `- **Realm**: \`${a.realmPath}\` (\`${a.realmId}\`)`,
+      `- **MIME**: \`${a.mime}\` (${a.bytes} bytes, preview: \`${a.previewMode}\`)`,
+      `- **SHA-256**: \`${a.sha256}\``,
+      `- **Created**: ${a.createdAt} by \`${a.createdBy}\``,
+      `- **Download**: \`${res.downloadHint}\``,
+    ];
+    if (w.around && w.aroundMatched === false) {
+      lines.push(
+        "",
+        `Note: no match for "${w.around}" in caption; showing from start.`,
+      );
+    }
+    if (res.content) {
+      lines.push("", "## Caption", "", res.content);
+    }
+    if (footer) lines.push("", footer);
+    return lines.join("\n");
+  }
 
   const w = res.window;
   const isContinuation = w.start > 0 && w.around === undefined;

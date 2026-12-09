@@ -10,14 +10,25 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { LocalSignedAttachmentAdapter } from "../adapters/attachment-local.js";
+import { FrozenDriveAdapter } from "../adapters/frozen-drive.js";
+import { buildContentCspHeader } from "../engine/attachments.js";
+import { sweepAttachments } from "../engine/ledger.js";
 import { toSurfaceError } from "../format/errors.js";
 import {
   createMindEngine,
   resolveDefaultHomeDir,
   type MindEngine,
 } from "../index.js";
-import type { EmbedderPort } from "../ports.js";
-import { LocalMindSurface } from "../surface-local.js";
+import type {
+  AttachmentStoragePort,
+  DrivePort,
+  EmbedderPort,
+} from "../ports.js";
+import {
+  LocalMindSurface,
+  markAttachmentsSwept,
+} from "../surface-local.js";
 import type {
   MindSurface,
   SurfaceAddRuleInput,
@@ -87,20 +98,103 @@ import {
   type CreateAuthTokenResult,
 } from "./tokens.js";
 import { UiSessionManager } from "./ui-auth.js";
-import { assertWebDirAllowed, createUiRouteHandler } from "./ui-router.js";
+import {
+  assertWebDirAllowed,
+  createUiRouteHandler,
+  isLoopbackHost,
+} from "./ui-router.js";
 import {
   acquireServeWriterLock,
   type ServeWriterLockHandle,
 } from "./writer-lock.js";
 import {
   attachPumpWebSocketServer,
+  extractUnnormalizedPath,
   isOriginAllowed,
+  pathEntersContentNamespace,
   type PumpWsHandle,
 } from "./ws-pump.js";
 import { WorkProviderRegistry } from "../work/registry.js";
 
 export const SERVER_VERSION = MERU_MIND_VERSION;
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+const SAFE_HOST_HEADER_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+const FILE_BOUNCE_HTML_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'";
+
+function normalizeHostname(raw: string): string {
+  const low = raw.trim().toLowerCase().replace(/\.+$/, "");
+  return low.startsWith("[") && low.endsWith("]") ? low.slice(1, -1) : low;
+}
+
+function parseSafeHttpBaseUrl(
+  raw: string | null | undefined,
+): {
+  origin: string;
+  baseUrl: string;
+  host: string;
+  hostname: string;
+  port: string;
+  defaultPort: string;
+} | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    const hostname = normalizeHostname(parsed.hostname);
+    if (hostname === "0.0.0.0" || hostname === "::") {
+      return null;
+    }
+    return {
+      origin: parsed.origin,
+      baseUrl: `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`,
+      host: parsed.host.toLowerCase(),
+      hostname,
+      port: parsed.port,
+      defaultPort: parsed.protocol === "https:" ? "443" : "80",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseRequestHost(rawHost: string | undefined): {
+  host: string;
+  hostname: string;
+  port: string;
+} | null {
+  const trimmed = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (!trimmed || !SAFE_HOST_HEADER_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    const explicitPortMatch = /:(\d{1,5})$/.exec(trimmed);
+    const explicitPort = explicitPortMatch
+      ? String(Number(explicitPortMatch[1]))
+      : "";
+    return {
+      host: trimmed.toLowerCase(),
+      hostname: normalizeHostname(parsed.hostname),
+      port: explicitPort,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function escapeBounceHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 function assertCookieCsrfAllowed(params: {
   req: IncomingMessage;
@@ -155,6 +249,16 @@ export interface MindServerOptions {
   orgId?: string;
   enableVector?: boolean;
   embedder?: EmbedderPort;
+  /** Optional custom DrivePort (defaults to FrozenDriveAdapter in serve mode so legacy Drive is frozen) */
+  drive?: DrivePort;
+  /** Optional custom AttachmentStoragePort (defaults to LocalSignedAttachmentAdapter bound to this server) */
+  attachmentStorage?: AttachmentStoragePort;
+  /** Optional per-attachment byte ceiling (defaults to 100 MiB; configurable down only) */
+  maxAttachmentBytes?: number;
+  /** Optional external public base URL (defaults to MERU_MIND_PUBLIC_URL env) */
+  publicBaseUrl?: string | null;
+  /** Optional isolated content base URL (defaults to MERU_MIND_CONTENT_URL env; must differ in hostname from app origin) */
+  contentBaseUrl?: string | null;
   /** Optional loopback-only custom UI directory (--web-dir). Refused on non-loopback hosts in v0.4. */
   webDir?: string;
   /** Optional explicit WebSocket Origin allowlist (defaults to same-host origin) */
@@ -201,6 +305,7 @@ export interface MindServerHandle {
   readonly browserUrl: string;
   readonly host: string;
   readonly port: number;
+  readonly sandboxAllowed: boolean;
   readonly homeDir: string;
   readonly orgId: string;
   readonly engine: MindEngine;
@@ -555,12 +660,64 @@ export async function startMindServer(
       });
     }
 
+    const rawPublicBaseUrl =
+      options.publicBaseUrl !== undefined
+        ? options.publicBaseUrl
+        : process.env.MERU_MIND_PUBLIC_URL;
+    const hasRawPublicBaseUrl = Boolean(rawPublicBaseUrl?.trim());
+    const configuredPublicParsed = parseSafeHttpBaseUrl(rawPublicBaseUrl);
+    const configuredPublicBaseUrl = configuredPublicParsed?.baseUrl ?? null;
+
+    const rawContentBaseUrl =
+      options.contentBaseUrl !== undefined
+        ? options.contentBaseUrl
+        : process.env.MERU_MIND_CONTENT_URL;
+    const hasRawContentBaseUrl = Boolean(rawContentBaseUrl?.trim());
+    const configuredContentParsed = parseSafeHttpBaseUrl(rawContentBaseUrl);
+    const configuredContentBaseUrl = configuredContentParsed?.baseUrl ?? null;
+
+    const serverUrlRef = {
+      value: isWildcardHost(host)
+        ? `http://localhost:${requestedPort}`
+        : `http://${formatHostForUrl(host)}:${requestedPort}`,
+    };
+    const activeContentBaseUrlRef = {
+      value:
+        configuredContentBaseUrl ??
+        configuredPublicBaseUrl ??
+        (isLoopbackHost(host) ? serverUrlRef.value : ""),
+    };
+
+    const localAttachmentAdapter =
+      options.attachmentStorage === undefined
+        ? new LocalSignedAttachmentAdapter({
+            rootDir: path.join(homeDir, "attachments"),
+            baseUrl: () => activeContentBaseUrlRef.value,
+          })
+        : options.attachmentStorage instanceof LocalSignedAttachmentAdapter
+          ? options.attachmentStorage
+          : null;
+    const attachmentStorage: AttachmentStoragePort =
+      options.attachmentStorage ?? localAttachmentAdapter!;
+
     engine = await createMindEngine({
       homeDir,
       enableVector: options.enableVector ?? true,
       embedder: options.embedder,
+      drive: options.drive ?? new FrozenDriveAdapter(),
+      attachmentStorage,
+      maxAttachmentBytes: options.maxAttachmentBytes,
       isServerOwner: true,
     });
+
+    // Startup DB-driven attachment GC sweep (once on startup, zero background timers;
+    // unbounded pending & redacted batches so restarts always clear all expired reservations
+    // and deletable blobs without starvation)
+    await sweepAttachments(engine.db, engine.attachmentStorage, Date.now(), {
+      maxPendingBatches: Number.POSITIVE_INFINITY,
+      maxRedactedBatches: Number.POSITIVE_INFINITY,
+    });
+    markAttachmentsSwept(engine.db);
 
     // Enforce single-org per server instance (with demo isolation guardrail before org selection)
     const orgs = engine.ledger.listOrgs();
@@ -623,7 +780,9 @@ export async function startMindServer(
     const wakeBus = new ChangeWakeBus();
     const workRegistry =
       options.workRegistry ?? WorkProviderRegistry.createDefault();
-    const pulseStore = new MindPulseStore();
+    const pulseStore = new MindPulseStore({
+      driveFrozen: engine.drive.frozen === true,
+    });
     const pulseSnapshotPath = path.join(homeDir, "pulse-snapshot.json");
     pulseStore.loadSnapshot(pulseSnapshotPath, { db: engine.db });
     const touchThrottle = new TokenTouchThrottle();
@@ -634,28 +793,22 @@ export async function startMindServer(
     oidcManager = resolvedOidcConfig
       ? new OidcManager(resolvedOidcConfig)
       : null;
-    const serverUrlRef = {
-      value: isWildcardHost(host)
-        ? `http://localhost:${requestedPort}`
-        : `http://${formatHostForUrl(host)}:${requestedPort}`,
-    };
-    const configuredPublicBaseUrl = (() => {
-      const raw = process.env.MERU_MIND_PUBLIC_URL?.trim();
-      if (!raw) return null;
-      try {
-        const parsed = new URL(raw);
-        if (
-          (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
-          parsed.username ||
-          parsed.password
-        ) {
-          return null;
-        }
-        return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
-      } catch {
-        return null;
-      }
-    })();
+    // Split-origin sandbox preview requires BOTH an explicit publicBaseUrl (validated app origin)
+    // and an explicit contentBaseUrl with a distinct hostname, so preview eligibility and
+    // frame-ancestors CSP always derive from the exact same validated origin pair.
+    const hasValidatedSplitOriginPair = Boolean(
+      configuredPublicParsed &&
+        configuredContentParsed &&
+        configuredContentParsed.hostname !== configuredPublicParsed.hostname,
+    );
+    const sandboxAllowed =
+      hasValidatedSplitOriginPair ||
+      (isLoopbackHost(host) && !hasRawPublicBaseUrl && !hasRawContentBaseUrl);
+
+    const extraContentOrigins = [
+      ...(configuredContentParsed ? [configuredContentParsed.origin] : []),
+      ...engine.attachmentStorage.directOrigins(),
+    ];
     const builtInUiHandler = createUiRouteHandler({
       uiSessions,
       webDir: resolvedWebDir,
@@ -663,6 +816,7 @@ export async function startMindServer(
       oidcManager,
       getServerUrl: () => serverUrlRef.value,
       publicBaseUrl: configuredPublicBaseUrl,
+      extraContentOrigins,
     });
 
     unsubChangeLog = engine.db.onChangeCommitted((events) =>
@@ -821,6 +975,7 @@ export async function startMindServer(
           localOnly: false,
         },
         ownsEngine: false,
+        sandboxAllowed,
       });
       const {
         sessionTag,
@@ -858,14 +1013,253 @@ export async function startMindServer(
       );
     };
 
-    const httpServer = http.createServer(async (req, res) => {
-      const t0 = performance.now();
-      const method = (req.method ?? "GET").toUpperCase();
+    const hasDistinctContentHost = (() => {
+      if (!configuredContentParsed) return false;
+      const appParsed =
+        configuredPublicParsed ?? parseSafeHttpBaseUrl(serverUrlRef.value);
+      if (!appParsed) return false;
+      return configuredContentParsed.hostname !== appParsed.hostname;
+    })();
+
+    // Single authoritative host classifier aligned with `sandboxAllowed` hostname comparison:
+    // Any request arriving for the configured content hostname (even on an unexpected port!)
+    // is classified as a content-hostname request and can NEVER fall through to app routes.
+    // Per RFC 9112 §3.2.2, an absolute-form request-target authority takes precedence over Host.
+    type HostClassification = "content_exact" | "content_wrong_port" | "app";
+    const classifyRawHost = (
+      rawHostInput: string | undefined,
+    ): HostClassification => {
+      if (!hasDistinctContentHost || !configuredContentParsed) return "app";
+      const parsedHost = parseRequestHost(rawHostInput);
+      if (!parsedHost) {
+        const rawHost =
+          typeof rawHostInput === "string"
+            ? rawHostInput.trim().toLowerCase()
+            : "";
+        if (rawHost) {
+          const rawBareHost = rawHost.startsWith("[")
+            ? rawHost.slice(
+                1,
+                rawHost.indexOf("]") > 0 ? rawHost.indexOf("]") : rawHost.length,
+              )
+            : (rawHost.split(":")[0] ?? "");
+          if (normalizeHostname(rawBareHost) === configuredContentParsed.hostname) {
+            return "content_wrong_port";
+          }
+        }
+        return "app";
+      }
+      if (parsedHost.hostname !== configuredContentParsed.hostname) {
+        return "app";
+      }
+      const portMatches = configuredContentParsed.port
+        ? parsedHost.port === configuredContentParsed.port
+        : parsedHost.port === "" ||
+          parsedHost.port === configuredContentParsed.defaultPort;
+      return portMatches ? "content_exact" : "content_wrong_port";
+    };
+
+    const resolveEffectiveRequestHost = (
+      req: IncomingMessage,
+      authorityHost: string | null,
+    ): string | undefined =>
+      authorityHost !== null
+        ? authorityHost
+        : typeof req.headers.host === "string"
+          ? req.headers.host
+          : undefined;
+
+    const classifyHost = (req: IncomingMessage): HostClassification => {
+      const { authorityHost } = extractUnnormalizedPath(req.url ?? "/");
+      return classifyRawHost(resolveEffectiveRequestHost(req, authorityHost));
+    };
+
+    const isContentHostnameRequest = (req: IncomingMessage): boolean => {
+      const cls = classifyHost(req);
+      return cls === "content_exact" || cls === "content_wrong_port";
+    };
+
+    const resolveLoopbackAliasOrigin = (req: IncomingMessage): string | null => {
+      if (!isLoopbackHost(host)) return null;
+      const serverParsed = parseSafeHttpBaseUrl(serverUrlRef.value);
+      if (!serverParsed) return null;
+      const parsedHost = parseRequestHost(req.headers.host);
+      if (!parsedHost) return null;
+      if (!isLoopbackHost(parsedHost.hostname)) return null;
+      const candPort = parsedHost.port || "80";
+      const serverPort = serverParsed.port || serverParsed.defaultPort;
+      if (candPort !== serverPort) return null;
+      try {
+        return new URL(`http://${parsedHost.host}`).origin;
+      } catch {
+        return null;
+      }
+    };
+
+    const rewriteLocalContentUrl = (
+      rawUrl: string,
+      req: IncomingMessage,
+    ): string => {
+      if (engine!.attachmentStorage.kind !== "local") {
+        return rawUrl;
+      }
+      const idx = rawUrl.indexOf("/_meru/content/");
+      if (idx < 0) return rawUrl;
+      const suffix = rawUrl.slice(idx);
+      if (configuredContentBaseUrl) {
+        return `${configuredContentBaseUrl.replace(/\/+$/, "")}${suffix}`;
+      }
+      if (configuredPublicBaseUrl) {
+        return `${configuredPublicBaseUrl.replace(/\/+$/, "")}${suffix}`;
+      }
+      if (isLoopbackHost(host)) {
+        const loopbackAlias = resolveLoopbackAliasOrigin(req);
+        const base = (loopbackAlias ?? serverUrlRef.value).replace(/\/+$/, "");
+        return `${base}${suffix}`;
+      }
+      // Non-loopback deployment without configured contentBaseUrl or publicBaseUrl:
+      // NEVER trust req.headers.host; emit a safe relative content URL.
+      return suffix;
+    };
+
+    const resolveContentFrameAncestorOrigin = (
+      req: IncomingMessage,
+    ): string | null => {
+      if (hasValidatedSplitOriginPair && configuredPublicParsed) {
+        return configuredPublicParsed.origin;
+      }
+      if (configuredPublicParsed) {
+        return configuredPublicParsed.origin;
+      }
+      if (isLoopbackHost(host) && !hasRawPublicBaseUrl && !hasRawContentBaseUrl) {
+        return resolveLoopbackAliasOrigin(req) ?? serverUrlRef.value;
+      }
+      return null;
+    };
+
+    const sendUniformContentError = (
+      res: ServerResponse,
+      status: number,
+      code: string,
+      message: string,
+      appOrigin: string | null,
+      extraHeaders?: Record<string, string>,
+    ): void => {
+      if (res.writableEnded) return;
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Security-Policy": buildContentCspHeader(
+          "file",
+          "download",
+          appOrigin,
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "private, no-store",
+        ...(extraHeaders ?? {}),
+      });
+      res.end(JSON.stringify({ error: code, message }));
+    };
+
+    const sendUniformFileNotFound = (res: ServerResponse): void => {
+      if (res.writableEnded) return;
+      res.writeHead(404, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end("Not found");
+    };
+
+    interface ContentBoundaryClassification {
+      hostClass: HostClassification;
+      isContentHost: boolean;
+      isRawContentPath: boolean;
+      isNormalizedContentPath: boolean;
+      isContentBoundary: boolean;
+      rawUrl: string;
+      parsedUrl: URL | null;
+      pathname: string;
+      urlParseFailed: boolean;
+    }
+
+    // Single shared content-boundary classifier for HTTP dispatch, checkExpectation, and WS upgrades:
+    // - Strips query/fragment and extracts the unnormalized path (including absolute-form
+    //   request targets `http://host/_meru/content/../v1/...`) BEFORE inspecting raw path.
+    // - Applies RFC 9112 §3.2.2 absolute-form authority precedence over Host for BOTH host
+    //   and port checks, walks raw path segments to catch any intermediate entry into
+    //   `/_meru/content` (even if later `..` pops back out), AND checks normalized pathname.
+    const classifyContentBoundary = (
+      req: IncomingMessage,
+    ): ContentBoundaryClassification => {
       const rawUrl = req.url ?? "/";
-      let parsedUrl: URL;
+      const { unnormalizedPath, authorityHost } =
+        extractUnnormalizedPath(rawUrl);
+      const effectiveHost = resolveEffectiveRequestHost(req, authorityHost);
+      const hostClass = classifyRawHost(effectiveHost);
+      const isContentHost =
+        hostClass === "content_exact" || hostClass === "content_wrong_port";
+      let parsedUrl: URL | null = null;
+      let urlParseFailed = false;
       try {
         parsedUrl = new URL(rawUrl, "http://localhost");
       } catch {
+        urlParseFailed = true;
+      }
+      const pathname = parsedUrl ? parsedUrl.pathname : "";
+      const isRawContentPath =
+        pathEntersContentNamespace(unnormalizedPath) ||
+        /^(?:\/+\.)*\/+_meru\/content(?:\/|$)/.test(unnormalizedPath) ||
+        (urlParseFailed &&
+          /(?:^|\/)_meru\/content(?:\/|$)/.test(unnormalizedPath));
+      const isNormalizedContentPath =
+        !urlParseFailed && /^\/_meru\/content(?:\/|$)/.test(pathname);
+      const isContentBoundary =
+        isContentHost || isRawContentPath || isNormalizedContentPath;
+      return {
+        hostClass,
+        isContentHost,
+        isRawContentPath,
+        isNormalizedContentPath,
+        isContentBoundary,
+        rawUrl,
+        parsedUrl,
+        pathname,
+        urlParseFailed,
+      };
+    };
+
+    const buildUpgradeContentHeaders = (
+      req: IncomingMessage,
+    ): Record<string, string> => ({
+      "Content-Security-Policy": buildContentCspHeader(
+        "file",
+        "download",
+        resolveContentFrameAncestorOrigin(req),
+      ),
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "private, no-store",
+    });
+
+    const httpServer = http.createServer(async (req, res) => {
+      const t0 = performance.now();
+      const method = (req.method ?? "GET").toUpperCase();
+      const boundary = classifyContentBoundary(req);
+      const { hostClass, isContentHost, isRawContentPath, isNormalizedContentPath } =
+        boundary;
+      if (boundary.urlParseFailed || !boundary.parsedUrl) {
+        if (boundary.isContentBoundary) {
+          sendUniformContentError(
+            res,
+            400,
+            "invalid_input",
+            "Malformed request URL",
+            resolveContentFrameAncestorOrigin(req),
+          );
+          return;
+        }
         sendJson(res, 400, {
           error: "invalid_input",
           message: "Malformed request URL",
@@ -873,7 +1267,9 @@ export async function startMindServer(
         return;
       }
 
-      const pathname = parsedUrl.pathname;
+      const parsedUrl = boundary.parsedUrl;
+      const pathname = boundary.pathname;
+      const effectiveContentBoundary = boundary.isContentBoundary;
       let actorId: string | null = null;
 
       res.on("finish", () => {
@@ -888,9 +1284,251 @@ export async function startMindServer(
       });
 
       try {
+        // Dispatch-level content path traversal boundary: reject raw or normalized `/_meru/content`
+        // targets outside canonical `/_meru/content/*` (e.g. `/_meru/content/../v1/whoami` or
+        // `/foo/../_meru/content`) with mandatory sandbox headers before ANY app route can run.
+        if (
+          (isRawContentPath || isNormalizedContentPath) &&
+          !pathname.startsWith("/_meru/content/")
+        ) {
+          const appOrigin = resolveContentFrameAncestorOrigin(req);
+          if (pathname === "/_meru/content") {
+            sendUniformContentError(
+              res,
+              404,
+              "not_found",
+              "Attachment content endpoint not found",
+              appOrigin,
+            );
+          } else {
+            sendUniformContentError(
+              res,
+              400,
+              "invalid_input",
+              "Malformed content path",
+              appOrigin,
+            );
+          }
+          return;
+        }
+
+        // Bidirectional split-origin Host routing boundary when contentBaseUrl is configured:
+        // Content hostname NEVER falls through to app routes (even on an unexpected port);
+        // ONLY exact configured content authority + canonical `/_meru/content/*` is accepted.
+        if (isContentHost) {
+          if (
+            hostClass !== "content_exact" ||
+            !pathname.startsWith("/_meru/content/")
+          ) {
+            const appOrigin = resolveContentFrameAncestorOrigin(req);
+            sendUniformContentError(
+              res,
+              404,
+              "not_found",
+              "Not found",
+              appOrigin,
+            );
+            return;
+          }
+        }
+
         // Unauthenticated liveness probe (zero org/corpus leakage)
         if (method === "GET" && pathname === "/v1/health") {
           sendJson(res, 200, { ok: true, version: SERVER_VERSION });
+          return;
+        }
+
+        // Signed attachment streaming content endpoint (/_meru/content/:id?t=...)
+        // CRITICAL: Handled BEFORE any JSON body reader so up to 100 MiB streams directly with zero RAM buffering.
+        // Every response under /_meru/content/* — including unexpected errors — carries sandbox CSP + nosniff + Referrer-Policy: no-referrer, and NEVER X-Frame-Options: DENY.
+        if (pathname.startsWith("/_meru/content/")) {
+          const appOrigin = resolveContentFrameAncestorOrigin(req);
+          try {
+            // When split-origin content host is configured, refuse `/_meru/content/*` on any non-exact authority.
+            if (hasDistinctContentHost && hostClass !== "content_exact") {
+              sendUniformContentError(
+                res,
+                404,
+                "not_found",
+                "Attachment content endpoint not found",
+                appOrigin,
+              );
+              return;
+            }
+            const contentMatch = /^\/_meru\/content\/([^/]+)$/.exec(pathname);
+            if (!contentMatch || !localAttachmentAdapter) {
+              sendUniformContentError(
+                res,
+                404,
+                "not_found",
+                "Attachment content endpoint not found",
+                appOrigin,
+              );
+              return;
+            }
+            let itemId: string;
+            try {
+              itemId = decodeURIComponent(contentMatch[1]!);
+            } catch {
+              sendUniformContentError(
+                res,
+                400,
+                "invalid_input",
+                "Malformed attachment content identifier",
+                appOrigin,
+              );
+              return;
+            }
+            const ticket = parsedUrl.searchParams.get("t") ?? "";
+            if (method === "PUT") {
+              await localAttachmentAdapter.handleContentPut(
+                req,
+                res,
+                itemId,
+                ticket,
+                appOrigin,
+                {
+                  canAcceptUpload: (uploadId) => {
+                    const row = engine!.db.getPendingUpload(uploadId);
+                    if (!row) return false;
+                    if (row.consumedAt !== null) return false;
+                    if (row.expiresAt <= new Date().toISOString()) return false;
+                    return (
+                      !localAttachmentAdapter.hasObjectKey(row.tmpKey) &&
+                      !localAttachmentAdapter.hasObjectKey(row.storageKey)
+                    );
+                  },
+                },
+              );
+              return;
+            }
+            if (method === "GET" || method === "HEAD") {
+              await localAttachmentAdapter.handleContentGet(
+                req,
+                res,
+                itemId,
+                ticket,
+                appOrigin,
+                {
+                  isAttachmentRevoked: (attId) => {
+                    const b = engine!.db.getEntryBlobById(attId);
+                    return !b || b.redactedAt !== null;
+                  },
+                },
+              );
+              return;
+            }
+            sendUniformContentError(
+              res,
+              405,
+              "invalid_input",
+              "Method not allowed on content endpoint",
+              appOrigin,
+              { Allow: "GET, HEAD, PUT" },
+            );
+          } catch {
+            if (!res.headersSent) {
+              sendUniformContentError(
+                res,
+                500,
+                "internal",
+                "Attachment content error",
+                appOrigin,
+              );
+            } else if (!res.writableEnded) {
+              res.destroy();
+            }
+          }
+          return;
+        }
+
+        // Permanent Cookie-authenticated attachment link (GET /_meru/file/:id)
+        // Uses 4-step OIDC-style SameSite=Strict cross-site bounce with uniform 404 (zero existence oracle).
+        if (pathname.startsWith("/_meru/file/")) {
+          if (method !== "GET") {
+            res.writeHead(405, {
+              "Content-Type": "text/plain; charset=utf-8",
+              Allow: "GET",
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+              "X-Content-Type-Options": "nosniff",
+            });
+            res.end("Method not allowed");
+            return;
+          }
+          const fileMatch = /^\/_meru\/file\/([^/]+)$/.exec(pathname);
+          if (!fileMatch) {
+            sendUniformFileNotFound(res);
+            return;
+          }
+          let attId: string;
+          try {
+            attId = decodeURIComponent(fileMatch[1]!);
+          } catch {
+            sendUniformFileNotFound(res);
+            return;
+          }
+          const rawDive = parsedUrl.searchParams.get("include_descendant_seabed");
+          const wantsDive =
+            rawDive !== null &&
+            (rawDive.trim().toLowerCase() === "true" || rawDive.trim() === "1");
+          const cookiePrincipal = resolveCookiePrincipal(req);
+          if (cookiePrincipal) {
+            actorId = cookiePrincipal.actor.id;
+            const surface = createSurface(cookiePrincipal, req);
+            try {
+              const includeDescendantSeabed = parseOptionalBool(rawDive);
+              const ticket = await surface.getAttachmentDownloadTicket(attId, {
+                includeDescendantSeabed,
+              });
+              const locationUrl = rewriteLocalContentUrl(ticket.url, req);
+              res.writeHead(302, {
+                Location: locationUrl,
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+              });
+              res.end();
+              return;
+            } catch {
+              // Uniform 404 for unauthorized, missing, redacted, or invalid IDs (zero existence leak)
+              sendUniformFileNotFound(res);
+              return;
+            } finally {
+              await surface.close();
+            }
+          }
+
+          if (parsedUrl.searchParams.get("b") !== "1") {
+            // Identical same-origin bounce HTML regardless of whether `attId` exists
+            const bounceUrl = `/_meru/file/${encodeURIComponent(attId)}?b=1${wantsDive ? "&include_descendant_seabed=true" : ""}`;
+            const escapedUrl = escapeBounceHtmlAttr(bounceUrl);
+            const bounceHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${escapedUrl}"><title>Loading — Meru Mind</title></head><body><p><a href="${escapedUrl}">Continue</a></p></body></html>`;
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Security-Policy": FILE_BOUNCE_HTML_CSP,
+              "X-Content-Type-Options": "nosniff",
+              "X-Frame-Options": "DENY",
+              "Referrer-Policy": "no-referrer",
+              "Cache-Control": "no-store",
+            });
+            res.end(bounceHtml);
+            return;
+          }
+
+          if (oidcManager) {
+            const returnTo = `/_meru/file/${encodeURIComponent(attId)}${wantsDive ? "?include_descendant_seabed=true" : ""}`;
+            res.writeHead(302, {
+              Location: `/_meru/oidc/login?return_to=${encodeURIComponent(returnTo)}`,
+              "Cache-Control": "no-store",
+              "Referrer-Policy": "no-referrer",
+              "X-Content-Type-Options": "nosniff",
+            });
+            res.end();
+            return;
+          }
+
+          sendUniformFileNotFound(res);
           return;
         }
 
@@ -1173,6 +1811,85 @@ export async function startMindServer(
               return;
             }
 
+            // ---- v0.9.0 Two-phase signed attachment upload (Bearer-only) & download ticket (Cookie or Bearer) ----
+            if (method === "POST" && pathname === "/v1/uploads") {
+              if (principal.authKind === "cookie") {
+                throw new MindError(
+                  "ACCESS_DENIED",
+                  "Browser Cookie sessions cannot upload attachments; use a Bearer token via CLI.",
+                  {
+                    try: 'meru-mind write --title "<title>" --body "<body>" --attach <path> --attach-caption "<caption>"',
+                  },
+                );
+              }
+              const raw = await readJsonBody(req);
+              if (typeof raw.filename !== "string" || !raw.filename.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "filename" must be a non-empty string',
+                );
+              }
+              if (typeof raw.mime !== "string" || !raw.mime.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "mime" must be a non-empty string',
+                );
+              }
+              if (
+                typeof raw.bytes !== "number" ||
+                !Number.isSafeInteger(raw.bytes) ||
+                raw.bytes < 0
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "bytes" must be a non-negative integer',
+                );
+              }
+              if (typeof raw.sha256 !== "string" || !raw.sha256.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "sha256" must be a 64-character hex string',
+                );
+              }
+              const out = await surface.createUploadTicket({
+                filename: raw.filename,
+                mime: raw.mime,
+                bytes: raw.bytes,
+                sha256: raw.sha256,
+              });
+              sendJson(res, 200, {
+                ...out,
+                uploadUrl: rewriteLocalContentUrl(out.uploadUrl, req),
+              });
+              return;
+            }
+
+            const attTicketMatch = /^\/v1\/attachments\/([^/]+)\/ticket$/.exec(
+              pathname,
+            );
+            if (method === "GET" && attTicketMatch) {
+              let attId: string;
+              try {
+                attId = decodeURIComponent(attTicketMatch[1]!);
+              } catch {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  "Malformed attachment identifier",
+                );
+              }
+              const out = await surface.getAttachmentDownloadTicket(attId, {
+                includeDescendantSeabed: parseOptionalBool(
+                  sp.get("include_descendant_seabed"),
+                ),
+                download: parseOptionalBool(sp.get("download")),
+              });
+              sendJson(res, 200, {
+                ...out,
+                url: rewriteLocalContentUrl(out.url, req),
+              });
+              return;
+            }
+
             if (method === "POST" && pathname === "/v1/write") {
               const raw = await readJsonBody(req);
               if (
@@ -1204,6 +1921,12 @@ export async function startMindServer(
                   'Field "strictAbout" must be a boolean',
                 );
               }
+              if (raw.attachments !== undefined && !Array.isArray(raw.attachments)) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "attachments" must be an array of { uploadId, caption }',
+                );
+              }
               const body = raw as unknown as SurfaceWriteInput;
               const lastSeqHeader = req.headers["x-meru-last-read-seq"];
               const parsedHeaderSeq =
@@ -1221,7 +1944,14 @@ export async function startMindServer(
             }
 
             if (method === "POST" && pathname === "/v1/raw") {
-              const body = (await readJsonBody(req)) as unknown as SurfaceRawAddInput;
+              const raw = await readJsonBody(req);
+              if (raw.attachments !== undefined && !Array.isArray(raw.attachments)) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "attachments" must be an array of { uploadId, caption }',
+                );
+              }
+              const body = raw as unknown as SurfaceRawAddInput;
               const out = await surface.rawAdd(body);
               sendJson(res, 200, out);
               return;
@@ -2210,6 +2940,21 @@ export async function startMindServer(
                 .createHash("sha256")
                 .update(fs.readFileSync(outPath))
                 .digest("hex");
+              const activeAttachmentCount = engine!.db.countActiveEntryBlobs();
+              const isLocalAttachments =
+                engine!.attachmentStorage.kind === "local";
+              const attachmentsDir = isLocalAttachments
+                ? engine!.attachmentStorage instanceof
+                  LocalSignedAttachmentAdapter
+                  ? engine!.attachmentStorage.getBlobsDir()
+                  : path.join(path.resolve(homeDir), "attachments", "blobs")
+                : undefined;
+              const attachmentsNote =
+                activeAttachmentCount > 0
+                  ? isLocalAttachments
+                    ? `SQLite snapshot (VACUUM INTO) covers text memory and attachment metadata only; SQLite runs in WAL mode (mind.sqlite, mind.sqlite-wal, mind.sqlite-shm), so NEVER copy mind.sqlite alone, and copying ${attachmentsDir} online can race with concurrent writes or redactions. For a consistent attachment backup, either take an atomic filesystem/volume snapshot covering ${path.resolve(homeDir)} (including mind.sqlite, mind.sqlite-wal, mind.sqlite-shm, and ${attachmentsDir}) OR stop/quiesce meru-mind serve (pausing attachment mutations), run meru-mind admin backup (VACUUM INTO), and copy ${attachmentsDir} while stopped/quiesced. On restore, verify every active entry_blobs.storage_key, bytes, and sha256 (SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL) exists in ${attachmentsDir} with matching byte length and SHA-256.`
+                    : "SQLite snapshot (VACUUM INTO) covers text memory and attachment metadata only; SQLite runs in WAL mode (mind.sqlite, mind.sqlite-wal, mind.sqlite-shm), so NEVER copy mind.sqlite alone, and copying external attachment storage online can race with concurrent writes or redactions. Stop/quiesce attachment mutations, run meru-mind admin backup (VACUUM INTO), and snapshot your external attachment store coherently; on restore, verify every active entry_blobs.storage_key, bytes, and sha256 (SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL) exists with matching byte length and SHA-256."
+                  : undefined;
               sendJson(res, 200, {
                 backedUp: true,
                 filename,
@@ -2217,6 +2962,9 @@ export async function startMindServer(
                 sizeBytes: stat.size,
                 sha256,
                 createdAt: new Date().toISOString(),
+                activeAttachmentCount,
+                ...(attachmentsDir ? { attachmentsDir } : {}),
+                ...(attachmentsNote ? { attachmentsNote } : {}),
               });
               return;
             }
@@ -2454,6 +3202,16 @@ export async function startMindServer(
           message: `Route not found: ${method} ${pathname}`,
         });
       } catch (err) {
+        if (effectiveContentBoundary) {
+          sendUniformContentError(
+            res,
+            500,
+            "internal",
+            "Attachment content error",
+            resolveContentFrameAncestorOrigin(req),
+          );
+          return;
+        }
         const status = httpStatusForError(err);
         const payload = toSurfaceError(err, { surface: "cli", remote: true });
         if (status === 403 && !actorId) {
@@ -2464,6 +3222,32 @@ export async function startMindServer(
       }
     });
 
+    // Reject unsupported HTTP `Expect` headers with mandatory content-boundary CSP when applicable
+    // instead of letting Node's default 417 handler bypass security headers.
+    httpServer.on("checkExpectation", (req, res) => {
+      const boundary = classifyContentBoundary(req);
+      if (boundary.isContentBoundary) {
+        sendUniformContentError(
+          res,
+          417,
+          "invalid_input",
+          "Expectation failed",
+          resolveContentFrameAncestorOrigin(req),
+          { Connection: "close" },
+        );
+        return;
+      }
+      sendJson(
+        res,
+        417,
+        {
+          error: "invalid_input",
+          message: "Expectation failed",
+        },
+        { Connection: "close" },
+      );
+    });
+
     detachWs = attachPumpWebSocketServer({
       httpServer,
       db: engine.db,
@@ -2471,6 +3255,9 @@ export async function startMindServer(
       orgId,
       allowedOrigins: options.allowedOrigins,
       authenticateCookie: resolveCookiePrincipal,
+      isBlockedHost: (req) => isContentHostnameRequest(req),
+      classifyContentBoundary,
+      buildContentRejectHeaders: buildUpgradeContentHeaders,
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -2488,6 +3275,10 @@ export async function startMindServer(
       ? `http://localhost:${boundPort}`
       : url;
     serverUrlRef.value = loopbackUrl;
+    activeContentBaseUrlRef.value =
+      configuredContentBaseUrl ??
+      configuredPublicBaseUrl ??
+      (isLoopbackHost(host) ? loopbackUrl : "");
     const browserUrl = configuredPublicBaseUrl ?? loopbackUrl;
 
     // Update lock file in-place with actual bound port and orgId (zero lock-release window)
@@ -2527,6 +3318,7 @@ export async function startMindServer(
       browserUrl,
       host,
       port: boundPort,
+      sandboxAllowed,
       homeDir,
       orgId,
       engine,

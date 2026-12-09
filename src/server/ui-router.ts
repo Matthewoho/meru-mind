@@ -65,6 +65,21 @@ function loadMermaidVendorSource(): string {
 export const STRICT_UI_CSP =
   "default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+export function buildUiCsp(extraContentOrigins?: ReadonlyArray<string>): string {
+  const safeOrigins = Array.from(
+    new Set(
+      (extraContentOrigins ?? [])
+        .map((o) => parseSafeOrigin(o))
+        .filter((o): o is string => Boolean(o)),
+    ),
+  );
+  if (safeOrigins.length === 0) {
+    return STRICT_UI_CSP;
+  }
+  const suffix = safeOrigins.join(" ");
+  return `default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob: ${suffix}; media-src 'self' ${suffix}; style-src 'self' 'unsafe-inline'; frame-src 'self' ${suffix}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+}
+
 const SAFE_HOST_HEADER_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
 
 function parseSafeOrigin(raw: string | null | undefined): string | null {
@@ -239,10 +254,11 @@ function sendAsset(
   contentType: string,
   body: string | Buffer,
   extraHeaders?: Record<string, string>,
+  csp: string = STRICT_UI_CSP,
 ): void {
   res.writeHead(status, {
     "Content-Type": contentType,
-    "Content-Security-Policy": STRICT_UI_CSP,
+    "Content-Security-Policy": csp,
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
@@ -267,6 +283,8 @@ export interface UiRouterOptions {
   oidcManager?: OidcManager | null;
   getServerUrl?: () => string;
   publicBaseUrl?: string | null;
+  /** Optional extra content/direct storage origins appended to img-src, media-src, and frame-src */
+  extraContentOrigins?: string[];
 }
 
 /**
@@ -279,6 +297,15 @@ export interface UiRouterOptions {
  * 6. `--web-dir` loopback-only (checked at startup)
  */
 export function createUiRouteHandler(options: UiRouterOptions) {
+  const effectiveUiCsp = buildUiCsp(options.extraContentOrigins);
+  const sendUiAsset = (
+    res: ServerResponse,
+    status: number,
+    contentType: string,
+    body: string | Buffer,
+    extraHeaders?: Record<string, string>,
+  ) => sendAsset(res, status, contentType, body, extraHeaders, effectiveUiCsp);
+
   return async (params: {
     req: IncomingMessage;
     res: ServerResponse;
@@ -356,7 +383,7 @@ export function createUiRouteHandler(options: UiRouterOptions) {
       return true;
     }
     if ((pathname === "/_meru/shell" || pathname === "/_meru/shell/") && method === "GET") {
-      sendAsset(res, 200, "text/html; charset=utf-8", DEFAULT_SHELL_HTML);
+      sendUiAsset(res, 200, "text/html; charset=utf-8", DEFAULT_SHELL_HTML);
       return true;
     }
     if (pathname === "/_meru/shell.css" && method === "GET") {
@@ -471,7 +498,7 @@ export function createUiRouteHandler(options: UiRouterOptions) {
         Location: "/",
         "Set-Cookie": setCookie,
         "Cache-Control": "no-store",
-        "Content-Security-Policy": STRICT_UI_CSP,
+        "Content-Security-Policy": effectiveUiCsp,
       });
       res.end();
       return true;
@@ -531,13 +558,13 @@ export function createUiRouteHandler(options: UiRouterOptions) {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         const ext = path.extname(candidate).toLowerCase();
         const mime = MIME_BY_EXT[ext] ?? "application/octet-stream";
-        sendAsset(res, 200, mime, fs.readFileSync(candidate));
+        sendUiAsset(res, 200, mime, fs.readFileSync(candidate));
         return true;
       }
       // SPA fallback to index.html inside --web-dir if present
       const indexFile = path.join(options.webDir, "index.html");
       if (fs.existsSync(indexFile) && fs.statSync(indexFile).isFile()) {
-        sendAsset(res, 200, "text/html; charset=utf-8", fs.readFileSync(indexFile));
+        sendUiAsset(res, 200, "text/html; charset=utf-8", fs.readFileSync(indexFile));
         return true;
       }
     }
@@ -554,7 +581,7 @@ export function createUiRouteHandler(options: UiRouterOptions) {
         pathname !== "/mcp" &&
         !STATIC_ASSET_EXT_RE.test(pathname))
     ) {
-      sendAsset(res, 200, "text/html; charset=utf-8", DEFAULT_SHELL_HTML);
+      sendUiAsset(res, 200, "text/html; charset=utf-8", DEFAULT_SHELL_HTML);
       return true;
     }
 

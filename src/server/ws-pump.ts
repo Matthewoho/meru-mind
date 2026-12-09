@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type http from "node:http";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
+import { buildContentCspHeader } from "../engine/attachments.js";
 import type { DbPort } from "../ports.js";
 import type { Principal } from "../types.js";
 import { ChangeWakeBus, MindPump } from "./pump.js";
@@ -47,12 +48,113 @@ function sendClose(socket: Duplex, code: number, reason = ""): void {
   }
 }
 
-function rejectUpgrade(socket: Duplex, statusLine: string, message: string): void {
+const DEFAULT_CONTENT_BOUNDARY_REJECT_HEADERS: Record<string, string> = {
+  "Content-Security-Policy": buildContentCspHeader("file", "download", null),
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "private, no-store",
+};
+
+/**
+ * Extracts the unnormalized path component (and optional authority host for
+ * absolute-form request targets per RFC 9112 §3.2.2) BEFORE any dot-segment
+ * normalization, stripping `?query` and `#fragment` first.
+ */
+export function extractUnnormalizedPath(rawTarget: string): {
+  unnormalizedPath: string;
+  authorityHost: string | null;
+} {
+  const beforeQuery = rawTarget.split(/[?#]/, 1)[0] ?? "/";
+  const absMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/\\]*)(.*)$/.exec(
+    beforeQuery,
+  );
+  if (absMatch) {
+    const rawAuthority = absMatch[1] ?? "";
+    const atIdx = rawAuthority.lastIndexOf("@");
+    const hostPort = atIdx >= 0 ? rawAuthority.slice(atIdx + 1) : rawAuthority;
+    return {
+      authorityHost: hostPort || null,
+      unnormalizedPath: absMatch[2] || "/",
+    };
+  }
+  return {
+    authorityHost: null,
+    unnormalizedPath: beforeQuery,
+  };
+}
+
+function decodePathSegmentSafe(segment: string): string {
+  if (!segment.includes("%")) return segment;
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/**
+ * Walks an unnormalized request path segment-by-segment (resolving `.` and `..`,
+ * percent-encoded dot segments, and backslashes) and returns true if the resolved
+ * stack EVER equals `["_meru", "content"]` at any intermediate or final step —
+ * even when later `..` segments pop back out (e.g. `/foo/../_meru/content/../v1/whoami`).
+ */
+export function pathEntersContentNamespace(unnormalizedPath: string): boolean {
+  const normalizedSlashes = unnormalizedPath.replace(/\\/g, "/");
+  const trimmedLeading = normalizedSlashes.replace(/^\/+/, "");
+  const rawSegments = trimmedLeading.split("/");
+
+  const walk = (preserveEmpty: boolean): boolean => {
+    const stack: string[] = [];
+    for (const rawSeg of rawSegments) {
+      const seg = decodePathSegmentSafe(rawSeg);
+      if (seg === "") {
+        if (preserveEmpty) {
+          stack.push("");
+        }
+        continue;
+      }
+      if (seg === ".") {
+        continue;
+      }
+      if (seg === "..") {
+        stack.pop();
+      } else {
+        stack.push(seg);
+      }
+      if (
+        stack.length === 2 &&
+        stack[0] === "_meru" &&
+        stack[1] === "content"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return walk(true) || walk(false);
+}
+
+function rejectUpgrade(
+  socket: Duplex,
+  statusLine: string,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): void {
   if (socket.destroyed) return;
   try {
-    socket.write(
-      `HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`,
-    );
+    const lines = [
+      `HTTP/1.1 ${statusLine}`,
+      "Connection: close",
+      "Content-Type: text/plain; charset=utf-8",
+      `Content-Length: ${Buffer.byteLength(message)}`,
+    ];
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        lines.push(`${key}: ${value}`);
+      }
+    }
+    socket.write(`${lines.join("\r\n")}\r\n\r\n${message}`);
     socket.end();
   } catch {
     socket.destroy();
@@ -85,6 +187,14 @@ export interface AttachPumpWsOptions {
   orgId: string;
   allowedOrigins?: string[];
   authenticateCookie: (req: IncomingMessage) => Principal | null;
+  /** Optional split-host guard: when true, immediately reject upgrades with 404 Not Found. */
+  isBlockedHost?: (req: IncomingMessage) => boolean;
+  /** Optional unified content-boundary classifier shared with HTTP dispatch. */
+  classifyContentBoundary?: (req: IncomingMessage) => {
+    isContentBoundary: boolean;
+  };
+  /** Optional mandatory content-boundary rejection headers builder (including frame-ancestors). */
+  buildContentRejectHeaders?: (req: IncomingMessage) => Record<string, string>;
   /** Optional override for unit testing ping/timeout behavior */
   pingIntervalMs?: number;
   inactivityTimeoutMs?: number;
@@ -122,11 +232,53 @@ export function attachPumpWebSocketServer(
   >();
 
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const rejectContentBoundary = () => {
+      rejectUpgrade(
+        socket,
+        "404 Not Found",
+        "Not found",
+        options.buildContentRejectHeaders?.(req) ??
+          DEFAULT_CONTENT_BOUNDARY_REJECT_HEADERS,
+      );
+    };
+
+    const boundary = options.classifyContentBoundary?.(req);
+    if (boundary?.isContentBoundary || options.isBlockedHost?.(req)) {
+      rejectContentBoundary();
+      return;
+    }
+
+    if (!boundary) {
+      const { unnormalizedPath } = extractUnnormalizedPath(req.url ?? "/");
+      if (
+        pathEntersContentNamespace(unnormalizedPath) ||
+        /^(?:\/+\.)*\/+_meru\/content(?:\/|$)/.test(unnormalizedPath)
+      ) {
+        rejectContentBoundary();
+        return;
+      }
+    }
+
     let url: URL;
     try {
       url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     } catch {
+      if (!boundary) {
+        const { unnormalizedPath } = extractUnnormalizedPath(req.url ?? "/");
+        if (
+          pathEntersContentNamespace(unnormalizedPath) ||
+          /(?:^|\/)_meru\/content(?:\/|$)/.test(unnormalizedPath)
+        ) {
+          rejectContentBoundary();
+          return;
+        }
+      }
       rejectUpgrade(socket, "400 Bad Request", "Malformed URL");
+      return;
+    }
+
+    if (!boundary && /^\/_meru\/content(?:\/|$)/.test(url.pathname)) {
+      rejectContentBoundary();
       return;
     }
 

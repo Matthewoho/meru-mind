@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   createMindEngine,
   CURRENT_SCHEMA_VERSION,
+  LocalFsDriveAdapter,
   MAX_TOTAL_SESSIONS,
   MindError,
   MindPulseStore,
@@ -111,8 +112,8 @@ afterEach(async () => {
 });
 
 describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () => {
-  it("C1.1 Fresh DB starts at Schema v17 (31 tables, 37 indexes, 0 sqlite_stat%) and v15->v17 migration creates pre-v17-from-v15 backup defaulting existing tokens to noPulse=false", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(17);
+  it("C1.1 Fresh DB starts at Schema v18 (33 tables, 38 indexes, 0 sqlite_stat%) and v15->v18 migration creates pre-v18-from-v15 backup defaulting existing tokens to noPulse=false", async () => {
+    expect(CURRENT_SCHEMA_VERSION).toBe(18);
 
     const homeDir = makeTempDir("meru-v084-c1-mig16-");
     const srv1 = await startMindServer({
@@ -154,19 +155,21 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
         .prepare("PRAGMA table_info(tokens)")
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(17);
-      expect(coreTables).toHaveLength(31);
-      expect(coreIndexes).toHaveLength(37);
+      expect(schemaRow.v).toBe(18);
+      expect(coreTables).toHaveLength(33);
+      expect(coreIndexes).toHaveLength(38);
       expect(statTables).toHaveLength(0);
       expect(tokenCols.map((c) => c.name)).toContain("no_pulse");
     } finally {
       checkFresh.close();
     }
 
-    // Downgrade on-disk DB to an authentic v15 schema (drop v16/v17 columns + remove >=16 migration rows)
+    // Downgrade on-disk DB to an authentic v15 schema (drop v16/v17 columns + v18 tables + remove >=16 migration rows)
     const rawDowngrade = new DatabaseSync(dbPath);
     try {
       rawDowngrade.exec(`
+        DROP TABLE IF EXISTS entry_blobs;
+        DROP TABLE IF EXISTS pending_uploads;
         ALTER TABLE tokens DROP COLUMN no_pulse;
         ALTER TABLE tokens DROP COLUMN strict_about;
         ALTER TABLE tokens DROP COLUMN require_about;
@@ -177,7 +180,7 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
       rawDowngrade.close();
     }
 
-    // Reopen -> triggers automatic VACUUM INTO pre-v17-from-v15-*.sqlite backup + idempotent v16/v17 migration
+    // Reopen -> triggers automatic VACUUM INTO pre-v18-from-v15-*.sqlite backup + idempotent v16/v17/v18 migration
     const eng2 = await createMindEngine({ homeDir, enableVector: false });
     openEngines.push(eng2);
 
@@ -185,7 +188,7 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v17-from-v15-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v18-from-v15-") && f.endsWith(".sqlite"));
     expect(backups).toHaveLength(1);
 
     const restoredLegacy = eng2.db.getToken(legacyTok.record.id);
@@ -207,9 +210,9 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
           "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
         )
         .all();
-      expect(schemaRow.v).toBe(17);
-      expect(coreTables).toHaveLength(31);
-      expect(coreIndexes).toHaveLength(37);
+      expect(schemaRow.v).toBe(18);
+      expect(coreTables).toHaveLength(33);
+      expect(coreIndexes).toHaveLength(38);
     } finally {
       verifyAfter.close();
     }
@@ -961,6 +964,7 @@ describe("v0.8.4 C3 — Unified Projection Provenance (N1–N4), N5/N9 Hardening
       port: 0,
       enableVector: false,
       accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(dir, "drive")),
     });
     openServers.push(srv);
 

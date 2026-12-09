@@ -1035,7 +1035,7 @@ describe("v0.8.1 Cold-Planner Performance Gate (Zero ANALYZE, Single-Org)", () =
     const maxSchemaRow = rawDb
       .prepare(`SELECT MAX(version) AS v FROM schema_migrations`)
       .get() as { v: number };
-    expect(Number(maxSchemaRow.v)).toBe(17);
+    expect(Number(maxSchemaRow.v)).toBe(18);
 
     const coreTables = rawDb
       .prepare(
@@ -1047,8 +1047,8 @@ describe("v0.8.1 Cold-Planner Performance Gate (Zero ANALYZE, Single-Org)", () =
         `SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'`,
       )
       .all();
-    expect(coreTables).toHaveLength(31);
-    expect(nonSqliteIndexes).toHaveLength(37);
+    expect(coreTables).toHaveLength(33);
+    expect(nonSqliteIndexes).toHaveLength(38);
   });
 
   it("2. Semantic parity vs legacy v0.8.0 SQL across 200-record edge-case corpus (mixed-case tags, hidden-realm-only links, exclusions, empty vis_objs)", async () => {

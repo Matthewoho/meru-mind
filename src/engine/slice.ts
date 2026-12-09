@@ -8,10 +8,12 @@ import {
   type Actor,
   type BriefBudget,
   type BriefOutput,
+  type EntryAttachmentRecord,
   type Sensitivity,
   type SliceExportResult,
   type SliceVerificationResult,
 } from "../types.js";
+import { toAttachmentCard } from "./attachments.js";
 import type { LedgerEngine } from "./ledger.js";
 import { RECENT_PROPOSAL_WINDOW_DAYS } from "./proposals.js";
 import type { SeaEngine } from "./sea.js";
@@ -376,8 +378,13 @@ export class SliceExporter {
 
     // Export self ledger & drive (strictly excluding secret & confidential)
     const exportRealmData = async (prefix: string, realmId: string, includeDrive: boolean) => {
-      const sanitizeList = (items: ReturnType<DbPort["listRecords"]>["items"]) =>
-        items.map((r) => {
+      const sanitizeList = (items: ReturnType<DbPort["listRecords"]>["items"]) => {
+        const entryIds = items.map((r) => r.id);
+        const attMap =
+          entryIds.length > 0
+            ? this.db.listEntryBlobsByEntryIds(entryIds)
+            : new Map<string, EntryAttachmentRecord[]>();
+        return items.map((r) => {
           const visibleSupIds = (
             r.supersedesIds && r.supersedesIds.length > 0
               ? r.supersedesIds
@@ -385,6 +392,9 @@ export class SliceExporter {
                 ? [r.supersedesId]
                 : []
           ).filter(isExportableRef);
+          const attachments = (attMap.get(r.id) ?? []).map((b) =>
+            toAttachmentCard(b, false),
+          );
           return {
             ...r,
             refs: r.refs.filter(isExportableRef),
@@ -394,8 +404,10 @@ export class SliceExporter {
               r.supersededById && isExportableRef(r.supersededById)
                 ? r.supersededById
                 : null,
+            ...(attachments.length > 0 ? { attachments } : {}),
           };
         });
+      };
 
       const rules = sanitizeList(
         this.db.listRecords({

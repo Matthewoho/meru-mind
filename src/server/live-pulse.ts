@@ -789,6 +789,9 @@ export function withLivePulse(
     listWorkBindings: () => inner.listWorkBindings(),
     resolveWork: (params) => inner.resolveWork(params),
     listReadyWork: (params) => inner.listReadyWork(params),
+    createUploadTicket: (params) => inner.createUploadTicket(params),
+    getAttachmentDownloadTicket: (attachmentId, options) =>
+      inner.getAttachmentDownloadTicket(attachmentId, options),
     close: () => inner.close(),
   };
 }

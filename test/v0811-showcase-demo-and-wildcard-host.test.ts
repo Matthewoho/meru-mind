@@ -880,10 +880,10 @@ describe("v0.8.11 — Northstar Showcase Demo, Guardrail, Env Vars & Wildcard Ho
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.8.17");
-    expect(MERU_MIND_VERSION).toBe("0.8.17");
+    expect(pkg.version).toBe("0.9.0");
+    expect(MERU_MIND_VERSION).toBe("0.9.0");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.8.17"',
+      'return "0.9.0"',
     );
 
     // Schema v17, 31 tables, 37 indexes, 0 sqlite_stat%
@@ -920,9 +920,9 @@ describe("v0.8.11 — Northstar Showcase Demo, Guardrail, Env Vars & Wildcard Ho
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all() as Array<{ name: string }>;
-      expect(schemaRow.v).toBe(17);
-      expect(coreTables.length).toBe(31);
-      expect(coreIndexes.length).toBe(37);
+      expect(schemaRow.v).toBe(18);
+      expect(coreTables.length).toBe(33);
+      expect(coreIndexes.length).toBe(38);
       expect(statTables.length).toBe(0);
     } finally {
       db.close();

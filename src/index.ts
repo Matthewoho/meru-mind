@@ -1,17 +1,26 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { LocalSignedAttachmentAdapter } from "./adapters/attachment-local.js";
 import { LocalBlobStore } from "./adapters/blob-store.js";
 import { createEmbedderFromEnv } from "./adapters/embedder.js";
+import { FrozenDriveAdapter } from "./adapters/frozen-drive.js";
 import { LocalFsDriveAdapter } from "./adapters/local-drive.js";
 import { SqliteDb } from "./adapters/sqlite-db.js";
+import { resolveMaxAttachmentBytes } from "./engine/attachments.js";
 import { LedgerEngine } from "./engine/ledger.js";
 import { ImporterEngine } from "./engine/importer.js";
 import { ObjectEngine } from "./engine/objects.js";
 import { SeaEngine } from "./engine/sea.js";
 import { SliceExporter } from "./engine/slice.js";
 import { assertNoLiveServeLock } from "./server/writer-lock.js";
-import type { BlobPort, DbPort, DrivePort, EmbedderPort } from "./ports.js";
+import type {
+  AttachmentStoragePort,
+  BlobPort,
+  DbPort,
+  DrivePort,
+  EmbedderPort,
+} from "./ports.js";
 import { MindError } from "./types.js";
 
 export * from "./types.js";
@@ -74,6 +83,7 @@ export type {
   SurfaceAddRuleInput,
   SurfaceRedactInput,
   SurfaceCreateRealmInput,
+  SurfaceCreateUploadTicketInput,
   SurfaceUpdateRealmInput,
   SurfaceMountRealmInput,
   SurfaceCreateTokenInput,
@@ -89,8 +99,10 @@ export type {
   SurfaceUpdateObjectAliasesInput,
 } from "./surface.js";
 export {
+  finalizeRedactedAttachments,
   isOrgRootHumanAdmin,
   LocalMindSurface,
+  markAttachmentsSwept,
   type LocalMindSurfaceOptions,
 } from "./surface-local.js";
 export {
@@ -267,6 +279,7 @@ export {
 } from "./server/ui-auth.js";
 export {
   STRICT_UI_CSP,
+  buildUiCsp,
   buildMermaidFrameCsp,
   isLoopbackHost,
   assertWebDirAllowed,
@@ -334,6 +347,14 @@ export {
   type DeliveryWorkerOptions,
   type DeliveryDrainResult,
 } from "./work/delivery-worker.js";
+export {
+  LocalSignedAttachmentAdapter,
+  assertSafeAttachmentKey,
+  type LocalSignedAttachmentAdapterOptions,
+  type UploadTicketPayload,
+  type DownloadTicketPayload,
+} from "./adapters/attachment-local.js";
+export { FrozenDriveAdapter } from "./adapters/frozen-drive.js";
 export { LocalBlobStore } from "./adapters/blob-store.js";
 export {
   NoopEmbedder,
@@ -345,11 +366,44 @@ export {
   normalizeSafeRelPath,
 } from "./adapters/local-drive.js";
 export {
+  DEFAULT_MAX_ATTACHMENT_BYTES,
+  HARD_MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENTS_PER_ENTRY,
+  MAX_UNCONSUMED_UPLOADS_PER_ACTOR,
+  MAX_UNCONSUMED_BYTES_PER_ACTOR,
+  MAX_CAPTION_CHARS,
+  ATTACHMENT_CARD_CAPTION_MAX,
+  UPLOAD_TICKET_TTL_SEC,
+  PENDING_UPLOAD_TTL_MS,
+  MAX_ATTACHMENT_FILENAME_CHARS,
+  OPAQUE_ATTACHMENT_NOT_FOUND,
+  OPAQUE_UPLOAD_NOT_FOUND,
+  attachmentBlocklistKey,
+  normalizeAttachmentMime,
+  resolvePreviewMode,
+  downloadTicketTtlSec,
+  resolveMaxAttachmentBytes,
+  sanitizeAttachmentFilename,
+  validateSha256Hex,
+  validateAttachmentCaption,
+  validateAttachmentInputs,
+  buildContentDisposition,
+  buildContentCspHeader,
+  toAttachmentCard,
+  entryAttachmentText,
+  appendAttachmentText,
+  type NormalizedAttachmentMime,
+} from "./engine/attachments.js";
+export {
   LedgerEngine,
   DEFAULT_ROOT_REALM_SCOPE,
   assertValidIdempotencyKeyChars,
   computePayloadHash,
   isAllowedSupersedeKind,
+  prepareAndPromoteAttachments,
+  sweepAttachments,
+  type PrepareAndPromoteAttachmentsParams,
+  type PreparedAttachmentsResult,
 } from "./engine/ledger.js";
 export {
   runRealmDoctor,
@@ -558,7 +612,10 @@ export {
   RECENT_PROPOSAL_WINDOW_MS,
   resolveProposalTimestampMs,
 } from "./engine/proposals.js";
-export { SeaEngine } from "./engine/sea.js";
+export {
+  SeaEngine,
+  type ResolveVisibleAttachmentResult,
+} from "./engine/sea.js";
 export {
   SliceExporter,
   restoreWritablePermissions,
@@ -597,6 +654,9 @@ export interface MindEngineOptions {
   blobs?: BlobPort;
   drive?: DrivePort;
   embedder?: EmbedderPort;
+  attachmentStorage?: AttachmentStoragePort;
+  /** Per-attachment byte ceiling (defaults to 100 MiB; configurable down only) */
+  maxAttachmentBytes?: number;
   /** Override vector dimensions (must match embedder.dimensions) */
   vectorDimensions?: number;
   /** Enable sqlite-vec extension loading (default: true) */
@@ -611,6 +671,8 @@ export interface MindEngine {
   readonly blobs: BlobPort;
   readonly drive: DrivePort;
   readonly embedder: EmbedderPort;
+  readonly attachmentStorage: AttachmentStoragePort;
+  readonly maxAttachmentBytes: number;
   readonly ledger: LedgerEngine;
   readonly objects: ObjectEngine;
   readonly sea: SeaEngine;
@@ -705,9 +767,24 @@ export async function createMindEngine(
   const drive: DrivePort =
     options.drive ?? new LocalFsDriveAdapter(path.join(homeDir, "drive"));
 
+  const maxAttachmentBytes = resolveMaxAttachmentBytes(
+    options.maxAttachmentBytes,
+  );
+  const attachmentStorage: AttachmentStoragePort =
+    options.attachmentStorage ??
+    new LocalSignedAttachmentAdapter({
+      rootDir: path.join(homeDir, "attachments"),
+    });
+
   await drive.init();
 
-  const ledger = new LedgerEngine(db, blobs, drive, embedder);
+  const ledger = new LedgerEngine(
+    db,
+    blobs,
+    drive,
+    embedder,
+    attachmentStorage,
+  );
   const objects = new ObjectEngine(db);
   const sea = new SeaEngine(db, blobs, drive, embedder);
   const importer = new ImporterEngine(db, ledger, sea);
@@ -719,6 +796,8 @@ export async function createMindEngine(
     blobs,
     drive,
     embedder,
+    attachmentStorage,
+    maxAttachmentBytes,
     ledger,
     objects,
     sea,

@@ -861,6 +861,7 @@ function resolveCookieCursorRefForRealm(params: {
   scope: AccessScope;
   targetRealmId: string;
   rawRef: string | null | undefined;
+  driveFrozen?: boolean;
 }): { targetRef: string; assetClass: PulseAssetClass } | null {
   const { db, orgId, realms, scope, targetRealmId, rawRef } = params;
   const sanitized = sanitizeTargetRef(rawRef);
@@ -982,6 +983,9 @@ function resolveCookieCursorRefForRealm(params: {
   }
 
   if (parsed.kind === "file") {
+    if (params.driveFrozen) {
+      return null;
+    }
     try {
       const resolved = resolveFileRef({
         realms,
@@ -1020,12 +1024,14 @@ export class MindPulseStore {
   private readonly entries = new Map<string, StoredPulse>();
   private readonly idSalt = crypto.randomBytes(16);
   private readonly maxTotalSessions: number;
+  private readonly driveFrozen: boolean;
 
-  constructor(options?: { maxTotalSessions?: number }) {
+  constructor(options?: { maxTotalSessions?: number; driveFrozen?: boolean }) {
     this.maxTotalSessions = Math.max(
       1,
       Math.floor(options?.maxTotalSessions ?? MAX_TOTAL_SESSIONS),
     );
+    this.driveFrozen = options?.driveFrozen === true;
   }
 
   private toExternalSessionId(compositeKey: string): string {
@@ -1360,7 +1366,9 @@ export class MindPulseStore {
     const behaviorVisible = legal && !stealth;
 
     const realmOk = (id: string, cls: PulseAssetClass): boolean =>
-      cls === "drive" ? driveSet.has(id) : ledgerSet.has(id);
+      cls === "drive"
+        ? !this.driveFrozen && driveSet.has(id)
+        : ledgerSet.has(id);
 
     const isTrailItemReadable = (item: StoredTrailItem): boolean =>
       realmOk(item.realmId, item.assetClass) &&
@@ -1481,11 +1489,16 @@ export class MindPulseStore {
       }
       const cRealm = sanitizedMap.get(stored.cursor.realmId);
       if (!cRealm) return null;
+      const safeCursorTargetRef =
+        stored.cursor.targetRef &&
+        !(this.driveFrozen && /^file:/i.test(stored.cursor.targetRef))
+          ? stored.cursor.targetRef
+          : undefined;
       return {
         realmId: stored.cursor.realmId,
         realmPath: cRealm.path,
         at: new Date(stored.cursor.atMs).toISOString(),
-        ...(stored.cursor.targetRef ? { targetRef: stored.cursor.targetRef } : {}),
+        ...(safeCursorTargetRef ? { targetRef: safeCursorTargetRef } : {}),
       };
     })();
 
@@ -2023,6 +2036,7 @@ export class MindPulseStore {
       scope,
       targetRealmId: targetRealm.id,
       rawRef: rawCursorRef,
+      driveFrozen: this.driveFrozen,
     });
 
     const validSeq =
@@ -2374,7 +2388,9 @@ export class MindPulseStore {
       existing !== undefined &&
       Object.values(existing.lastWriteBuckets).some(
         (lw) =>
-          lw.realmId === targetRealm.id && nowMs - lw.atMs <= existingHomeTtl,
+          (!this.driveFrozen || lw.assetClass !== "drive") &&
+          lw.realmId === targetRealm.id &&
+          nowMs - lw.atMs <= existingHomeTtl,
       );
     const existingWasWorking =
       sameHomeRealm &&
@@ -2672,6 +2688,7 @@ export class MindPulseStore {
       assetKind: PulseAssetClass = "ledger",
     ): candidateId is string => {
       if (!candidateId || !realmById.has(candidateId)) return false;
+      if (assetKind === "drive" && this.driveFrozen) return false;
       return assetKind === "drive"
         ? driveSet.has(candidateId)
         : ledgerSet.has(candidateId);
@@ -2762,23 +2779,25 @@ export class MindPulseStore {
         (sanitizedTargetRef !== undefined && /^file:/i.test(sanitizedTargetRef))
           ? "drive"
           : "ledger";
-      const existingCursorLive =
-        existing?.cursor !== null &&
-        existing?.cursor !== undefined &&
-        nowMs - existing.cursor.seenMs <= STALE_EVICT_MS;
-      const sameCursor =
-        existingCursorLive &&
-        existing!.cursor!.realmId === resolvedTargetRealmId &&
-        existing!.cursor!.assetClass === cursorAssetClass &&
-        (existing!.cursor!.targetRef ?? "") === (sanitizedTargetRef ?? "");
-      nextCursor = {
-        realmId: resolvedTargetRealmId,
-        assetClass: cursorAssetClass,
-        atMs: sameCursor ? existing!.cursor!.atMs : nowMs,
-        seenMs: nowMs,
-        ...(sanitizedTargetRef ? { targetRef: sanitizedTargetRef } : {}),
-        inWriteScope: writableTargetRealmId !== null,
-      };
+      if (!this.driveFrozen || cursorAssetClass !== "drive") {
+        const existingCursorLive =
+          existing?.cursor !== null &&
+          existing?.cursor !== undefined &&
+          nowMs - existing.cursor.seenMs <= STALE_EVICT_MS;
+        const sameCursor =
+          existingCursorLive &&
+          existing!.cursor!.realmId === resolvedTargetRealmId &&
+          existing!.cursor!.assetClass === cursorAssetClass &&
+          (existing!.cursor!.targetRef ?? "") === (sanitizedTargetRef ?? "");
+        nextCursor = {
+          realmId: resolvedTargetRealmId,
+          assetClass: cursorAssetClass,
+          atMs: sameCursor ? existing!.cursor!.atMs : nowMs,
+          seenMs: nowMs,
+          ...(sanitizedTargetRef ? { targetRef: sanitizedTargetRef } : {}),
+          inWriteScope: writableTargetRealmId !== null,
+        };
+      }
     }
 
     const bucketTtl =
@@ -2786,7 +2805,11 @@ export class MindPulseStore {
     let nextActiveReadTarget = existing?.activeReadTarget ?? null;
     let nextActiveSearchTarget = existing?.activeSearchTarget ?? null;
 
-    if (inferredActionKind !== null && resolvedTargetRealmId !== null) {
+    if (
+      inferredActionKind !== null &&
+      resolvedTargetRealmId !== null &&
+      !(this.driveFrozen && itemAssetClass === "drive")
+    ) {
       const safeSummary = hasStructuredAction
         ? (settledAction?.summary ?? null)
         : (sanitizeObservedActivity(params.activity) ??
@@ -3973,6 +3996,7 @@ export class MindPulseStore {
             for (const rawItem of rawList) {
               const parsedItem = sanitizeTrailItemFromSnapshot(rawItem);
               if (!parsedItem) continue;
+              if (this.driveFrozen && parsedItem.assetClass === "drive") continue;
               if (nowMs - parsedItem.atMs > restoredTrailTtlMs) continue;
               if (db && dbScope && verifiedOrg) {
                 const tiRealm = realmById.get(parsedItem.realmId);
@@ -4028,6 +4052,7 @@ export class MindPulseStore {
           for (const rawLw of Object.values(rawLastWriteBuckets)) {
             const parsedLw = sanitizeTrailItemFromSnapshot(rawLw);
             if (!parsedLw || !isWriteActionKind(parsedLw.kind)) continue;
+            if (this.driveFrozen && parsedLw.assetClass === "drive") continue;
             if (nowMs - parsedLw.atMs > restoredTrailTtlMs) continue;
             if (db && dbScope && verifiedOrg) {
               const lwRealm = realmById.get(parsedLw.realmId);
@@ -4073,6 +4098,14 @@ export class MindPulseStore {
             ? sanitizePulseNoteText(item.note)
             : null;
         let restoredCursor = sanitizeCursorFromSnapshot(item.cursor);
+        if (restoredCursor && this.driveFrozen && !db) {
+          if (
+            restoredCursor.assetClass === "drive" ||
+            (restoredCursor.targetRef && /^file:/i.test(restoredCursor.targetRef))
+          ) {
+            restoredCursor = null;
+          }
+        }
         if (restoredCursor && db && dbScope && verifiedOrg) {
           const cursorRealm = realmById.get(restoredCursor.realmId);
           if (!cursorRealm || cursorRealm.orgId !== item.orgId) {
@@ -4080,11 +4113,20 @@ export class MindPulseStore {
           } else {
             const cursorReadable =
               restoredCursor.assetClass === "drive"
-                ? dbScope.driveSet.has(restoredCursor.realmId)
+                ? this.driveFrozen
+                  ? dbScope.ledgerSet.has(restoredCursor.realmId)
+                  : dbScope.driveSet.has(restoredCursor.realmId)
                 : dbScope.ledgerSet.has(restoredCursor.realmId);
             if (!cursorReadable) {
               restoredCursor = null;
             } else {
+              if (this.driveFrozen && restoredCursor.assetClass === "drive") {
+                const { targetRef: _omitDriveTarget, ...restCursor } = restoredCursor;
+                restoredCursor = {
+                  ...restCursor,
+                  assetClass: "ledger",
+                };
+              }
               restoredCursor.inWriteScope =
                 !isCookie &&
                 resolveWriteAccess({
@@ -4111,26 +4153,29 @@ export class MindPulseStore {
                   restoredCursor.targetRef,
                 );
                 if (filePrefixMatch) {
-                  if (dbScope.driveSet.has(restoredCursor.realmId)) {
-                    const candidate = filePrefixMatch[1]!.trim().toLowerCase();
-                    const baseMap = getRealmDriveBaseNames(restoredCursor.realmId);
-                    const matchedBase = baseMap.get(candidate);
-                    if (matchedBase) {
-                      const canonical = sanitizeTargetRef(`file:${matchedBase}`);
-                      if (canonical) {
-                        validated = { targetRef: canonical, assetClass: "drive" };
+                  if (!this.driveFrozen) {
+                    if (dbScope.driveSet.has(restoredCursor.realmId)) {
+                      const candidate = filePrefixMatch[1]!.trim().toLowerCase();
+                      const baseMap = getRealmDriveBaseNames(restoredCursor.realmId);
+                      const matchedBase = baseMap.get(candidate);
+                      if (matchedBase) {
+                        const canonical = sanitizeTargetRef(`file:${matchedBase}`);
+                        if (canonical) {
+                          validated = { targetRef: canonical, assetClass: "drive" };
+                        }
                       }
                     }
-                  }
-                  if (!validated) {
-                    validated = resolveCookieCursorRefForRealm({
-                      db,
-                      orgId: item.orgId,
-                      realms: allRealms,
-                      scope: dbScope.scope,
-                      targetRealmId: restoredCursor.realmId,
-                      rawRef: restoredCursor.targetRef,
-                    });
+                    if (!validated) {
+                      validated = resolveCookieCursorRefForRealm({
+                        db,
+                        orgId: item.orgId,
+                        realms: allRealms,
+                        scope: dbScope.scope,
+                        targetRealmId: restoredCursor.realmId,
+                        rawRef: restoredCursor.targetRef,
+                        driveFrozen: this.driveFrozen,
+                      });
+                    }
                   }
                 } else {
                   validated = resolveCookieCursorRefForRealm({
@@ -4140,6 +4185,7 @@ export class MindPulseStore {
                     scope: dbScope.scope,
                     targetRealmId: restoredCursor.realmId,
                     rawRef: restoredCursor.targetRef,
+                    driveFrozen: this.driveFrozen,
                   });
                 }
 

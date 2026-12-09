@@ -8,6 +8,7 @@ import type {
   SurfaceChangesParams,
   SurfaceCreateObjectInput,
   SurfaceCreateRealmInput,
+  SurfaceCreateUploadTicketInput,
   SurfaceUpdateRealmInput,
   SurfaceCreateTokenInput,
   SurfaceCreateTokenResult,
@@ -33,6 +34,7 @@ import type {
 } from "./surface.js";
 import {
   MindError,
+  type AttachmentDownloadTicket,
   type AuthTokenPublic,
   type ChangesResult,
   type CreateObjectResult,
@@ -61,6 +63,7 @@ import {
   type ShowSupersedeChainResult,
   type SurfaceErrorPayload,
   type TreeResult,
+  type UploadTicketResult,
   type VerifyImportInput,
   type VerifyImportResult,
   type WhoamiResult,
@@ -662,6 +665,38 @@ export class RemoteMindSurface implements MindSurface {
         cursor: params?.cursor,
       },
     });
+  }
+
+  async createUploadTicket(
+    params: SurfaceCreateUploadTicketInput,
+  ): Promise<UploadTicketResult> {
+    const out = await this.request<UploadTicketResult>("POST", "/v1/uploads", {
+      body: params,
+    });
+    return {
+      ...out,
+      uploadUrl: new URL(out.uploadUrl, `${this.baseUrl}/`).toString(),
+    };
+  }
+
+  async getAttachmentDownloadTicket(
+    attachmentId: string,
+    options?: { includeDescendantSeabed?: boolean; download?: boolean },
+  ): Promise<AttachmentDownloadTicket> {
+    const out = await this.request<AttachmentDownloadTicket>(
+      "GET",
+      `/v1/attachments/${encodeURIComponent(attachmentId)}/ticket`,
+      {
+        query: {
+          include_descendant_seabed: options?.includeDescendantSeabed,
+          download: options?.download ? "true" : undefined,
+        },
+      },
+    );
+    return {
+      ...out,
+      url: new URL(out.url, `${this.baseUrl}/`).toString(),
+    };
   }
 
   async close(): Promise<void> {

@@ -80,9 +80,9 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
         )
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(17);
-      expect(coreTables.length).toBe(31);
-      expect(coreIndexes.length).toBe(37);
+      expect(schemaRow.v).toBe(18);
+      expect(coreTables.length).toBe(33);
+      expect(coreIndexes.length).toBe(38);
       expect(statTables.length).toBe(0);
     } finally {
       db.close();
@@ -195,15 +195,15 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
     expect(DEFAULT_SHELL_JS).toContain("search-scope-banner");
   });
 
-  it("Gate 4: Version 0.8.17 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, THREAT_MODEL, READMEs, portable test shells & OSS check", async () => {
+  it("Gate 4: Version 0.9.0 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, THREAT_MODEL, READMEs, portable test shells & OSS check", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.17");
-    expect(MERU_MIND_VERSION).toBe("0.8.17");
+    expect(pkg.version).toBe("0.9.0");
+    expect(MERU_MIND_VERSION).toBe("0.9.0");
 
     const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
-    expect(versionTs).toContain('return "0.8.17"');
+    expect(versionTs).toContain('return "0.9.0"');
 
     for (const rel of [
       "deploy/docker-compose.yml",
@@ -212,7 +212,8 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
       "docs/deployment-and-frontend.md",
     ]) {
       const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.17}");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.0}");
+      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.17");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.16");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.13");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.12");
@@ -225,6 +226,7 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
     }
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
+    expect(changelog).toContain("## [0.9.0] - 2026-12-08");
     expect(changelog).toContain("## [0.8.17] - 2026-12-08");
     expect(changelog).toContain("## [0.8.16] - 2026-12-07");
     expect(changelog).toContain("## [0.8.14] - 2026-12-06");
@@ -247,8 +249,8 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
     expect(threatModel).toContain("SearchResult.scopeSummary");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.8.17`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.8.17`)");
+    expect(readme).toContain("Known Limitations (`v0.9.0`)");
+    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.0`)");
     expect(readme).toContain("- **`v0.8.8`**:");
     expect(readme).toContain("- **`v0.8.9`**:");
     expect(readme).toContain("- **`v0.8.10`**:");
@@ -257,11 +259,12 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
     expect(readme).toContain("- **`v0.8.13`**:");
     expect(readme).toContain("- **`v0.8.16`**:");
     expect(readme).toContain("- **`v0.8.17`**:");
+    expect(readme).toContain("- **`v0.9.0`**:");
     expect(readme).toContain("- **`v0.8.14`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.8.17`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.8.17`）");
+    expect(readmeZh).toContain("已知局限（`v0.9.0`）");
+    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.0`）");
     expect(readmeZh).toContain("- **`v0.8.8`**：");
     expect(readmeZh).toContain("- **`v0.8.9`**：");
     expect(readmeZh).toContain("- **`v0.8.10`**：");
@@ -270,6 +273,7 @@ describe("v0.8.8 — Hard-Budget Release Gates & Version/Docs/Threat-Model Parit
     expect(readmeZh).toContain("- **`v0.8.13`**：");
     expect(readmeZh).toContain("- **`v0.8.16`**：");
     expect(readmeZh).toContain("- **`v0.8.17`**：");
+    expect(readmeZh).toContain("- **`v0.9.0`**：");
     expect(readmeZh).toContain("- **`v0.8.14`**：");
 
     // Portable shell gate: no test file outside test/helpers/shells.ts may hardcode absolute shell binaries

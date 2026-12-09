@@ -100,7 +100,7 @@ docker compose -f deploy/docker-compose.yml run --rm meru-mind token create --ac
 MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 ```
 
-更多关于 Pocket ID / Dex OIDC SSO、在线 `admin backup`、`meru-mind upgrade` 及多 Harness `/swarm` 会话透传配置，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
+更多关于 Pocket ID / Dex OIDC SSO、灾备备份（`admin backup` 仅通过 `VACUUM INTO` 快照 `mind.sqlite`；SQLite 运行在 WAL 模式，切勿单独拷贝 `mind.sqlite`——启用附件时须对整个 `<MERU_MIND_HOME>`（含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm` 与 `attachments/blobs/`）做原子文件系统/卷快照，或停止/静默 `meru-mind serve` 后运行 `admin backup`（`VACUUM INTO`）并在静默期间拷贝 `<MERU_MIND_HOME>/attachments/blobs/`）、`meru-mind upgrade` 及多 Harness `/swarm` 会话透传配置，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
 
 ---
 
@@ -139,7 +139,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.8.17`）
+### 已知局限（`v0.9.0`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -147,6 +147,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 5. **`tree` 模式写权限边界**：在 `--policy tree` 模式下，凭据默认仅可写所绑定的当前识界（`--write-scope self`）。非根领域 Token 可在签发时显式开启 `--write-scope subtree` 以向后代识界写入内容（规则仍严格限于自身/人工；根域 `/` 禁止签发 `subtree`，但经核验的根人类管理员在 Bearer/本地模式下可管理后代域对象）。单团队共享写作建议使用 `--policy open`。
 6. **`sensitivity: "secret"` 条目只写不读**：标记为 `secret` 的条目在全部读取、发现、写入相似回显与核验通道（`show`、`ls`、`search`、`changes`、`relatedActive`、`import verify`）中无条件隐藏，且重导时不做去重（每次重导均新建条目，避免产生存在性探测口）；将同一 `sourceRef` 从 `secret` 降级为 `internal` 重导时会新建一条非 secret 活跃记录，原封存的 `secret` 记录保持不动。
 7. **离线 Mermaid 渲染边界**：内置 `mermaid@11.17.2` 离线包会增加约 3.57 MB（`dist/vendor/mermaid.min.js`，打包后不引入运行时依赖），仅在 Studio 主文档阅读器打开含 `mermaid` 代码块的文档时按需懒加载（单图上限 50,000 字符、单篇上限 20 张）；搜索摘要、属性预览、静态 HTML 沙箱预览及打印/导出场景不渲染 Mermaid iframe，保持纯代码块展示。
+8. **附件备份与恢复边界**：`meru-mind admin backup` 通过 `VACUUM INTO` 仅生成 `mind.sqlite` 快照（覆盖文本记忆与附件元数据）。SQLite 运行在 WAL 模式（`mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm`）——**严禁**在 WAL 可能持有已提交事务时单独拷贝 `mind.sqlite`，且在线并发拷贝 `<MERU_MIND_HOME>/attachments/blobs/` 可能与并发写入或 `redact` 物理清理产生竞态导致恢复不一致。启用不可变条目附件时，请二选一采用无竞态流程：（1）对整个 `<MERU_MIND_HOME>` 目录（包含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm` 与 `<MERU_MIND_HOME>/attachments/blobs/`）执行原子文件系统/卷快照（APFS / ZFS / LVM / EBS）；或（2）停止/静默 `meru-mind serve`（暂停附件变更），运行 `meru-mind admin backup`（`VACUUM INTO` 将 WAL 原子物化为独立 SQLite 快照），并在停止/静默期间拷贝 `<MERU_MIND_HOME>/attachments/blobs/`。恢复后须核验 `SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL` 的每条活跃记录均存在于 `<MERU_MIND_HOME>/attachments/blobs/`，且精确字节长度（`bytes`）与 SHA-256（`sha256`）均一致。
 
 ---
 
@@ -168,7 +169,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.8.17`）
+## 已交付能力演进（`v0.2.0` → `v0.9.0`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -204,6 +205,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.8.15`**：零迁移 Studio 弹性光条动效、左侧 Pulse 上滑全屏抽屉与中央成员/Agent 活动历史视图（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；保持 `PULSE_SNAPSHOT_VERSION = 3`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——为中间栏目 Tab（记录 / 对象 / 规矩 / 待分拣）上线 GPU 合成可打断弹性液态光条（拉伸 → 滑移过冲 → 回弹停靠）与一次性 `pendingNav` 内容/阅读器/对象/活动视图入场动效（后台 WS 与 10 秒轮询零误触发，完整支持 `prefers-reduced-motion`）；为左侧 Pulse 区新增纯线性 `1.5px` 向上箭头图标，点击丝滑上拉抽屉覆盖识界与对象树（顶栏 `Meru Mind` 与底栏账号区锚定不动、箭头旋 180°、保留底层滚动位与 `Esc` 收起）；新增零存在性神谕只读接口 `GET /v1/actors/activity`（严格隔离 `tree` 模式、`secret`/撤回记录、不发 Pulse 遥测、仅基于可见行生成游标）并在点击 Pulse 成员/会话时于中间内容区打开正式的「成员 / Agent 活动历史」视图（URL `?actor=...` 同步、实时会话轨迹与按天分页持久历史、点击记录进入阅读器并一键返回）。
 - **`v0.8.16`**：零迁移 Studio `.tab-ink` 光条抗锯齿热修——将 `1px × 2px` GPU 合成 `.tab-ink` 改为 `border-radius: 0`，彻底消除 WAAPI 横向 `scaleX` 拉伸时圆角抗锯齿被放大导致的阶梯锯齿。
 - **`v0.8.17`**：零迁移 MindPulse 无干扰重构、游标/意图拆分、人类隐私开关与权威快照 `v5`（保持 Schema `v17`、`31` 核心表 / `37` 核心索引 / `0` `sqlite_stat%`；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——对观察态 `cursor` 与读类 `trail` 严格执行交集受众 `Readers(R) ∩ Legal(S)` 并按等价类物理分桶（`trailBuckets` 按 `realmId|assetClass|r/w` 独立留存每桶 `MAX_TRAIL_ITEMS = 5` 条，单会话内零跨桶挤出，命名空间级总预算 `MAX_TRAIL_ITEMS_PER_NAMESPACE = 1024`；`lastWriteBuckets` 按 `(realmId, assetClass)` 分桶），投影全程零读取全局 `lastSeenMs` 并按查看者独立派生 `turn_ended` 复工与过期寿命，杜绝隐藏浏览移动旁支 `lastSeenAt`/`online`、挤掉可见轨迹、覆盖 `lastWrite` 或续命过期行；在 `POST /v1/me/profile` 新增可配人类 `pulseVisibility`（`"scoped" | "private"`）并即时广播 WebSocket `pulse_refresh` 撤销；将浏览器 Cookie `POST /v1/pulse` 收敛为零意图 `declareCursorOnly`、单调 `cursorSeq` 防乱序覆盖与单主理人 `16` 标签页上限；快照升级至 `v5` 并在重启恢复时对照 SQLite 权威校验 Token/OIDC 身份、启用状态与绑定识界；Studio 同步上线按文档实例独立内存 Tab ID、导航/搜索/前进后退统一游标同步、基于已打开游标的后台 WS 重验结构识别（覆盖记录、seabed 与机密条目），以及悬停安全全场景即时撤回（左侧在线面板、弹层、成员活动页、识界「当前在线」、右栏检查器「同域活跃会话」与对象页活跃同行条/抽屉）。
+- **`v0.9.0`**：不可变条目附件、两阶段流式存储与旧版 Drive 冻结加固（Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`，迁移前自动生成 `pre-v18-from-v17` `VACUUM INTO` 备份；`src/policy.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零字节改动恰好 `25` 行）——纯增量引入 `entry_blobs` 与 `pending_uploads` 两张表，附件可见性恒等于所属条目（不透明 `404`、零新增 `AssetKind`、拒收 `sensitivity: "secret"`、单条目上限 10 个、单主体未消费限额 20 个 / 1 GiB、通过单一共享 `entryAttachmentText()` 同步进入写入 FTS5 / `rebuild()` / `syncEmbeddings()`、`exportSlice()` 仅导出元数据卡片、`redact` 撤回支持失败残留记录与 `sweepAttachments()` 重试清理）；引入 `AttachmentStoragePort` 与零配置本机签名流式适配器 `LocalSignedAttachmentAdapter`（仅 Bearer `POST /v1/uploads`、`PUT /_meru/content/:id?t=` 流式校验 `Content-Length` 与 SHA-256、HTTP `206` 单段 Range、强制 HTTP `Content-Security-Policy: sandbox`、回环与 `publicBaseUrl` 失败关闭 `sandboxAllowed` 判定、零存在性泄露 `/_meru/file/:id` 跨站 Strict-Cookie bounce）；CLI 新增 `--attach` / `--attach-caption` 与 `show att_... --out [--force]`；Studio 新增按需换票附件条（图片灯箱、原生音视频播放器、单文件自包含 HTML 沙箱预览 iframe 与直接下载）；服务端默认启用 `FrozenDriveAdapter` 冻结旧版 Drive 读写并修复 `redact` `countBlobReferences` 跨识界路径泄露。
 
 ## 开源协议
 

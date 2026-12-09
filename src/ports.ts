@@ -2,6 +2,10 @@ import type { WorkBindingRecord } from "./work/provider.js";
 import type {
   ActorRecord,
   ActorRole,
+  AttachmentChannel,
+  AttachmentPreviewMode,
+  AttachmentPromoteInput,
+  AttachmentStageLocalStreamInput,
   AuthTokenRecord,
   ChangeAssetClass,
   ChangeCommittedEvent,
@@ -14,6 +18,7 @@ import type {
   DistillationLayer,
   DriveFileContent,
   DriveFileMeta,
+  EntryAttachmentRecord,
   EntryObjectLink,
   IdempotencyRecord,
   InviteRecord,
@@ -24,6 +29,7 @@ import type {
   OidcIdentityRecord,
   Organization,
   OrgPolicy,
+  PendingUploadRecord,
   PumpChangeFrame,
   Realm,
   RealmMount,
@@ -836,6 +842,53 @@ export interface DbPort {
   }): VectorMatch[];
   clearVectorIndex(): void;
 
+  // Immutable Entry Attachments & Pending Uploads (Migration v18)
+  insertPendingUpload(row: PendingUploadRecord): void;
+  getPendingUpload(uploadId: string): PendingUploadRecord | null;
+  getActorUnconsumedUploadStats(
+    orgId: string,
+    actorId: string,
+    nowIso: string,
+  ): { count: number; totalBytes: number };
+  consumePendingUploadCas(params: {
+    uploadId: string;
+    orgId: string;
+    actorId: string;
+    boundRealmId: string;
+    consumedAt: string;
+    consumedEntryId: string;
+    nowIso: string;
+  }): boolean;
+  claimPendingUploadForCleanup(uploadId: string): boolean;
+  insertEntryBlob(row: EntryAttachmentRecord): void;
+  listEntryBlobsByEntryId(
+    entryId: string,
+    includeRedacted?: boolean,
+  ): EntryAttachmentRecord[];
+  listEntryBlobsByEntryIds(
+    entryIds: string[],
+    includeRedacted?: boolean,
+  ): Map<string, EntryAttachmentRecord[]>;
+  getEntryBlobById(attId: string): EntryAttachmentRecord | null;
+  redactEntryBlobsForEntry(
+    entryId: string,
+    redactedAt: string,
+  ): EntryAttachmentRecord[];
+  markEntryBlobPurged(attId: string, purgedAt: string): void;
+  countActiveEntryBlobs(): number;
+  listUnpurgedRedactedEntryBlobs(
+    limit?: number,
+    after?: { redactedAt: string; id: string },
+    order?: "asc" | "desc",
+  ): EntryAttachmentRecord[];
+  listExpiredPendingUploads(
+    cutoffIso: string,
+    limit?: number,
+    after?: { expiresAt: string; uploadId: string },
+    order?: "asc" | "desc",
+  ): PendingUploadRecord[];
+  deletePendingUpload(uploadId: string, requireUnconsumed?: boolean): boolean;
+
   // Storage hygiene diagnostics (v0.5.5)
   getStorageBloatStats(): import("./types.js").StorageBloatStats;
 }
@@ -863,6 +916,8 @@ export interface DriveWriteResult {
  */
 export interface DrivePort {
   readonly kind: "local";
+  /** Optional marker set true when legacy Drive is frozen so status surfaces report 0 files. */
+  readonly frozen?: boolean;
   init(): Promise<void>;
   readFile(realmId: string, relPath: string): Promise<DriveFileContent | null>;
   listFiles(realmId: string): Promise<DriveFileMeta[]>;
@@ -886,6 +941,53 @@ export interface DrivePort {
     snapshots: Array<{ meta: DriveFileMeta; content: string }>,
   ): Promise<number>;
   close(): Promise<void>;
+}
+
+export interface SignedUploadTarget {
+  method: "PUT";
+  url: string;
+  headers: Record<string, string>;
+}
+
+/**
+ * Storage adapter port for immutable entry attachments (local signed endpoint or S3-compatible).
+ * Visibility and lifecycle state live strictly in SQLite (`entry_blobs` / `pending_uploads`).
+ */
+export interface AttachmentStoragePort {
+  readonly kind: "local" | "s3";
+  signUpload(params: {
+    uploadId?: string;
+    tmpKey: string;
+    storageKey?: string;
+    bytes: number;
+    mime: string;
+    sha256: string;
+    ttlSec: number;
+  }): SignedUploadTarget;
+  promote(params: AttachmentPromoteInput): Promise<void>;
+  signDownload(params: {
+    key: string;
+    attId: string;
+    filename: string;
+    mime: string;
+    channel: AttachmentChannel;
+    previewMode?: AttachmentPreviewMode;
+    bytes: number;
+    ttlSec: number;
+  }): string;
+  delete(key: string): Promise<boolean>;
+  sweepTmp(olderThanMs: number): Promise<number>;
+  directOrigins(): string[];
+  /** Optional synchronous check verifying a committed blob exists on disk with exact byte size. */
+  hasCommittedObject?(key: string, expectBytes: number): boolean;
+  /** Optional synchronous check verifying a staged upload exists on disk with exact byte size. */
+  hasStagedObject?(tmpKey: string, expectBytes: number): boolean;
+  /** Optional synchronous check verifying whether a staged or committed file exists on disk for `key`. */
+  hasObjectKey?(key: string): boolean;
+  /** Optional local streaming upload helper for direct (no-server) CLI mode */
+  stageLocalStream?(params: AttachmentStageLocalStreamInput): Promise<void>;
+  /** Optional local read stream helper for direct (no-server) CLI mode */
+  openReadStream?(key: string): NodeJS.ReadableStream;
 }
 
 /**

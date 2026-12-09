@@ -15,18 +15,18 @@ Meru Mind `v0.3+` runs as a **single Node.js 22+ process owning one SQLite WAL d
 
 A 1 vCPU / 1 GB RAM instance handles a small-to-medium human-AI team comfortably with zero heavy middleware (no Kafka, no Elasticsearch, no Neo4j, no CockroachDB).
 
-All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.8.17}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
+All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.0}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
 
 Bind address & port environment variables (`v0.8.11`):
-- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.8.17 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
+- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.9.0 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
 - When mapping a non-`3800` host port (e.g. `-p 127.0.0.1:8080:3800`), pass `-e MERU_MIND_PUBLIC_URL=http://localhost:8080` so printed UI, REST, WS, MCP, Mermaid CSP, and 60-second login URLs match the external host port:
   ```bash
   docker run --rm -p 127.0.0.1:8080:3800 -e MERU_MIND_PUBLIC_URL=http://localhost:8080 \
-    ghcr.io/matthewoho/meru-mind:v0.8.17 serve --demo
+    ghcr.io/matthewoho/meru-mind:v0.9.0 serve --demo
   ```
 
 Upgrading CLI & Server (`v0.6.2`):
@@ -81,12 +81,16 @@ Key operational guardrails:
      meru-mind ui login
    ```
 2. **Secrets stay in environment variables** (`MERU_MIND_ORIGIN`, `LINEAR_API_KEY`, etc.) — never stored in SQLite tables or `work_bindings.config_json`.
-3. **Online disaster-recovery backups (no downtime required)**: Trigger an atomic `VACUUM INTO` snapshot over the live server with a human Bearer token:
+3. **Disaster-recovery backups & attachment consistency**: Trigger an atomic `VACUUM INTO` snapshot of `mind.sqlite` over the live server with a human Bearer token:
    ```bash
    MERU_MIND_URL=https://mind.example.com MERU_MIND_TOKEN=<admin-token> \
      meru-mind admin backup
    ```
    Snapshots land in `<MERU_MIND_HOME>/backups/` with SHA-256 verification and can be paired with [Litestream](https://litestream.io/) for continuous WAL replication to S3 / R2 / GCS.
+   **Attachment bytes coverage, SQLite WAL mode & online copy race**: `admin backup` runs `VACUUM INTO` to materialize `mind.sqlite` (including committed WAL transactions) into a standalone SQLite snapshot, covering text memory and attachment metadata in `entry_blobs` only (the command reports `activeAttachmentCount`, `attachmentsDir`, and `attachmentsNote` whenever active attachments exist). SQLite opens `mind.sqlite` in WAL mode (`mind.sqlite`, `mind.sqlite-wal`, `mind.sqlite-shm`) — **never** copy `mind.sqlite` alone while WAL may hold committed transactions, and copying `<MERU_MIND_HOME>/attachments/blobs/` online alongside `admin backup` is **not** point-in-time atomic (a `redact` between the SQLite snapshot and the blob copy can remove a file the snapshot still references, while copying blobs first races with newly committed uploads). When using immutable entry attachments, use one of these two race-free procedures:
+   - **Option 1 — Atomic filesystem/volume snapshot**: Take an atomic snapshot (APFS / ZFS / LVM / EBS) covering the entire `<MERU_MIND_HOME>` directory (including `mind.sqlite`, `mind.sqlite-wal`, `mind.sqlite-shm`, and `<MERU_MIND_HOME>/attachments/blobs/`).
+   - **Option 2 — Quiesced SQLite backup**: Stop `meru-mind serve` (or quiesce/pause attachment mutations), run `meru-mind admin backup` (`VACUUM INTO`, which atomically materializes WAL into a standalone SQLite snapshot), and copy `<MERU_MIND_HOME>/attachments/blobs/` while stopped/quiesced.
+   - **Restore integrity check**: After restoring the SQLite snapshot and `<MERU_MIND_HOME>/attachments/blobs/`, verify that every active row returned by `SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL` exists as a file under `<MERU_MIND_HOME>/attachments/blobs/` and matches both exact byte length (`bytes`) and SHA-256 (`sha256`) before bringing the server back online.
 
 ### Optional Standard OIDC SSO, Roles, Editable Display Names & Device-Code CLI Login (`v0.6.0` / `v0.6.1`)
 

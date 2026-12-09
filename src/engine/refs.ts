@@ -28,6 +28,7 @@ import {
 export const OPAQUE_FILE_NOT_FOUND = "File not found in visible scope";
 
 const ENTRY_ID_RE = /^(rec|sea|dist)_[A-Za-z0-9_-]+$/;
+const ATTACHMENT_ID_RE = /^att_[A-Za-z0-9_-]+$/;
 const OBJECT_ID_RE = /^obj_[A-Za-z0-9_-]+$/;
 
 export function isStandardObjectIdRef(value: string): boolean {
@@ -266,6 +267,11 @@ export type ParsedRef =
       entryId: string;
     }
   | {
+      kind: "attachment";
+      raw: string;
+      attachmentId: string;
+    }
+  | {
       kind: "file";
       raw: string;
       fileTarget: string;
@@ -346,6 +352,11 @@ export function parseRefSyntax(rawInput: string): ParsedRef {
   // Exact entry IDs
   if (ENTRY_ID_RE.test(raw)) {
     return { kind: "entry", raw, entryId: raw };
+  }
+
+  // Exact attachment IDs (`att_...`)
+  if (ATTACHMENT_ID_RE.test(raw)) {
+    return { kind: "attachment", raw, attachmentId: raw };
   }
 
   // Exact object IDs (`obj_...`) and explicit immutable legacy object IDs (`@obj/<id>`)

@@ -83,6 +83,32 @@ export const MAX_IMPORT_ITEM_REFS = 32;
 export const MAX_IMPORT_ITEM_OBJECT_REFS = 64;
 export const MAX_IMPORT_ITEM_RESOURCE_TAGS = 64;
 
+const PURE_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Guards every importer redacted-blocklist lookup to pure 64-char lowercase hex SHA-256 strings.
+ * Prevents crafted manifest values (e.g. `att:<sha256>`) from probing domain-separated
+ * attachment hashes in `redacted_blocklist`.
+ */
+function isImporterShaBlocked(
+  db: DbPort,
+  orgId: string,
+  sha: string | null | undefined,
+): boolean {
+  if (typeof sha !== "string" || !PURE_SHA256_HEX_RE.test(sha)) return false;
+  return db.isContentShaBlocked(orgId, sha);
+}
+
+function isImporterRedactedBlocked(
+  db: DbPort,
+  orgId: string,
+  sourceRef: string,
+  sha: string | null | undefined,
+): boolean {
+  if (typeof sha !== "string" || !PURE_SHA256_HEX_RE.test(sha)) return false;
+  return db.isRedactedBlocked(orgId, sourceRef, sha);
+}
+
 /**
  * Backward-compatible 2 MB constant aligned with HTTP JSON body cap (`http-server.ts`).
  * Per-item import cap defaults to `MAX_IMPORT_ITEM_BYTES` (1.2 MB).
@@ -2836,9 +2862,9 @@ export class ImporterEngine {
 
           // 3. Redacted blocklist pre-check (server-computed SHA + optional validated rawContentSha256)
           const isPreBlocked =
-            this.db.isContentShaBlocked(orgId, actualSha) ||
+            isImporterShaBlocked(this.db, orgId, actualSha) ||
             (validatedRawSha !== null &&
-              this.db.isContentShaBlocked(orgId, validatedRawSha));
+              isImporterShaBlocked(this.db, orgId, validatedRawSha));
           if (isPreBlocked) {
             skippedRedacted += 1;
             items.push({
@@ -2877,7 +2903,8 @@ export class ImporterEngine {
           if (target === "seabed") {
             if (
               actualTextOrBody.trim() &&
-              this.db.isContentShaBlocked(
+              isImporterShaBlocked(
+                this.db,
                 orgId,
                 computeSeabedContentSha256(actualTextOrBody),
               )
@@ -3440,7 +3467,8 @@ export class ImporterEngine {
 
           // P1-9: Always check server-computed canonical record hash against redacted_blocklist
           if (
-            this.db.isContentShaBlocked(
+            isImporterShaBlocked(
+              this.db,
               orgId,
               computeRecordContentSha256(title, payload),
             )
@@ -4009,10 +4037,15 @@ export class ImporterEngine {
               reason: "Expected record entry but found only seabed entry",
             });
           } else if (
-            this.db.isContentShaBlocked(orgId, rawItem.contentSha256) ||
+            isImporterShaBlocked(this.db, orgId, rawItem.contentSha256) ||
             (rawItem.rawContentSha256 &&
-              this.db.isContentShaBlocked(orgId, rawItem.rawContentSha256)) ||
-            this.db.isRedactedBlocked(orgId, sourceRef, rawItem.contentSha256)
+              isImporterShaBlocked(this.db, orgId, rawItem.rawContentSha256)) ||
+            isImporterRedactedBlocked(
+              this.db,
+              orgId,
+              sourceRef,
+              rawItem.contentSha256,
+            )
           ) {
             skippedRedactedCount += 1;
           } else {
@@ -4143,8 +4176,13 @@ export class ImporterEngine {
               reason: "Expected seabed entry but found only record entry",
             });
           } else if (
-            this.db.isContentShaBlocked(orgId, rawItem.contentSha256) ||
-            this.db.isRedactedBlocked(orgId, sourceRef, rawItem.contentSha256)
+            isImporterShaBlocked(this.db, orgId, rawItem.contentSha256) ||
+            isImporterRedactedBlocked(
+              this.db,
+              orgId,
+              sourceRef,
+              rawItem.contentSha256,
+            )
           ) {
             skippedRedactedCount += 1;
           } else {
@@ -4880,7 +4918,7 @@ export class ImporterEngine {
           continue;
         }
         const contentSha256 = computePayloadHash(row);
-        if (this.db.isContentShaBlocked(viewerRealm.orgId, contentSha256)) {
+        if (isImporterShaBlocked(this.db, viewerRealm.orgId, contentSha256)) {
           skippedRedacted += 1;
           continue;
         }
@@ -4960,8 +4998,12 @@ export class ImporterEngine {
           continue;
         }
         if (
-          this.db.isContentShaBlocked(viewerRealm.orgId, sha) ||
-          this.db.isContentShaBlocked(viewerRealm.orgId, sha256Text(parsed.body))
+          isImporterShaBlocked(this.db, viewerRealm.orgId, sha) ||
+          isImporterShaBlocked(
+            this.db,
+            viewerRealm.orgId,
+            sha256Text(parsed.body),
+          )
         ) {
           skippedRedacted += 1;
           continue;

@@ -1,5 +1,11 @@
 import fs from "node:fs";
 import {
+  prepareAttachmentOutputPath,
+  prepareCliAttachments,
+  streamUrlGetToOutputFile,
+  uploadCliAttachmentsRemote,
+} from "./cli-attachments.js";
+import {
   chunkImportBatchItems,
   chunkVerifyManifestItems,
   formatChangesMarkdown,
@@ -15,6 +21,7 @@ import {
   formatWhoamiMarkdown,
   mergeVerifyImportResults,
   MindError,
+  parseRefSyntax,
   planJsonlImport,
   planMarkdownImport,
   planSourceVerification,
@@ -195,6 +202,53 @@ export async function runRemoteCliCommand(
       if (!sub?.trim()) {
         throw new MindError("INVALID_REF", "show requires a <ref> argument");
       }
+      const outFlag = str(flags, "out");
+      const force = bool(flags, "force");
+      if (force && outFlag === undefined) {
+        throw new MindError("INVALID_INPUT", "Flag --force requires --out <path>", {
+          try: `meru-mind show ${sub.trim()} --out <path> --force`,
+        });
+      }
+      if (outFlag !== undefined) {
+        const parsed = parseRefSyntax(sub.trim());
+        if (parsed.kind !== "attachment") {
+          throw new MindError(
+            "INVALID_INPUT",
+            "--out is only supported when showing an attachment ref (att_...)",
+            { try: "meru-mind show att_<id> --out <path>" },
+          );
+        }
+        const outPath = prepareAttachmentOutputPath({
+          outFlag,
+          attachmentId: parsed.attachmentId,
+          force,
+        });
+        const ticket = await surface.getAttachmentDownloadTicket(
+          parsed.attachmentId,
+          {
+            includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
+          },
+        );
+        const bytes = await streamUrlGetToOutputFile({
+          url: ticket.url,
+          outPath,
+          force,
+          expectedBytes: ticket.bytes,
+        });
+        const downloadSummary = {
+          downloaded: true,
+          attachmentId: parsed.attachmentId,
+          outPath,
+          filename: ticket.filename,
+          mime: ticket.mime,
+          bytes,
+        };
+        output(
+          downloadSummary,
+          `Downloaded \`${parsed.attachmentId}\` (${ticket.filename}, ${bytes} bytes, ${ticket.mime}) -> \`${outPath}\``,
+        );
+        return;
+      }
       const rawWith = multiFlags["with"];
       const res = await surface.show({
         ref: sub.trim(),
@@ -264,10 +318,25 @@ export async function runRemoteCliCommand(
       }
       const strictAbout =
         "strict-about" in flags ? bool(flags, "strict-about") : undefined;
+      const writeTitle = reqStr(flags, "title", "write");
+      const writeBody = reqStr(flags, "body", "write");
+      const writeSensitivity = str(flags, "sensitivity") as
+        | Sensitivity
+        | undefined;
+      const preparedAttachments = await prepareCliAttachments({
+        attachPaths: multiFlags["attach"] ?? [],
+        attachCaptions: multiFlags["attach-caption"] ?? [],
+        sensitivity: writeSensitivity,
+        commandLabel: "write",
+      });
+      const uploadedAttachments =
+        preparedAttachments.length > 0
+          ? await uploadCliAttachmentsRemote(surface, preparedAttachments)
+          : [];
       const res = await surface.write({
         in: str(flags, "in"),
-        title: reqStr(flags, "title", "write"),
-        body: reqStr(flags, "body", "write"),
+        title: writeTitle,
+        body: writeBody,
         kind: str(flags, "kind"),
         about: explicitAbout,
         ...(strictAbout !== undefined ? { strictAbout } : {}),
@@ -278,9 +347,12 @@ export async function runRemoteCliCommand(
         supersedes: multi(multiFlags, "supersedes"),
         because: multi(multiFlags, "because"),
         occurredAt,
-        sensitivity: str(flags, "sensitivity") as Sensitivity | undefined,
+        sensitivity: writeSensitivity,
         idempotencyKey: str(flags, "idempotency-key"),
         workspaceHint,
+        ...(uploadedAttachments.length > 0
+          ? { attachments: uploadedAttachments }
+          : {}),
       });
       const aliasFooter =
         res.resolvedViaAlias && res.resolvedViaAlias.length > 0
@@ -471,15 +543,43 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "raw" && sub === "add") {
+      const rawSensitivity = str(flags, "sensitivity") as
+        | Sensitivity
+        | undefined;
+      const preparedAttachments = await prepareCliAttachments({
+        attachPaths: multiFlags["attach"] ?? [],
+        attachCaptions: multiFlags["attach-caption"] ?? [],
+        sensitivity: rawSensitivity,
+        commandLabel: "raw add",
+      });
+      const rawText =
+        preparedAttachments.length > 0
+          ? (str(flags, "text") ?? "")
+          : reqStr(flags, "text", "raw add");
+      const rawOcc = str(flags, "occurred-at");
+      const occurredAt =
+        rawOcc === undefined
+          ? undefined
+          : rawOcc === "none" || rawOcc === "null"
+            ? null
+            : rawOcc;
+      const uploadedAttachments =
+        preparedAttachments.length > 0
+          ? await uploadCliAttachmentsRemote(surface, preparedAttachments)
+          : [];
       const res = await surface.rawAdd({
         in: str(flags, "in"),
         kind: (str(flags, "kind") ?? "message") as SeabedKind,
-        text: reqStr(flags, "text", "raw add"),
+        text: rawText,
         topicId: str(flags, "topic"),
         sourceRef: str(flags, "source-ref"),
-        sensitivity: str(flags, "sensitivity") as Sensitivity | undefined,
+        occurredAt,
+        sensitivity: rawSensitivity,
         idempotencyKey: str(flags, "idempotency-key"),
         workspaceHint,
+        ...(uploadedAttachments.length > 0
+          ? { attachments: uploadedAttachments }
+          : {}),
       });
       output(res, formatGenericMarkdown("Raw Entry Added", res));
       return;

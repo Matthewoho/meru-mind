@@ -14,6 +14,8 @@ import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
   ActorRole,
+  AttachmentDownloadTicket,
+  AttachmentInput,
   AuthTokenPublic,
   ChangeLogEntry,
   ChangesResult,
@@ -50,6 +52,7 @@ import type {
   ShowSupersedeChainResult,
   TokenWriteScope,
   TreeResult,
+  UploadTicketResult,
   VerifyImportInput,
   VerifyImportResult,
   WhoamiResult,
@@ -138,6 +141,8 @@ export interface SurfaceWriteInput {
   defaultAboutHint?: DefaultAboutHint | null;
   /** Optional last sequence observed by this session for write-time collision hints */
   lastReadSeq?: number;
+  /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+  attachments?: AttachmentInput[];
 }
 
 export interface SurfaceWriteResult {
@@ -167,6 +172,15 @@ export interface SurfaceRawAddInput {
   sensitivity?: Sensitivity;
   idempotencyKey?: string;
   workspaceHint?: string | null;
+  /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+  attachments?: AttachmentInput[];
+}
+
+export interface SurfaceCreateUploadTicketInput {
+  filename: string;
+  mime: string;
+  bytes: number;
+  sha256: string;
 }
 
 export interface SurfaceMoveInput {
@@ -369,6 +383,15 @@ export interface MindSurface {
     limit?: number;
     cursor?: string;
   }): Promise<SafeListReadyResult>;
+
+  // Immutable entry attachments (v0.9.0; two-phase signed upload & visibility-inherited download tickets)
+  createUploadTicket(
+    params: SurfaceCreateUploadTicketInput,
+  ): Promise<UploadTicketResult>;
+  getAttachmentDownloadTicket(
+    attachmentId: string,
+    options?: { includeDescendantSeabed?: boolean; download?: boolean },
+  ): Promise<AttachmentDownloadTicket>;
 
   close(): Promise<void>;
 }

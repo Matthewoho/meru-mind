@@ -38,6 +38,7 @@ import {
   MindError,
   type AccessScope,
   type Actor,
+  type AttachmentPreviewMode,
   type BehaviorClass,
   type BriefBudget,
   type BriefObjectIndexGroup,
@@ -49,6 +50,7 @@ import {
   type ChildRealmSummary,
   type Distillation,
   type DistillationLayer,
+  type EntryAttachmentRecord,
   type EntryLinkedObjectRef,
   type LedgerRecord,
   type LedgerRecordSummary,
@@ -92,6 +94,12 @@ import {
   type TreeResult,
   type WhoamiResult,
 } from "../types.js";
+import {
+  appendAttachmentText,
+  OPAQUE_ATTACHMENT_NOT_FOUND,
+  resolvePreviewMode,
+  toAttachmentCard,
+} from "./attachments.js";
 import {
   getDescendantObjectIds,
   normalizeResourceTag,
@@ -148,6 +156,13 @@ import {
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+export interface ResolveVisibleAttachmentResult {
+  blob: EntryAttachmentRecord;
+  parentRealmId: string;
+  parentRealmPath: string;
+  previewMode: AttachmentPreviewMode;
 }
 
 const VALID_DISTILLATION_LAYERS = new Set<string>([
@@ -2031,6 +2046,11 @@ export class SeaEngine {
     const hydratedDists = new Map(
       this.db.getDistillationsByIds(distCandIds).map((d) => [d.id, d]),
     );
+    const attachmentCandIds = [...recordCandIds, ...seabedCandIds];
+    const hydratedAttachments =
+      attachmentCandIds.length > 0
+        ? this.db.listEntryBlobsByEntryIds(attachmentCandIds)
+        : new Map<string, EntryAttachmentRecord[]>();
 
     type MatchSource = "pass1" | "pass2" | "vector" | "filter";
     interface RankedCandidate extends SearchRankingKeys {
@@ -2708,7 +2728,10 @@ export class SeaEngine {
           continue;
         }
 
-        const bodyText = buildRecordFtsBody(rec.payload);
+        const bodyText = appendAttachmentText(
+          buildRecordFtsBody(rec.payload),
+          hydratedAttachments.get(rec.id) ?? [],
+        );
         const cand = evaluateCandidate({
           id: rec.id,
           sourceType: "record",
@@ -2757,6 +2780,10 @@ export class SeaEngine {
         }
 
         const titleText = `${sea.kind}:${sea.topicId ?? sea.realmId}`;
+        const seabedBodyText = appendAttachmentText(
+          sea.text,
+          hydratedAttachments.get(sea.id) ?? [],
+        );
         const cand = evaluateCandidate({
           id: sea.id,
           sourceType: "seabed",
@@ -2766,7 +2793,7 @@ export class SeaEngine {
           occurredAt: sea.occurredAt,
           createdAt: sea.createdAt,
           titleText,
-          bodyText: sea.text,
+          bodyText: seabedBodyText,
         });
         if (cand) candidates.push(cand);
       } else {
@@ -3789,7 +3816,11 @@ export class SeaEngine {
       normalizedRef = rawTarget.slice("tag:".length).trim();
     } else {
       const parsed = parseRefSyntax(rawTarget);
-      if (parsed.kind === "entry" || parsed.kind === "file") {
+      if (
+        parsed.kind === "entry" ||
+        parsed.kind === "file" ||
+        parsed.kind === "attachment"
+      ) {
         throw new MindError(
           "NOT_LISTABLE",
           `Reference "${rawTarget}" is a ${parsed.kind} and cannot be listed with ls`,
@@ -4287,6 +4318,7 @@ export class SeaEngine {
     targetRealmRef?: string;
     includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
+    sandboxAllowed?: boolean;
   }): Promise<CatResult> {
     const target = params.target.trim();
     if (!target) {
@@ -4399,6 +4431,9 @@ export class SeaEngine {
       ]);
       const clean = vis.sanitizeRecord(rec);
       const linked = resolveVisibleLinkedObjects(clean.id, clean.orgId);
+      const recordAttachments = this.db
+        .listEntryBlobsByEntryId(clean.id)
+        .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)));
       return {
         kind: "record",
         behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
@@ -4407,6 +4442,9 @@ export class SeaEngine {
         objectIds: linked.objectIds,
         ...(linked.objectRefs.length > 0 ? { objectRefs: linked.objectRefs } : {}),
         resourceTags: this.db.listResourceTagsForEntry(clean.id, clean.orgId),
+        ...(recordAttachments.length > 0
+          ? { attachments: recordAttachments }
+          : {}),
         currentHeadId: vis.resolveCurrentHeadId(rec),
         orphanSuperseded: vis.isOrphanSuperseded(rec),
       };
@@ -4470,6 +4508,9 @@ export class SeaEngine {
       if (sea.sourceRef) vis.preloadRefs([sea.sourceRef]);
       const clean = vis.sanitizeSeabed(sea);
       const linked = resolveVisibleLinkedObjects(clean.id, clean.orgId);
+      const seabedAttachments = this.db
+        .listEntryBlobsByEntryId(clean.id)
+        .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)));
       return {
         kind: "seabed",
         behaviorClass: "raw",
@@ -4478,6 +4519,9 @@ export class SeaEngine {
         objectIds: linked.objectIds,
         ...(linked.objectRefs.length > 0 ? { objectRefs: linked.objectRefs } : {}),
         resourceTags: this.db.listResourceTagsForEntry(clean.id, clean.orgId),
+        ...(seabedAttachments.length > 0
+          ? { attachments: seabedAttachments }
+          : {}),
       };
     }
 
@@ -5007,7 +5051,10 @@ export class SeaEngine {
       objectsCount += c;
     }
 
-    const filesCount = this.db.listDriveFilesMeta(scope.readableDriveIds).length;
+    const filesCount =
+      this.drive.frozen === true
+        ? 0
+        : this.db.listDriveFilesMeta(scope.readableDriveIds).length;
 
     const latestSeq = this.db.getLatestVisibleChangeLogSeq({
       orgId: org.id,
@@ -5106,6 +5153,108 @@ export class SeaEngine {
     };
   }
 
+  /**
+   * Resolves an attachment (`att_<id>`) strictly by inheriting its parent entry's
+   * visibility and redaction/sensitivity rules (zero independent ACLs, zero `policy.ts` changes).
+   * Shared single source of truth for `show att_...`, download tickets, and `/_meru/file/:id`.
+   */
+  resolveVisibleAttachment(params: {
+    actor: Actor;
+    viewerRealmId: string;
+    attachmentId: string;
+    includeDescendantSeabed?: boolean;
+    scopeCeiling?: AccessScope;
+    sandboxAllowed?: boolean;
+  }): ResolveVisibleAttachmentResult {
+    const attId = params.attachmentId.trim();
+    const realms = this.db.listRealms();
+    const mounts = this.db.listMounts();
+    const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
+    if (!viewerRealm) {
+      throw new MindError("NOT_FOUND", OPAQUE_ATTACHMENT_NOT_FOUND);
+    }
+    const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
+
+    const baseScope = resolveAccessScope({
+      realms,
+      mounts,
+      viewerRealmId: viewerRealm.id,
+      orgPolicy,
+      includeDescendantSeabed,
+    });
+    const scope = params.scopeCeiling
+      ? intersectAccessScopes(baseScope, params.scopeCeiling)
+      : baseScope;
+
+    const vis = this.buildVisibilityHelpers({
+      realms,
+      mounts,
+      actor: params.actor,
+      viewerRealmId: viewerRealm.id,
+      scope,
+      ledgerRealmIds: scope.readableLedgerIds,
+      seabedRealmIds: scope.readableSeabedIds,
+      includeDescendantSeabed,
+    });
+
+    const blob = this.db.getEntryBlobById(attId);
+    if (
+      !blob ||
+      blob.redactedAt !== null ||
+      blob.orgId !== viewerRealm.orgId
+    ) {
+      throw new MindError("NOT_FOUND", OPAQUE_ATTACHMENT_NOT_FOUND);
+    }
+
+    const parentRec = this.db.getRecord(blob.entryId);
+    if (parentRec) {
+      if (
+        parentRec.orgId !== viewerRealm.orgId ||
+        parentRec.redactedAt !== null ||
+        parentRec.status === "retracted" ||
+        parentRec.sensitivity === "secret" ||
+        !vis.canSeeRecord(parentRec)
+      ) {
+        throw new MindError("NOT_FOUND", OPAQUE_ATTACHMENT_NOT_FOUND);
+      }
+      return {
+        blob,
+        parentRealmId: parentRec.realmId,
+        parentRealmPath: vis.getSanitizedRealmPath(parentRec.realmId),
+        previewMode: resolvePreviewMode(
+          blob.mime,
+          blob.channel,
+          Boolean(params.sandboxAllowed),
+        ),
+      };
+    }
+
+    const parentSea = this.db.getSeabedEntry(blob.entryId);
+    if (parentSea) {
+      if (
+        parentSea.orgId !== viewerRealm.orgId ||
+        parentSea.redactedAt !== null ||
+        parentSea.sensitivity === "secret" ||
+        !vis.canSeeSeabed(parentSea)
+      ) {
+        throw new MindError("NOT_FOUND", OPAQUE_ATTACHMENT_NOT_FOUND);
+      }
+      return {
+        blob,
+        parentRealmId: parentSea.realmId,
+        parentRealmPath: vis.getSanitizedRealmPath(parentSea.realmId),
+        previewMode: resolvePreviewMode(
+          blob.mime,
+          blob.channel,
+          Boolean(params.sandboxAllowed),
+        ),
+      };
+    }
+
+    throw new MindError("NOT_FOUND", OPAQUE_ATTACHMENT_NOT_FOUND);
+  }
+
   async show(params: {
     actor: Actor;
     viewerRealmId: string;
@@ -5120,6 +5269,7 @@ export class SeaEngine {
     includeDescendantSeabed?: boolean;
     includeStaleNarrative?: boolean;
     scopeCeiling?: AccessScope;
+    sandboxAllowed?: boolean;
   }): Promise<ShowResult> {
     const rawWith = params.with ?? [];
     if (rawWith.length > 10) {
@@ -5161,7 +5311,7 @@ export class SeaEngine {
     if ((parsed.kind === "realm" || parsed.kind === "object") && hasWindowFlags) {
       throw new MindError(
         "INVALID_INPUT",
-        "--around/--cursor/--chars/--full are only supported when showing an entry (rec_/sea_) or file (file:...)",
+        "--around/--cursor/--chars/--full are only supported when showing an entry (rec_/sea_), attachment (att_), or file (file:...)",
       );
     }
     if (rawWith.length > 0 && parsed.kind !== "object") {
@@ -5810,6 +5960,80 @@ export class SeaEngine {
       };
     }
 
+    // 3b. Attachment -> metadata + windowed companionText (parent-inherited visibility, zero signed URLs)
+    if (parsed.kind === "attachment") {
+      let attCursorOffset: number | undefined;
+      if (params.cursor !== undefined) {
+        const trimmedCursor = params.cursor.trim();
+        if (!/^\d+$/.test(trimmedCursor)) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Invalid cursor "${params.cursor}": expected a non-negative integer offset`,
+          );
+        }
+        attCursorOffset = Number.parseInt(trimmedCursor, 10);
+        if (!Number.isSafeInteger(attCursorOffset) || attCursorOffset < 0) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Invalid cursor "${params.cursor}": offset out of range`,
+          );
+        }
+      }
+
+      const resolvedAtt = this.resolveVisibleAttachment({
+        actor: params.actor,
+        viewerRealmId: viewerRealm.id,
+        attachmentId: parsed.attachmentId,
+        includeDescendantSeabed,
+        scopeCeiling: params.scopeCeiling,
+        sandboxAllowed: params.sandboxAllowed,
+      });
+      const { blob, parentRealmId, parentRealmPath, previewMode } = resolvedAtt;
+
+      const win = windowText({
+        text: blob.companionText,
+        around: aroundTrimmed,
+        aroundConcepts,
+        cursorOffset: attCursorOffset,
+        limit: effectiveLimit,
+        full: isFull,
+      });
+      const showWindow: ShowWindow = {
+        start: win.start,
+        end: win.end,
+        total: win.total,
+        shownChars: win.shownChars,
+        truncated: win.truncated,
+        nextCursor: win.nextOffset !== null ? String(win.nextOffset) : null,
+        ...(aroundTrimmed
+          ? { around: aroundTrimmed, aroundMatched: win.aroundMatched }
+          : {}),
+      };
+
+      return {
+        refType: "attachment",
+        ref: blob.id,
+        attachment: {
+          id: blob.id,
+          entryId: blob.entryId,
+          realmId: parentRealmId,
+          realmPath: parentRealmPath,
+          ordinal: blob.ordinal,
+          filename: blob.filename,
+          mime: blob.mime,
+          channel: blob.channel,
+          bytes: blob.bytes,
+          sha256: blob.sha256,
+          previewMode,
+          createdBy: blob.createdBy,
+          createdAt: blob.createdAt,
+        },
+        content: win.slice,
+        window: showWindow,
+        downloadHint: `meru-mind show ${blob.id} --out <path>`,
+      };
+    }
+
     // 4. Entry -> bounded canonical window + optional bounded history DAG + optional bounded context replay window
     let entryCursorOffset: number | undefined;
     if (params.cursor !== undefined) {
@@ -5835,6 +6059,7 @@ export class SeaEngine {
       target: parsed.entryId,
       includeDescendantSeabed,
       scopeCeiling: params.scopeCeiling,
+      sandboxAllowed: params.sandboxAllowed,
     });
 
     // Normalize drive:// sourceRef to canonical file:... for verbatim round-trip
@@ -6007,12 +6232,20 @@ export class SeaEngine {
       });
     }
 
+    const entryAttachments =
+      boundedEntry.kind === "record" || boundedEntry.kind === "seabed"
+        ? boundedEntry.attachments
+        : undefined;
+
     return {
       refType: "entry",
       ref: parsed.entryId,
       entry: boundedEntry,
       content: win.slice,
       window: showWindow,
+      ...(entryAttachments && entryAttachments.length > 0
+        ? { attachments: entryAttachments }
+        : {}),
       ...(historyResult ? { history: historyResult } : {}),
       ...(contextResult ? { context: contextResult } : {}),
       ...(inactiveBadges.length > 0 ? { inactive: inactiveBadges } : {}),
@@ -6726,14 +6959,25 @@ export class SeaEngine {
             : typeof rec.payload.summary === "string"
               ? rec.payload.summary
               : JSON.stringify(rec.payload);
-        return `${rec.title}\n${body}`.trim() || null;
+        const bodyWithAttachments = appendAttachmentText(
+          body,
+          this.db.listEntryBlobsByEntryId(rec.id),
+        );
+        return `${rec.title}\n${bodyWithAttachments}`.trim() || null;
       }
       if (pending.sourceType === "seabed") {
         const sea = this.db.getSeabedEntry(pending.itemId);
         if (!sea || sea.redactedAt !== null || sea.sensitivity === "secret") {
           return null;
         }
-        return `${sea.kind}:${sea.topicId ?? sea.realmId}\n${sea.text}`.trim() || null;
+        const textWithAttachments = appendAttachmentText(
+          sea.text,
+          this.db.listEntryBlobsByEntryId(sea.id),
+        );
+        return (
+          `${sea.kind}:${sea.topicId ?? sea.realmId}\n${textWithAttachments}`.trim() ||
+          null
+        );
       }
       const dist = this.db.getDistillation(pending.itemId);
       if (
@@ -6957,6 +7201,13 @@ export class SeaEngine {
       while (true) {
         const batch = this.db.listSeabedEntriesBatch(lastSeaId, BATCH);
         if (batch.length === 0) break;
+        const liveSeaIds = batch
+          .filter((s) => s.redactedAt === null && s.sensitivity !== "secret")
+          .map((s) => s.id);
+        const seaAttMap =
+          liveSeaIds.length > 0
+            ? this.db.listEntryBlobsByEntryIds(liveSeaIds)
+            : new Map<string, EntryAttachmentRecord[]>();
         for (const s of batch) {
           if (s.redactedAt !== null || s.sensitivity === "secret") continue;
           const orgId = s.orgId || realmsById.get(s.realmId)?.orgId || "";
@@ -6969,7 +7220,7 @@ export class SeaEngine {
             kind: s.kind,
             occurredAt: s.occurredAt,
             title: `${s.kind}:${s.topicId ?? s.realmId}`,
-            body: s.text,
+            body: appendAttachmentText(s.text, seaAttMap.get(s.id) ?? []),
           });
         }
         lastSeaId = batch[batch.length - 1]!.id;
@@ -6981,6 +7232,18 @@ export class SeaEngine {
       while (true) {
         const batch = this.db.listRecordsBatch(lastRecId, BATCH);
         if (batch.length === 0) break;
+        const liveRecIds = batch
+          .filter(
+            (r) =>
+              r.redactedAt === null &&
+              r.sensitivity !== "secret" &&
+              r.status !== "retracted",
+          )
+          .map((r) => r.id);
+        const recAttMap =
+          liveRecIds.length > 0
+            ? this.db.listEntryBlobsByEntryIds(liveRecIds)
+            : new Map<string, EntryAttachmentRecord[]>();
         for (const r of batch) {
           if (
             r.redactedAt !== null ||
@@ -6990,7 +7253,10 @@ export class SeaEngine {
             continue;
           }
           const orgId = r.orgId || realmsById.get(r.realmId)?.orgId || "";
-          const payloadText = buildRecordFtsBody(r.payload);
+          const payloadText = appendAttachmentText(
+            buildRecordFtsBody(r.payload),
+            recAttMap.get(r.id) ?? [],
+          );
           indexOneSync({
             itemId: r.id,
             sourceType: "record",

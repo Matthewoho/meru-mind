@@ -135,7 +135,7 @@ afterEach(async () => {
 
 describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy & orgAdmin Link Channel", () => {
   it("1. Schema v17 migration from v16 copy + hard budgets (31 tables, 37 indexes, 0 sqlite_stat%, SKILL.md 25 lines, 7 MCP tools)", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(17);
+    expect(CURRENT_SCHEMA_VERSION).toBe(18);
 
     // Hard budget: SKILL.md === 25 lines
     const skillLines = fs
@@ -175,6 +175,8 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
     const downgrade = new DatabaseSync(dbPath);
     try {
       downgrade.exec(`
+        DROP TABLE IF EXISTS entry_blobs;
+        DROP TABLE IF EXISTS pending_uploads;
         ALTER TABLE records DROP COLUMN about_explicit_none;
         ALTER TABLE tokens DROP COLUMN strict_about;
         ALTER TABLE tokens DROP COLUMN require_about;
@@ -184,7 +186,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
       downgrade.close();
     }
 
-    // Reopen -> triggers pre-v17-from-v16 VACUUM INTO backup + Migration v17
+    // Reopen -> triggers pre-v18-from-v16 VACUUM INTO backup + Migration v17/v18
     const eng2 = await createMindEngine({ homeDir, enableVector: false });
     openEngines.push(eng2);
 
@@ -192,7 +194,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v17-from-v16-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v18-from-v16-") && f.endsWith(".sqlite"));
     expect(backups).toHaveLength(1);
 
     // Verify all 3 columns exist, default to 0, 31 tables, 37 indexes, 0 sqlite_stat%
@@ -236,9 +238,9 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
         require_about: number;
       };
 
-      expect(schemaRow.v).toBe(17);
-      expect(coreTables).toHaveLength(31);
-      expect(coreIndexes).toHaveLength(37);
+      expect(schemaRow.v).toBe(18);
+      expect(coreTables).toHaveLength(33);
+      expect(coreIndexes).toHaveLength(38);
       expect(statTables).toHaveLength(0);
       expect(recCols).toContain("about_explicit_none");
       expect(tokCols).toContain("strict_about");

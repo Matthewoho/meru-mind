@@ -711,7 +711,7 @@ describe("v0.8.0 Slice 2 C1: Migration v15 objects.scope, setObjectScope & objec
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v17-from-v14-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v18-from-v14-") && f.endsWith(".sqlite"));
     expect(backups.length).toBe(1);
 
     // Verify schema counts: 31 tables, 37 indexes, max migration === 16, objects.scope exists
@@ -734,9 +734,9 @@ describe("v0.8.0 Slice 2 C1: Migration v15 objects.scope, setObjectScope & objec
       .all() as Array<{ name: string }>;
     verifyDb.close();
 
-    expect(tables.length).toBe(31);
-    expect(indexes.length).toBe(37);
-    expect(maxV.v).toBe(17);
+    expect(tables.length).toBe(33);
+    expect(indexes.length).toBe(38);
+    expect(maxV.v).toBe(18);
     expect(cols.map((c) => c.name)).toContain("scope");
 
     // Verify /-prefixed aliases were backfilled to leading-/ lowercase namespace and primary name row preserved!

@@ -417,11 +417,26 @@ export function createMindClient(options = {}) {
       }
       return apiRequest("GET", "/v1/ls", { query });
     },
-    show: (ref, params = {}, reqOpts = {}) =>
-      apiRequest("GET", "/v1/show", {
-        query: { ref, ...params },
+    show: (ref, params = {}, reqOpts = {}) => {
+      const raw = params && typeof params === "object" ? { ...params } : {};
+      const query = { ref, ...raw };
+      if (raw.includeDescendantSeabed !== undefined && raw.includeDescendantSeabed !== null) {
+        query.include_descendant_seabed =
+          raw.includeDescendantSeabed === true || raw.includeDescendantSeabed === "true"
+            ? "true"
+            : "false";
+        delete query.includeDescendantSeabed;
+      } else if (raw.include_descendant_seabed !== undefined && raw.include_descendant_seabed !== null) {
+        query.include_descendant_seabed =
+          raw.include_descendant_seabed === true || raw.include_descendant_seabed === "true"
+            ? "true"
+            : "false";
+      }
+      return apiRequest("GET", "/v1/show", {
+        query,
         revalidate: Boolean(reqOpts && typeof reqOpts === "object" && reqOpts.revalidate === true),
-      }),
+      });
+    },
     brief: (realmPath = "/") => apiRequest("GET", "/v1/show", { query: { ref: realmPath } }),
     chain: (entryId) => apiRequest("GET", "/v1/entry/" + encodeURIComponent(entryId) + "/chain"),
     async search(query, params = {}, opts = {}) {
@@ -454,6 +469,33 @@ export function createMindClient(options = {}) {
     },
     write: (input) => apiRequest("POST", "/v1/write", { body: input }),
     move: (input) => apiRequest("POST", "/v1/move", { body: input }),
+    attachments: {
+      ticket: (id, opts = {}) => {
+        const query = {};
+        if (
+          opts &&
+          typeof opts === "object" &&
+          (opts.includeDescendantSeabed === true ||
+            opts.includeDescendantSeabed === "true" ||
+            opts.include_descendant_seabed === true ||
+            opts.include_descendant_seabed === "true")
+        ) {
+          query.include_descendant_seabed = "true";
+        }
+        if (
+          opts &&
+          typeof opts === "object" &&
+          (opts.download === true || opts.download === "true")
+        ) {
+          query.download = "true";
+        }
+        return apiRequest(
+          "GET",
+          "/v1/attachments/" + encodeURIComponent(id) + "/ticket",
+          Object.keys(query).length > 0 ? { query } : {},
+        );
+      },
+    },
     objects: {
       create: (input) =>
         apiRequest("POST", "/v1/objects", { body: input }),

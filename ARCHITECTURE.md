@@ -1,6 +1,6 @@
 # Architecture
 
-Meru Mind separates **space & visibility (`MindRealm`)** from **time & memory depth (`MindSea`)** inside a single cohesive core with four thin ports.
+Meru Mind separates **space & visibility (`MindRealm`)** from **time & memory depth (`MindSea`)** inside a single cohesive core with five thin ports.
 
 ## Layer Overview
 
@@ -19,11 +19,13 @@ Meru Mind separates **space & visibility (`MindRealm`)** from **time & memory de
 |   SeaEngine        (brief, 4-stage recall, settle, rebuild)       |
 |   SliceExporter    (read-only .mindrealm/ & tamper check)         |
 +-------------------------------------------------------------------+
-| Thin Ports:  DbPort | DrivePort | BlobPort | EmbedderPort         |
+| Thin Ports:  DbPort | DrivePort | BlobPort | EmbedderPort |         |
+|              AttachmentStoragePort                                  |
 +-------------------------------------------------------------------+
 | Adapters:                                                         |
 |   SqliteDb (Node 22+ node:sqlite + WAL + FTS5 + sqlite-vec)       |
-|   LocalFsDriveAdapter (experimental local shared drive)           |
+|   LocalSignedAttachmentAdapter (streaming signed /_meru/content)  |
+|   FrozenDriveAdapter (serve default) / LocalFsDriveAdapter (local)|
 |   LocalBlobStore (sha256, 0o444 immutable)                        |
 |   OpenAICompatibleEmbedder (off-write-path batch sync)            |
 +-------------------------------------------------------------------+
@@ -45,6 +47,10 @@ Meru Mind separates **space & visibility (`MindRealm`)** from **time & memory de
 12. **SQLite Canonical Backend, Forward-Only Migrations & Truth-Source Ownership**: SQLite (`node:sqlite` + WAL) is the sole core storage backend and canonical online source of truth (switching to Postgres/remote DB is a future trigger-based migration project, not a zero-rewrite swap). Every `mind.sqlite` created by `v0.2.0` is guaranteed to remain forward-compatible with newer releases (downgrades are unsupported). Note that `node:sqlite` is currently a Node.js experimental built-in module tested in CI on Node 22 and Node 24.
     - **Ownership Rule (`v0.5.5`)**: Records created interactively via `write` (CLI/MCP/WebUI) have their canonical source of truth in SQLite. External Markdown documents ingested via `import md` keep their canonical source of truth in their source files (edit the source file and re-import; SHA-256 + `sourceRef` keep re-imports idempotent). `admin export-md` produces a **strictly one-way** human-readable / Git-auditable Markdown projection (excludes `secret` always and `confidential` by default; never syncs edits back into SQLite).
     - **Zero Secondary Body Duplication (`v0.5.5`)**: `fts_index` is `content=''` (contentless), and `vec_pending` stores pointer metadata only (`text = ''`) — `syncEmbeddings()` hydrates canonical text on demand from `records` / `seabed_entries` / `distillations` only when vectors are enabled. Both local `import md` and remote HTTP writes enforce the same 2 MB per-document limit (`MAX_IMPORT_MD_BYTES`).
+13. **Immutable Entry Attachments (`v0.9.0`, Schema `v18`) & Serve-Mode Drive Freeze**:
+    - **Storage & Schema (`entry_blobs`, `pending_uploads`)**: Binary/rich attachments live behind `AttachmentStoragePort` (default `LocalSignedAttachmentAdapter` under `<home>/attachments/{tmp,blobs}`) and are indexed by two pure-additive Schema `v18` tables (`33` core tables, `38` core indexes): `entry_blobs` (`att_<uuid>`, unique random `storage_key`, server-normalized `mime`/`channel`, required `sha256` & `companion_text`, `redacted_at`, `purged_at`) and `pending_uploads` (`upl_<uuid>`, pre-allocated `storage_key`, `expires_at`, CAS `consumed_at` / `consumed_entry_id`, indexed by `idx_pending_uploads_actor`). Uploads use a two-stage streaming contract (`POST /v1/uploads` -> `PUT /_meru/content/:id?t=` -> idempotent `promote()` before the short SQLite CAS write transaction), with DB-driven lazy `sweepAttachments()` cleanup (zero timers).
+    - **Parent-Inherited Visibility (`src/policy.ts` 0 diff)**: Attachments have no independent realm, ACL, or `AssetKind`; read/ticket visibility equals the parent `record`/`seabed` entry's visibility, `entry move` transfers attachments with zero byte relocation, `entryAttachmentText()` feeds write FTS5 / `rebuild()` / `syncEmbeddings()` uniformly, `exportSlice()` emits metadata-only `AttachmentCard[]`, and `redact()` wipes metadata, blacklists attachment `sha256`, and purges backing bytes asynchronously with retryable `residualLocations`.
+    - **Serve-Mode Legacy Drive Freeze (`FrozenDriveAdapter`)**: `startMindServer()` injects `FrozenDriveAdapter` by default so remote/Studio reads hide legacy `drive_files` and writes fail with `ACCESS_DENIED`, while leaving on-disk `drive/` files and `drive_files` rows untouched for local engine recovery.
 
 ## Threat Model & Operational Semantics
 

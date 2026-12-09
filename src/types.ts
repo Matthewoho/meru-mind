@@ -877,6 +877,14 @@ export interface RedactedBlocklistEntry {
   redactedAt: string;
 }
 
+export interface RedactInput {
+  actor: Actor;
+  entryId: string;
+  reason?: string;
+  viewerRealmId?: string;
+  visibleDriveRealmIds?: ReadonlySet<string>;
+}
+
 export interface RedactResult {
   entryId: string;
   entityType: "record" | "seabed";
@@ -891,6 +899,7 @@ export interface RedactResult {
   blocklistRecorded: boolean;
   walCheckpoint: WalCheckpointResult;
   residualLocations: string[];
+  pendingDeleteAttachmentKeys?: Array<{ attId: string; storageKey: string }>;
 }
 
 export interface ObjectTreeNode {
@@ -1340,6 +1349,7 @@ export type ShowResult =
       entry: CatResult;
       content: string;
       window: ShowWindow;
+      attachments?: AttachmentCard[];
       history?: ShowSupersedeChainResult;
       context?: ShowContextResult;
       inactive?: string[];
@@ -1350,7 +1360,8 @@ export type ShowResult =
       realmPath: string;
       file: DriveFileContent;
       window: ShowWindow;
-    };
+    }
+  | ShowAttachmentView;
 
 export interface SearchScopeSummary {
   /** Distinct visible linked objects on this page, ordered by count DESC then ref ASC (max 5). */
@@ -1376,6 +1387,7 @@ export type CatResult =
       objectIds: string[];
       objectRefs?: EntryLinkedObjectRef[];
       resourceTags: string[];
+      attachments?: AttachmentCard[];
       currentHeadId: string | null;
       orphanSuperseded: boolean;
     }
@@ -1387,6 +1399,7 @@ export type CatResult =
       objectIds: string[];
       objectRefs?: EntryLinkedObjectRef[];
       resourceTags: string[];
+      attachments?: AttachmentCard[];
     }
   | {
       kind: "distillation";
@@ -1788,4 +1801,130 @@ export interface ActorActivityResult {
   };
   items: ActorActivityItem[];
   nextCursor: string | null;
+}
+
+// ---- Immutable Entry Attachments (v0.9.0) ----
+
+export type AttachmentChannel = "image" | "video" | "audio" | "html" | "file";
+
+export type AttachmentPreviewMode =
+  | "image"
+  | "video"
+  | "audio"
+  | "html-sandbox"
+  | "download";
+
+export interface EntryAttachmentRecord {
+  id: string;
+  orgId: string;
+  entryId: string;
+  ordinal: number;
+  storageKey: string;
+  filename: string;
+  mime: string;
+  channel: AttachmentChannel;
+  bytes: number;
+  sha256: string;
+  companionText: string;
+  createdBy: string;
+  createdAt: string;
+  redactedAt: string | null;
+  purgedAt: string | null;
+}
+
+export interface AttachmentCard {
+  id: string;
+  filename: string;
+  mime: string;
+  bytes: number;
+  caption: string;
+  previewMode: AttachmentPreviewMode;
+}
+
+export interface PendingUploadRecord {
+  uploadId: string;
+  orgId: string;
+  actorId: string;
+  boundRealmId: string;
+  tmpKey: string;
+  storageKey: string;
+  filename: string;
+  mime: string;
+  expectedBytes: number;
+  declaredSha256: string;
+  createdAt: string;
+  expiresAt: string;
+  consumedAt: string | null;
+  consumedEntryId: string | null;
+}
+
+export interface AttachmentInput {
+  uploadId: string;
+  caption: string;
+}
+
+export interface UploadTicketResult {
+  uploadId: string;
+  method: "PUT";
+  uploadUrl: string;
+  headers: Record<string, string>;
+  expiresAt: string;
+  maxBytes: number;
+}
+
+export interface AttachmentDownloadTicket {
+  url: string;
+  expiresAt: string;
+  mime: string;
+  filename: string;
+  bytes: number;
+  previewMode: AttachmentPreviewMode;
+}
+
+export interface AttachmentPromoteInput {
+  tmpKey: string;
+  finalKey: string;
+  expectBytes: number;
+  expectSha256?: string;
+}
+
+export interface AttachmentStageLocalStreamInput {
+  tmpKey: string;
+  finalKey?: string;
+  uploadId?: string;
+  canAcceptUpload?: (uploadId: string) => boolean;
+  source: NodeJS.ReadableStream;
+  expectBytes: number;
+  expectSha256: string;
+}
+
+export interface AttachmentSweepSummary {
+  expiredPendingDeleted: number;
+  expiredBlobsDeleted: number;
+  redactedPurged: number;
+  redactedFailed: number;
+  tmpOrphansDeleted: number;
+}
+
+export interface ShowAttachmentView {
+  refType: "attachment";
+  ref: string;
+  attachment: {
+    id: string;
+    entryId: string;
+    realmId: string;
+    realmPath: string;
+    ordinal: number;
+    filename: string;
+    mime: string;
+    channel: AttachmentChannel;
+    bytes: number;
+    sha256: string;
+    previewMode: AttachmentPreviewMode;
+    createdBy: string;
+    createdAt: string;
+  };
+  content: string;
+  window: ShowWindow;
+  downloadHint: string;
 }

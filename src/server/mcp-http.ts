@@ -110,7 +110,7 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
 
   server.tool(
     "mind_show",
-    "[read] Inspect any ref: /realm (brief), kind:name (object brief + optional with), rec_/sea_ (bounded window), or file:/realm/path.",
+    "[read] Inspect any ref: /realm (brief), kind:name (object brief + optional with), rec_/sea_/att_ (bounded window), or file:/realm/path.",
     {
       ref: z.string(),
       with: z.array(z.string()).optional(),

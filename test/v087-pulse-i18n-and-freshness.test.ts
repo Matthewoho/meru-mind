@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CLIENT_JS_SOURCE,
   DEFAULT_SHELL_JS,
+  LocalFsDriveAdapter,
   MindPulseStore,
   PULSE_SNAPSHOT_VERSION,
   RemoteMindSurface,
@@ -530,12 +531,14 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
   });
 
   it("2. Live end-to-end equivalence invariant across ALL 20 surface operations", async () => {
+    const homeDir = makeTempDir("meru-v087-live-20ops-");
     const srv = await startMindServer({
-      homeDir: makeTempDir("meru-v087-live-20ops-"),
+      homeDir,
       host: "127.0.0.1",
       port: 0,
       enableVector: false,
       accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
     });
     openServers.push(srv);
 
@@ -1015,12 +1018,14 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
   });
 
   it("5. Visibility boundaries: confidential entries omit kind/title in detail; drive read_file hides detail+summary from ledger-only viewers", async () => {
+    const homeDir = makeTempDir("meru-v087-vis-");
     const srv = await startMindServer({
-      homeDir: makeTempDir("meru-v087-vis-"),
+      homeDir,
       host: "127.0.0.1",
       port: 0,
       enableVector: false,
       accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
     });
     openServers.push(srv);
 
@@ -1798,12 +1803,14 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     fs.writeFileSync(snapPath, JSON.stringify(tamperedSnapshot), "utf8");
 
     // Start live server loading the tampered snapshot -> GET /v1/pulse MUST return 200 (never 500)!
+    // Pass LocalFsDriveAdapter explicitly because this test verifies Drive-enabled admin vs ledger-only mount isolation.
     const srv2 = await startMindServer({
       homeDir,
       host: "127.0.0.1",
       port: 0,
       enableVector: false,
       accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
     });
     openServers.push(srv2);
 
@@ -2780,12 +2787,14 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     };
     fs.writeFileSync(path.join(homeDir, "pulse-snapshot.json"), JSON.stringify(snap), "utf8");
 
+    // Pass LocalFsDriveAdapter explicitly because this test verifies Drive-enabled admin vs ledger-only mount clamping.
     const srv2 = await startMindServer({
       homeDir,
       host: "127.0.0.1",
       port: 0,
       enableVector: false,
       accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
     });
     openServers.push(srv2);
 

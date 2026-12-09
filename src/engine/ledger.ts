@@ -12,6 +12,7 @@ import {
   resolveWriteAccess,
 } from "../policy.js";
 import type {
+  AttachmentStoragePort,
   BlobPort,
   DbPort,
   DrivePort,
@@ -21,19 +22,24 @@ import {
   MindError,
   type AccessScope,
   type Actor,
+  type AttachmentInput,
+  type AttachmentSweepSummary,
   type DriveFileContent,
   type DriveFileMeta,
+  type EntryAttachmentRecord,
   type LedgerRecord,
   type MountScope,
   type MovedEntryItem,
   type MoveEntriesResult,
   type Organization,
   type OrgPolicy,
+  type PendingUploadRecord,
   type Realm,
   type RealmArchiveResult,
   type RealmMount,
   type RealmUnarchiveResult,
   type RecordKind,
+  type RedactInput,
   type RedactResult,
   type SeabedEntry,
   type SeabedKind,
@@ -41,6 +47,14 @@ import {
   type SupersedeChainResult,
   type TokenWriteScope,
 } from "../types.js";
+import {
+  appendAttachmentText,
+  attachmentBlocklistKey,
+  normalizeAttachmentMime,
+  OPAQUE_UPLOAD_NOT_FOUND,
+  PENDING_UPLOAD_TTL_MS,
+  validateAttachmentInputs,
+} from "./attachments.js";
 import {
   formatLocalRetryFlagParts,
   formatLosslessShellArg,
@@ -229,13 +243,659 @@ export function isAllowedSupersedeKind(
 export const DEFAULT_ROOT_REALM_SCOPE =
   "Include: org-wide rules and decisions that bind every realm. Exclude: anything a child realm owns.";
 
+export interface PrepareAndPromoteAttachmentsParams {
+  db: DbPort;
+  storage: AttachmentStoragePort;
+  orgId: string;
+  actor: Actor;
+  viewerRealmId: string;
+  targetRealmId: string;
+  assetKind: "ledger" | "rule" | "seabed";
+  sensitivity: Sensitivity;
+  attachments?: AttachmentInput[];
+  idempotencyKey?: string | null;
+  writeScope?: TokenWriteScope;
+  allowRedactedReingest?: boolean;
+  nowIso?: string;
+}
+
+const VERIFIED_PROMOTION_PROOF = Symbol("meru.verifiedPromotionProof");
+
+type VerifiedPromotionProofMap = Map<
+  string,
+  { storageKey: string; expectedBytes: number; sha256: string }
+>;
+
+interface AttachmentTxInternalContext {
+  readonly fromAsync: true;
+  readonly [VERIFIED_PROMOTION_PROOF]?: VerifiedPromotionProofMap;
+  idempotentHit: boolean;
+  semanticRetryPendingRows: PendingUploadRecord[];
+}
+
+export interface PreparedAttachmentsResult {
+  normalizedAttachments: AttachmentInput[];
+  tmpKeysToCleanup: string[];
+  [VERIFIED_PROMOTION_PROOF]?: VerifiedPromotionProofMap;
+}
+
+/**
+ * Out-of-transaction preflight and idempotent storage promotion for entry attachments.
+ * Runs strictly BEFORE `BEGIN IMMEDIATE` so no network/filesystem I/O happens inside SQLite locks.
+ * If the subsequent SQLite transaction fails, no rollback compensation is needed: pending rows stay
+ * unconsumed, promoted bytes remain at their pre-allocated final key, retries succeed idempotently,
+ * and abandoned uploads are swept after 24 hours.
+ */
+export async function prepareAndPromoteAttachments(
+  params: PrepareAndPromoteAttachmentsParams,
+): Promise<PreparedAttachmentsResult> {
+  const normalizedAttachments = validateAttachmentInputs(params.attachments);
+  if (normalizedAttachments.length === 0) {
+    return { normalizedAttachments: [], tmpKeysToCleanup: [] };
+  }
+  if (params.sensitivity === "secret") {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Secret entries cannot accept file attachments",
+    );
+  }
+
+  const actor = validateActor(params.actor);
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const idempotencyKey = normalizeIdempotencyKey(
+    params.idempotencyKey ?? undefined,
+  );
+  const allowRedacted =
+    params.allowRedactedReingest === true && actor.kind === "human";
+
+  const realms = params.db.listRealms();
+  const mounts = params.db.listMounts();
+  const orgPolicy = params.db.getOrg(params.orgId)?.policy ?? "tree";
+  const writePolicyInput = {
+    realms,
+    mounts,
+    actor,
+    viewerRealmId: params.viewerRealmId,
+    targetRealmId: params.targetRealmId,
+    assetKind: params.assetKind,
+    orgPolicy,
+    writeScope: params.writeScope ?? "self",
+    category: (params.assetKind === "rule" ? "admin" : "content") as
+      | "admin"
+      | "content",
+  };
+  // Check write permission WITHOUT archive freeze BEFORE idempotency lookup so archived-realm replays succeed.
+  assertWritePermission(writePolicyInput);
+
+  if (idempotencyKey) {
+    assertValidIdempotencyKeyChars(idempotencyKey);
+    const existingKey = params.db.getIdempotencyKey(
+      params.orgId,
+      idempotencyKey,
+    );
+    if (existingKey) {
+      // If any incoming uploadId is an unconsumed reservation owned by this actor,
+      // verify real uploaded bytes exist BEFORE letting the existing-key replay/mismatch branch run
+      // (eliminates pre-upload idempotency/blocklist probes while preserving post-GC exact replays).
+      for (const att of normalizedAttachments) {
+        const row = params.db.getPendingUpload(att.uploadId);
+        if (
+          row &&
+          row.orgId === params.orgId &&
+          row.actorId === actor.id &&
+          row.boundRealmId === params.viewerRealmId &&
+          row.consumedAt === null
+        ) {
+          if (row.expiresAt <= nowIso) {
+            throw new MindError("NOT_FOUND", OPAQUE_UPLOAD_NOT_FOUND);
+          }
+          if (
+            params.storage.hasStagedObject ||
+            params.storage.hasCommittedObject
+          ) {
+            const hasBytes =
+              (params.storage.hasStagedObject?.(
+                row.tmpKey,
+                row.expectedBytes,
+              ) ??
+                false) ||
+              (params.storage.hasCommittedObject?.(
+                row.storageKey,
+                row.expectedBytes,
+              ) ??
+                false);
+            if (!hasBytes) {
+              throw new MindError(
+                "INVALID_INPUT",
+                "Uploaded file not found; upload bytes before writing entry",
+              );
+            }
+          } else {
+            try {
+              await params.storage.promote({
+                tmpKey: row.tmpKey,
+                finalKey: row.storageKey,
+                expectBytes: row.expectedBytes,
+                expectSha256: row.declaredSha256,
+              });
+            } catch (err) {
+              if (err instanceof MindError && err.code === "NOT_FOUND") {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  "Uploaded file not found; upload bytes before writing entry",
+                );
+              }
+              throw err;
+            }
+          }
+        }
+      }
+      return { normalizedAttachments, tmpKeysToCleanup: [] };
+    }
+  }
+
+  // Not an existing-key replay: enforce archive freeze BEFORE promoting any bytes.
+  assertWriteAccess(writePolicyInput);
+
+  const toPromote: PendingUploadRecord[] = [];
+  for (const att of normalizedAttachments) {
+    const row = params.db.getPendingUpload(att.uploadId);
+    if (
+      !row ||
+      row.orgId !== params.orgId ||
+      row.actorId !== actor.id ||
+      row.boundRealmId !== params.viewerRealmId ||
+      row.consumedAt !== null ||
+      row.expiresAt <= nowIso
+    ) {
+      throw new MindError("NOT_FOUND", OPAQUE_UPLOAD_NOT_FOUND);
+    }
+    toPromote.push(row);
+  }
+
+  const tmpKeysToCleanup: string[] = [];
+  const promotionProof: VerifiedPromotionProofMap = new Map();
+  for (const row of toPromote) {
+    // Promote FIRST: local staging only publishes <tmpKey> after SHA-256 verification,
+    // so succeeding here proves possession of the real plaintext bytes before checking blocklist.
+    await params.storage.promote({
+      tmpKey: row.tmpKey,
+      finalKey: row.storageKey,
+      expectBytes: row.expectedBytes,
+      expectSha256: row.declaredSha256,
+    });
+    promotionProof.set(row.uploadId, {
+      storageKey: row.storageKey,
+      expectedBytes: row.expectedBytes,
+      sha256: row.declaredSha256,
+    });
+    tmpKeysToCleanup.push(row.tmpKey);
+  }
+
+  // Zero hash-only blocklist oracle: check redacted_blocklist ONLY AFTER verified bytes exist.
+  if (!allowRedacted) {
+    for (const row of toPromote) {
+      if (
+        params.db.isContentShaBlocked(
+          params.orgId,
+          attachmentBlocklistKey(row.declaredSha256),
+        )
+      ) {
+        throw new MindError("ACCESS_DENIED", REDACTED_CONTENT_BLOCKED_MSG, {
+          reason: "redacted_blocklist",
+          try: REDACTED_CONTENT_TRY_HINT,
+        });
+      }
+    }
+  }
+
+  return {
+    normalizedAttachments,
+    tmpKeysToCleanup,
+    [VERIFIED_PROMOTION_PROOF]: promotionProof,
+  };
+}
+
+const PURE_SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const pendingSweepCursors = new WeakMap<
+  DbPort,
+  { expiresAt: string; uploadId: string }
+>();
+const redactedSweepCursors = new WeakMap<
+  DbPort,
+  { redactedAt: string; id: string }
+>();
+
+/**
+ * DB-driven lazy attachment garbage collector (zero background timers).
+ * Intended to run once on startup and at most once per hour on upload creation:
+ * 1. Scans expired `pending_uploads` rows (`expires_at <= now`); for unconsumed rows atomically
+ *    claims the reservation in SQLite before deleting BOTH `tmp_key` and `storage_key` so
+ *    concurrent writes cannot commit a row under cleanup and failed deletes are retried.
+ *    Persists the sweep cursor across runs (and scans newest rows on bounded runs) so
+ *    persistently failing reservations never starve newer expired reservations.
+ *    Consumed rows only drop the DB tracking row (never touching committed blob bytes).
+ * 2. Retries deleting `entry_blobs` where `redacted_at IS NOT NULL AND purged_at IS NULL`,
+ *    persisting the sweep cursor across runs so persistently failing rows never starve later blobs.
+ * 3. Sweeps orphaned local `tmp/` files (including `.part_*`) older than 24h (no-op on S3).
+ */
+export async function sweepAttachments(
+  db: DbPort,
+  storage: AttachmentStoragePort,
+  nowMs: number = Date.now(),
+  options?: {
+    batchLimit?: number;
+    tmpOlderThanMs?: number;
+    maxPendingBatches?: number;
+    maxRedactedBatches?: number;
+  },
+): Promise<AttachmentSweepSummary> {
+  const nowIso = new Date(nowMs).toISOString();
+  const batchLimit = Math.max(1, options?.batchLimit ?? 100);
+  const rawMaxPendingBatches = options?.maxPendingBatches ?? 10;
+  const isUnboundedPending =
+    rawMaxPendingBatches === Number.POSITIVE_INFINITY;
+  const maxPendingBatches = isUnboundedPending
+    ? Number.POSITIVE_INFINITY
+    : Math.max(1, Math.floor(rawMaxPendingBatches));
+
+  const attemptedPendingIds = new Set<string>();
+  let expiredPendingDeleted = 0;
+  let expiredBlobsDeleted = 0;
+
+  const attemptPendingBatch = async (
+    rows: PendingUploadRecord[],
+  ): Promise<number> => {
+    let attemptedNow = 0;
+    for (const row of rows) {
+      if (attemptedPendingIds.has(row.uploadId)) continue;
+      attemptedPendingIds.add(row.uploadId);
+      attemptedNow += 1;
+      if (row.consumedAt !== null) {
+        if (db.deletePendingUpload(row.uploadId, false)) {
+          expiredPendingDeleted += 1;
+        }
+        continue;
+      }
+      // Atomically fence the unconsumed reservation in SQLite before touching storage.
+      if (!db.claimPendingUploadForCleanup(row.uploadId)) {
+        continue;
+      }
+      const tmpOk = await storage.delete(row.tmpKey).catch(() => false);
+      const finalOk = await storage.delete(row.storageKey).catch(() => false);
+      if (tmpOk && finalOk && db.deletePendingUpload(row.uploadId, true)) {
+        expiredPendingDeleted += 1;
+        expiredBlobsDeleted += 1;
+      }
+    }
+    return attemptedNow;
+  };
+
+  // On bounded sweeps with >= 2 batches (including right after restart when the in-memory
+  // cursor is empty), reserve 1 batch to scan the newest expired rows (`DESC`)
+  // so newly expired reservations are attempted immediately instead of starving behind old failures.
+  let forwardPendingBudget = maxPendingBatches;
+  if (Number.isFinite(maxPendingBatches) && maxPendingBatches >= 2) {
+    const newestExpired = db.listExpiredPendingUploads(
+      nowIso,
+      batchLimit,
+      undefined,
+      "desc",
+    );
+    if (newestExpired.length > 0) {
+      await attemptPendingBatch(newestExpired);
+    }
+    forwardPendingBudget = maxPendingBatches - 1;
+  }
+
+  let pendingCursor: { expiresAt: string; uploadId: string } | undefined =
+    isUnboundedPending ? undefined : pendingSweepCursors.get(db);
+  let pendingWrapped = false;
+  let forwardPendingAttempted = 0;
+  for (let i = 0; i < forwardPendingBudget; i += 1) {
+    const candidates = db.listExpiredPendingUploads(
+      nowIso,
+      batchLimit,
+      pendingCursor,
+      "asc",
+    );
+    if (candidates.length === 0) {
+      pendingSweepCursors.delete(db);
+      if (
+        !isUnboundedPending &&
+        pendingCursor !== undefined &&
+        !pendingWrapped &&
+        forwardPendingAttempted === 0
+      ) {
+        pendingCursor = undefined;
+        pendingWrapped = true;
+        i -= 1;
+        continue;
+      }
+      break;
+    }
+    forwardPendingAttempted += await attemptPendingBatch(candidates);
+    const last = candidates[candidates.length - 1]!;
+    if (candidates.length < batchLimit) {
+      pendingSweepCursors.delete(db);
+      break;
+    }
+    pendingCursor = { expiresAt: last.expiresAt, uploadId: last.uploadId };
+    if (!isUnboundedPending) {
+      pendingSweepCursors.set(db, pendingCursor);
+    }
+  }
+
+  let redactedPurged = 0;
+  let redactedFailed = 0;
+  const rawMaxRedactedBatches = options?.maxRedactedBatches ?? 20;
+  const isUnboundedRedacted =
+    rawMaxRedactedBatches === Number.POSITIVE_INFINITY;
+  const maxRedactedBatches = isUnboundedRedacted
+    ? Number.POSITIVE_INFINITY
+    : Math.max(1, Math.floor(rawMaxRedactedBatches));
+  const attemptedRedactedIds = new Set<string>();
+
+  const attemptRedactedBatch = async (
+    blobs: EntryAttachmentRecord[],
+  ): Promise<number> => {
+    let attemptedNow = 0;
+    for (const blob of blobs) {
+      if (attemptedRedactedIds.has(blob.id)) continue;
+      attemptedRedactedIds.add(blob.id);
+      attemptedNow += 1;
+      const deleted = await storage.delete(blob.storageKey).catch(() => false);
+      if (deleted) {
+        db.markEntryBlobPurged(blob.id, nowIso);
+        redactedPurged += 1;
+      } else {
+        redactedFailed += 1;
+      }
+    }
+    return attemptedNow;
+  };
+
+  // On bounded sweeps with >= 2 batches (including right after restart when the in-memory
+  // cursor is empty), reserve 1 batch to scan the newest unpurged redacted rows (`DESC`)
+  // so newly redacted blobs are attempted immediately instead of starving behind old failures.
+  let forwardBatchBudget = maxRedactedBatches;
+  if (Number.isFinite(maxRedactedBatches) && maxRedactedBatches >= 2) {
+    const newestUnpurged = db.listUnpurgedRedactedEntryBlobs(
+      batchLimit,
+      undefined,
+      "desc",
+    );
+    if (newestUnpurged.length > 0) {
+      await attemptRedactedBatch(newestUnpurged);
+    }
+    forwardBatchBudget = maxRedactedBatches - 1;
+  }
+
+  let redactedCursor: { redactedAt: string; id: string } | undefined =
+    isUnboundedRedacted ? undefined : redactedSweepCursors.get(db);
+  let wrappedAround = false;
+  let forwardAttempted = 0;
+  for (let i = 0; i < forwardBatchBudget; i += 1) {
+    const unpurged = db.listUnpurgedRedactedEntryBlobs(
+      batchLimit,
+      redactedCursor,
+      "asc",
+    );
+    if (unpurged.length === 0) {
+      redactedSweepCursors.delete(db);
+      if (
+        !isUnboundedRedacted &&
+        redactedCursor !== undefined &&
+        !wrappedAround &&
+        forwardAttempted === 0
+      ) {
+        redactedCursor = undefined;
+        wrappedAround = true;
+        i -= 1;
+        continue;
+      }
+      break;
+    }
+    forwardAttempted += await attemptRedactedBatch(unpurged);
+    const last = unpurged[unpurged.length - 1]!;
+    if (!last.redactedAt || unpurged.length < batchLimit) {
+      redactedSweepCursors.delete(db);
+      break;
+    }
+    redactedCursor = { redactedAt: last.redactedAt, id: last.id };
+    if (!isUnboundedRedacted) {
+      redactedSweepCursors.set(db, redactedCursor);
+    }
+  }
+
+  const tmpOlderThanMs = options?.tmpOlderThanMs ?? PENDING_UPLOAD_TTL_MS;
+  const tmpOrphansDeleted = await storage.sweepTmp(tmpOlderThanMs);
+
+  return {
+    expiredPendingDeleted,
+    expiredBlobsDeleted,
+    redactedPurged,
+    redactedFailed,
+    tmpOrphansDeleted,
+  };
+}
+
 export class LedgerEngine {
   constructor(
     private readonly db: DbPort,
     private readonly blobs: BlobPort,
     private readonly drive: DrivePort,
     _embedder?: EmbedderPort,
+    private readonly attachmentStorage?: AttachmentStoragePort,
   ) {}
+
+  private loadPendingUploadsForTx(params: {
+    orgId: string;
+    actorId: string;
+    boundRealmId: string;
+    attachments: AttachmentInput[];
+    allowRedacted: boolean;
+    promotionProof?: VerifiedPromotionProofMap;
+  }): PendingUploadRecord[] {
+    if (!params.promotionProof) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Entries with attachments require async appendRecord/captureSeabed with verified promotion",
+      );
+    }
+    const pendingList: PendingUploadRecord[] = [];
+    for (const att of params.attachments) {
+      const pending = this.db.getPendingUpload(att.uploadId);
+      if (
+        !pending ||
+        pending.orgId !== params.orgId ||
+        pending.actorId !== params.actorId ||
+        pending.boundRealmId !== params.boundRealmId
+      ) {
+        throw new MindError("NOT_FOUND", OPAQUE_UPLOAD_NOT_FOUND);
+      }
+      const proof = params.promotionProof.get(pending.uploadId);
+      if (
+        !proof ||
+        proof.storageKey !== pending.storageKey ||
+        proof.expectedBytes !== pending.expectedBytes ||
+        proof.sha256 !== pending.declaredSha256
+      ) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Attachment upload lacks verified promotion proof",
+        );
+      }
+      if (
+        this.attachmentStorage?.hasCommittedObject &&
+        !this.attachmentStorage.hasCommittedObject(
+          pending.storageKey,
+          pending.expectedBytes,
+        )
+      ) {
+        throw new MindError(
+          "NOT_FOUND",
+          "Uploaded attachment bytes not found; complete the upload before writing the entry",
+        );
+      }
+      if (
+        !params.allowRedacted &&
+        this.db.isContentShaBlocked(
+          params.orgId,
+          attachmentBlocklistKey(pending.declaredSha256),
+        )
+      ) {
+        throw new MindError("ACCESS_DENIED", REDACTED_CONTENT_BLOCKED_MSG, {
+          reason: "redacted_blocklist",
+          try: REDACTED_CONTENT_TRY_HINT,
+        });
+      }
+      pendingList.push(pending);
+    }
+    return pendingList;
+  }
+
+  private consumeAndInsertEntryBlobsTx(params: {
+    orgId: string;
+    actorId: string;
+    boundRealmId: string;
+    entryId: string;
+    now: string;
+    attachments: AttachmentInput[];
+    pendingList: PendingUploadRecord[];
+    promotionProof?: VerifiedPromotionProofMap;
+  }): EntryAttachmentRecord[] {
+    const proofMap = params.promotionProof;
+    if (!proofMap) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Entries with attachments require async appendRecord/captureSeabed with verified promotion",
+      );
+    }
+    const inserted: EntryAttachmentRecord[] = [];
+    for (let idx = 0; idx < params.attachments.length; idx += 1) {
+      const attInput = params.attachments[idx]!;
+      const pending = params.pendingList[idx]!;
+      const proof = proofMap.get(pending.uploadId);
+      if (
+        !proof ||
+        proof.storageKey !== pending.storageKey ||
+        proof.expectedBytes !== pending.expectedBytes ||
+        proof.sha256 !== pending.declaredSha256
+      ) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Attachment upload lacks verified promotion proof",
+        );
+      }
+      if (
+        this.attachmentStorage?.hasCommittedObject &&
+        !this.attachmentStorage.hasCommittedObject(
+          pending.storageKey,
+          pending.expectedBytes,
+        )
+      ) {
+        throw new MindError(
+          "NOT_FOUND",
+          "Uploaded attachment bytes not found; complete the upload before writing the entry",
+        );
+      }
+      const consumed = this.db.consumePendingUploadCas({
+        uploadId: pending.uploadId,
+        orgId: params.orgId,
+        actorId: params.actorId,
+        boundRealmId: params.boundRealmId,
+        consumedAt: params.now,
+        consumedEntryId: params.entryId,
+        nowIso: params.now,
+      });
+      if (!consumed) {
+        throw new MindError("NOT_FOUND", OPAQUE_UPLOAD_NOT_FOUND);
+      }
+      const normMime = normalizeAttachmentMime(pending.mime);
+      const blobRow: EntryAttachmentRecord = {
+        id: makeId("att"),
+        orgId: params.orgId,
+        entryId: params.entryId,
+        ordinal: idx,
+        storageKey: pending.storageKey,
+        filename: pending.filename,
+        mime: normMime.mime,
+        channel: normMime.channel,
+        bytes: pending.expectedBytes,
+        sha256: pending.declaredSha256,
+        companionText: attInput.caption,
+        createdBy: params.actorId,
+        createdAt: params.now,
+        redactedAt: null,
+        purgedAt: null,
+      };
+      this.db.insertEntryBlob(blobRow);
+      inserted.push(blobRow);
+    }
+    return inserted;
+  }
+
+  private matchPendingAttachmentsSemantic(params: {
+    orgId: string;
+    actorId: string;
+    boundRealmId: string;
+    entryId: string;
+    incoming: AttachmentInput[];
+    nowIso: string;
+  }): PendingUploadRecord[] | null {
+    if (params.incoming.length === 0) return null;
+    const existingBlobs = this.db.listEntryBlobsByEntryId(params.entryId, true);
+    if (existingBlobs.length !== params.incoming.length) return null;
+    const matchedPending: PendingUploadRecord[] = [];
+    for (let i = 0; i < params.incoming.length; i += 1) {
+      const att = params.incoming[i]!;
+      const blob = existingBlobs[i]!;
+      if (blob.redactedAt !== null) return null;
+      const pending = this.db.getPendingUpload(att.uploadId);
+      if (
+        !pending ||
+        pending.orgId !== params.orgId ||
+        pending.actorId !== params.actorId ||
+        pending.boundRealmId !== params.boundRealmId ||
+        pending.consumedAt !== null ||
+        pending.expiresAt <= params.nowIso
+      ) {
+        return null;
+      }
+      if (
+        pending.declaredSha256 !== blob.sha256 ||
+        pending.expectedBytes !== blob.bytes ||
+        normalizeAttachmentMime(pending.mime).mime !== blob.mime ||
+        pending.filename !== blob.filename ||
+        att.caption !== blob.companionText
+      ) {
+        return null;
+      }
+      matchedPending.push(pending);
+    }
+    return matchedPending;
+  }
+
+  private async cleanupRedundantRetryUploads(
+    rows: PendingUploadRecord[],
+  ): Promise<void> {
+    if (!this.attachmentStorage || rows.length === 0) return;
+    for (const row of rows) {
+      // Atomically fence the reservation in SQLite BEFORE touching storage so no concurrent
+      // `consumePendingUploadCas` can commit this uploadId while its files are being deleted.
+      if (!this.db.claimPendingUploadForCleanup(row.uploadId)) continue;
+      const okTmp = await this.attachmentStorage
+        .delete(row.tmpKey)
+        .catch(() => false);
+      const okFinal = await this.attachmentStorage
+        .delete(row.storageKey)
+        .catch(() => false);
+      if (okTmp && okFinal) {
+        this.db.deletePendingUpload(row.uploadId, true);
+      }
+    }
+  }
 
   private getOrgPolicy(orgId: string | undefined): OrgPolicy {
     if (!orgId) return "tree";
@@ -1197,7 +1857,36 @@ export class LedgerEngine {
     preserveExactText?: boolean;
     /** Explicit human-only override to allow writing content matching redacted_blocklist */
     allowRedactedReingest?: boolean;
+    /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+    attachments?: AttachmentInput[];
   }): SeabedEntry {
+    return this.captureSeabedSyncInternal(params, undefined);
+  }
+
+  private captureSeabedSyncInternal(
+    params: {
+      actor: Actor;
+      viewerRealmId: string;
+      targetRealmId?: string;
+      kind: SeabedKind;
+      topicId?: string | null;
+      text: string;
+      blobContent?: Buffer | string;
+      sourceRef?: string | null;
+      metadata?: Record<string, unknown>;
+      objectIds?: string[];
+      resourceTags?: string[];
+      occurredAt?: string | null;
+      originSessionId?: string | null;
+      sensitivity?: Sensitivity;
+      idempotencyKey?: string;
+      writeScope?: TokenWriteScope;
+      preserveExactText?: boolean;
+      allowRedactedReingest?: boolean;
+      attachments?: AttachmentInput[];
+    },
+    internalCtx?: AttachmentTxInternalContext,
+  ): SeabedEntry {
     const actor = validateActor(params.actor);
     if (!VALID_SEABED_KINDS.has(params.kind)) {
       throw new MindError(
@@ -1206,12 +1895,32 @@ export class LedgerEngine {
       );
     }
     const sensitivity = validateSensitivity(params.sensitivity);
-    const idempotencyKey = normalizeIdempotencyKey(params.idempotencyKey);
+    const idempotencyKey = normalizeIdempotencyKey(
+      params.idempotencyKey ?? undefined,
+    );
     const targetRealmId = params.targetRealmId ?? params.viewerRealmId;
+    const normalizedAttachments = validateAttachmentInputs(params.attachments);
+    if (normalizedAttachments.length > 0 && !internalCtx?.fromAsync) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Entries with attachments require async appendRecord/captureSeabed with verified promotion",
+      );
+    }
+    if (normalizedAttachments.length > 0 && sensitivity === "secret") {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Secret entries cannot accept file attachments",
+      );
+    }
 
     const trimmedText = params.text.trim();
     const text = params.preserveExactText ? params.text : trimmedText;
-    if (!params.preserveExactText && !trimmedText && !params.blobContent) {
+    if (
+      !params.preserveExactText &&
+      !trimmedText &&
+      !params.blobContent &&
+      normalizedAttachments.length === 0
+    ) {
       throw new MindError(
         "INVALID_INPUT",
         "Seabed entry requires non-empty text or blobContent",
@@ -1250,6 +1959,14 @@ export class LedgerEngine {
           metadata,
           ...(objectIds.length > 0 ? { objectIds } : {}),
           ...(resourceTags.length > 0 ? { resourceTags } : {}),
+          ...(normalizedAttachments.length > 0
+            ? {
+                attachments: normalizedAttachments.map((a) => ({
+                  uploadId: a.uploadId,
+                  caption: a.caption,
+                })),
+              }
+            : {}),
           occurredAt: explicitOccurredAt,
           originSessionId: params.originSessionId ?? null,
           sensitivity,
@@ -1330,10 +2047,7 @@ export class LedgerEngine {
               "Entry not found in visible scope",
             );
           }
-          if (
-            existingKey.targetTable !== "seabed_entries" ||
-            existingKey.payloadHash !== payloadHash
-          ) {
+          if (existingKey.targetTable !== "seabed_entries") {
             throw new MindError(
               "IDEMPOTENCY_MISMATCH",
               `Idempotency key "${idempotencyKey}" already exists with a different payload`,
@@ -1346,7 +2060,66 @@ export class LedgerEngine {
               "Entry not found in visible scope",
             );
           }
-          return existingEntry;
+          if (existingKey.payloadHash === payloadHash) {
+            if (internalCtx) internalCtx.idempotentHit = true;
+            return existingEntry;
+          }
+          if (
+            normalizedAttachments.length > 0 &&
+            canWriteExistingSeabed &&
+            existingEntry.redactedAt === null &&
+            existingEntry.sensitivity !== "secret"
+          ) {
+            const existingObjIds = this.db
+              .listObjectIdsForEntry(existingEntry.id, existingEntry.orgId)
+              .sort();
+            const existingTags = this.db
+              .listResourceTagsForEntry(existingEntry.id, existingEntry.orgId)
+              .sort();
+            const occurredAtMatches = hasExplicitNullOccurredAt
+              ? existingEntry.occurredAt === null
+              : explicitOccurredAt !== null
+                ? existingEntry.occurredAt === explicitOccurredAt
+                : existingEntry.occurredAt === existingEntry.createdAt;
+            const fieldsMatch =
+              existingKey.realmId === targetRealmId &&
+              existingEntry.kind === params.kind &&
+              (existingEntry.topicId ?? null) === (params.topicId ?? null) &&
+              existingEntry.text === text &&
+              (existingEntry.blobSha256 ?? null) === pendingBlobSha256 &&
+              (existingEntry.sourceRef ?? null) === sourceRef &&
+              computePayloadHash(existingEntry.metadata) ===
+                computePayloadHash(metadata) &&
+              existingObjIds.length === objectIds.length &&
+              existingObjIds.every((id, idx) => id === objectIds[idx]) &&
+              existingTags.length === resourceTags.length &&
+              existingTags.every((t, idx) => t === resourceTags[idx]) &&
+              occurredAtMatches &&
+              (existingEntry.originSessionId ?? null) ===
+                (params.originSessionId ?? null) &&
+              existingEntry.sensitivity === sensitivity;
+            const matchedPending = fieldsMatch
+              ? this.matchPendingAttachmentsSemantic({
+                  orgId: viewerRealm.orgId,
+                  actorId: actor.id,
+                  boundRealmId: params.viewerRealmId,
+                  entryId: existingEntry.id,
+                  incoming: normalizedAttachments,
+                  nowIso: new Date().toISOString(),
+                })
+              : null;
+            if (matchedPending) {
+              if (internalCtx) {
+                internalCtx.idempotentHit = true;
+                internalCtx.semanticRetryPendingRows = matchedPending;
+              }
+              return existingEntry;
+            }
+          }
+          throw new MindError(
+            "IDEMPOTENCY_MISMATCH",
+            `Idempotency key "${idempotencyKey}" already exists with a different payload`,
+          );
         }
       }
 
@@ -1370,11 +2143,11 @@ export class LedgerEngine {
       if (!allowRedacted) {
         const textSha = trimmedText ? computeSeabedContentSha256(trimmedText) : null;
         const exactTextSha = text ? sha256Bytes(text) : null;
-        const metaSha =
-          typeof metadata.contentSha256 === "string" &&
-          metadata.contentSha256.trim()
+        const rawMetaSha =
+          typeof metadata.contentSha256 === "string"
             ? metadata.contentSha256.trim()
-            : null;
+            : "";
+        const metaSha = PURE_SHA256_HEX_RE.test(rawMetaSha) ? rawMetaSha : null;
         if (
           (textSha !== null &&
             this.db.isContentShaBlocked(targetRealm.orgId, textSha)) ||
@@ -1414,6 +2187,18 @@ export class LedgerEngine {
         }
       }
 
+      const pendingAttachments =
+        normalizedAttachments.length > 0
+          ? this.loadPendingUploadsForTx({
+              orgId: targetRealm.orgId,
+              actorId: actor.id,
+              boundRealmId: params.viewerRealmId,
+              attachments: normalizedAttachments,
+              allowRedacted,
+              promotionProof: internalCtx?.[VERIFIED_PROMOTION_PROOF],
+            })
+          : [];
+
       let blobSha256: string | null = null;
       if (params.blobContent !== undefined) {
         blobSha256 = this.blobs.put(params.blobContent).sha256;
@@ -1445,6 +2230,20 @@ export class LedgerEngine {
       };
 
       this.db.insertSeabedEntry(entry);
+
+      const insertedAttachments =
+        normalizedAttachments.length > 0
+          ? this.consumeAndInsertEntryBlobsTx({
+              orgId: entry.orgId,
+              actorId: actor.id,
+              boundRealmId: params.viewerRealmId,
+              entryId: entry.id,
+              now,
+              attachments: normalizedAttachments,
+              pendingList: pendingAttachments,
+              promotionProof: internalCtx?.[VERIFIED_PROMOTION_PROOF],
+            })
+          : [];
 
       for (const objId of objectIds) {
         this.db.insertEntryObject({
@@ -1482,7 +2281,7 @@ export class LedgerEngine {
         kind: entry.kind,
         occurredAt: entry.occurredAt,
         title: `${entry.kind}:${entry.topicId ?? entry.realmId}`,
-        body: entry.text,
+        body: appendAttachmentText(entry.text, insertedAttachments),
         sensitivity: entry.sensitivity,
         queuedAt: now,
       });
@@ -1521,8 +2320,62 @@ export class LedgerEngine {
     preserveExactText?: boolean;
     /** Explicit human-only override to allow writing content matching redacted_blocklist */
     allowRedactedReingest?: boolean;
+    /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+    attachments?: AttachmentInput[];
   }): Promise<SeabedEntry> {
-    return this.captureSeabedSync(params);
+    let tmpKeysToCleanup: string[] = [];
+    let promotionProof: VerifiedPromotionProofMap | undefined;
+    if (params.attachments && params.attachments.length > 0) {
+      if (!this.attachmentStorage) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Attachment storage is not configured",
+        );
+      }
+      const targetRealmId = params.targetRealmId ?? params.viewerRealmId;
+      const orgId =
+        this.db.getRealm(targetRealmId)?.orgId ??
+        this.db.getRealm(params.viewerRealmId)?.orgId;
+      if (orgId) {
+        const prepared = await prepareAndPromoteAttachments({
+          db: this.db,
+          storage: this.attachmentStorage,
+          orgId,
+          actor: params.actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId,
+          assetKind: "seabed",
+          sensitivity: validateSensitivity(params.sensitivity),
+          attachments: params.attachments,
+          idempotencyKey: params.idempotencyKey,
+          writeScope: params.writeScope,
+          allowRedactedReingest: params.allowRedactedReingest,
+        });
+        tmpKeysToCleanup = prepared.tmpKeysToCleanup;
+        promotionProof = prepared[VERIFIED_PROMOTION_PROOF];
+      }
+    }
+    const internalCtx: AttachmentTxInternalContext = {
+      fromAsync: true,
+      [VERIFIED_PROMOTION_PROOF]: promotionProof,
+      idempotentHit: false,
+      semanticRetryPendingRows: [],
+    };
+    const entry = this.captureSeabedSyncInternal(params, internalCtx);
+    if (
+      internalCtx.idempotentHit &&
+      internalCtx.semanticRetryPendingRows.length > 0
+    ) {
+      await this.cleanupRedundantRetryUploads(
+        internalCtx.semanticRetryPendingRows,
+      );
+    }
+    if (tmpKeysToCleanup.length > 0 && this.attachmentStorage) {
+      for (const tmpKey of tmpKeysToCleanup) {
+        await this.attachmentStorage.delete(tmpKey).catch(() => {});
+      }
+    }
+    return entry;
   }
 
   // ---- Ledger Records (Truth Source 2) ----
@@ -1560,7 +2413,45 @@ export class LedgerEngine {
     writeScope?: TokenWriteScope;
     /** Explicit human-only override to allow writing content matching redacted_blocklist */
     allowRedactedReingest?: boolean;
+    /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+    attachments?: AttachmentInput[];
   }): LedgerRecord {
+    return this.appendRecordSyncInternal(params, undefined);
+  }
+
+  private appendRecordSyncInternal(
+    params: {
+      actor: Actor;
+      viewerRealmId: string;
+      targetRealmId?: string;
+      thingId?: string | null;
+      kind: RecordKind;
+      extKind?: string | null;
+      title: string;
+      payload?: Record<string, unknown>;
+      refs?: string[];
+      externalRef?: string | null;
+      sourceRef?: string | null;
+      objectIds?: string[];
+      resourceTags?: string[];
+      aboutExplicitNone?: boolean;
+      retryAboutRefs?: string[];
+      retryStrictAbout?: boolean;
+      retryIdempotencyKey?: string;
+      retryLocalActor?: LocalActorRetryFlags;
+      supersedesId?: string | null;
+      supersedesIds?: string[];
+      initialStatus?: "active" | "superseded";
+      occurredAt?: string | null;
+      originSessionId?: string | null;
+      sensitivity?: Sensitivity;
+      idempotencyKey?: string;
+      writeScope?: TokenWriteScope;
+      allowRedactedReingest?: boolean;
+      attachments?: AttachmentInput[];
+    },
+    internalCtx?: AttachmentTxInternalContext,
+  ): LedgerRecord {
     const actor = validateActor(params.actor);
     if (!VALID_RECORD_KINDS.has(params.kind)) {
       throw new MindError(
@@ -1576,8 +2467,23 @@ export class LedgerEngine {
       );
     }
     const sensitivity = validateSensitivity(params.sensitivity);
-    const idempotencyKey = normalizeIdempotencyKey(params.idempotencyKey);
+    const idempotencyKey = normalizeIdempotencyKey(
+      params.idempotencyKey ?? undefined,
+    );
     const targetRealmId = params.targetRealmId ?? params.viewerRealmId;
+    const normalizedAttachments = validateAttachmentInputs(params.attachments);
+    if (normalizedAttachments.length > 0 && !internalCtx?.fromAsync) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Entries with attachments require async appendRecord/captureSeabed with verified promotion",
+      );
+    }
+    if (normalizedAttachments.length > 0 && sensitivity === "secret") {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Secret entries cannot accept file attachments",
+      );
+    }
 
     const title = params.title.trim();
     if (!title) {
@@ -1641,6 +2547,14 @@ export class LedgerEngine {
           ...(objectIds.length > 0 ? { objectIds } : {}),
           ...(resourceTags.length > 0 ? { resourceTags } : {}),
           ...(aboutExplicitNone ? { aboutExplicitNone: true } : {}),
+          ...(normalizedAttachments.length > 0
+            ? {
+                attachments: normalizedAttachments.map((a) => ({
+                  uploadId: a.uploadId,
+                  caption: a.caption,
+                })),
+              }
+            : {}),
           supersedesId: supersedesList[0] ?? null,
           ...(supersedesList.length > 1 ? { supersedesIds: supersedesList } : {}),
           ...(initialStatus !== "active" ? { initialStatus } : {}),
@@ -1724,10 +2638,7 @@ export class LedgerEngine {
               "Entry not found in visible scope",
             );
           }
-          if (
-            existingKey.targetTable !== "records" ||
-            existingKey.payloadHash !== payloadHash
-          ) {
+          if (existingKey.targetTable !== "records") {
             throw new MindError(
               "IDEMPOTENCY_MISMATCH",
               `Idempotency key "${idempotencyKey}" already exists with a different payload`,
@@ -1740,7 +2651,98 @@ export class LedgerEngine {
               "Entry not found in visible scope",
             );
           }
-          return existingRecord;
+          if (existingKey.payloadHash === payloadHash) {
+            if (internalCtx) internalCtx.idempotentHit = true;
+            return existingRecord;
+          }
+          if (
+            normalizedAttachments.length > 0 &&
+            existingRecord.redactedAt === null &&
+            existingRecord.status !== "retracted" &&
+            existingRecord.sensitivity !== "secret"
+          ) {
+            const canWriteExistingRecord =
+              resolveWriteAccess({
+                realms,
+                mounts,
+                actor,
+                viewerRealmId: params.viewerRealmId,
+                targetRealmId: existingKey.realmId,
+                assetKind: existingRecord.kind === "rule" ? "rule" : "ledger",
+                orgPolicy,
+                writeScope: params.writeScope ?? "self",
+                category: existingRecord.kind === "rule" ? "admin" : "content",
+              }) === "write";
+            if (canWriteExistingRecord) {
+              const existingObjIds = this.db
+                .listObjectIdsForEntry(existingRecord.id, existingRecord.orgId)
+                .sort();
+              const existingTags = this.db
+                .listResourceTagsForEntry(existingRecord.id, existingRecord.orgId)
+                .sort();
+              const expectedThingId =
+                params.kind === "thing"
+                  ? (params.thingId ?? existingRecord.id)
+                  : (params.thingId ?? null);
+              const existingInitialStatus =
+                existingRecord.status === "superseded" &&
+                existingRecord.supersededById === null
+                  ? "superseded"
+                  : "active";
+              const occurredAtMatches = hasExplicitNullOccurredAt
+                ? existingRecord.occurredAt === null
+                : explicitOccurredAt !== null
+                  ? existingRecord.occurredAt === explicitOccurredAt
+                  : existingRecord.occurredAt === existingRecord.createdAt;
+              const fieldsMatch =
+                existingKey.realmId === targetRealmId &&
+                (existingRecord.thingId ?? null) === expectedThingId &&
+                existingRecord.kind === params.kind &&
+                (existingRecord.extKind ?? null) === extKind &&
+                existingRecord.title === title &&
+                computePayloadHash(existingRecord.payload) ===
+                  computePayloadHash(payload) &&
+                existingRecord.refs.length === refs.length &&
+                existingRecord.refs.every((r, idx) => r === refs[idx]) &&
+                (existingRecord.externalRef ?? null) === externalRef &&
+                (existingRecord.sourceRef ?? null) === sourceRef &&
+                existingObjIds.length === objectIds.length &&
+                existingObjIds.every((id, idx) => id === objectIds[idx]) &&
+                existingTags.length === resourceTags.length &&
+                existingTags.every((t, idx) => t === resourceTags[idx]) &&
+                Boolean(existingRecord.aboutExplicitNone) === aboutExplicitNone &&
+                existingRecord.supersedesIds.length === supersedesList.length &&
+                existingRecord.supersedesIds.every(
+                  (id, idx) => id === supersedesList[idx],
+                ) &&
+                existingInitialStatus === initialStatus &&
+                occurredAtMatches &&
+                (existingRecord.originSessionId ?? null) ===
+                  (params.originSessionId ?? null) &&
+                existingRecord.sensitivity === sensitivity;
+              const matchedPending = fieldsMatch
+                ? this.matchPendingAttachmentsSemantic({
+                    orgId: viewerRealm.orgId,
+                    actorId: actor.id,
+                    boundRealmId: params.viewerRealmId,
+                    entryId: existingRecord.id,
+                    incoming: normalizedAttachments,
+                    nowIso: new Date().toISOString(),
+                  })
+                : null;
+              if (matchedPending) {
+                if (internalCtx) {
+                  internalCtx.idempotentHit = true;
+                  internalCtx.semanticRetryPendingRows = matchedPending;
+                }
+                return existingRecord;
+              }
+            }
+          }
+          throw new MindError(
+            "IDEMPOTENCY_MISMATCH",
+            `Idempotency key "${idempotencyKey}" already exists with a different payload`,
+          );
         }
       }
 
@@ -1764,11 +2766,13 @@ export class LedgerEngine {
         params.allowRedactedReingest === true && actor.kind === "human";
       if (!allowRedacted) {
         const recordSha = computeRecordContentSha256(title, payload);
-        const payloadContentSha =
-          typeof payload.contentSha256 === "string" &&
-          payload.contentSha256.trim()
+        const rawPayloadContentSha =
+          typeof payload.contentSha256 === "string"
             ? payload.contentSha256.trim()
-            : null;
+            : "";
+        const payloadContentSha = PURE_SHA256_HEX_RE.test(rawPayloadContentSha)
+          ? rawPayloadContentSha
+          : null;
         if (
           this.db.isContentShaBlocked(targetRealm.orgId, recordSha) ||
           (payloadContentSha !== null &&
@@ -1993,6 +2997,18 @@ export class LedgerEngine {
         );
       }
 
+      const pendingAttachments =
+        normalizedAttachments.length > 0
+          ? this.loadPendingUploadsForTx({
+              orgId: targetRealm.orgId,
+              actorId: actor.id,
+              boundRealmId: params.viewerRealmId,
+              attachments: normalizedAttachments,
+              allowRedacted,
+              promotionProof: internalCtx?.[VERIFIED_PROMOTION_PROOF],
+            })
+          : [];
+
       const id = makeId("rec");
       const thingId =
         params.kind === "thing"
@@ -2033,6 +3049,20 @@ export class LedgerEngine {
       };
 
       this.db.insertRecord(record);
+
+      const insertedAttachments =
+        normalizedAttachments.length > 0
+          ? this.consumeAndInsertEntryBlobsTx({
+              orgId: record.orgId,
+              actorId: actor.id,
+              boundRealmId: params.viewerRealmId,
+              entryId: record.id,
+              now,
+              attachments: normalizedAttachments,
+              pendingList: pendingAttachments,
+              promotionProof: internalCtx?.[VERIFIED_PROMOTION_PROOF],
+            })
+          : [];
 
       for (const objId of objectIds) {
         this.db.insertEntryObject({
@@ -2078,7 +3108,10 @@ export class LedgerEngine {
         });
       }
 
-      const payloadText = buildRecordFtsBody(record.payload);
+      const payloadText = appendAttachmentText(
+        buildRecordFtsBody(record.payload),
+        insertedAttachments,
+      );
 
       // 5. Synchronous FTS5 + vec_pending + change_log in the same transaction (zero sync embed())
       this.upsertFtsSync({
@@ -2142,8 +3175,62 @@ export class LedgerEngine {
     writeScope?: TokenWriteScope;
     /** Explicit human-only override to allow writing content matching redacted_blocklist */
     allowRedactedReingest?: boolean;
+    /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+    attachments?: AttachmentInput[];
   }): Promise<LedgerRecord> {
-    return this.appendRecordSync(params);
+    let tmpKeysToCleanup: string[] = [];
+    let promotionProof: VerifiedPromotionProofMap | undefined;
+    if (params.attachments && params.attachments.length > 0) {
+      if (!this.attachmentStorage) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Attachment storage is not configured",
+        );
+      }
+      const targetRealmId = params.targetRealmId ?? params.viewerRealmId;
+      const orgId =
+        this.db.getRealm(targetRealmId)?.orgId ??
+        this.db.getRealm(params.viewerRealmId)?.orgId;
+      if (orgId) {
+        const prepared = await prepareAndPromoteAttachments({
+          db: this.db,
+          storage: this.attachmentStorage,
+          orgId,
+          actor: params.actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId,
+          assetKind: params.kind === "rule" ? "rule" : "ledger",
+          sensitivity: validateSensitivity(params.sensitivity),
+          attachments: params.attachments,
+          idempotencyKey: params.idempotencyKey,
+          writeScope: params.writeScope,
+          allowRedactedReingest: params.allowRedactedReingest,
+        });
+        tmpKeysToCleanup = prepared.tmpKeysToCleanup;
+        promotionProof = prepared[VERIFIED_PROMOTION_PROOF];
+      }
+    }
+    const internalCtx: AttachmentTxInternalContext = {
+      fromAsync: true,
+      [VERIFIED_PROMOTION_PROOF]: promotionProof,
+      idempotentHit: false,
+      semanticRetryPendingRows: [],
+    };
+    const record = this.appendRecordSyncInternal(params, internalCtx);
+    if (
+      internalCtx.idempotentHit &&
+      internalCtx.semanticRetryPendingRows.length > 0
+    ) {
+      await this.cleanupRedundantRetryUploads(
+        internalCtx.semanticRetryPendingRows,
+      );
+    }
+    if (tmpKeysToCleanup.length > 0 && this.attachmentStorage) {
+      for (const tmpKey of tmpKeysToCleanup) {
+        await this.attachmentStorage.delete(tmpKey).catch(() => {});
+      }
+    }
+    return record;
   }
 
   // ---- Identity Anchors (Reusing records.kind = 'thing' + external_ref, no separate things table) ----
@@ -2371,12 +3458,7 @@ export class LedgerEngine {
 
   // ---- Full-Chain Redact (Human-Only Withdrawal + Blob Refcount + FTS Optimize + WAL Checkpoint) ----
 
-  redact(params: {
-    actor: Actor;
-    entryId: string;
-    reason?: string;
-    viewerRealmId?: string;
-  }): RedactResult {
+  redact(params: RedactInput): RedactResult {
     const actor = validateActor(params.actor);
     if (actor.kind !== "human") {
       throw new MindError(
@@ -2418,6 +3500,18 @@ export class LedgerEngine {
       const contentHashes = new Set<string>();
       let blobSha256: string | null = null;
 
+      // Collect non-redacted entry attachment hashes under domain-separated `att:<sha256>` keys
+      // so non-attachment hash checks (e.g. `/v1/import/verify`) can never probe redacted attachments.
+      const activeEntryAttachments = this.db.listEntryBlobsByEntryId(
+        entryId,
+        false,
+      );
+      for (const att of activeEntryAttachments) {
+        if (att.sha256) {
+          contentHashes.add(attachmentBlocklistKey(att.sha256));
+        }
+      }
+
       if (rec) {
         sourceRef =
           rec.sourceRef?.trim() ||
@@ -2428,7 +3522,7 @@ export class LedgerEngine {
         contentHashes.add(computeRecordContentSha256(rec.title, rec.payload));
         if (
           typeof rec.payload.contentSha256 === "string" &&
-          rec.payload.contentSha256.trim()
+          PURE_SHA256_HEX_RE.test(rec.payload.contentSha256.trim())
         ) {
           contentHashes.add(rec.payload.contentSha256.trim());
         }
@@ -2447,7 +3541,7 @@ export class LedgerEngine {
         }
         if (
           typeof s.metadata.contentSha256 === "string" &&
-          s.metadata.contentSha256.trim()
+          PURE_SHA256_HEX_RE.test(s.metadata.contentSha256.trim())
         ) {
           contentHashes.add(s.metadata.contentSha256.trim());
         }
@@ -2462,12 +3556,35 @@ export class LedgerEngine {
         });
       }
 
-      // Remove target from FTS5, sqlite-vec, vec_pending, entry_objects, resource_tags, and sanitize change_log suffixes
+      // Remove target from FTS5, sqlite-vec, vec_pending, entry_objects, resource_tags, entry_blobs, and sanitize change_log suffixes
       this.db.deleteFtsItem(entryId);
       this.db.deleteVectorItem(entryId);
       this.db.deleteEntryObjectsByEntry(entryId);
       this.db.deleteResourceTagsByEntry(entryId);
       this.db.redactChangeLogForEntry(entryId);
+
+      const redactedAttachments = this.db.redactEntryBlobsForEntry(entryId, now);
+      const pendingDeleteMap = new Map<
+        string,
+        { attId: string; storageKey: string }
+      >();
+      for (const att of redactedAttachments) {
+        if (att.purgedAt === null) {
+          pendingDeleteMap.set(att.id, {
+            attId: att.id,
+            storageKey: att.storageKey,
+          });
+        }
+      }
+      for (const att of this.db.listEntryBlobsByEntryId(entryId, true)) {
+        if (att.redactedAt !== null && att.purgedAt === null) {
+          pendingDeleteMap.set(att.id, {
+            attId: att.id,
+            storageKey: att.storageKey,
+          });
+        }
+      }
+      const pendingDeleteAttachmentKeys = Array.from(pendingDeleteMap.values());
 
       // Clear state_label & state_evidence_id on inactive objects citing this evidence record
       // (preserves state='inactive' and state_since; never resurrects to active)
@@ -2504,12 +3621,28 @@ export class LedgerEngine {
       }
 
       // Blob reference count check across seabed_entries and drive_files
-      // (actual disk deletion happens AFTER transaction COMMIT so a rollback never orphans DB refs)
+      // (actual disk deletion happens AFTER transaction COMMIT so a rollback never orphans DB refs).
+      // Global refcount decides deletion; residual display strictly filters drive paths to visible realms.
       const residualSet = new Set<string>();
+      const visibleDriveRealmIds =
+        params.visibleDriveRealmIds ?? new Set<string>([realmId]);
+      let hiddenDriveRefs = 0;
+      const seenDriveKeys = new Set<string>();
+      const addDriveResidual = (df: DriveFileMeta) => {
+        const key = `${df.realmId}/${df.relPath}@v${df.version}`;
+        if (seenDriveKeys.has(key)) return;
+        seenDriveKeys.add(key);
+        if (visibleDriveRealmIds.has(df.realmId)) {
+          residualSet.add(`drive://${key}`);
+        } else {
+          hiddenDriveRefs += 1;
+        }
+      };
+
       if (blobSha256) {
         const refs = this.db.countBlobReferences(blobSha256);
         for (const df of refs.driveFiles) {
-          residualSet.add(`drive://${df.realmId}/${df.relPath}@v${df.version}`);
+          addDriveResidual(df);
         }
         if (refs.seabedCount === 0 && refs.driveFiles.length === 0) {
           blobToDelete = blobSha256;
@@ -2524,8 +3657,11 @@ export class LedgerEngine {
           parsedDriveRef.relPath,
         );
         if (df) {
-          residualSet.add(`drive://${df.realmId}/${df.relPath}@v${df.version}`);
+          addDriveResidual(df);
         }
+      }
+      if (hiddenDriveRefs > 0) {
+        residualSet.add(`drive://(+${hiddenDriveRefs} outside visible scope)`);
       }
       residualLocations.push(...Array.from(residualSet).sort());
 
@@ -2564,6 +3700,9 @@ export class LedgerEngine {
         blobToDelete,
         blocklistRecorded: true,
         residualLocations,
+        ...(pendingDeleteAttachmentKeys.length > 0
+          ? { pendingDeleteAttachmentKeys }
+          : {}),
       };
     });
 

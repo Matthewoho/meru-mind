@@ -803,16 +803,16 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     expect(api.buildUrlFromState()).toBe("/eng?actor=bot-alice");
   });
 
-  it("3. Release hard-budget gate: Schema v17 (31 core tables, 37 core indexes, 0 sqlite_stat%), PULSE_SNAPSHOT_VERSION=5, MCP 7 tools <= 6000 chars, SKILL.md 25 lines, version 0.8.17 parity", async () => {
+  it("3. Release hard-budget gate: Schema v18 (33 core tables, 38 core indexes, 0 sqlite_stat%), PULSE_SNAPSHOT_VERSION=5, MCP 7 tools <= 6000 chars, SKILL.md 25 lines, version 0.9.0 parity", async () => {
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.8.17");
-    expect(MERU_MIND_VERSION).toBe("0.8.17");
+    expect(pkg.version).toBe("0.9.0");
+    expect(MERU_MIND_VERSION).toBe("0.9.0");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.8.17"',
+      'return "0.9.0"',
     );
 
     const homeDir = makeTempDir("meru-v0815-schema-");
@@ -831,7 +831,7 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
       const migrations = db
         .prepare("SELECT MAX(version) AS v FROM schema_migrations")
         .get() as { v: number };
-      expect(migrations.v).toBe(17);
+      expect(migrations.v).toBe(18);
 
       const coreTables = db
         .prepare(
@@ -847,8 +847,8 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
         .prepare(`SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'`)
         .all();
 
-      expect(coreTables.length).toBe(31);
-      expect(coreIndexes.length).toBe(37);
+      expect(coreTables.length).toBe(33);
+      expect(coreIndexes.length).toBe(38);
       expect(statTables).toHaveLength(0);
     } finally {
       db.close();

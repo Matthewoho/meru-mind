@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   assertWriteAccess,
   assertWritePermission,
@@ -7,6 +8,17 @@ import {
 } from "./policy.js";
 import type { MindEngine } from "./index.js";
 import type { DbPort } from "./ports.js";
+import {
+  downloadTicketTtlSec,
+  MAX_UNCONSUMED_BYTES_PER_ACTOR,
+  MAX_UNCONSUMED_UPLOADS_PER_ACTOR,
+  normalizeAttachmentMime,
+  PENDING_UPLOAD_TTL_MS,
+  sanitizeAttachmentFilename,
+  UPLOAD_TICKET_TTL_SEC,
+  validateAttachmentInputs,
+  validateSha256Hex,
+} from "./engine/attachments.js";
 import {
   OPAQUE_ENTRY_NOT_FOUND,
   OPAQUE_OBJECT_NOT_FOUND,
@@ -26,7 +38,10 @@ import {
   createVisibilityHelpers,
   filterVisibleChangeFrames,
 } from "./engine/visibility.js";
-import { assertValidIdempotencyKeyChars } from "./engine/ledger.js";
+import {
+  assertValidIdempotencyKeyChars,
+  sweepAttachments,
+} from "./engine/ledger.js";
 import { assertNoAccidentalSecret } from "./engine/secret-guard.js";
 import {
   assertRequireAboutDeclared,
@@ -64,6 +79,7 @@ import type {
   SurfaceChangesParams,
   SurfaceCreateObjectInput,
   SurfaceCreateRealmInput,
+  SurfaceCreateUploadTicketInput,
   SurfaceUpdateRealmInput,
   SurfaceCreateTokenInput,
   SurfaceCreateTokenResult,
@@ -90,6 +106,7 @@ import type {
 import {
   MindError,
   type AccessScope,
+  type AttachmentDownloadTicket,
   type AuthTokenPublic,
   type ChangeLogEntry,
   type ChangesResult,
@@ -119,6 +136,7 @@ import {
   type ShowSupersedeChainResult,
   type TokenWriteScope,
   type TreeResult,
+  type UploadTicketResult,
   type VerifyImportInput,
   type VerifyImportResult,
   type WhoamiResult,
@@ -137,6 +155,56 @@ export interface LocalMindSurfaceOptions {
   storeDescriptor?: { path: string; localOnly: boolean };
   /** Whether close() closes the underlying MindEngine (default: false when engine is shared by server) */
   ownsEngine?: boolean;
+  /** Whether isolated HTML/SVG preview sandboxing is permitted for this deployment (default: false, fail-closed) */
+  sandboxAllowed?: boolean;
+}
+
+const ATTACHMENT_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const lastAttachmentSweepByDb = new WeakMap<DbPort, number>();
+
+/**
+ * Records that DB-driven lazy attachment sweeping ran at `nowMs` for this DB instance
+ * so subsequent `createUploadTicket` calls throttle sweeps to at most once per hour (zero timers).
+ */
+export function markAttachmentsSwept(db: DbPort, nowMs: number = Date.now()): void {
+  lastAttachmentSweepByDb.set(db, nowMs);
+}
+
+/**
+ * Post-commit attachment storage purge shared by `LocalMindSurface.redact` and direct CLI `redact`.
+ * Strips internal `storageKey`s from the returned `RedactResult` and records any failed purge
+ * under `residualLocations` as `attachment:<attId>`.
+ */
+export async function finalizeRedactedAttachments(
+  engine: Pick<MindEngine, "db" | "attachmentStorage">,
+  res: RedactResult,
+): Promise<RedactResult> {
+  const pending = res.pendingDeleteAttachmentKeys ?? [];
+  let residualLocations = res.residualLocations;
+  if (pending.length > 0) {
+    const purgedAt = new Date().toISOString();
+    const extraResiduals: string[] = [];
+    for (const item of pending) {
+      const deleted = await engine.attachmentStorage
+        .delete(item.storageKey)
+        .catch(() => false);
+      if (deleted) {
+        engine.db.markEntryBlobPurged(item.attId, purgedAt);
+      } else {
+        extraResiduals.push(`attachment:${item.attId}`);
+      }
+    }
+    if (extraResiduals.length > 0) {
+      residualLocations = Array.from(
+        new Set([...residualLocations, ...extraResiduals]),
+      ).sort();
+    }
+  }
+  const { pendingDeleteAttachmentKeys: _internalKeys, ...publicRes } = res;
+  return {
+    ...publicRes,
+    residualLocations,
+  };
 }
 
 /**
@@ -173,6 +241,7 @@ export class LocalMindSurface implements MindSurface {
   private readonly workRegistry: WorkProviderRegistry;
   private readonly ownsWakeBusSubscription: (() => void) | null;
   private readonly ownsEngine: boolean;
+  private readonly sandboxAllowed: boolean;
   private readonly defaultWorkspaceHint: string | null;
   private readonly storeDescriptor: { path: string; localOnly: boolean };
   private lastReadSeq = 0;
@@ -183,6 +252,7 @@ export class LocalMindSurface implements MindSurface {
     this.workRegistry =
       options.workRegistry ?? WorkProviderRegistry.createDefault();
     this.ownsEngine = options.ownsEngine ?? false;
+    this.sandboxAllowed = Boolean(options.sandboxAllowed);
     this.defaultWorkspaceHint = options.defaultWorkspaceHint ?? null;
     this.storeDescriptor = options.storeDescriptor ?? {
       path: options.engine.homeDir,
@@ -424,6 +494,7 @@ export class LocalMindSurface implements MindSurface {
       includeDescendantSeabed,
       includeStaleNarrative: params.includeStaleNarrative,
       scopeCeiling: ctx.scope,
+      sandboxAllowed: this.sandboxAllowed,
     });
     this.updateLastReadSeq(ctx.scope);
     return res;
@@ -645,6 +716,7 @@ export class LocalMindSurface implements MindSurface {
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
       retryContext: writeRetryContext,
+      deferArchiveCheck: true,
     });
 
     const refreshedScope =
@@ -749,6 +821,7 @@ export class LocalMindSurface implements MindSurface {
       occurredAt: params.occurredAt,
       sensitivity: params.sensitivity,
       explicitIdempotencyKey: params.idempotencyKey,
+      attachments: params.attachments,
     });
 
     const echo = await buildWriteEcho({
@@ -835,12 +908,20 @@ export class LocalMindSurface implements MindSurface {
     }
     assertValidIdempotencyKeyChars(params.idempotencyKey);
 
-    const text = params.text.trim();
-    if (!text) {
+    const normalizedAttachments = validateAttachmentInputs(params.attachments);
+    if (normalizedAttachments.length > 0 && params.sensitivity === "secret") {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Secret entries cannot accept file attachments",
+      );
+    }
+
+    const text = (params.text ?? "").trim();
+    if (!text && normalizedAttachments.length === 0) {
       throw new MindError("INVALID_INPUT", "Raw seabed text cannot be empty");
     }
     assertNoAccidentalSecret({
-      texts: [text],
+      texts: [text, ...normalizedAttachments.map((a) => a.caption)],
       sensitivity: params.sensitivity ?? "internal",
       surfaceHint:
         'Remove the credential value or re-run with --sensitivity secret',
@@ -863,6 +944,7 @@ export class LocalMindSurface implements MindSurface {
       isExplicitlyBound,
       explicitIn: params.in,
       workspaceMarkerRef: params.workspaceHint ?? this.defaultWorkspaceHint,
+      deferArchiveCheck: true,
     });
 
     return this.engine.ledger.captureSeabed({
@@ -877,6 +959,9 @@ export class LocalMindSurface implements MindSurface {
       sensitivity: params.sensitivity,
       idempotencyKey: params.idempotencyKey,
       writeScope: this.effectiveWriteScope(),
+      ...(normalizedAttachments.length > 0
+        ? { attachments: normalizedAttachments }
+        : {}),
     });
   }
 
@@ -1247,12 +1332,14 @@ export class LocalMindSurface implements MindSurface {
         );
       }
     }
-    return this.engine.ledger.redact({
+    const res = this.engine.ledger.redact({
       actor: this.principal.actor,
       entryId,
       reason,
       viewerRealmId: this.principal.boundRealmId,
+      visibleDriveRealmIds: new Set(ctx.scope.readableDriveIds),
     });
+    return finalizeRedactedAttachments(this.engine, res);
   }
 
   async createRealm(params: SurfaceCreateRealmInput): Promise<Realm> {
@@ -1850,6 +1937,200 @@ export class LocalMindSurface implements MindSurface {
       principalId: this.principal.actor.id,
       realmId: targetRealm.id,
     });
+  }
+
+  async createUploadTicket(
+    params: SurfaceCreateUploadTicketInput,
+  ): Promise<UploadTicketResult> {
+    this.assertNotWeakenedCookie(
+      "upload attachment",
+      'meru-mind write --title "<title>" --body "<body>" --attach <path> --attach-caption "<caption>"',
+    );
+    const ctx = this.resolveScopeContext(false);
+
+    if (ctx.org.policy === "tree") {
+      assertWriteAccess({
+        realms: ctx.realms,
+        mounts: ctx.mounts,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        targetRealmId: this.principal.boundRealmId,
+        assetKind: "ledger",
+        orgPolicy: ctx.org.policy,
+        writeScope: this.effectiveWriteScope(),
+        category: "content",
+        scope: ctx.scope,
+      });
+    } else {
+      assertWritePermission({
+        realms: ctx.realms,
+        mounts: ctx.mounts,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        targetRealmId: this.principal.boundRealmId,
+        assetKind: "ledger",
+        orgPolicy: ctx.org.policy,
+        writeScope: this.effectiveWriteScope(),
+        category: "content",
+        scope: ctx.scope,
+      });
+    }
+
+    const filename = sanitizeAttachmentFilename(params.filename);
+    if (typeof params.mime !== "string" || !params.mime.trim()) {
+      throw new MindError("INVALID_INPUT", "Attachment mime is required");
+    }
+    const norm = normalizeAttachmentMime(params.mime);
+    if (
+      typeof params.bytes !== "number" ||
+      !Number.isSafeInteger(params.bytes) ||
+      params.bytes < 0
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Attachment bytes must be a non-negative integer",
+      );
+    }
+    if (params.bytes > this.engine.maxAttachmentBytes) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Attachment exceeds maximum size of ${this.engine.maxAttachmentBytes} bytes (got ${params.bytes})`,
+        { maxBytes: this.engine.maxAttachmentBytes },
+      );
+    }
+    const sha256 = validateSha256Hex(params.sha256);
+
+    // DB-driven lazy sweep at most once per hour (zero background timers)
+    const nowMs = Date.now();
+    const lastSweep = lastAttachmentSweepByDb.get(this.engine.db) ?? 0;
+    if (nowMs - lastSweep >= ATTACHMENT_SWEEP_INTERVAL_MS) {
+      lastAttachmentSweepByDb.set(this.engine.db, nowMs);
+      await sweepAttachments(
+        this.engine.db,
+        this.engine.attachmentStorage,
+        nowMs,
+      ).catch(() => {});
+    }
+
+    const allocated = this.engine.db.transaction(() => {
+      const nowIso = new Date(nowMs).toISOString();
+      const stats = this.engine.db.getActorUnconsumedUploadStats(
+        ctx.org.id,
+        this.principal.actor.id,
+        nowIso,
+      );
+      if (stats.count >= MAX_UNCONSUMED_UPLOADS_PER_ACTOR) {
+        throw new MindError(
+          "CONFLICT",
+          `Unconsumed attachment upload limit reached (${stats.count}/${MAX_UNCONSUMED_UPLOADS_PER_ACTOR}) for actor "${this.principal.actor.id}"`,
+          {
+            reason: "upload_quota_exceeded",
+            maxCount: MAX_UNCONSUMED_UPLOADS_PER_ACTOR,
+            currentCount: stats.count,
+          },
+        );
+      }
+      if (stats.totalBytes + params.bytes > MAX_UNCONSUMED_BYTES_PER_ACTOR) {
+        throw new MindError(
+          "CONFLICT",
+          `Unconsumed attachment byte quota exceeded for actor "${this.principal.actor.id}" (limit: ${MAX_UNCONSUMED_BYTES_PER_ACTOR} bytes)`,
+          {
+            reason: "upload_quota_exceeded",
+            maxTotalBytes: MAX_UNCONSUMED_BYTES_PER_ACTOR,
+            currentBytes: stats.totalBytes,
+          },
+        );
+      }
+
+      const uploadId = `upl_${crypto.randomBytes(8).toString("hex")}`;
+      const tmpKey = `tmp_${uploadId}`;
+      const storageKey = `blob_${crypto.randomBytes(16).toString("hex")}`;
+      const pendingExpiresAt = new Date(
+        nowMs + PENDING_UPLOAD_TTL_MS,
+      ).toISOString();
+
+      this.engine.db.insertPendingUpload({
+        uploadId,
+        orgId: ctx.org.id,
+        actorId: this.principal.actor.id,
+        boundRealmId: this.principal.boundRealmId,
+        tmpKey,
+        storageKey,
+        filename,
+        mime: norm.mime,
+        expectedBytes: params.bytes,
+        declaredSha256: sha256,
+        createdAt: nowIso,
+        expiresAt: pendingExpiresAt,
+        consumedAt: null,
+        consumedEntryId: null,
+      });
+
+      return { uploadId, tmpKey, storageKey };
+    });
+
+    const signed = this.engine.attachmentStorage.signUpload({
+      uploadId: allocated.uploadId,
+      tmpKey: allocated.tmpKey,
+      storageKey: allocated.storageKey,
+      bytes: params.bytes,
+      mime: norm.mime,
+      sha256,
+      ttlSec: UPLOAD_TICKET_TTL_SEC,
+    });
+    const expiresAt = new Date(
+      nowMs + UPLOAD_TICKET_TTL_SEC * 1000,
+    ).toISOString();
+
+    return {
+      uploadId: allocated.uploadId,
+      method: signed.method,
+      uploadUrl: signed.url,
+      headers: signed.headers,
+      expiresAt,
+      maxBytes: this.engine.maxAttachmentBytes,
+    };
+  }
+
+  async getAttachmentDownloadTicket(
+    attachmentId: string,
+    options?: { includeDescendantSeabed?: boolean; download?: boolean },
+  ): Promise<AttachmentDownloadTicket> {
+    const includeDescendantSeabed = Boolean(options?.includeDescendantSeabed);
+    const ctx = this.resolveScopeContext(includeDescendantSeabed);
+    const resolved = this.engine.sea.resolveVisibleAttachment({
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      attachmentId,
+      includeDescendantSeabed,
+      scopeCeiling: ctx.scope,
+      sandboxAllowed: this.sandboxAllowed,
+    });
+    const effectivePreviewMode =
+      options?.download === true ? "download" : resolved.previewMode;
+    const ttlSec = downloadTicketTtlSec(
+      resolved.blob.channel,
+      effectivePreviewMode,
+    );
+    const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
+    const url = this.engine.attachmentStorage.signDownload({
+      key: resolved.blob.storageKey,
+      attId: resolved.blob.id,
+      filename: resolved.blob.filename,
+      mime: resolved.blob.mime,
+      channel: resolved.blob.channel,
+      previewMode: effectivePreviewMode,
+      bytes: resolved.blob.bytes,
+      ttlSec,
+    });
+    return {
+      url,
+      expiresAt,
+      mime: resolved.blob.mime,
+      filename: resolved.blob.filename,
+      bytes: resolved.blob.bytes,
+      previewMode: effectivePreviewMode,
+    };
   }
 
   async close(): Promise<void> {

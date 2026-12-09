@@ -42,6 +42,7 @@ import {
   MindError,
   type ActorRecord,
   type ActorRole,
+  type AttachmentChannel,
   type AuthTokenRecord,
   type ChangeAssetClass,
   type ChangeCommittedEvent,
@@ -53,6 +54,7 @@ import {
   type Distillation,
   type DistillationLayer,
   type DriveFileMeta,
+  type EntryAttachmentRecord,
   type EntryObjectLink,
   type IdempotencyRecord,
   type InviteRecord,
@@ -63,6 +65,7 @@ import {
   type OidcIdentityRecord,
   type Organization,
   type OrgPolicy,
+  type PendingUploadRecord,
   type PumpChangeFrame,
   type Realm,
   type RealmMount,
@@ -95,7 +98,7 @@ export interface SqliteDbOptions {
   enableVector?: boolean;
 }
 
-export const CURRENT_SCHEMA_VERSION = 17;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
@@ -1742,6 +1745,56 @@ export class SqliteDb implements DbPort {
             `INSERT INTO schema_migrations (version, name, applied_at) VALUES (17, 'v17_v089_unfiled_three_state_and_token_about_policy', ?)`,
           )
           .run(nowV17);
+      }
+
+      // Migration v18: v0.9.0 immutable entry attachments (entry_blobs + pending_uploads, pure additive)
+      if (!applied.has(18)) {
+        const nowV18 = new Date().toISOString();
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS entry_blobs (
+            id             TEXT PRIMARY KEY,
+            org_id         TEXT NOT NULL REFERENCES orgs(id),
+            entry_id       TEXT NOT NULL,
+            ordinal        INTEGER NOT NULL,
+            storage_key    TEXT NOT NULL UNIQUE,
+            filename       TEXT NOT NULL,
+            mime           TEXT NOT NULL,
+            channel        TEXT NOT NULL CHECK (channel IN ('image','video','audio','html','file')),
+            bytes          INTEGER NOT NULL,
+            sha256         TEXT NOT NULL,
+            companion_text TEXT NOT NULL,
+            created_by     TEXT NOT NULL,
+            created_at     TEXT NOT NULL,
+            redacted_at    TEXT,
+            purged_at      TEXT,
+            UNIQUE (entry_id, ordinal)
+          );
+
+          CREATE TABLE IF NOT EXISTS pending_uploads (
+            upload_id         TEXT PRIMARY KEY,
+            org_id            TEXT NOT NULL REFERENCES orgs(id),
+            actor_id          TEXT NOT NULL,
+            bound_realm_id    TEXT NOT NULL,
+            tmp_key           TEXT NOT NULL,
+            storage_key       TEXT NOT NULL,
+            filename          TEXT NOT NULL,
+            mime              TEXT NOT NULL,
+            expected_bytes    INTEGER NOT NULL,
+            declared_sha256   TEXT NOT NULL,
+            created_at        TEXT NOT NULL,
+            expires_at        TEXT NOT NULL,
+            consumed_at       TEXT,
+            consumed_entry_id TEXT
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_pending_uploads_actor
+            ON pending_uploads(org_id, actor_id, consumed_at);
+        `);
+        this.db
+          .prepare(
+            `INSERT INTO schema_migrations (version, name, applied_at) VALUES (18, 'v18_v090_entry_attachments', ?)`,
+          )
+          .run(nowV18);
       }
 
       if (this.vecEnabled && !this.tableExists("vec_items")) {
@@ -7662,6 +7715,357 @@ export class SqliteDb implements DbPort {
     if (this.vecEnabled) {
       this.db.exec(`DELETE FROM vec_items;`);
     }
+  }
+
+  // ---- Immutable Entry Attachments & Pending Uploads (Migration v18) ----
+
+  private mapPendingUpload(row: Record<string, unknown>): PendingUploadRecord {
+    return {
+      uploadId: String(row.upload_id),
+      orgId: String(row.org_id),
+      actorId: String(row.actor_id),
+      boundRealmId: String(row.bound_realm_id),
+      tmpKey: String(row.tmp_key),
+      storageKey: String(row.storage_key),
+      filename: String(row.filename),
+      mime: String(row.mime),
+      expectedBytes: Number(row.expected_bytes),
+      declaredSha256: String(row.declared_sha256),
+      createdAt: String(row.created_at),
+      expiresAt: String(row.expires_at),
+      consumedAt: row.consumed_at === null ? null : String(row.consumed_at),
+      consumedEntryId:
+        row.consumed_entry_id === null ? null : String(row.consumed_entry_id),
+    };
+  }
+
+  private mapEntryBlob(row: Record<string, unknown>): EntryAttachmentRecord {
+    return {
+      id: String(row.id),
+      orgId: String(row.org_id),
+      entryId: String(row.entry_id),
+      ordinal: Number(row.ordinal),
+      storageKey: String(row.storage_key),
+      filename: String(row.filename),
+      mime: String(row.mime),
+      channel: String(row.channel) as AttachmentChannel,
+      bytes: Number(row.bytes),
+      sha256: String(row.sha256),
+      companionText: String(row.companion_text),
+      createdBy: String(row.created_by),
+      createdAt: String(row.created_at),
+      redactedAt: row.redacted_at === null ? null : String(row.redacted_at),
+      purgedAt: row.purged_at === null ? null : String(row.purged_at),
+    };
+  }
+
+  insertPendingUpload(row: PendingUploadRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO pending_uploads (
+           upload_id, org_id, actor_id, bound_realm_id, tmp_key, storage_key,
+           filename, mime, expected_bytes, declared_sha256,
+           created_at, expires_at, consumed_at, consumed_entry_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.uploadId,
+        row.orgId,
+        row.actorId,
+        row.boundRealmId,
+        row.tmpKey,
+        row.storageKey,
+        row.filename,
+        row.mime,
+        row.expectedBytes,
+        row.declaredSha256,
+        row.createdAt,
+        row.expiresAt,
+        row.consumedAt,
+        row.consumedEntryId,
+      );
+  }
+
+  getPendingUpload(uploadId: string): PendingUploadRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM pending_uploads WHERE upload_id = ?`)
+      .get(uploadId) as Record<string, unknown> | undefined;
+    return row ? this.mapPendingUpload(row) : null;
+  }
+
+  getActorUnconsumedUploadStats(
+    orgId: string,
+    actorId: string,
+    nowIso: string,
+  ): { count: number; totalBytes: number } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(expected_bytes), 0) AS total_bytes
+         FROM pending_uploads
+         WHERE org_id = ? AND actor_id = ? AND consumed_at IS NULL AND expires_at > ?`,
+      )
+      .get(orgId, actorId, nowIso) as
+      | { cnt?: number; total_bytes?: number }
+      | undefined;
+    return {
+      count: Number(row?.cnt ?? 0),
+      totalBytes: Number(row?.total_bytes ?? 0),
+    };
+  }
+
+  consumePendingUploadCas(params: {
+    uploadId: string;
+    orgId: string;
+    actorId: string;
+    boundRealmId: string;
+    consumedAt: string;
+    consumedEntryId: string;
+    nowIso: string;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE pending_uploads
+         SET consumed_at = ?, consumed_entry_id = ?, filename = '[CONSUMED]'
+         WHERE upload_id = ?
+           AND org_id = ?
+           AND actor_id = ?
+           AND bound_realm_id = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?`,
+      )
+      .run(
+        params.consumedAt,
+        params.consumedEntryId,
+        params.uploadId,
+        params.orgId,
+        params.actorId,
+        params.boundRealmId,
+        params.nowIso,
+      );
+    return Number(res.changes) === 1;
+  }
+
+  claimPendingUploadForCleanup(uploadId: string): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE pending_uploads
+         SET expires_at = '1970-01-01T00:00:00.000Z',
+             filename = '[CLEANUP]'
+         WHERE upload_id = ? AND consumed_at IS NULL`,
+      )
+      .run(uploadId);
+    return Number(res.changes) === 1;
+  }
+
+  insertEntryBlob(row: EntryAttachmentRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO entry_blobs (
+           id, org_id, entry_id, ordinal, storage_key, filename, mime, channel,
+           bytes, sha256, companion_text, created_by, created_at, redacted_at, purged_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.orgId,
+        row.entryId,
+        row.ordinal,
+        row.storageKey,
+        row.filename,
+        row.mime,
+        row.channel,
+        row.bytes,
+        row.sha256,
+        row.companionText,
+        row.createdBy,
+        row.createdAt,
+        row.redactedAt,
+        row.purgedAt,
+      );
+  }
+
+  listEntryBlobsByEntryId(
+    entryId: string,
+    includeRedacted = false,
+  ): EntryAttachmentRecord[] {
+    const sql = includeRedacted
+      ? `SELECT * FROM entry_blobs WHERE entry_id = ? ORDER BY ordinal ASC`
+      : `SELECT * FROM entry_blobs WHERE entry_id = ? AND redacted_at IS NULL ORDER BY ordinal ASC`;
+    const rows = this.db.prepare(sql).all(entryId) as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => this.mapEntryBlob(r));
+  }
+
+  listEntryBlobsByEntryIds(
+    entryIds: string[],
+    includeRedacted = false,
+  ): Map<string, EntryAttachmentRecord[]> {
+    const out = new Map<string, EntryAttachmentRecord[]>();
+    if (entryIds.length === 0) return out;
+    const unique = Array.from(new Set(entryIds));
+    const CHUNK = 500;
+    for (let i = 0; i < unique.length; i += CHUNK) {
+      const chunk = unique.slice(i, i + CHUNK);
+      const sql = includeRedacted
+        ? `SELECT * FROM entry_blobs WHERE entry_id IN (${placeholders(chunk.length)}) ORDER BY entry_id ASC, ordinal ASC`
+        : `SELECT * FROM entry_blobs WHERE entry_id IN (${placeholders(chunk.length)}) AND redacted_at IS NULL ORDER BY entry_id ASC, ordinal ASC`;
+      const rows = this.db.prepare(sql).all(...chunk) as Array<
+        Record<string, unknown>
+      >;
+      for (const r of rows) {
+        const mapped = this.mapEntryBlob(r);
+        let list = out.get(mapped.entryId);
+        if (!list) {
+          list = [];
+          out.set(mapped.entryId, list);
+        }
+        list.push(mapped);
+      }
+    }
+    return out;
+  }
+
+  getEntryBlobById(attId: string): EntryAttachmentRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM entry_blobs WHERE id = ?`)
+      .get(attId) as Record<string, unknown> | undefined;
+    return row ? this.mapEntryBlob(row) : null;
+  }
+
+  redactEntryBlobsForEntry(
+    entryId: string,
+    redactedAt: string,
+  ): EntryAttachmentRecord[] {
+    const existing = this.listEntryBlobsByEntryId(entryId, false);
+    if (existing.length === 0) return [];
+    this.db
+      .prepare(
+        `UPDATE entry_blobs
+         SET companion_text = '[REDACTED]',
+             filename = '[REDACTED]',
+             redacted_at = ?
+         WHERE entry_id = ? AND redacted_at IS NULL`,
+      )
+      .run(redactedAt, entryId);
+    return existing.map((row) => ({
+      ...row,
+      filename: "[REDACTED]",
+      companionText: "[REDACTED]",
+      redactedAt,
+    }));
+  }
+
+  markEntryBlobPurged(attId: string, purgedAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE entry_blobs SET purged_at = ? WHERE id = ? AND purged_at IS NULL`,
+      )
+      .run(purgedAt, attId);
+  }
+
+  countActiveEntryBlobs(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM entry_blobs WHERE redacted_at IS NULL`,
+      )
+      .get() as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  listUnpurgedRedactedEntryBlobs(
+    limit = 100,
+    after?: { redactedAt: string; id: string },
+    order: "asc" | "desc" = "asc",
+  ): EntryAttachmentRecord[] {
+    const isDesc = order === "desc";
+    const rows = after
+      ? (this.db
+          .prepare(
+            isDesc
+              ? `SELECT * FROM entry_blobs
+                 WHERE redacted_at IS NOT NULL
+                   AND purged_at IS NULL
+                   AND (redacted_at < ? OR (redacted_at = ? AND id < ?))
+                 ORDER BY redacted_at DESC, id DESC
+                 LIMIT ?`
+              : `SELECT * FROM entry_blobs
+                 WHERE redacted_at IS NOT NULL
+                   AND purged_at IS NULL
+                   AND (redacted_at > ? OR (redacted_at = ? AND id > ?))
+                 ORDER BY redacted_at ASC, id ASC
+                 LIMIT ?`,
+          )
+          .all(after.redactedAt, after.redactedAt, after.id, limit) as Array<
+          Record<string, unknown>
+        >)
+      : (this.db
+          .prepare(
+            isDesc
+              ? `SELECT * FROM entry_blobs
+                 WHERE redacted_at IS NOT NULL AND purged_at IS NULL
+                 ORDER BY redacted_at DESC, id DESC
+                 LIMIT ?`
+              : `SELECT * FROM entry_blobs
+                 WHERE redacted_at IS NOT NULL AND purged_at IS NULL
+                 ORDER BY redacted_at ASC, id ASC
+                 LIMIT ?`,
+          )
+          .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapEntryBlob(r));
+  }
+
+  listExpiredPendingUploads(
+    cutoffIso: string,
+    limit = 100,
+    after?: { expiresAt: string; uploadId: string },
+    order: "asc" | "desc" = "asc",
+  ): PendingUploadRecord[] {
+    const isDesc = order === "desc";
+    const rows = after
+      ? (this.db
+          .prepare(
+            isDesc
+              ? `SELECT * FROM pending_uploads
+                 WHERE expires_at <= ?
+                   AND (expires_at < ? OR (expires_at = ? AND upload_id < ?))
+                 ORDER BY expires_at DESC, upload_id DESC
+                 LIMIT ?`
+              : `SELECT * FROM pending_uploads
+                 WHERE expires_at <= ?
+                   AND (expires_at > ? OR (expires_at = ? AND upload_id > ?))
+                 ORDER BY expires_at ASC, upload_id ASC
+                 LIMIT ?`,
+          )
+          .all(
+            cutoffIso,
+            after.expiresAt,
+            after.expiresAt,
+            after.uploadId,
+            limit,
+          ) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            isDesc
+              ? `SELECT * FROM pending_uploads
+                 WHERE expires_at <= ?
+                 ORDER BY expires_at DESC, upload_id DESC
+                 LIMIT ?`
+              : `SELECT * FROM pending_uploads
+                 WHERE expires_at <= ?
+                 ORDER BY expires_at ASC, upload_id ASC
+                 LIMIT ?`,
+          )
+          .all(cutoffIso, limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapPendingUpload(r));
+  }
+
+  deletePendingUpload(uploadId: string, requireUnconsumed = false): boolean {
+    const sql = requireUnconsumed
+      ? `DELETE FROM pending_uploads WHERE upload_id = ? AND consumed_at IS NULL`
+      : `DELETE FROM pending_uploads WHERE upload_id = ?`;
+    const res = this.db.prepare(sql).run(uploadId);
+    return Number(res.changes) === 1;
   }
 
   getStorageBloatStats(): import("../types.js").StorageBloatStats {

@@ -16,6 +16,7 @@ import {
   MindError,
   type AccessScope,
   type Actor,
+  type AttachmentInput,
   type LedgerRecord,
   type MindObject,
   type ObjectAlias,
@@ -38,6 +39,9 @@ import {
   isAllowedSupersedeKind,
   type LedgerEngine,
 } from "./ledger.js";
+import {
+  validateAttachmentInputs,
+} from "./attachments.js";
 import {
   resolveRealmByPath,
   resolveVisibleRealm,
@@ -518,6 +522,13 @@ export interface ResolveWriteTargetParams {
   allowAliasResolution?: boolean;
   /** Optional write request intent preserved in Tier-3 AMBIGUOUS_REF retry hints. */
   retryContext?: WriteRetryContext;
+  /**
+   * When true, defers the Tier-2b workspace-marker archive freeze check to the ledger
+   * write path (`assertWriteAccess` AFTER idempotency replay resolution), so valid
+   * replays through an archived workspace-marker realm succeed while non-replay writes
+   * still fail with `CONFLICT (reason: "realm_archived")`.
+   */
+  deferArchiveCheck?: boolean;
 }
 
 export interface ResolvedWriteTarget {
@@ -574,18 +585,20 @@ export function resolveWriteTargetRealm(
         { try: "meru-mind tree /" },
       );
     }
-    const archivedBy = findEffectiveArchivedRealm(orgRealms, markerRealm.id);
-    if (archivedBy) {
-      throw new MindError(
-        "CONFLICT",
-        `Workspace marker realm "${markerRealm.path}" is archived (via "${archivedBy.path}") and frozen for writes.`,
-        {
-          reason: "realm_archived",
-          targetRealmId: markerRealm.id,
-          archivedRealmId: archivedBy.id,
-          try: `meru-mind realm unarchive ${archivedBy.path} --as-human`,
-        },
-      );
+    if (!params.deferArchiveCheck) {
+      const archivedBy = findEffectiveArchivedRealm(orgRealms, markerRealm.id);
+      if (archivedBy) {
+        throw new MindError(
+          "CONFLICT",
+          `Workspace marker realm "${markerRealm.path}" is archived (via "${archivedBy.path}") and frozen for writes.`,
+          {
+            reason: "realm_archived",
+            targetRealmId: markerRealm.id,
+            archivedRealmId: archivedBy.id,
+            try: `meru-mind realm unarchive ${archivedBy.path} --as-human`,
+          },
+        );
+      }
     }
     return {
       realm: markerRealm,
@@ -692,6 +705,8 @@ export interface SurfaceWriteParams {
   sensitivity?: Sensitivity;
   explicitIdempotencyKey?: string;
   writeScope?: TokenWriteScope;
+  /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
+  attachments?: AttachmentInput[];
   /** Human-only CLI override; NEVER exposed in MCP */
   allowRedactedReingest?: boolean;
   /** Optional clock override for deterministic bucket tests */
@@ -750,8 +765,16 @@ export async function writeEverydayConclusion(
     throw new MindError("INVALID_INPUT", "Record body cannot be empty");
   }
 
+  const normalizedAttachments = validateAttachmentInputs(params.attachments);
+  if (normalizedAttachments.length > 0 && sensitivity === "secret") {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Secret entries cannot accept file attachments",
+    );
+  }
+
   assertNoAccidentalSecret({
-    texts: [title, body],
+    texts: [title, body, ...normalizedAttachments.map((a) => a.caption)],
     sensitivity,
     surfaceHint:
       'Remove the credential value or re-run with --sensitivity secret',
@@ -832,7 +855,9 @@ export async function writeEverydayConclusion(
     const nowIso = (params.now ?? new Date()).toISOString();
     const timeSlot =
       params.occurredAt === undefined
-        ? `bucket:${nowIso.slice(0, 16)}`
+        ? normalizedAttachments.length > 0
+          ? "attachments-stable"
+          : `bucket:${nowIso.slice(0, 16)}`
         : params.occurredAt === null
           ? "null"
           : params.occurredAt.trim();
@@ -850,6 +875,17 @@ export async function writeEverydayConclusion(
       thingId: resolvedAbout.thingId ?? null,
       supersedesIds,
       refs: becauseRefs,
+      ...(normalizedAttachments.length > 0
+        ? {
+            attachments: {
+              actorId: params.actor.id,
+              items: normalizedAttachments.map((a) => ({
+                uploadId: a.uploadId,
+                caption: a.caption,
+              })),
+            },
+          }
+        : {}),
       sensitivity,
       timeSlot,
     });
@@ -884,6 +920,11 @@ export async function writeEverydayConclusion(
         });
       }
       if (existingRec.status === "superseded") {
+        // Attachment writes bind single-use uploadIds into the auto key; exact replay must stay
+        // bound to the original committed record even after a later record supersedes it.
+        if (normalizedAttachments.length > 0) {
+          break;
+        }
         // Walk forward along superseded_by_id to find the current chain head (or existingRec.id)
         let cur = existingRec;
         const visitedIds = new Set<string>([cur.id]);
@@ -932,6 +973,9 @@ export async function writeEverydayConclusion(
     idempotencyKey,
     writeScope: params.writeScope,
     allowRedactedReingest: allowHumanOverride,
+    ...(normalizedAttachments.length > 0
+      ? { attachments: normalizedAttachments }
+      : {}),
   });
 }
 

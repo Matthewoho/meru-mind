@@ -16,6 +16,7 @@ import {
   discoverWorkspaceRealmMarker,
   ejectDefaultUiShell,
   exportRecordsAsMarkdown,
+  finalizeRedactedAttachments,
   formatChangesMarkdown,
   formatCreateObjectHint,
   formatDoctorMarkdown,
@@ -86,6 +87,12 @@ import {
   type Sensitivity,
   type TokenWriteScope,
 } from "./index.js";
+import {
+  prepareAttachmentOutputPath,
+  prepareCliAttachments,
+  streamReadableToOutputFile,
+  uploadCliAttachmentsLocal,
+} from "./cli-attachments.js";
 import { runRemoteCliCommand } from "./cli-remote.js";
 import { createVisibilityHelpers } from "./engine/visibility.js";
 
@@ -130,6 +137,7 @@ const BOOLEAN_FLAGS = new Set([
   "fixtures",
   "history",
   "full",
+  "force",
   "include-descendant-seabed",
   "no-restore-drive",
   "sync-embeddings",
@@ -508,8 +516,8 @@ Examples:
   meru-mind ls /ops/service:api --history
 `,
   show: `Risk: read
-When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief), rec_/sea_ (entry), or file:/realm/path.
-Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--include-descendant-seabed]
+When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief), rec_/sea_ (entry), att_ (attachment), or file:/realm/path.
+Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--out <path> [--force]] [--include-descendant-seabed]
 Flags:
   --with <objRef>        Repeatable object ref to merge rules with (max 10; object refs only)
   --chars <N>            Character window size (default: 3500, max: 200000)
@@ -518,11 +526,14 @@ Flags:
   --full                 Show full content without window truncation
   --history              Include supersede DAG history (on record entries)
   --context <N>          Include ±N timeline replay window (integer >= 0)
+  --out <path>           Download att_<id> bytes to a local file (refuses overwrite unless --force)
+  --force                Allow --out to overwrite an existing file
   --include-descendant-seabed  Include descendant raw seabed in context
 Examples:
   meru-mind show /ops/cicd
   meru-mind show service:payment-api --with service:auth
   meru-mind show rec_0123456789abcdef --chars 1200 --history --context 5
+  meru-mind show att_0123456789abcdef --out ./artifact.png
   meru-mind show file:/ops/cicd/sop.md
 `,
   search: `Risk: read
@@ -554,7 +565,7 @@ Examples:
 `,
   write: `Risk: write
 When to use: Record a conclusion (finding, decision, claim, proposal, verdict). Rules require 'meru-mind rule add --as-human'.
-Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
+Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--because <ref>]... [--attach <path> --attach-caption <text>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
 Routing (when --in is omitted): bound realm / .meru-mind-realm -> unanimous --about owner -> /inbox (open mode).
 Flags:
   --in <realm>           Optional target writable realm (/path or realm_...); auto-routed if omitted
@@ -565,14 +576,17 @@ Flags:
   --strict-about         Reject unresolved or ambiguous --about refs before routing (zero side effects; also enabled via MERU_MIND_STRICT_ABOUT=1)
   --supersedes <entryId> Repeatable active record ID(s) to supersede atomically
   --because <ref>        Repeatable evidence/entry reference IDs
+  --attach <path>        Repeatable local file to attach (must pair 1:1 with --attach-caption; max 10)
+  --attach-caption <txt> Required searchable caption for the paired --attach file (1–20,000 chars)
   --occurred-at <iso|none> Declared ISO timestamp or 'none' for undated (default: now)
-  --sensitivity <level>  public|internal|confidential|secret (default: internal)
+  --sensitivity <level>  public|internal|confidential|secret (default: internal; secret rejects --attach)
   --idempotency-key <k>  Explicit idempotency key (default: auto-idempotent per 1-minute UTC bucket;
                          retries straddling a :59/:00 minute boundary create a second entry unless
                          explicit --occurred-at or --idempotency-key is supplied)
 Examples:
   meru-mind write --in /ops --kind decision --title "Use WAL mode" --body "Enabled SQLite WAL."
   meru-mind write --title "API timeout" --body "Raised timeout to 30s" --about service:api
+  meru-mind write --in /ops --title "Latency trace" --body "Captured flamegraph" --attach ./trace.png --attach-caption "CPU flamegraph showing hot JSON parser"
 `,
   realm: `Risk: high-risk-write (all realm mutations require --as-human in both open and tree orgs)
 When to use: Create, scope, archive/unarchive, list, or mount realms (slug is immutable; name & scope are mutable).
@@ -634,10 +648,11 @@ Examples:
   raw: `Risk: write [experimental]
 When to use: Append immutable raw seabed entries (messages, artifacts, evidence, signals) from scripts/collectors (experimental).
 Usage:
-  meru-mind raw add --in <realm> --kind <message|artifact|evidence|signal> --text <T> [--topic <id>] [--file <localPath>] [--source-ref <ref>] [--about <obj>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
+  meru-mind raw add --in <realm> --kind <message|artifact|evidence|signal> --text <T> [--topic <id>] [--attach <path> --attach-caption <text>]... [--file <localPath> (legacy)] [--source-ref <ref>] [--about <obj>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
 Examples:
   meru-mind raw add --in /ops --kind message --text "Deploy started"
   meru-mind raw add --in /ops --kind evidence --text "Benchmark log" --about service:api
+  meru-mind raw add --in /ops --kind artifact --text "Release screenshot" --attach ./shot.png --attach-caption "Canary dashboard screenshot"
 `,
   redact: `Risk: high-risk-write (human-only; --as-human required; irreversible byte purge)
 When to use: Permanently withdraw a record or seabed entry, purge indexes/blobs, and block exact re-ingestion.
@@ -1732,6 +1747,8 @@ async function main(): Promise<void> {
           "full",
           "history",
           "context",
+          "out",
+          "force",
           "include-descendant-seabed",
         ],
         "show",
@@ -1748,9 +1765,67 @@ async function main(): Promise<void> {
       if (!sub?.trim()) {
         throw new MindError(
           "INVALID_REF",
-          "show requires a <ref> argument (/realm, kind:name, rec_.../sea_..., or file:/realm/path)",
+          "show requires a <ref> argument (/realm, kind:name, rec_.../sea_..., att_..., or file:/realm/path)",
           { try: "meru-mind show /" },
         );
+      }
+      const outFlag = flagStr(flags, "out");
+      const force = flagBool(flags, "force");
+      if (force && outFlag === undefined) {
+        throw new MindError("INVALID_INPUT", "Flag --force requires --out <path>", {
+          try: `meru-mind show ${sub.trim()} --out <path> --force`,
+        });
+      }
+      if (outFlag !== undefined) {
+        const parsed = parseRefSyntax(sub.trim());
+        if (parsed.kind !== "attachment") {
+          throw new MindError(
+            "INVALID_INPUT",
+            "--out is only supported when showing an attachment ref (att_...)",
+            { try: "meru-mind show att_<id> --out <path>" },
+          );
+        }
+        const outPath = prepareAttachmentOutputPath({
+          outFlag,
+          attachmentId: parsed.attachmentId,
+          force,
+        });
+        const resolved = engine.sea.resolveVisibleAttachment({
+          actor,
+          viewerRealmId: ctx.boundViewerRealmId,
+          attachmentId: parsed.attachmentId,
+          includeDescendantSeabed,
+          scopeCeiling: ctx.boundScope,
+          sandboxAllowed: false,
+        });
+        if (!engine.attachmentStorage.openReadStream) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Configured attachment storage does not support local direct streaming reads",
+          );
+        }
+        const openReadStream = engine.attachmentStorage.openReadStream.bind(
+          engine.attachmentStorage,
+        );
+        const bytes = await streamReadableToOutputFile({
+          openSource: () => openReadStream(resolved.blob.storageKey),
+          outPath,
+          force,
+          expectedBytes: resolved.blob.bytes,
+        });
+        const downloadSummary = {
+          downloaded: true,
+          attachmentId: parsed.attachmentId,
+          outPath,
+          filename: resolved.blob.filename,
+          mime: resolved.blob.mime,
+          bytes,
+        };
+        output(
+          downloadSummary,
+          `Downloaded \`${parsed.attachmentId}\` (${resolved.blob.filename}, ${bytes} bytes, ${resolved.blob.mime}) -> \`${outPath}\``,
+        );
+        return;
       }
       const rawWith = multiFlags["with"];
       const res = await engine.sea.show({
@@ -1864,6 +1939,8 @@ async function main(): Promise<void> {
           "strict-about",
           "supersedes",
           "because",
+          "attach",
+          "attach-caption",
           "occurred-at",
           "sensitivity",
           "idempotency-key",
@@ -1942,6 +2019,13 @@ async function main(): Promise<void> {
       const writeSensitivity = flagStr(flags, "sensitivity") as
         | Sensitivity
         | undefined;
+      const preparedAttachments = await prepareCliAttachments({
+        attachPaths: multiFlags["attach"] ?? [],
+        attachCaptions: multiFlags["attach-caption"] ?? [],
+        sensitivity: writeSensitivity,
+        maxBytes: engine.maxAttachmentBytes,
+        commandLabel: "write",
+      });
       const rawActorFlag = flagStr(flags, "actor");
       const rawActorKindFlag = flagStr(flags, "actor-kind");
       const rawFamilyFlag = flagStr(flags, "family");
@@ -2012,6 +2096,7 @@ async function main(): Promise<void> {
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
         retryContext: writeRetryContext,
+        deferArchiveCheck: true,
       });
       const effectiveScope =
         routed.routedBy === "inbox"
@@ -2029,6 +2114,32 @@ async function main(): Promise<void> {
       const aboutExplicitNone =
         aboutRes.aboutSource === "explicit_none" &&
         UNFILED_RECORD_KINDS_SET.has(effectiveKind);
+      const writeTitle = requireFlag(flags, "title", "write");
+      const writeBody = requireFlag(flags, "body", "write");
+      let uploadedAttachments: Array<{ uploadId: string; caption: string }> = [];
+      if (preparedAttachments.length > 0) {
+        const localSurface = new LocalMindSurface({
+          engine,
+          principal: {
+            tokenId: null,
+            orgId: ctx.org.id,
+            actor,
+            boundRealmId: ctx.boundViewerRealmId,
+            boundSource: ctx.boundSource,
+            authKind: "local",
+          },
+          ownsEngine: false,
+        });
+        try {
+          uploadedAttachments = await uploadCliAttachmentsLocal({
+            surface: localSurface,
+            engine,
+            specs: preparedAttachments,
+          });
+        } finally {
+          await localSurface.close();
+        }
+      }
       const rec = await writeEverydayConclusion({
         db: engine.db,
         ledger: engine.ledger,
@@ -2038,8 +2149,8 @@ async function main(): Promise<void> {
         actor,
         viewerRealmId: ctx.boundViewerRealmId,
         targetRealmId: routed.realm.id,
-        title: requireFlag(flags, "title", "write"),
-        body: requireFlag(flags, "body", "write"),
+        title: writeTitle,
+        body: writeBody,
         kind: flagStr(flags, "kind"),
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
@@ -2051,9 +2162,12 @@ async function main(): Promise<void> {
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
         occurredAt: parseOccurredAtFlag(flags),
-        sensitivity: flagStr(flags, "sensitivity") as Sensitivity | undefined,
+        sensitivity: writeSensitivity,
         explicitIdempotencyKey: flagStr(flags, "idempotency-key"),
         allowRedactedReingest: flagBool(flags, "as-human"),
+        ...(uploadedAttachments.length > 0
+          ? { attachments: uploadedAttachments }
+          : {}),
       });
       const echo = await buildWriteEcho({
         db: engine.db,
@@ -2201,7 +2315,24 @@ async function main(): Promise<void> {
         assertAllowedFlags(flags, ["out"], "admin backup");
         const outPath = requireFlag(flags, "out", "admin backup");
         engine.db.vacuumInto(outPath);
-        const res = { backedUp: true, outPath };
+        const activeAttachmentCount = engine.db.countActiveEntryBlobs();
+        const isLocalAttachments = engine.attachmentStorage.kind === "local";
+        const attachmentsDir = isLocalAttachments
+          ? path.join(path.resolve(engine.homeDir), "attachments", "blobs")
+          : undefined;
+        const attachmentsNote =
+          activeAttachmentCount > 0
+            ? isLocalAttachments
+              ? `SQLite snapshot (VACUUM INTO) covers text memory and attachment metadata only; SQLite runs in WAL mode (mind.sqlite, mind.sqlite-wal, mind.sqlite-shm), so NEVER copy mind.sqlite alone, and copying ${attachmentsDir} online can race with concurrent writes or redactions. For a consistent attachment backup, either take an atomic filesystem/volume snapshot covering ${path.resolve(engine.homeDir)} (including mind.sqlite, mind.sqlite-wal, mind.sqlite-shm, and ${attachmentsDir}) OR stop/quiesce meru-mind serve (pausing attachment mutations), run meru-mind admin backup (VACUUM INTO), and copy ${attachmentsDir} while stopped/quiesced. On restore, verify every active entry_blobs.storage_key, bytes, and sha256 (SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL) exists in ${attachmentsDir} with matching byte length and SHA-256.`
+              : "SQLite snapshot (VACUUM INTO) covers text memory and attachment metadata only; SQLite runs in WAL mode (mind.sqlite, mind.sqlite-wal, mind.sqlite-shm), so NEVER copy mind.sqlite alone, and copying external attachment storage online can race with concurrent writes or redactions. Stop/quiesce attachment mutations, run meru-mind admin backup (VACUUM INTO), and snapshot your external attachment store coherently; on restore, verify every active entry_blobs.storage_key, bytes, and sha256 (SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL) exists with matching byte length and SHA-256."
+            : undefined;
+        const res = {
+          backedUp: true,
+          outPath,
+          activeAttachmentCount,
+          ...(attachmentsDir ? { attachmentsDir } : {}),
+          ...(attachmentsNote ? { attachmentsNote } : {}),
+        };
         output(res, formatGenericMarkdown("Atomic Backup Created (VACUUM INTO)", res));
         return;
       }
@@ -3629,6 +3760,8 @@ async function main(): Promise<void> {
             "text",
             "topic",
             "file",
+            "attach",
+            "attach-caption",
             "source-ref",
             "about",
             "occurred-at",
@@ -3683,6 +3816,16 @@ async function main(): Promise<void> {
         ) {
           throw workspaceMarkerError;
         }
+        const rawSensitivity = flagStr(flags, "sensitivity") as
+          | Sensitivity
+          | undefined;
+        const preparedAttachments = await prepareCliAttachments({
+          attachPaths: multiFlags["attach"] ?? [],
+          attachCaptions: multiFlags["attach-caption"] ?? [],
+          sensitivity: rawSensitivity,
+          maxBytes: engine.maxAttachmentBytes,
+          commandLabel: "raw add",
+        });
         const aboutRefs = flagMulti(multiFlags, "about");
         const routed = resolveWriteTargetRealm({
           db: engine.db,
@@ -3698,6 +3841,7 @@ async function main(): Promise<void> {
           explicitIn,
           workspaceMarkerRef,
           about: aboutRefs,
+          deferArchiveCheck: true,
         });
         const effectiveScope =
           routed.routedBy === "inbox"
@@ -3725,13 +3869,39 @@ async function main(): Promise<void> {
           scope: effectiveScope,
           vis,
         });
+        const rawKind = requireFlag(flags, "kind", "raw add") as SeabedKind;
+        let uploadedAttachments: Array<{ uploadId: string; caption: string }> =
+          [];
+        if (preparedAttachments.length > 0) {
+          const localSurface = new LocalMindSurface({
+            engine,
+            principal: {
+              tokenId: null,
+              orgId: ctx.org.id,
+              actor,
+              boundRealmId: ctx.boundViewerRealmId,
+              boundSource: ctx.boundSource,
+              authKind: "local",
+            },
+            ownsEngine: false,
+          });
+          try {
+            uploadedAttachments = await uploadCliAttachmentsLocal({
+              surface: localSurface,
+              engine,
+              specs: preparedAttachments,
+            });
+          } finally {
+            await localSurface.close();
+          }
+        }
         const filePath = flagStr(flags, "file");
         const blobContent = filePath ? fs.readFileSync(filePath) : undefined;
         const entry = await engine.ledger.captureSeabed({
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
           targetRealmId: routed.realm.id,
-          kind: requireFlag(flags, "kind", "raw add") as SeabedKind,
+          kind: rawKind,
           text: flagStr(flags, "text") ?? "",
           topicId: flagStr(flags, "topic"),
           blobContent,
@@ -3739,9 +3909,12 @@ async function main(): Promise<void> {
           objectIds: resolvedAbout.objectIds,
           resourceTags: resolvedAbout.resourceTags,
           occurredAt: parseOccurredAtFlag(flags),
-          sensitivity: flagStr(flags, "sensitivity") as Sensitivity | undefined,
+          sensitivity: rawSensitivity,
           idempotencyKey: flagStr(flags, "idempotency-key"),
           allowRedactedReingest: flagBool(flags, "as-human"),
+          ...(uploadedAttachments.length > 0
+            ? { attachments: uploadedAttachments }
+            : {}),
         });
         const payloadOut = {
           ...entry,
@@ -3774,7 +3947,7 @@ async function main(): Promise<void> {
         );
       }
       const envViewer = process.env.MERU_MIND_VIEWER_REALM_ID?.trim();
-      const res = engine.ledger.redact({
+      const rawRes = engine.ledger.redact({
         actor,
         entryId: sub.trim(),
         reason: flagStr(flags, "reason"),
@@ -3782,6 +3955,7 @@ async function main(): Promise<void> {
           ? resolveAdminRealmId(engine, envViewer, orgFlag)
           : undefined,
       });
+      const res = await finalizeRedactedAttachments(engine, rawRes);
       output(res, formatGenericMarkdown("Redacted", res));
       return;
     }
