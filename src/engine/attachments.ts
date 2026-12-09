@@ -1,14 +1,24 @@
 import {
+  buildDiacriticFoldMap,
+  formatCjkFtsTerm,
+  normalizeForFts,
+  parseSearchQuery,
+  type DiacriticFoldMap,
+} from "../query/fts-query.js";
+import {
   MindError,
   type AttachmentCard,
   type AttachmentChannel,
   type AttachmentInput,
   type AttachmentPreviewMode,
   type EntryAttachmentRecord,
+  type MatchedAttachmentHint,
 } from "../types.js";
 
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 export const HARD_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+export const MAX_MARKDOWN_PREVIEW_BYTES = 262_144;
+export const MAX_MATCHED_ATTACHMENTS_PER_ITEM = 3;
 export const MAX_ATTACHMENTS_PER_ENTRY = 10;
 export const MAX_UNCONSUMED_UPLOADS_PER_ACTOR = 20;
 export const MAX_UNCONSUMED_BYTES_PER_ACTOR = 1024 * 1024 * 1024;
@@ -128,12 +138,13 @@ export function normalizeAttachmentMime(
 
 /**
  * Resolves the server-authoritative preview mode from normalized MIME, channel,
- * and whether isolated HTML/SVG sandboxing is allowed for this deployment.
+ * and deployment preview capabilities (fail-closed to `download`).
  */
 export function resolvePreviewMode(
   mime: string,
   channel: AttachmentChannel,
   sandboxAllowed: boolean,
+  opts?: { bytes?: number; markdownPreviewAllowed?: boolean },
 ): AttachmentPreviewMode {
   const norm = mime.split(";")[0]!.trim().toLowerCase();
   if (norm === "text/html" || channel === "html") {
@@ -141,6 +152,18 @@ export function resolvePreviewMode(
   }
   if (norm === "image/svg+xml") {
     return sandboxAllowed ? "image" : "download";
+  }
+  if (norm === "text/markdown") {
+    if (
+      opts?.markdownPreviewAllowed === true &&
+      typeof opts.bytes === "number" &&
+      Number.isInteger(opts.bytes) &&
+      opts.bytes >= 0 &&
+      opts.bytes <= MAX_MARKDOWN_PREVIEW_BYTES
+    ) {
+      return "markdown";
+    }
+    return "download";
   }
   if (channel === "image") return "image";
   if (channel === "video") return "video";
@@ -150,7 +173,7 @@ export function resolvePreviewMode(
 
 /**
  * Channel-appropriate download ticket TTL in seconds:
- * - html / download: 60s
+ * - html / markdown / download: 60s
  * - image: 300s
  * - video / audio: 3600s (Range seeks re-request the same signed URL)
  */
@@ -161,6 +184,7 @@ export function downloadTicketTtlSec(
   if (
     channel === "html" ||
     previewMode === "html-sandbox" ||
+    previewMode === "markdown" ||
     previewMode === "download"
   ) {
     return 60;
@@ -336,7 +360,10 @@ export function buildContentDisposition(
     .replace(FILENAME_CTRL_STRIP_RE, "")
     .replace(/[/\\]/g, "_")
     .trim() || "attachment";
-  const disposition = previewMode === "download" ? "attachment" : "inline";
+  const disposition =
+    previewMode === "download" || previewMode === "markdown"
+      ? "attachment"
+      : "inline";
   const asciiFallback =
     safeName
       .replace(/[^\x20-\x7e]/g, "_")
@@ -406,6 +433,7 @@ function truncateCaptionSurrogateSafe(text: string, maxChars: number): string {
 export function toAttachmentCard(
   blob: EntryAttachmentRecord,
   sandboxAllowed: boolean,
+  markdownPreviewAllowed = false,
 ): AttachmentCard {
   return {
     id: blob.id,
@@ -416,8 +444,578 @@ export function toAttachmentCard(
       blob.companionText,
       ATTACHMENT_CARD_CAPTION_MAX,
     ),
-    previewMode: resolvePreviewMode(blob.mime, blob.channel, sandboxAllowed),
+    previewMode: resolvePreviewMode(blob.mime, blob.channel, sandboxAllowed, {
+      bytes: blob.bytes,
+      markdownPreviewAllowed,
+    }),
   };
+}
+
+const UNICODE61_DIACRITIC_STRIP_RE = /(?![\u3099\u309A])\p{Mn}/gu;
+const UNICODE61_TOKEN_RE = /[\p{L}\p{N}\p{Co}]+/gu;
+const UNICODE61_OCCURRENCE_EDGE_RE = /^[\p{L}\p{M}\p{N}\p{Co}]$/u;
+const CJK_EDGE_CHAR_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const FTS_LITERAL_PHRASE_RE = /"((?:[^"]|"")+)"(\*)?/g;
+const MATCHED_IN_PRIORITY: Record<MatchedAttachmentHint["matchedIn"], number> = {
+  both: 3,
+  filename: 2,
+  caption: 1,
+};
+
+function foldUnicode61Diacritics(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(UNICODE61_DIACRITIC_STRIP_RE, "")
+    .normalize("NFKC");
+}
+
+/**
+ * Pure mirror of SQLite FTS5 `unicode61` (`remove_diacritics 1`) tokenization
+ * after `normalizeForFts()` so lexical attachment attribution never disagrees
+ * with FTS5 on Unicode boundaries or diacritics (e.g. `deploy` != `prédeploy`,
+ * `cafe` == `café.md`).
+ */
+export function tokenizeLikeFts5Unicode61(text: string): string[] {
+  const ftsNorm = normalizeForFts(text);
+  if (!ftsNorm) return [];
+  const folded = foldUnicode61Diacritics(ftsNorm).toLowerCase();
+  return folded.match(UNICODE61_TOKEN_RE) ?? [];
+}
+
+function hasContiguousTokenPhrase(
+  fieldTokens: readonly string[],
+  phraseTokens: readonly string[],
+  lastTokenIsPrefix = false,
+): boolean {
+  const pLen = phraseTokens.length;
+  if (pLen === 0 || pLen > fieldTokens.length) return false;
+  const maxStart = fieldTokens.length - pLen;
+  const lastIdx = pLen - 1;
+  for (let i = 0; i <= maxStart; i += 1) {
+    let ok = true;
+    for (let j = 0; j < lastIdx; j += 1) {
+      if (fieldTokens[i + j] !== phraseTokens[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    const fieldLast = fieldTokens[i + lastIdx]!;
+    const phraseLast = phraseTokens[lastIdx]!;
+    if (lastTokenIsPrefix ? fieldLast.startsWith(phraseLast) : fieldLast === phraseLast) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface ParsedDatePhrase {
+  tokens: string[];
+  prefix: boolean;
+}
+
+function parseDateLiteralFtsPhrases(ftsLiteralExpr: string): ParsedDatePhrase[] {
+  const out: ParsedDatePhrase[] = [];
+  FTS_LITERAL_PHRASE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FTS_LITERAL_PHRASE_RE.exec(ftsLiteralExpr)) !== null) {
+    const rawPhrase = m[1]!.replace(/""/g, '"');
+    const tokens = tokenizeLikeFts5Unicode61(rawPhrase);
+    if (tokens.length > 0) {
+      out.push({ tokens, prefix: Boolean(m[2]) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Extracts exact raw occurrence slices from `fieldText` matching an identifier's
+ * boundary-aware regex over diacritic-folded text, expanded outward over adjacent
+ * non-CJK SQLite `unicode61` token characters (`[\p{L}\p{M}\p{N}\p{Co}]`) so fused
+ * PUA/diacritic/letter prefixes (e.g. `\uE000agent-worker`, `nộte-id`) are verified
+ * on the exact single occurrence without cross-occurrence or cross-concept borrowing.
+ */
+function extractIdentifierOccurrences(
+  fieldText: string,
+  getFoldMap: () => DiacriticFoldMap,
+  matchRegex: RegExp,
+): string[] {
+  if (!fieldText) return [];
+  const hasNonAscii = NON_ASCII_RE.test(fieldText);
+  const foldMap = hasNonAscii ? getFoldMap() : null;
+  const scanText = foldMap ? foldMap.folded : fieldText;
+  const flags = matchRegex.flags.includes("g")
+    ? matchRegex.flags
+    : `${matchRegex.flags}g`;
+  const re = new RegExp(matchRegex.source, flags);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(scanText)) !== null && out.length < 2048) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    const mStart = m.index;
+    const mEnd = mStart + m[0].length;
+    // Allow overlapping occurrences (e.g. `note_-_note` in `\uE000note_-_note_-_note`)
+    // and bound by UNIQUE candidate strings (`out.length < 256`) so repeated identical
+    // rejected decoys never crowd out a later valid occurrence.
+    re.lastIndex = mStart + 1;
+    let origStart: number;
+    let origEnd: number;
+    if (foldMap) {
+      if (
+        mStart >= foldMap.startMap.length ||
+        mEnd <= mStart ||
+        mEnd - 1 >= foldMap.endMap.length
+      ) {
+        continue;
+      }
+      origStart = foldMap.startMap[mStart]!;
+      origEnd = foldMap.endMap[mEnd - 1]!;
+    } else {
+      origStart = mStart;
+      origEnd = mEnd;
+    }
+
+    while (origStart > 0) {
+      const prevCode = fieldText.charCodeAt(origStart - 1);
+      const stepBack =
+        origStart >= 2 &&
+        prevCode >= 0xdc00 &&
+        prevCode <= 0xdfff &&
+        fieldText.charCodeAt(origStart - 2) >= 0xd800 &&
+        fieldText.charCodeAt(origStart - 2) <= 0xdbff
+          ? 2
+          : 1;
+      const ch = fieldText.slice(origStart - stepBack, origStart);
+      if (
+        !UNICODE61_OCCURRENCE_EDGE_RE.test(ch) ||
+        CJK_EDGE_CHAR_RE.test(ch)
+      ) {
+        break;
+      }
+      origStart -= stepBack;
+    }
+
+    while (origEnd < fieldText.length) {
+      const cp = fieldText.codePointAt(origEnd)!;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = fieldText.slice(origEnd, origEnd + step);
+      if (
+        !UNICODE61_OCCURRENCE_EDGE_RE.test(ch) ||
+        CJK_EDGE_CHAR_RE.test(ch)
+      ) {
+        break;
+      }
+      origEnd += step;
+    }
+
+    const rawOcc = fieldText.slice(origStart, origEnd);
+    if (rawOcc && !seen.has(rawOcc)) {
+      seen.add(rawOcc);
+      out.push(rawOcc);
+    }
+  }
+  return out;
+}
+
+type ScoringProbe =
+  | {
+      kind: "cjk";
+      ftsExpr: string;
+      foldedTerm: string;
+      isSingleChar: boolean;
+    }
+  | {
+      kind: "word";
+      ftsExpr: string;
+      phraseTokens: string[];
+    }
+  | {
+      kind: "identifier";
+      ftsExpr: string;
+      matchRegex: RegExp;
+      phraseTokens: string[];
+    }
+  | {
+      kind: "date";
+      ftsExpr: string;
+      datePhrases: ParsedDatePhrase[];
+    };
+
+/**
+ * Deterministically verifies which non-redacted direct attachments lexically match
+ * a search query in filename, caption, or both. Uses the same NFKC + CJK bigram +
+ * FTS5 `unicode61` tokenizer parity as `SeaEngine` via per-concept single-transaction
+ * SQLite FTS5 batch probing (with single-occurrence identifier verification) so
+ * attribution never fabricates hits, borrows across concepts/occurrences, or inflates
+ * ranking via JS diacritic fallback.
+ */
+export function findLexicalMatchedAttachments(
+  query: string,
+  attachments: readonly EntryAttachmentRecord[],
+  maxCount = MAX_MATCHED_ATTACHMENTS_PER_ITEM,
+  options?: {
+    matchFtsTexts?: (
+      ftsExpression: string,
+      normalizedTexts: readonly string[],
+    ) => Set<number>;
+    matchFtsTextsBatch?: (
+      ftsExpressions: readonly string[],
+      normalizedTexts: readonly string[],
+    ) => Set<number>[];
+  },
+): MatchedAttachmentHint[] {
+  if (typeof query !== "string" || !query.trim() || attachments.length === 0) {
+    return [];
+  }
+  const limit = Number.isFinite(maxCount)
+    ? Math.max(0, Math.floor(maxCount))
+    : MAX_MATCHED_ATTACHMENTS_PER_ITEM;
+  if (limit === 0) return [];
+
+  const parsed = parseSearchQuery(query, { extractDates: true });
+  const dateConcepts = parsed.dateConcepts ?? [];
+  if (parsed.concepts.length === 0 && dateConcepts.length === 0) {
+    return [];
+  }
+
+  const activeAttachments = attachments.filter(
+    (att) => att.redactedAt === null,
+  );
+  if (activeAttachments.length === 0) {
+    return [];
+  }
+
+  const probes: ScoringProbe[] = [];
+  const seenNonIdExprs = new Set<string>();
+  let hasIdentifierProbes = false;
+
+  for (const concept of parsed.concepts) {
+    if (concept.isCjk) {
+      for (const term of concept.terms) {
+        const ftsExpr = formatCjkFtsTerm(term).trim();
+        if (!ftsExpr || seenNonIdExprs.has(ftsExpr)) continue;
+        const foldedTerm = foldUnicode61Diacritics(
+          term.normalize("NFKC"),
+        ).toLowerCase();
+        if (!foldedTerm) continue;
+        seenNonIdExprs.add(ftsExpr);
+        probes.push({
+          kind: "cjk",
+          ftsExpr,
+          foldedTerm,
+          isSingleChar: Array.from(foldedTerm).length === 1,
+        });
+      }
+      continue;
+    }
+
+    const ftsExpr = concept.ftsGroupExpr?.trim();
+    if (!ftsExpr) continue;
+    if (concept.isIdentifier && concept.matchRegex) {
+      hasIdentifierProbes = true;
+      probes.push({
+        kind: "identifier",
+        ftsExpr,
+        matchRegex: concept.matchRegex,
+        phraseTokens: tokenizeLikeFts5Unicode61(concept.ftsPhrase),
+      });
+    } else if (!seenNonIdExprs.has(ftsExpr)) {
+      seenNonIdExprs.add(ftsExpr);
+      probes.push({
+        kind: "word",
+        ftsExpr,
+        phraseTokens: tokenizeLikeFts5Unicode61(concept.ftsPhrase),
+      });
+    }
+  }
+
+  for (const dc of dateConcepts) {
+    const ftsExpr = dc.ftsLiteralExpr?.trim();
+    if (!ftsExpr || seenNonIdExprs.has(ftsExpr)) continue;
+    seenNonIdExprs.add(ftsExpr);
+    probes.push({
+      kind: "date",
+      ftsExpr,
+      datePhrases: parseDateLiteralFtsPhrases(ftsExpr),
+    });
+  }
+
+  if (probes.length === 0) {
+    return [];
+  }
+
+  const fnFoldMapCache: Array<DiacriticFoldMap | undefined> = new Array(
+    activeAttachments.length,
+  );
+  const capFoldMapCache: Array<DiacriticFoldMap | undefined> = new Array(
+    activeAttachments.length,
+  );
+  const getFnFoldMap = (i: number): DiacriticFoldMap => {
+    let fm = fnFoldMapCache[i];
+    if (!fm) {
+      fm = buildDiacriticFoldMap(activeAttachments[i]!.filename);
+      fnFoldMapCache[i] = fm;
+    }
+    return fm;
+  };
+  const getCapFoldMap = (i: number): DiacriticFoldMap => {
+    let fm = capFoldMapCache[i];
+    if (!fm) {
+      fm = buildDiacriticFoldMap(activeAttachments[i]!.companionText);
+      capFoldMapCache[i] = fm;
+    }
+    return fm;
+  };
+
+  interface ScoredMatch {
+    id: string;
+    filename: string;
+    matchedIn: MatchedAttachmentHint["matchedIn"];
+    distinctMatchedTerms: number;
+    totalFieldMatches: number;
+    ordinal: number;
+  }
+
+  const scored: ScoredMatch[] = [];
+  const batchMatcher =
+    options?.matchFtsTextsBatch ??
+    (options?.matchFtsTexts
+      ? (exprs: readonly string[], texts: readonly string[]) =>
+          exprs.map((expr) => options.matchFtsTexts!(expr, texts))
+      : null);
+
+  if (batchMatcher) {
+    const normalizedTexts: string[] = new Array(activeAttachments.length * 2);
+    for (let i = 0; i < activeAttachments.length; i += 1) {
+      const att = activeAttachments[i]!;
+      normalizedTexts[i * 2] = normalizeForFts(att.filename);
+      normalizedTexts[i * 2 + 1] = normalizeForFts(att.companionText);
+    }
+
+    const idOccIndices = new Map<
+      number,
+      { fn: number[][]; cap: number[][] }
+    >();
+    if (hasIdentifierProbes) {
+      const occNormToIdx = new Map<string, number>();
+      const internOccurrence = (rawOcc: string): number | null => {
+        const norm = normalizeForFts(rawOcc);
+        if (!norm) return null;
+        let idx = occNormToIdx.get(norm);
+        if (idx === undefined) {
+          idx = normalizedTexts.length;
+          normalizedTexts.push(norm);
+          occNormToIdx.set(norm, idx);
+        }
+        return idx;
+      };
+
+      for (let pIdx = 0; pIdx < probes.length; pIdx += 1) {
+        const probe = probes[pIdx]!;
+        if (probe.kind !== "identifier") continue;
+        const fnLists: number[][] = new Array(activeAttachments.length);
+        const capLists: number[][] = new Array(activeAttachments.length);
+        for (let i = 0; i < activeAttachments.length; i += 1) {
+          const att = activeAttachments[i]!;
+          const fnOccs = extractIdentifierOccurrences(
+            att.filename,
+            () => getFnFoldMap(i),
+            probe.matchRegex,
+          );
+          const fnIdxs: number[] = [];
+          for (const occ of fnOccs) {
+            const idx = internOccurrence(occ);
+            if (idx !== null) fnIdxs.push(idx);
+          }
+          fnLists[i] = fnIdxs;
+
+          const capOccs = extractIdentifierOccurrences(
+            att.companionText,
+            () => getCapFoldMap(i),
+            probe.matchRegex,
+          );
+          const capIdxs: number[] = [];
+          for (const occ of capOccs) {
+            const idx = internOccurrence(occ);
+            if (idx !== null) capIdxs.push(idx);
+          }
+          capLists[i] = capIdxs;
+        }
+        idOccIndices.set(pIdx, { fn: fnLists, cap: capLists });
+      }
+    }
+
+    const probeHitSets = batchMatcher(
+      probes.map((p) => p.ftsExpr),
+      normalizedTexts,
+    );
+
+    for (let i = 0; i < activeAttachments.length; i += 1) {
+      const att = activeAttachments[i]!;
+      let fnMatches = 0;
+      let capMatches = 0;
+      let distinctMatchedTerms = 0;
+
+      for (let pIdx = 0; pIdx < probes.length; pIdx += 1) {
+        const hits = probeHitSets[pIdx];
+        if (!hits || hits.size === 0) continue;
+        const probe = probes[pIdx]!;
+        let hitFn = false;
+        let hitCap = false;
+
+        if (probe.kind === "identifier") {
+          const entry = idOccIndices.get(pIdx);
+          const fnIdxs = entry?.fn[i];
+          if (fnIdxs) {
+            for (let k = 0; k < fnIdxs.length; k += 1) {
+              if (hits.has(fnIdxs[k]!)) {
+                hitFn = true;
+                break;
+              }
+            }
+          }
+          const capIdxs = entry?.cap[i];
+          if (capIdxs) {
+            for (let k = 0; k < capIdxs.length; k += 1) {
+              if (hits.has(capIdxs[k]!)) {
+                hitCap = true;
+                break;
+              }
+            }
+          }
+        } else {
+          hitFn = hits.has(i * 2);
+          hitCap = hits.has(i * 2 + 1);
+        }
+
+        if (hitFn) fnMatches += 1;
+        if (hitCap) capMatches += 1;
+        if (hitFn || hitCap) distinctMatchedTerms += 1;
+      }
+
+      if (fnMatches === 0 && capMatches === 0) continue;
+
+      const matchedIn: MatchedAttachmentHint["matchedIn"] =
+        fnMatches > 0 && capMatches > 0
+          ? "both"
+          : fnMatches > 0
+            ? "filename"
+            : "caption";
+
+      scored.push({
+        id: att.id,
+        filename: att.filename,
+        matchedIn,
+        distinctMatchedTerms,
+        totalFieldMatches: fnMatches + capMatches,
+        ordinal: att.ordinal,
+      });
+    }
+  } else {
+    for (let i = 0; i < activeAttachments.length; i += 1) {
+      const att = activeAttachments[i]!;
+      const fnTokens = tokenizeLikeFts5Unicode61(att.filename);
+      const fnTokenSet = new Set(fnTokens);
+      const capTokens = tokenizeLikeFts5Unicode61(att.companionText);
+      const capTokenSet = new Set(capTokens);
+
+      let fnMatches = 0;
+      let capMatches = 0;
+      let distinctMatchedTerms = 0;
+
+      for (const probe of probes) {
+        let hitFn = false;
+        let hitCap = false;
+
+        if (probe.kind === "cjk") {
+          hitFn = probe.isSingleChar
+            ? fnTokens.some((tok) => tok.startsWith(probe.foldedTerm))
+            : fnTokenSet.has(probe.foldedTerm);
+          hitCap = probe.isSingleChar
+            ? capTokens.some((tok) => tok.startsWith(probe.foldedTerm))
+            : capTokenSet.has(probe.foldedTerm);
+        } else if (probe.kind === "identifier") {
+          const fnOccs = extractIdentifierOccurrences(
+            att.filename,
+            () => getFnFoldMap(i),
+            probe.matchRegex,
+          );
+          hitFn = fnOccs.some((occ) =>
+            hasContiguousTokenPhrase(
+              tokenizeLikeFts5Unicode61(occ),
+              probe.phraseTokens,
+            ),
+          );
+          const capOccs = extractIdentifierOccurrences(
+            att.companionText,
+            () => getCapFoldMap(i),
+            probe.matchRegex,
+          );
+          hitCap = capOccs.some((occ) =>
+            hasContiguousTokenPhrase(
+              tokenizeLikeFts5Unicode61(occ),
+              probe.phraseTokens,
+            ),
+          );
+        } else if (probe.kind === "word") {
+          hitFn = hasContiguousTokenPhrase(fnTokens, probe.phraseTokens);
+          hitCap = hasContiguousTokenPhrase(capTokens, probe.phraseTokens);
+        } else {
+          hitFn = probe.datePhrases.some((p) =>
+            hasContiguousTokenPhrase(fnTokens, p.tokens, p.prefix),
+          );
+          hitCap = probe.datePhrases.some((p) =>
+            hasContiguousTokenPhrase(capTokens, p.tokens, p.prefix),
+          );
+        }
+
+        if (hitFn) fnMatches += 1;
+        if (hitCap) capMatches += 1;
+        if (hitFn || hitCap) distinctMatchedTerms += 1;
+      }
+
+      if (fnMatches === 0 && capMatches === 0) continue;
+
+      const matchedIn: MatchedAttachmentHint["matchedIn"] =
+        fnMatches > 0 && capMatches > 0
+          ? "both"
+          : fnMatches > 0
+            ? "filename"
+            : "caption";
+
+      scored.push({
+        id: att.id,
+        filename: att.filename,
+        matchedIn,
+        distinctMatchedTerms,
+        totalFieldMatches: fnMatches + capMatches,
+        ordinal: att.ordinal,
+      });
+    }
+  }
+
+  if (scored.length === 0) return [];
+
+  scored.sort(
+    (a, b) =>
+      MATCHED_IN_PRIORITY[b.matchedIn] - MATCHED_IN_PRIORITY[a.matchedIn] ||
+      b.distinctMatchedTerms - a.distinctMatchedTerms ||
+      b.totalFieldMatches - a.totalFieldMatches ||
+      a.ordinal - b.ordinal ||
+      a.id.localeCompare(b.id),
+  );
+
+  return scored.slice(0, limit).map(({ id, filename, matchedIn }) => ({
+    id,
+    filename,
+    matchedIn,
+  }));
 }
 
 /**

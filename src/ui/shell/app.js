@@ -279,6 +279,13 @@ const VOCAB = {
     attachmentNotFound: "Attachment not found or no longer accessible.",
     attachmentForbidden: "You do not have permission to access this attachment.",
     attachmentMediaError: "Could not load attachment media.",
+    attachmentMarkdownLoading: "Loading Markdown preview…",
+    attachmentMarkdownTooLarge: "File exceeds the 256 KB inline preview limit. Download to read locally.",
+    attachmentMarkdownFailed: "Could not load Markdown preview.",
+    attachmentMatchedHint: (names) => "Matched attachment: " + names,
+    attachmentMatchedInFilename: "filename",
+    attachmentMatchedInCaption: "caption",
+    attachmentMatchedInBoth: "filename & caption",
     attachmentParentEntry: "Parent entry",
     attachmentTicketUnavailable: "Attachment preview requires an updated client runtime.",
 
@@ -605,7 +612,9 @@ const VOCAB = {
     mentionLinkedToast: (ref) => "Linked to " + ref,
 
     // Generic errors
+    loadingEntries: "Loading entries…",
     loadEntryFailed: "Failed to load entry",
+    loadEntriesFailed: "Failed to load entries",
     loadObjectFailed: "Failed to load object",
   },
   "zh-CN": {
@@ -861,6 +870,13 @@ const VOCAB = {
     attachmentNotFound: "附件不存在或已不可访问。",
     attachmentForbidden: "你没有权限访问该附件。",
     attachmentMediaError: "无法加载附件媒体内容。",
+    attachmentMarkdownLoading: "正在加载 Markdown 预览…",
+    attachmentMarkdownTooLarge: "文件超过 256 KB 在线预览上限，请下载后查看。",
+    attachmentMarkdownFailed: "无法加载 Markdown 预览。",
+    attachmentMatchedHint: (names) => "命中附件：" + names,
+    attachmentMatchedInFilename: "文件名",
+    attachmentMatchedInCaption: "说明",
+    attachmentMatchedInBoth: "文件名与说明",
     attachmentParentEntry: "所属记录",
     attachmentTicketUnavailable: "当前客户端运行时未启用附件换票接口。",
 
@@ -1184,7 +1200,9 @@ const VOCAB = {
     mentionLinkedToast: (ref) => "已归位到 " + ref,
 
     // Generic errors
+    loadingEntries: "正在加载记录…",
     loadEntryFailed: "加载记录失败",
+    loadEntriesFailed: "加载记录失败",
     loadObjectFailed: "加载对象失败",
   },
 };
@@ -1411,6 +1429,12 @@ const ICONS = {
     "M8 8l-4 4 4 4",
     "M16 8l4 4-4 4",
     "M13.5 5.5l-3 13",
+  ], size),
+  attMarkdown: (size = 14) => makeSvg([
+    "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z",
+    "M14 3v5h5",
+    "M9 13h6",
+    "M9 17h4",
   ], size),
   attFile: (size = 14) => makeSvg([
     "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z",
@@ -1905,6 +1929,8 @@ function stripChainAttachmentCounts(chain) {
   };
 }
 
+const MAX_MARKDOWN_PREVIEW_BYTES = 262144;
+
 function formatBytes(rawBytes) {
   const n = Number(rawBytes);
   if (!Number.isFinite(n) || n < 0) return "0 B";
@@ -1927,8 +1953,10 @@ function iconForAttachment(att, size = 14) {
   if (mode === "video") return ICONS.attVideo(size);
   if (mode === "audio") return ICONS.attAudio(size);
   if (mode === "html-sandbox") return ICONS.attHtml(size);
+  if (mode === "markdown") return (ICONS.attMarkdown || ICONS.attFile)(size);
   const mime = String(att?.mime || "").trim().toLowerCase();
   if (mime === "text/html" || mime === "application/xhtml+xml") return ICONS.attHtml(size);
+  if (mime === "text/markdown" || mime === "text/x-markdown") return (ICONS.attMarkdown || ICONS.attFile)(size);
   if (mime.startsWith("image/")) return ICONS.attImage(size);
   if (mime.startsWith("video/")) return ICONS.attVideo(size);
   if (mime.startsWith("audio/")) return ICONS.attAudio(size);
@@ -1951,6 +1979,15 @@ function isSafeAttachmentUrl(rawUrl) {
 }
 
 function teardownAttachmentPreviewMedia(container) {
+  if (typeof state !== "undefined" && state) {
+    state.attachmentMarkdownFetchSeq = (state.attachmentMarkdownFetchSeq || 0) + 1;
+    if (state.attachmentMarkdownAbort) {
+      try {
+        state.attachmentMarkdownAbort.abort();
+      } catch {}
+      state.attachmentMarkdownAbort = null;
+    }
+  }
   const root = container || (typeof document !== "undefined" ? document.getElementById("meru-modal-layer") : null);
   if (!root || typeof root.querySelectorAll !== "function") return;
   for (const media of root.querySelectorAll("video, audio")) {
@@ -1967,28 +2004,157 @@ function teardownAttachmentPreviewMedia(container) {
       frame.removeAttribute("src");
     } catch {}
   }
+  for (const md of root.querySelectorAll("meru-markdown")) {
+    try {
+      if (typeof md.teardown === "function") md.teardown();
+      md.source = "";
+    } catch {}
+  }
+  for (const mdStage of root.querySelectorAll('[data-ui="attachment-markdown-stage"]')) {
+    try {
+      while (mdStage.firstChild) mdStage.removeChild(mdStage.firstChild);
+    } catch {}
+  }
 }
 
-function invalidateAttachmentPreview(entryId = null) {
-  state.attachmentTicketSeq = (state.attachmentTicketSeq || 0) + 1;
-  state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
-  if (state.attachmentLoadingIds && typeof state.attachmentLoadingIds.clear === "function") {
-    state.attachmentLoadingIds.clear();
+function framesCouldAffectPreview(frames, target, isReset = false) {
+  if (isReset === true) return true;
+  if (
+    !target ||
+    typeof target !== "object" ||
+    !target.hasResolvedParent ||
+    !Array.isArray(target.targetIds) ||
+    target.targetIds.length === 0
+  ) {
+    return true;
   }
-  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-    for (const el of document.querySelectorAll('[data-ui="attachment-chip"].is-loading')) {
-      el.disabled = false;
-      el.classList.remove("is-loading");
-      el.removeAttribute("aria-busy");
+  if (!Array.isArray(frames)) return true;
+  for (const frame of frames) {
+    if (!frame || typeof frame !== "object") return true;
+    if (
+      typeof frame.entityType !== "string" ||
+      typeof frame.op !== "string" ||
+      typeof frame.entityId !== "string"
+    ) {
+      return true;
     }
+    const et = frame.entityType.trim().toLowerCase();
+    const op = frame.op.trim().toLowerCase();
+    const eid = frame.entityId.trim();
+    const provablyUnrelated =
+      (et === "record" || et === "seabed" || et === "entry" || et === "attachment") &&
+      (op === "create" || op === "write") &&
+      eid.length > 0 &&
+      !target.targetIds.includes(eid);
+    if (!provablyUnrelated) return true;
   }
-  if (state.modal !== "attachment-preview") return;
-  if (entryId && state.attachmentPreview?.entryId && state.attachmentPreview.entryId !== entryId) return;
-  closeModal({ restoreFocus: false });
+  return false;
 }
 
-function closeAttachmentPreviewIfStale(entryId = null) {
-  invalidateAttachmentPreview(entryId);
+function invalidateAttachmentPreview(entryId = null, opts = {}) {
+  const onlyOpenModal = Boolean(opts && opts.onlyOpenModal);
+  const targetMatchesEntryId = (target, eid) => {
+    if (!target || typeof target !== "object") return false;
+    if (Array.isArray(target.targetIds)) {
+      return !target.hasResolvedParent || target.targetIds.includes(eid);
+    }
+    const tEntry = target.entryId || null;
+    const tParent = target.parentEntryId || null;
+    const tAtt = target.attId || target.attachment?.id || null;
+    if (!tEntry && !tParent) return true;
+    return tEntry === eid || tParent === eid || tAtt === eid;
+  };
+  const abortMarkdown = () => {
+    state.attachmentMarkdownFetchSeq = (state.attachmentMarkdownFetchSeq || 0) + 1;
+    if (state.attachmentMarkdownAbort) {
+      try {
+        state.attachmentMarkdownAbort.abort();
+      } catch {}
+      state.attachmentMarkdownAbort = null;
+    }
+  };
+  const clearLoadingChips = (onlyAttId = null) => {
+    if (state.attachmentLoadingIds && typeof state.attachmentLoadingIds.clear === "function") {
+      if (onlyAttId) {
+        state.attachmentLoadingIds.delete(onlyAttId);
+      } else {
+        state.attachmentLoadingIds.clear();
+      }
+    }
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      for (const el of document.querySelectorAll('[data-ui="attachment-chip"].is-loading')) {
+        if (onlyAttId && el.dataset?.attachmentId !== onlyAttId) continue;
+        el.disabled = false;
+        el.classList.remove("is-loading");
+        el.removeAttribute("aria-busy");
+      }
+    }
+  };
+
+  if (onlyOpenModal) {
+    if (state.modal === "attachment-preview" || state.attachmentPreview) {
+      abortMarkdown();
+      if (state.modal === "attachment-preview") {
+        closeModal({ restoreFocus: false });
+      } else {
+        state.attachmentPreview = null;
+      }
+    }
+    return;
+  }
+
+  if (!entryId) {
+    state.previewFreshnessGen = (state.previewFreshnessGen || 0) + 1;
+    state.attachmentTicketSeq = (state.attachmentTicketSeq || 0) + 1;
+    state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+    abortMarkdown();
+    clearLoadingChips(null);
+    if (state.modal === "attachment-preview") {
+      closeModal({ restoreFocus: false });
+    }
+    return;
+  }
+
+  const pendingMatches = targetMatchesEntryId(state.pendingAttachmentPreview, entryId);
+  const openMatches = targetMatchesEntryId(state.attachmentPreview, entryId);
+  if (!pendingMatches && !openMatches) return;
+
+  state.previewFreshnessGen = (state.previewFreshnessGen || 0) + 1;
+  state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+
+  if (pendingMatches) {
+    const pendingAttId = state.pendingAttachmentPreview?.attId || null;
+    state.attachmentTicketSeq = (state.attachmentTicketSeq || 0) + 1;
+    clearLoadingChips(pendingAttId);
+  } else if (openMatches && !state.pendingAttachmentPreview) {
+    state.attachmentTicketSeq = (state.attachmentTicketSeq || 0) + 1;
+    clearLoadingChips(null);
+  }
+
+  if (openMatches) {
+    abortMarkdown();
+    if (state.modal === "attachment-preview") {
+      closeModal({ restoreFocus: false });
+    }
+  } else if (
+    state.modal === "attachment-preview" &&
+    state.attachmentPreview &&
+    typeof state.attachmentPreview.freshnessGen === "number"
+  ) {
+    state.attachmentPreview.freshnessGen = state.previewFreshnessGen;
+  }
+
+  if (
+    !pendingMatches &&
+    state.pendingAttachmentPreview &&
+    typeof state.pendingAttachmentPreview.freshnessGen === "number"
+  ) {
+    state.pendingAttachmentPreview.freshnessGen = state.previewFreshnessGen;
+  }
+}
+
+function closeAttachmentPreviewIfStale(entryId = null, opts = {}) {
+  invalidateAttachmentPreview(entryId, opts);
 }
 
 function triggerAttachmentDownload(url, filename) {
@@ -2032,10 +2198,26 @@ async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) 
   if (!attId) return;
   if (state.attachmentLoadingIds.has(attId)) return;
   const activeEntryBefore = state.openEntry || state.focusedEntry || null;
+  const resolvedEntryId = entryId || activeEntryBefore?.id || null;
+  const resolvedParentEntryId =
+    opts?.parentEntryId ||
+    (activeEntryBefore &&
+    (!resolvedEntryId || activeEntryBefore.id === resolvedEntryId)
+      ? activeEntryBefore.parentEntryId
+      : null) ||
+    null;
+  const isDirectAttachmentView =
+    Boolean(resolvedEntryId) && String(resolvedEntryId).startsWith("att_");
+  const hasResolvedParent = isDirectAttachmentView
+    ? Boolean(resolvedParentEntryId)
+    : Boolean(resolvedEntryId);
+  const targetIds = Array.from(
+    new Set([attId, resolvedEntryId, resolvedParentEntryId].filter(Boolean)),
+  );
   const includeDescendantSeabed = Boolean(
     opts?.includeDescendantSeabed ||
       (activeEntryBefore &&
-        (!entryId || activeEntryBefore.id === entryId) &&
+        (!resolvedEntryId || activeEntryBefore.id === resolvedEntryId) &&
         activeEntryBefore.includeDescendantSeabed),
   );
   state.attachmentLoadingIds.add(attId);
@@ -2045,10 +2227,32 @@ async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) 
     triggerEl.setAttribute("aria-busy", "true");
   }
   const myNavEpoch = state.navEpoch;
+  const myFreshnessGen = state.previewFreshnessGen ?? 0;
   const reqSeq = ++state.attachmentTicketSeq;
+  state.pendingAttachmentPreview = {
+    reqSeq,
+    attId,
+    entryId: resolvedEntryId,
+    parentEntryId: resolvedParentEntryId,
+    targetIds,
+    hasResolvedParent,
+    freshnessGen: myFreshnessGen,
+  };
   try {
     const ticket = await requestAttachmentTicket(attId, { includeDescendantSeabed });
-    if (reqSeq !== state.attachmentTicketSeq || state.navEpoch !== myNavEpoch) return;
+    const expectedFreshnessGen =
+      state.pendingAttachmentPreview &&
+      state.pendingAttachmentPreview.reqSeq === reqSeq &&
+      typeof state.pendingAttachmentPreview.freshnessGen === "number"
+        ? state.pendingAttachmentPreview.freshnessGen
+        : myFreshnessGen;
+    if (
+      reqSeq !== state.attachmentTicketSeq ||
+      state.navEpoch !== myNavEpoch ||
+      (state.previewFreshnessGen ?? 0) !== expectedFreshnessGen
+    ) {
+      return;
+    }
     const activeEntry = state.openEntry || state.focusedEntry || null;
     if (entryId) {
       if (!activeEntry || activeEntry.id !== entryId) return;
@@ -2060,10 +2264,50 @@ async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) 
     }
     const mode = String(ticket.previewMode || "download");
     const filename = String(ticket.filename || att.filename || attId);
-    if (mode === "image" || mode === "video" || mode === "audio" || mode === "html-sandbox") {
+    let canPreviewMarkdown = false;
+    if (mode === "markdown") {
+      const maxMdBytes =
+        typeof MAX_MARKDOWN_PREVIEW_BYTES === "number" ? MAX_MARKDOWN_PREVIEW_BYTES : 262144;
+      const ticketBytesNum =
+        typeof ticket.bytes === "number" && Number.isFinite(ticket.bytes)
+          ? ticket.bytes
+          : (typeof att?.bytes === "number" && Number.isFinite(att.bytes) ? att.bytes : null);
+      const winOrigin =
+        typeof window !== "undefined" && window.location && typeof window.location.origin === "string"
+          ? window.location.origin
+          : "";
+      if (
+        winOrigin &&
+        winOrigin !== "null" &&
+        !(ticketBytesNum !== null && ticketBytesNum > maxMdBytes)
+      ) {
+        try {
+          const parsed = new URL(ticket.url, winOrigin);
+          if (
+            parsed.origin === winOrigin &&
+            (parsed.protocol === "http:" || parsed.protocol === "https:")
+          ) {
+            canPreviewMarkdown = true;
+          }
+        } catch {
+          canPreviewMarkdown = false;
+        }
+      }
+    }
+    if (
+      mode === "image" ||
+      mode === "video" ||
+      mode === "audio" ||
+      mode === "html-sandbox" ||
+      canPreviewMarkdown
+    ) {
       closePopover();
       state.attachmentPreview = {
-        entryId: entryId || null,
+        entryId: resolvedEntryId,
+        parentEntryId: resolvedParentEntryId,
+        targetIds,
+        hasResolvedParent,
+        freshnessGen: state.previewFreshnessGen ?? expectedFreshnessGen,
         includeDescendantSeabed,
         attachment: att,
         ticket: {
@@ -2071,7 +2315,9 @@ async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) 
           expiresAt: ticket.expiresAt || null,
           mime: ticket.mime || att.mime || "",
           filename,
-          bytes: Number.isFinite(Number(ticket.bytes)) ? Number(ticket.bytes) : Number(att.bytes || 0),
+          bytes: typeof ticket.bytes === "number" && Number.isFinite(ticket.bytes)
+            ? ticket.bytes
+            : (typeof att?.bytes === "number" && Number.isFinite(att.bytes) ? att.bytes : 0),
           previewMode: mode,
         },
         openedByEl: triggerEl || document.activeElement || null,
@@ -2088,7 +2334,19 @@ async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) 
       triggerAttachmentDownload(ticket.url, filename);
     }
   } catch (err) {
-    if (reqSeq !== state.attachmentTicketSeq || state.navEpoch !== myNavEpoch) return;
+    const expectedFreshnessGen =
+      state.pendingAttachmentPreview &&
+      state.pendingAttachmentPreview.reqSeq === reqSeq &&
+      typeof state.pendingAttachmentPreview.freshnessGen === "number"
+        ? state.pendingAttachmentPreview.freshnessGen
+        : myFreshnessGen;
+    if (
+      reqSeq !== state.attachmentTicketSeq ||
+      state.navEpoch !== myNavEpoch ||
+      (state.previewFreshnessGen ?? 0) !== expectedFreshnessGen
+    ) {
+      return;
+    }
     const activeEntry = state.openEntry || state.focusedEntry || null;
     if (entryId && (!activeEntry || activeEntry.id !== entryId)) return;
     const status = Number(err?.status || 0);
@@ -2101,6 +2359,9 @@ async function openAttachmentByClick(att, entryId, triggerEl = null, opts = {}) 
       showToast(err?.message || st("attachmentLoadFailed"));
     }
   } finally {
+    if (state.pendingAttachmentPreview && state.pendingAttachmentPreview.reqSeq === reqSeq) {
+      state.pendingAttachmentPreview = null;
+    }
     state.attachmentLoadingIds.delete(attId);
     const clearChipLoading = (el) => {
       if (!el) return;
@@ -2228,6 +2489,7 @@ function buildAttachmentStrip(entry, surface = "reader") {
       ev.stopPropagation();
       void openAttachmentByClick(att, entry.id, chip, {
         includeDescendantSeabed: Boolean(entry.includeDescendantSeabed),
+        parentEntryId: entry.parentEntryId || null,
       });
     });
     strip.appendChild(chip);
@@ -2383,6 +2645,40 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
         sn.textContent = item.snippet;
       }
       row.appendChild(sn);
+    }
+
+    const matchedAtts = !isItemRedacted && Array.isArray(item.matchedAttachments)
+      ? item.matchedAttachments.filter((a) => a && typeof a.filename === "string" && a.filename.trim())
+      : [];
+    if (matchedAtts.length > 0) {
+      const hintLine = document.createElement("div");
+      hintLine.className = "search-matched-attachment";
+      hintLine.dataset.ui = "search-matched-attachment";
+      hintLine.dataset.matchCount = String(matchedAtts.length);
+      const matchFieldLabel = (matchedIn) => {
+        if (matchedIn === "both") return st("attachmentMatchedInBoth");
+        if (matchedIn === "caption") return st("attachmentMatchedInCaption");
+        return st("attachmentMatchedInFilename");
+      };
+      const sep = state.lang === "zh-CN" ? "、" : ", ";
+      const details = matchedAtts
+        .map((a) => String(a.filename).trim() + " (" + matchFieldLabel(a.matchedIn) + ")")
+        .join(sep);
+      const fullHint = st("attachmentMatchedHint", details);
+      hintLine.title = fullHint;
+      hintLine.setAttribute("aria-label", fullHint);
+      hintLine.appendChild(ICONS.paperclip(11));
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "search-matched-attachment-name";
+      nameSpan.textContent = String(matchedAtts[0].filename).trim();
+      hintLine.appendChild(nameSpan);
+      if (matchedAtts.length > 1) {
+        const moreSpan = document.createElement("span");
+        moreSpan.className = "search-matched-attachment-more";
+        moreSpan.textContent = "+" + String(matchedAtts.length - 1);
+        hintLine.appendChild(moreSpan);
+      }
+      row.appendChild(hintLine);
     }
 
     row.addEventListener("click", () => {
@@ -3360,10 +3656,13 @@ const state = {
   readerObjectError: null, // null | { entryId: string, message: string, cliCommand: string | null }
   brief: null,
   realmEntries: [],
+  realmEntriesLoadedKind: "all",
+  realmEntriesLoading: false,
   realmEntriesTotal: null,
   realmEntriesHasMore: false,
   realmEntriesCursor: null,
   realmEntriesLoadingMore: false,
+  realmEntriesLoadMoreSeq: 0,
   realmEntriesDesiredCount: 25,
   realmEntriesRevalidating: false,
   realmEntriesError: null,
@@ -3415,6 +3714,7 @@ const state = {
   focusedRevalGen: 0,
   focusedSyncedChangeGen: -1,
   focusedSyncedEntryId: null,
+  focusedRevalidatingError: null,
   actorActivity: null, // null | { actorId, displayName, actorKind, focusSessionId, items, nextCursor, hasMore, kindFilter, status, error, desiredCount, syncedChangeGen, syncInFlight, syncDirty, syncDebounceTimer }
   openEntry: null, // entry opened full-width in Center Document Reader
   focusedEntryId: null, // list row focused via J/K (or matching openEntry)
@@ -3432,10 +3732,14 @@ const state = {
   objectStaleCardHistoricMd: null,
   objectStaleCardHistoricCardId: null,
   objectEntries: [],
+  objectEntriesLoadedKind: "all",
+  objectEntriesLoading: false,
+  objectEntriesError: null,
   objectEntriesTotal: null,
   objectEntriesHasMore: false,
   objectEntriesCursor: null,
   objectEntriesLoadingMore: false,
+  objectEntriesLoadMoreSeq: 0,
   objectEntriesDesiredCount: 25,
   objectRevalidating: false,
   objectLoadError: null,
@@ -3465,11 +3769,17 @@ const state = {
   pumpGeneration: null,
   pumpCursorSeq: 0,
   pumpPulseRefreshSeq: 0,
+  pumpResetSeq: 0,
+  pumpTopologyVersion: null,
   lastSyncedAt: null,
   modal: null, // null | "search" | "write" | "settings" | "create-object" | "attachment-preview"
-  attachmentPreview: null, // null | { entryId, attachment, ticket, openedByEl }
+  attachmentPreview: null, // null | { entryId, parentEntryId, targetIds, hasResolvedParent, freshnessGen, attachment, ticket, openedByEl }
+  pendingAttachmentPreview: null, // null | { reqSeq, attId, entryId, parentEntryId, targetIds, hasResolvedParent, freshnessGen }
+  previewFreshnessGen: 0,
   attachmentLoadingIds: new Set(),
   attachmentTicketSeq: 0,
+  attachmentMarkdownAbort: null,
+  attachmentMarkdownFetchSeq: 0,
   settingsTab: "appearance",
   search: createEmptySearchState(),
   canvasSearch: createEmptySearchState(),
@@ -3775,6 +4085,13 @@ function closeModal(opts = {}) {
   }
   if (typeof teardownAttachmentPreviewMedia === "function") {
     teardownAttachmentPreviewMedia();
+  }
+  state.attachmentMarkdownFetchSeq = (state.attachmentMarkdownFetchSeq || 0) + 1;
+  if (state.attachmentMarkdownAbort) {
+    try {
+      state.attachmentMarkdownAbort.abort();
+    } catch {}
+    state.attachmentMarkdownAbort = null;
   }
   activeSearchModalUpdater = null;
   state.attachmentPreview = null;
@@ -4810,7 +5127,10 @@ function scheduleRealmSearch(opts = {}) {
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
       if (state.realmSearch.abortController === ac) state.realmSearch.abortController = null;
-      if (isSearchServerStale(state.realmSearch)) {
+      if (
+        isSearchServerStale(state.realmSearch) ||
+        (typeof isRealmSearchStale === "function" && isRealmSearchStale(realmPath))
+      ) {
         state.realmSearch.items = [];
         state.realmSearch.highlights = {};
         state.realmSearch.nextCursor = null;
@@ -4899,7 +5219,10 @@ async function loadMoreRealmEntriesSearch() {
   } catch (err) {
     if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
     if (state.realmSearch.loadMoreAbortController === ac) state.realmSearch.loadMoreAbortController = null;
-    if (isSearchServerStale(state.realmSearch)) {
+    if (
+      isSearchServerStale(state.realmSearch) ||
+      (typeof isRealmSearchStale === "function" && isRealmSearchStale(realmPath))
+    ) {
       state.realmSearch.items = [];
       state.realmSearch.highlights = {};
       state.realmSearch.nextCursor = null;
@@ -5049,7 +5372,10 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
       if (state.objectStreamSearch.abortController === ac) state.objectStreamSearch.abortController = null;
-      if (isSearchServerStale(state.objectStreamSearch)) {
+      if (
+        isSearchServerStale(state.objectStreamSearch) ||
+        (typeof isObjectStreamSearchStale === "function" && isObjectStreamSearchStale(objRef))
+      ) {
         state.objectStreamSearch.items = [];
         state.objectStreamSearch.highlights = {};
         state.objectStreamSearch.nextCursor = null;
@@ -5140,7 +5466,10 @@ async function loadMoreObjectStreamSearch(objRef) {
   } catch (err) {
     if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
     if (state.objectStreamSearch.loadMoreAbortController === ac) state.objectStreamSearch.loadMoreAbortController = null;
-    if (isSearchServerStale(state.objectStreamSearch)) {
+    if (
+      isSearchServerStale(state.objectStreamSearch) ||
+      (typeof isObjectStreamSearchStale === "function" && isObjectStreamSearchStale(objRef))
+    ) {
       state.objectStreamSearch.items = [];
       state.objectStreamSearch.highlights = {};
       state.objectStreamSearch.nextCursor = null;
@@ -6422,12 +6751,12 @@ function syncUrlFromState(replace = false) {
 }
 
 function getFilteredRealmEntries() {
-  const base = state.realmEntries.filter((x) => x.kind !== "rule");
+  const base = state.realmEntries.filter((x) => String(x.kind || "").toLowerCase() !== "rule");
   const q = state.entrySearchFilter.trim().toLowerCase();
+  const activeKind = String(state.entryKindFilter || "all").toLowerCase();
   return base.filter((item) => {
-    if (state.entryKindFilter !== "all") {
-      const km = kindMeta(item.extKind || item.kind);
-      if (km.key !== state.entryKindFilter) return false;
+    if (activeKind !== "all") {
+      if (String(item.kind || "").toLowerCase() !== activeKind) return false;
     }
     if (q) {
       const hay = [item.title, item.snippet, item.body, item.authorId, item.authorDisplayName]
@@ -6448,7 +6777,22 @@ function getVisibleListEntries() {
   if (state.selectedObject || state.previousObject) {
     if (state.objectRevalidating) return [];
     if (state.objectStreamSearchQuery.trim()) {
-      return searchStale(state.objectStreamSearch) ? [] : (state.objectStreamSearch.items || []);
+      const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || "";
+      const objSearchStale =
+        searchStale(state.objectStreamSearch) ||
+        state.objectStreamSearch?.status === "error" ||
+        (typeof isObjectStreamSearchStale === "function" &&
+          isObjectStreamSearchStale(activeObjRef));
+      return objSearchStale ? [] : (state.objectStreamSearch.items || []);
+    }
+    if (
+      state.objectEntriesLoading ||
+      state.objectEntriesError ||
+      state.objectLoadError ||
+      (state.objectEntriesLoadedKind !== undefined &&
+        state.objectEntriesLoadedKind !== (state.objectEntryKindFilter || "all"))
+    ) {
+      return [];
     }
     return state.objectEntries || [];
   }
@@ -6463,7 +6807,20 @@ function getVisibleListEntries() {
   if (state.activeTab === "entries") {
     if (state.realmEntriesRevalidating) return [];
     if (state.entrySearchFilter.trim()) {
-      return searchStale(state.realmSearch) ? [] : (state.realmSearch.items || []);
+      const realmSearchStale =
+        searchStale(state.realmSearch) ||
+        state.realmSearch?.status === "error" ||
+        (typeof isRealmSearchStale === "function" &&
+          isRealmSearchStale(state.activeRealmPath));
+      return realmSearchStale ? [] : (state.realmSearch.items || []);
+    }
+    if (
+      state.realmEntriesLoading ||
+      state.realmEntriesError ||
+      (state.realmEntriesLoadedKind !== undefined &&
+        state.realmEntriesLoadedKind !== (state.entryKindFilter || "all"))
+    ) {
+      return [];
     }
     return getFilteredRealmEntries();
   }
@@ -6769,6 +7126,16 @@ function applyPulsePayload(pulseRes, deferIfHovered = false, syncedGen = undefin
 async function loadRealmEntries(realmPath, reset = true, opts = {}) {
   const reqRealm = realmPath;
   const reqToken = ++state.entriesReqSeq;
+  if (reset) {
+    state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1;
+    state.realmEntriesLoadingMore = false;
+  }
+  const targetKind = state.entryKindFilter || "all";
+  const apiKind = targetKind !== "all" ? targetKind : undefined;
+  const isStaleReq = () =>
+    state.activeRealmPath !== reqRealm ||
+    reqToken !== state.entriesReqSeq ||
+    (state.entryKindFilter || "all") !== targetKind;
   if (reset && opts.preserveLoadedCount) {
     const targetCount = Math.max(25, state.realmEntriesDesiredCount || 25, state.realmEntries.length);
     const collected = [];
@@ -6784,9 +7151,10 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
           only: "entries",
           limit: pageLimit,
           cursor,
+          kind: apiKind,
           history: state.showLedgerHistory ? "true" : undefined,
         });
-        if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+        if (isStaleReq()) {
           return { ok: false, stale: true };
         }
         const batch = Array.isArray(res?.items) ? res.items : [];
@@ -6803,23 +7171,36 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
         cursor = lastNextCursor;
       }
     } catch (err) {
-      if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+      if (isStaleReq()) {
         return { ok: false, stale: true, error: err };
       }
-      if (opts.clearOnFailure || state.realmEntriesRevalidating || state.realmSyncedChangeGen !== state.serverChangeGen) {
+      state.realmEntriesLoading = false;
+      state.realmEntriesLoadingMore = false;
+      const kindMismatch =
+        state.realmEntriesLoadedKind !== undefined &&
+        state.realmEntriesLoadedKind !== targetKind;
+      if (
+        opts.clearOnFailure ||
+        kindMismatch ||
+        state.realmEntriesRevalidating ||
+        state.realmSyncedChangeGen !== state.serverChangeGen
+      ) {
         state.realmEntries = [];
         state.realmEntriesTotal = null;
         state.realmEntriesCursor = null;
         state.realmEntriesHasMore = false;
         state.realmEntriesRevalidating = false;
-        state.realmEntriesError = err?.message || st("loadEntryFailed");
+        state.realmEntriesError = err?.message || st("loadEntriesFailed");
       }
       return { ok: false, stale: false, error: err };
     }
-    if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+    if (isStaleReq()) {
       return { ok: false, stale: true };
     }
     state.realmEntries = collected;
+    state.realmEntriesLoadedKind = targetKind;
+    state.realmEntriesLoading = false;
+    state.realmEntriesLoadingMore = false;
     state.realmEntriesTotal = lastTotal;
     state.realmEntriesCursor = lastNextCursor;
     state.realmEntriesHasMore = Boolean(lastNextCursor);
@@ -6836,29 +7217,43 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
       only: "entries",
       limit: 25,
       cursor: reset ? undefined : (state.realmEntriesCursor || undefined),
+      kind: apiKind,
       history: state.showLedgerHistory ? "true" : undefined,
     });
   } catch (err) {
-    if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+    if (isStaleReq()) {
       return { ok: false, stale: true, error: err };
     }
-    if (reset && (opts.clearOnFailure || state.realmEntriesRevalidating || state.realmSyncedChangeGen !== state.serverChangeGen)) {
-      state.realmEntries = [];
-      state.realmEntriesTotal = null;
-      state.realmEntriesCursor = null;
-      state.realmEntriesHasMore = false;
-      state.realmEntriesRevalidating = false;
-      state.realmEntriesError = err?.message || st("loadEntryFailed");
+    if (reset) {
+      state.realmEntriesLoading = false;
+      state.realmEntriesLoadingMore = false;
+      const kindMismatch =
+        state.realmEntriesLoadedKind !== undefined &&
+        state.realmEntriesLoadedKind !== targetKind;
+      if (
+        opts.clearOnFailure ||
+        kindMismatch ||
+        state.realmEntriesRevalidating ||
+        state.realmSyncedChangeGen !== state.serverChangeGen
+      ) {
+        state.realmEntries = [];
+        state.realmEntriesTotal = null;
+        state.realmEntriesCursor = null;
+        state.realmEntriesHasMore = false;
+        state.realmEntriesRevalidating = false;
+        state.realmEntriesError = err?.message || st("loadEntriesFailed");
+      }
     }
     return { ok: false, stale: false, error: err };
   }
-  if (state.activeRealmPath !== reqRealm || reqToken !== state.entriesReqSeq) {
+  if (isStaleReq()) {
     return { ok: false, stale: true };
   }
   const batch = Array.isArray(res?.items) ? res.items : [];
   if (reset) {
     state.realmEntries = batch;
     state.realmEntriesDesiredCount = Math.max(25, batch.length);
+    state.realmEntriesLoadingMore = false;
   } else {
     const seen = new Set(state.realmEntries.map((x) => x.id));
     for (const item of batch) {
@@ -6866,6 +7261,8 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
     }
     state.realmEntriesDesiredCount = Math.max(25, state.realmEntriesDesiredCount || 25, state.realmEntries.length);
   }
+  state.realmEntriesLoadedKind = targetKind;
+  state.realmEntriesLoading = false;
   state.realmEntriesTotal = typeof res?.totalMatched === "number"
     ? res.totalMatched
     : (typeof res?.total === "number" ? res.total : null);
@@ -7041,6 +7438,8 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.objectFilter = "";
       state.objectKindFilter = "all";
       state.entryKindFilter = "all";
+      state.realmEntriesLoadedKind = "all";
+      state.realmEntriesLoading = false;
       state.entrySearchFilter = "";
       resetRealmSearch({ silent: true });
       state.rulesBannerExpanded = false;
@@ -7087,6 +7486,9 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           state.actorActivity = null;
         }
         state.objectEntries = [];
+        state.objectEntriesLoadedKind = "all";
+        state.objectEntriesLoading = false;
+        state.objectEntriesError = null;
         state.objectEntriesTotal = null;
         state.objectEntriesHasMore = false;
         state.objectEntriesCursor = null;
@@ -7217,6 +7619,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     if (briefErr) {
       if (state.realmEntriesRevalidating) {
         state.realmEntries = [];
+        state.realmEntriesLoading = false;
         state.realmEntriesTotal = null;
         state.realmEntriesCursor = null;
         state.realmEntriesHasMore = false;
@@ -7377,6 +7780,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.focusedEntry.id === focusedEntryIdBefore
     ) {
       const focusedAlreadyVerified = Boolean(
+        !state.focusedRevalidatingError &&
         state.focusedSyncedEntryId === focusedEntryIdBefore &&
         (state.focusedSyncedChangeGen ?? -1) >= syncedGen,
       );
@@ -7390,6 +7794,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           closeAttachmentPreviewIfStale(focusedEntryIdBefore);
         }
         state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
+        state.focusedRevalidatingError = null;
         state.focusedEntry = null;
         state.focusedEntryId = null;
         state.selectedChain = null;
@@ -7411,6 +7816,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         }
         state.focusedSyncedChangeGen = syncedGen;
         state.focusedSyncedEntryId = focusedEntryIdBefore;
+        state.focusedRevalidatingError = null;
         state.focusedEntry = isRedacted ? { ...nextFocused, attachments: [] } : nextFocused;
         state.selectedChain = focusedEntryCheck.chainRes;
         entryRevalMutated = true;
@@ -7423,6 +7829,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         if (typeof closeAttachmentPreviewIfStale === "function") {
           closeAttachmentPreviewIfStale(focusedEntryIdBefore);
         }
+        state.focusedRevalidatingError = focusedEntryCheck.error?.message || st("loadEntryFailed");
         state.focusedEntry = {
           ...state.focusedEntry,
           title: "",
@@ -7471,6 +7878,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
   } catch (err) {
     if (!isStaleRealm() && state.realmEntriesRevalidating) {
       state.realmEntries = [];
+      state.realmEntriesLoading = false;
       state.realmEntriesTotal = null;
       state.realmEntriesCursor = null;
       state.realmEntriesHasMore = false;
@@ -7855,7 +8263,20 @@ async function loadObjectMentions(objRef) {
 
 async function loadObjectEntries(objRef, reset = true, opts = {}) {
   const reqToken = ++state.objectEntriesReqSeq;
+  if (reset) {
+    state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1;
+    state.objectEntriesLoadingMore = false;
+  }
   const startNavEpoch = state.navEpoch;
+  const hasExplicitKind = opts && opts.kind !== undefined;
+  const targetKind = hasExplicitKind
+    ? (opts.kind || "all")
+    : (state.objectEntryKindFilter || "all");
+  const apiKind = targetKind !== "all" ? targetKind : undefined;
+  const isStaleReq = () =>
+    reqToken !== state.objectEntriesReqSeq ||
+    state.navEpoch !== startNavEpoch ||
+    (!hasExplicitKind && (state.objectEntryKindFilter || "all") !== targetKind);
   if (reset && opts.preserveLoadedCount) {
     const targetCount = Math.max(25, state.objectEntriesDesiredCount || 25, state.objectEntries.length);
     const collected = [];
@@ -7870,12 +8291,10 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
           ref: objRef,
           limit: pageLimit,
           cursor,
-          kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
-            ? state.objectEntryKindFilter
-            : undefined,
+          kind: apiKind,
           history: state.objectShowHistory ? "true" : undefined,
         });
-        if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+        if (isStaleReq()) {
           return { ok: false, stale: true };
         }
         const batch = Array.isArray(res?.items) ? res.items : [];
@@ -7892,21 +8311,36 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
         cursor = lastNextCursor;
       }
     } catch (err) {
-      if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+      if (isStaleReq()) {
         return { ok: false, stale: true, error: err };
       }
-      if (opts.clearOnFailure || state.objectRevalidating || state.objectSyncedChangeGen !== state.serverChangeGen) {
+      state.objectEntriesLoading = false;
+      state.objectEntriesLoadingMore = false;
+      const kindMismatch =
+        state.objectEntriesLoadedKind !== undefined &&
+        state.objectEntriesLoadedKind !== targetKind;
+      if (
+        opts.clearOnFailure ||
+        kindMismatch ||
+        state.objectRevalidating ||
+        state.objectSyncedChangeGen !== state.serverChangeGen
+      ) {
         state.objectEntries = [];
         state.objectEntriesTotal = null;
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
+        state.objectEntriesError = err?.message || st("loadEntriesFailed");
       }
       return { ok: false, stale: false, error: err };
     }
-    if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+    if (isStaleReq()) {
       return { ok: false, stale: true };
     }
     state.objectEntries = collected;
+    state.objectEntriesLoadedKind = targetKind;
+    state.objectEntriesLoading = false;
+    state.objectEntriesLoadingMore = false;
+    state.objectEntriesError = null;
     state.objectEntriesTotal = lastTotal;
     state.objectEntriesCursor = lastNextCursor;
     state.objectEntriesHasMore = Boolean(lastNextCursor);
@@ -7920,30 +8354,42 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       ref: objRef,
       limit: 25,
       cursor: reset ? undefined : (state.objectEntriesCursor || undefined),
-      kind: state.objectEntryKindFilter && state.objectEntryKindFilter !== "all"
-        ? state.objectEntryKindFilter
-        : undefined,
+      kind: apiKind,
       history: state.objectShowHistory ? "true" : undefined,
     });
   } catch (err) {
-    if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+    if (isStaleReq()) {
       return { ok: false, stale: true, error: err };
     }
-    if (reset && (opts.clearOnFailure || state.objectRevalidating || state.objectSyncedChangeGen !== state.serverChangeGen)) {
-      state.objectEntries = [];
-      state.objectEntriesTotal = null;
-      state.objectEntriesCursor = null;
-      state.objectEntriesHasMore = false;
+    if (reset) {
+      state.objectEntriesLoading = false;
+      state.objectEntriesLoadingMore = false;
+      const kindMismatch =
+        state.objectEntriesLoadedKind !== undefined &&
+        state.objectEntriesLoadedKind !== targetKind;
+      if (
+        opts.clearOnFailure ||
+        kindMismatch ||
+        state.objectRevalidating ||
+        state.objectSyncedChangeGen !== state.serverChangeGen
+      ) {
+        state.objectEntries = [];
+        state.objectEntriesTotal = null;
+        state.objectEntriesCursor = null;
+        state.objectEntriesHasMore = false;
+        state.objectEntriesError = err?.message || st("loadEntriesFailed");
+      }
     }
     return { ok: false, stale: false, error: err };
   }
-  if (reqToken !== state.objectEntriesReqSeq || state.navEpoch !== startNavEpoch) {
+  if (isStaleReq()) {
     return { ok: false, stale: true };
   }
   const batch = Array.isArray(res?.items) ? res.items : [];
   if (reset) {
     state.objectEntries = batch;
     state.objectEntriesDesiredCount = Math.max(25, batch.length);
+    state.objectEntriesLoadingMore = false;
   } else {
     const seen = new Set(state.objectEntries.map((x) => x.id));
     for (const item of batch) {
@@ -7951,6 +8397,9 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
     }
     state.objectEntriesDesiredCount = Math.max(25, state.objectEntriesDesiredCount || 25, state.objectEntries.length);
   }
+  state.objectEntriesLoadedKind = targetKind;
+  state.objectEntriesLoading = false;
+  state.objectEntriesError = null;
   state.objectEntriesTotal = typeof res?.totalMatched === "number"
     ? res.totalMatched
     : (typeof res?.total === "number" ? res.total : null);
@@ -7992,6 +8441,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         loadObjectEntries(objRef, true, {
           preserveLoadedCount: Boolean(opts.preserveLoadedCount && isSameObject),
           clearOnFailure: !isSameObject || Boolean(opts.revalidating),
+          kind: !isSameObject ? "all" : undefined,
         }),
       ]);
       if (isStaleNav()) return false;
@@ -8088,13 +8538,16 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         if (isStaleNav()) return false;
       }
       state.objectRevalidating = false;
+      state.objectEntriesLoading = false;
       if (streamRes && !streamRes.ok && !streamRes.stale) {
         state.objectEntries = [];
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
         state.objectLoadError = streamRes.error?.message || st("loadObjectFailed");
+        state.objectEntriesError = streamRes.error?.message || st("loadEntriesFailed");
       } else {
         state.objectLoadError = null;
+        state.objectEntriesError = null;
         state.objectSyncedChangeGen = syncedGen;
       }
       if (openInspector) {
@@ -8122,6 +8575,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       );
       if (wasStaleOrReval && state.selectedObject?.ref === objRef) {
         state.objectRevalidating = false;
+        state.objectEntriesLoading = false;
         state.objectEntries = [];
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
@@ -8145,10 +8599,35 @@ async function fetchFlatEntry(entryId, opts = {}) {
   const showParams = includeDescendantSeabed
     ? { full: true, include_descendant_seabed: "true" }
     : { full: true };
-  const [showRes, chainRes] = await Promise.all([
-    client.show(entryId, showParams, showReqOpts),
-    entryId.startsWith("rec_") ? client.chain(entryId).catch(() => null) : Promise.resolve(null),
-  ]);
+  const showPromise = client.show(entryId, showParams, showReqOpts);
+  const chainPromise = entryId.startsWith("rec_")
+    ? client.chain(entryId).catch(() => null)
+    : Promise.resolve(null);
+  if (typeof closeAttachmentPreviewIfStale === "function") {
+    void showPromise.then(
+      (res) => {
+        const isMissing = !res || (res.refType !== "entry" && res.refType !== "attachment");
+        const rec = res?.refType === "entry" && res.entry?.kind === "record" ? res.entry.record : null;
+        const sb = res?.refType === "entry" && res.entry?.kind === "seabed" ? res.entry.seabed : null;
+        const isRedacted = Boolean(
+          rec?.redactedAt ||
+          rec?.status === "retracted" ||
+          sb?.redactedAt ||
+          sb?.status === "retracted" ||
+          (res?.refType === "attachment" && res.attachment?.redactedAt),
+        );
+        if (isMissing || isRedacted) {
+          closeAttachmentPreviewIfStale(entryId);
+        }
+      },
+      (err) => {
+        if (err?.status === 403 || err?.status === 404 || opts?.revalidate === true) {
+          closeAttachmentPreviewIfStale(entryId);
+        }
+      },
+    );
+  }
+  const [showRes, chainRes] = await Promise.all([showPromise, chainPromise]);
   if (showRes?.refType === "attachment" && showRes.attachment) {
     const a = showRes.attachment;
     const captionText = String(showRes.content || "");
@@ -9202,6 +9681,7 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
               }))
     );
     const changed =
+      Boolean(state.focusedRevalidatingError) ||
       nextFlat.body !== state.focusedEntry.body ||
       nextFlat.title !== state.focusedEntry.title ||
       nextFlat.status !== state.focusedEntry.status ||
@@ -9213,6 +9693,7 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
     const chainChanged = chainSig(fetched.chainRes) !== chainSig(state.selectedChain);
     state.focusedSyncedChangeGen = startGen;
     state.focusedSyncedEntryId = entryId;
+    state.focusedRevalidatingError = null;
     if (changed || isRedacted || chainChanged) {
       if (changed || isRedacted) {
         if (
@@ -9262,6 +9743,7 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
               }
             : chain)
     );
+    state.focusedRevalidatingError = err?.message || st("loadEntryFailed");
     state.focusedEntry = {
       ...state.focusedEntry,
       title: "",
@@ -9330,7 +9812,13 @@ async function revalidateOpenEntryOnWsChange(entryId) {
     state.readerRevalidatingError = null;
     if (changed || chainChanged) {
       if (changed) {
-        if ((nextFlat.redactedAt || nextFlat.status === "retracted") && typeof closeAttachmentPreviewIfStale === "function") {
+        if (
+          (nextFlat.redactedAt ||
+            nextFlat.status === "retracted" ||
+            (typeof entryAttachmentsSignature === "function" &&
+              entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.openEntry))) &&
+          typeof closeAttachmentPreviewIfStale === "function"
+        ) {
           closeAttachmentPreviewIfStale(entryId);
         }
         state.openEntry = nextFlat;
@@ -9776,6 +10264,41 @@ function buildStudioEntryRow(item, opts = {}) {
   }
 
   mainCol.appendChild(metaLine);
+
+  const matchedAtts = !isRedacted && Array.isArray(item.matchedAttachments)
+    ? item.matchedAttachments.filter((a) => a && typeof a.filename === "string" && a.filename.trim())
+    : [];
+  if (matchedAtts.length > 0) {
+    const hintLine = document.createElement("div");
+    hintLine.className = "search-matched-attachment";
+    hintLine.dataset.ui = "search-matched-attachment";
+    hintLine.dataset.matchCount = String(matchedAtts.length);
+    const matchFieldLabel = (matchedIn) => {
+      if (matchedIn === "both") return st("attachmentMatchedInBoth");
+      if (matchedIn === "caption") return st("attachmentMatchedInCaption");
+      return st("attachmentMatchedInFilename");
+    };
+    const sep = state.lang === "zh-CN" ? "、" : ", ";
+    const details = matchedAtts
+      .map((a) => String(a.filename).trim() + " (" + matchFieldLabel(a.matchedIn) + ")")
+      .join(sep);
+    const fullHint = st("attachmentMatchedHint", details);
+    hintLine.title = fullHint;
+    hintLine.setAttribute("aria-label", fullHint);
+    hintLine.appendChild(ICONS.paperclip(11));
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "search-matched-attachment-name";
+    nameSpan.textContent = String(matchedAtts[0].filename).trim();
+    hintLine.appendChild(nameSpan);
+    if (matchedAtts.length > 1) {
+      const moreSpan = document.createElement("span");
+      moreSpan.className = "search-matched-attachment-more";
+      moreSpan.textContent = "+" + String(matchedAtts.length - 1);
+      hintLine.appendChild(moreSpan);
+    }
+    mainCol.appendChild(hintLine);
+  }
+
   row.appendChild(mainCol);
 
   const openRow = () => {
@@ -12374,8 +12897,13 @@ function buildEntriesSection(rules, rc) {
   const hasAnyEntries = allNonRuleEntries.length > 0;
   const hasSubtreeEntries = subtreeConclusions > 0;
   const hasActiveFilter = state.entryKindFilter !== "all" || Boolean(state.entrySearchFilter.trim()) || state.showLedgerHistory;
+  const hasPendingOrError = Boolean(
+    state.realmEntriesLoading ||
+    state.realmEntriesRevalidating ||
+    state.realmEntriesError,
+  );
 
-  if (!hasAnyEntries && !hasActiveFilter && !hasSubtreeEntries) {
+  if (!hasAnyEntries && !hasActiveFilter && !hasSubtreeEntries && !hasPendingOrError) {
     const empty = document.createElement("div");
     empty.className = "teaching-empty";
     empty.dataset.ui = "empty-entries";
@@ -12421,7 +12949,10 @@ function buildEntriesSection(rules, rc) {
     clearEl(listWrap);
     const activeQuery = String(state.entrySearchFilter || "").trim();
     const rs = state.realmSearch || { status: "idle", items: [], highlights: {} };
-    const isStale = Boolean(activeQuery) && isRealmSearchStale(state.activeRealmPath);
+    const isStale =
+      Boolean(activeQuery) &&
+      typeof isRealmSearchStale === "function" &&
+      isRealmSearchStale(state.activeRealmPath);
     const showLoadingVisual = Boolean(activeQuery) && (rs.status === "loading" || isStale);
     realmLoadingBar.classList.toggle("is-loading", showLoadingVisual);
 
@@ -12430,14 +12961,25 @@ function buildEntriesSection(rules, rc) {
       const isLoading =
         rs.status === "loading" ||
         state.realmEntriesRevalidating ||
-        (serverStale && rs.status !== "error" && Boolean(rs.executedQuery));
+        ((serverStale || isStale) && rs.status !== "error" && Boolean(rs.executedQuery));
 
       if (rs.error) {
         const errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "realm-search-error";
         errBox.setAttribute("role", "alert");
-        errBox.textContent = rs.error;
+        const errMsg = document.createElement("span");
+        errMsg.textContent = rs.error;
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "small-btn";
+        retryBtn.dataset.ui = "realm-search-retry";
+        retryBtn.textContent = st("actorActivityRetry");
+        retryBtn.addEventListener("click", () => {
+          runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+        });
+        errBox.appendChild(errMsg);
+        errBox.appendChild(retryBtn);
         listWrap.appendChild(errBox);
       }
 
@@ -12449,7 +12991,7 @@ function buildEntriesSection(rules, rc) {
         return;
       }
 
-      const items = (state.realmEntriesRevalidating || serverStale) ? [] : (rs.items || []);
+      const items = (state.realmEntriesRevalidating || serverStale || isStale) ? [] : (rs.items || []);
       if (items.length === 0) {
         if (isLoading) {
           const loadingEl = document.createElement("div");
@@ -12470,10 +13012,26 @@ function buildEntriesSection(rules, rc) {
           clearBtn.className = "meru-btn";
           clearBtn.textContent = st("clearFilter");
           clearBtn.addEventListener("click", () => {
+            const needKindReload = state.entryKindFilter !== "all";
             state.entryKindFilter = "all";
             state.entrySearchFilter = "";
+            state.realmEntriesDesiredCount = 25;
             resetRealmSearch({ silent: true });
+            if (needKindReload) {
+              state.realmEntries = [];
+              state.realmEntriesLoading = true;
+              state.realmEntriesError = null;
+              state.realmEntriesLoadingMore = false;
+              state.realmEntriesTotal = null;
+              state.realmEntriesCursor = null;
+              state.realmEntriesHasMore = false;
+            }
             render();
+            if (needKindReload) {
+              void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
+                if (loadRes && !loadRes.stale) render();
+              });
+            }
           });
           empty.appendChild(clearBtn);
           listWrap.appendChild(empty);
@@ -12529,34 +13087,48 @@ function buildEntriesSection(rules, rc) {
       return;
     }
 
-    if (state.realmEntriesRevalidating) {
+    if (state.realmEntriesRevalidating || state.realmEntriesLoading) {
       const loadingEl = document.createElement("div");
       loadingEl.className = "actor-empty-hint";
       loadingEl.dataset.ui = "realm-entries-loading";
-      loadingEl.textContent = st("actorActivityLoading");
+      loadingEl.textContent = state.realmEntriesLoading
+        ? st("loadingEntries")
+        : st("actorActivityLoading");
       listWrap.appendChild(loadingEl);
       return;
     }
 
-    if (state.realmEntriesError && state.realmEntries.length === 0) {
+    if (state.realmEntriesError) {
       const errBox = document.createElement("div");
       errBox.className = "actor-error-box";
       errBox.dataset.ui = "realm-entries-error";
+      errBox.setAttribute("role", "alert");
       const errMsg = document.createElement("span");
       errMsg.textContent = state.realmEntriesError;
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "small-btn";
+      retryBtn.dataset.ui = "realm-entries-retry";
       retryBtn.textContent = st("actorActivityRetry");
       retryBtn.addEventListener("click", () => {
-        state.realmEntriesRevalidating = true;
-        state.realmEntriesError = null;
-        render();
-        void selectRealm(state.activeRealmPath, undefined, {
-          background: true,
-          skipUrlSync: true,
-          preserveLoadedCount: true,
-        });
+        if (state.realmSyncedChangeGen !== state.serverChangeGen && typeof selectRealm === "function") {
+          state.realmEntriesRevalidating = true;
+          state.realmEntriesError = null;
+          render();
+          void selectRealm(state.activeRealmPath, undefined, {
+            background: true,
+            skipUrlSync: true,
+            preserveLoadedCount: true,
+          });
+        } else {
+          state.realmEntries = [];
+          state.realmEntriesLoading = true;
+          state.realmEntriesError = null;
+          render();
+          void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
+            if (loadRes && !loadRes.stale) render();
+          });
+        }
       });
       errBox.appendChild(errMsg);
       errBox.appendChild(retryBtn);
@@ -12609,10 +13181,26 @@ function buildEntriesSection(rules, rc) {
         clearBtn.className = "meru-btn";
         clearBtn.textContent = st("clearFilter");
         clearBtn.addEventListener("click", () => {
+          const needKindReload = state.entryKindFilter !== "all";
           state.entryKindFilter = "all";
           state.entrySearchFilter = "";
+          state.realmEntriesDesiredCount = 25;
           resetRealmSearch({ silent: true });
+          if (needKindReload) {
+            state.realmEntries = [];
+            state.realmEntriesLoading = true;
+            state.realmEntriesError = null;
+            state.realmEntriesLoadingMore = false;
+            state.realmEntriesTotal = null;
+            state.realmEntriesCursor = null;
+            state.realmEntriesHasMore = false;
+          }
           render();
+          if (needKindReload) {
+            void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
+              if (loadRes && !loadRes.stale) render();
+            });
+          }
         });
         empty.appendChild(clearBtn);
       }
@@ -12627,9 +13215,9 @@ function buildEntriesSection(rules, rc) {
     }
     listWrap.appendChild(list);
 
-    const isFiltered = state.entryKindFilter !== "all" || Boolean(state.entrySearchFilter.trim());
+    const hasSearchQuery = Boolean(state.entrySearchFilter.trim());
     const localRuleCount = state.realmEntries.length - state.realmEntries.filter((x) => x.kind !== "rule").length;
-    const effectiveTotal = (!isFiltered && typeof state.realmEntriesTotal === "number")
+    const effectiveTotal = (!hasSearchQuery && typeof state.realmEntriesTotal === "number")
       ? Math.max(items.length, state.realmEntriesTotal - localRuleCount)
       : null;
 
@@ -12648,11 +13236,14 @@ function buildEntriesSection(rules, rc) {
           : st("loadMoreShownOnly", fmtNum(items.length)));
       btn.addEventListener("click", async () => {
         if (state.realmEntriesLoadingMore) return;
+        const myMoreSeq = (state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1);
         state.realmEntriesLoadingMore = true;
         btn.disabled = true;
         btn.textContent = st("loadingMoreEntries");
         const loadRes = await loadRealmEntries(state.activeRealmPath, false);
-        state.realmEntriesLoadingMore = false;
+        if (myMoreSeq === state.realmEntriesLoadMoreSeq) {
+          state.realmEntriesLoadingMore = false;
+        }
         if (!loadRes || loadRes.stale) return;
         if (!loadRes.ok) {
           state.realmEntriesHasMore = true;
@@ -12700,26 +13291,51 @@ function buildEntriesSection(rules, rc) {
   const leftTools = document.createElement("div");
   leftTools.className = "entries-toolbar-left";
 
-  const presentKinds = new Set(allNonRuleEntries.map((x) => kindMeta(x.extKind || x.kind).key));
-  const filterableKinds = ["finding", "decision", "proposal", "claim", "verdict"].filter(
+  const presentKinds = new Set(
+    allNonRuleEntries.map((x) => String(x.kind || "").toLowerCase()).filter(Boolean),
+  );
+  const coreRealmKinds = ["finding", "decision", "proposal"];
+  const extraRealmKinds = ["claim", "verdict"].filter(
     (k) => presentKinds.has(k) || state.entryKindFilter === k,
   );
-  if (filterableKinds.length > 1 || state.entryKindFilter !== "all") {
+  const filterableKinds = [...coreRealmKinds, ...extraRealmKinds];
+  if (hasAnyEntries || hasSubtreeEntries || hasActiveFilter || hasPendingOrError) {
     const filterGroup = document.createElement("div");
     filterGroup.className = "kind-filter-group";
+    filterGroup.dataset.ui = "realm-kind-filter-group";
     filterGroup.setAttribute("role", "group");
     filterGroup.setAttribute("aria-label", st("composerKindLabel"));
 
-    const allBtn = document.createElement("button");
-    allBtn.type = "button";
-    allBtn.className = "kind-filter-btn" + (state.entryKindFilter === "all" ? " active" : "");
-    allBtn.textContent = st("kindAll");
-    allBtn.addEventListener("click", () => {
-      state.entryKindFilter = "all";
+    const applyRealmKindFilter = (nextKind) => {
+      if ((state.entryKindFilter || "all") === nextKind) return;
+      state.entryKindFilter = nextKind;
+      state.realmEntries = [];
+      state.realmEntriesLoading = true;
+      state.realmEntriesError = null;
+      state.realmEntriesDesiredCount = 25;
+      state.realmEntriesLoadingMore = false;
+      state.realmEntriesTotal = null;
+      state.realmEntriesCursor = null;
+      state.realmEntriesHasMore = false;
       if (state.entrySearchFilter.trim()) {
         runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
       }
       render();
+      void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
+        if (loadRes && !loadRes.stale) {
+          render();
+        }
+      });
+    };
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "kind-filter-btn" + (state.entryKindFilter === "all" ? " active" : "");
+    allBtn.dataset.kind = "all";
+    allBtn.setAttribute("aria-pressed", String(state.entryKindFilter === "all"));
+    allBtn.textContent = st("kindAll");
+    allBtn.addEventListener("click", () => {
+      applyRealmKindFilter("all");
     });
     filterGroup.appendChild(allBtn);
 
@@ -12728,23 +13344,21 @@ function buildEntriesSection(rules, rc) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "kind-filter-btn" + (state.entryKindFilter === k ? " active" : "");
+      b.dataset.kind = k;
+      b.setAttribute("aria-pressed", String(state.entryKindFilter === k));
       b.appendChild(km.icon(13));
       const lbl = document.createElement("span");
       lbl.textContent = km.label;
       b.appendChild(lbl);
       b.addEventListener("click", () => {
-        state.entryKindFilter = k;
-        if (state.entrySearchFilter.trim()) {
-          runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
-        }
-        render();
+        applyRealmKindFilter(k);
       });
       filterGroup.appendChild(b);
     }
     leftTools.appendChild(filterGroup);
   }
 
-  if (allNonRuleEntries.length > 0 || hasSubtreeEntries || state.entrySearchFilter) {
+  if (hasAnyEntries || hasSubtreeEntries || hasActiveFilter || hasPendingOrError) {
     const searchBox = document.createElement("div");
     searchBox.className = "scoped-search-box";
 
@@ -14057,11 +14671,22 @@ function buildObjectPage() {
 
   const filterObjectStreamToProposals = async () => {
     state.objectEntryKindFilter = "proposal";
+    state.objectEntries = [];
+    state.objectEntriesLoading = true;
+    state.objectEntriesError = null;
+    state.objectEntriesDesiredCount = 25;
+    state.objectEntriesLoadingMore = false;
+    state.objectEntriesTotal = null;
+    state.objectEntriesCursor = null;
+    state.objectEntriesHasMore = false;
     if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
       runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
     }
-    await loadObjectEntries(card.ref, true);
     render();
+    const loadRes = await loadObjectEntries(card.ref, true, { clearOnFailure: true });
+    if (!loadRes || !loadRes.stale) {
+      render();
+    }
     requestAnimationFrame(() => {
       const targetSec = document.querySelector('[data-section="object-record-stream"]');
       if (targetSec && typeof targetSec.scrollIntoView === "function") {
@@ -14414,32 +15039,95 @@ function buildObjectPage() {
   streamTitle.textContent = st("objSecRecordStream");
   streamHeadLeft.appendChild(streamTitle);
 
-  if (state.objectEntryKindFilter && state.objectEntryKindFilter !== "all") {
-    const fKm = kindMeta(state.objectEntryKindFilter);
+  const objPresentKinds = new Set(
+    (state.objectEntries || []).map((x) => String(x.kind || "").toLowerCase()).filter(Boolean),
+  );
+  const objCoreKinds = ["finding", "decision", "proposal"];
+  const objExtraKinds = ["claim", "verdict"].filter(
+    (k) => objPresentKinds.has(k) || state.objectEntryKindFilter === k,
+  );
+  const objFilterableKinds = [...objCoreKinds, ...objExtraKinds];
+  const activeObjKind = state.objectEntryKindFilter || "all";
+
+  const applyObjectKindFilter = async (nextKind) => {
+    if ((state.objectEntryKindFilter || "all") === nextKind) return;
+    state.objectEntryKindFilter = nextKind;
+    state.objectEntries = [];
+    state.objectEntriesLoading = true;
+    state.objectEntriesError = null;
+    state.objectEntriesDesiredCount = 25;
+    state.objectEntriesLoadingMore = false;
+    state.objectEntriesTotal = null;
+    state.objectEntriesCursor = null;
+    state.objectEntriesHasMore = false;
+    if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
+      runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+    }
+    render();
+    const loadRes = await loadObjectEntries(card.ref, true, { clearOnFailure: true });
+    if (!loadRes || !loadRes.stale) {
+      render();
+    }
+  };
+
+  if (activeObjKind !== "all" && !objFilterableKinds.includes(activeObjKind)) {
+    const fKm = kindMeta(activeObjKind);
     const filterChip = document.createElement("button");
     filterChip.type = "button";
     filterChip.className = "object-stream-filter-chip";
     filterChip.dataset.ui = "object-stream-kind-filter-chip";
-    filterChip.dataset.filterKind = state.objectEntryKindFilter;
+    filterChip.dataset.filterKind = activeObjKind;
     filterChip.title = st("objStreamFilterClear");
     filterChip.appendChild(fKm.icon(12));
     const chipLbl = document.createElement("span");
-    chipLbl.textContent = state.objectEntryKindFilter === "proposal"
+    chipLbl.textContent = activeObjKind === "proposal"
       ? st("objStreamFilterProposals")
       : fKm.label;
     filterChip.appendChild(chipLbl);
     filterChip.appendChild(ICONS.close());
-    filterChip.addEventListener("click", async () => {
-      state.objectEntryKindFilter = "all";
-      if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
-        runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
-      }
-      await loadObjectEntries(card.ref, true);
-      render();
+    filterChip.addEventListener("click", () => {
+      void applyObjectKindFilter("all");
     });
     streamHeadLeft.appendChild(filterChip);
   }
   streamHead.appendChild(streamHeadLeft);
+
+  const objKindFilterBar = document.createElement("div");
+  objKindFilterBar.className = "object-kind-filter-bar";
+  const objFilterGroup = document.createElement("div");
+  objFilterGroup.className = "kind-filter-group";
+  objFilterGroup.dataset.ui = "object-kind-filter-group";
+  objFilterGroup.setAttribute("role", "group");
+  objFilterGroup.setAttribute("aria-label", st("composerKindLabel"));
+
+  const objAllBtn = document.createElement("button");
+  objAllBtn.type = "button";
+  objAllBtn.className = "kind-filter-btn" + (activeObjKind === "all" ? " active" : "");
+  objAllBtn.dataset.kind = "all";
+  objAllBtn.setAttribute("aria-pressed", String(activeObjKind === "all"));
+  objAllBtn.textContent = st("kindAll");
+  objAllBtn.addEventListener("click", () => {
+    void applyObjectKindFilter("all");
+  });
+  objFilterGroup.appendChild(objAllBtn);
+
+  for (const k of objFilterableKinds) {
+    const km = kindMeta(k);
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "kind-filter-btn" + (activeObjKind === k ? " active" : "");
+    b.dataset.kind = k;
+    b.setAttribute("aria-pressed", String(activeObjKind === k));
+    b.appendChild(km.icon(13));
+    const lbl = document.createElement("span");
+    lbl.textContent = km.label;
+    b.appendChild(lbl);
+    b.addEventListener("click", () => {
+      void applyObjectKindFilter(k);
+    });
+    objFilterGroup.appendChild(b);
+  }
+  objKindFilterBar.appendChild(objFilterGroup);
 
   const initialObjStreamQuery = String(state.objectStreamSearchQuery || "");
   const initialObjStreamOpen = Boolean(state.objectStreamSearchOpen);
@@ -14580,6 +15268,7 @@ function buildObjectPage() {
 
   streamHead.appendChild(streamControls);
   streamSec.appendChild(streamHead);
+  streamSec.appendChild(objKindFilterBar);
   streamSec.appendChild(streamSearchBar);
 
   const streamLoadingBar = document.createElement("div");
@@ -14596,7 +15285,10 @@ function buildObjectPage() {
     clearEl(streamWrap);
     const activeQuery = String(state.objectStreamSearchQuery || "").trim();
     const os = state.objectStreamSearch || { status: "idle", items: [], highlights: {} };
-    const isStale = Boolean(activeQuery) && isObjectStreamSearchStale(card.ref);
+    const isStale =
+      Boolean(activeQuery) &&
+      typeof isObjectStreamSearchStale === "function" &&
+      isObjectStreamSearchStale(card.ref);
     const showLoadingVisual = Boolean(activeQuery) && (os.status === "loading" || isStale);
     streamLoadingBar.classList.toggle("is-loading", showLoadingVisual);
 
@@ -14605,14 +15297,25 @@ function buildObjectPage() {
       const isLoading =
         os.status === "loading" ||
         state.objectRevalidating ||
-        (serverStale && os.status !== "error" && Boolean(os.executedQuery));
+        ((serverStale || isStale) && os.status !== "error" && Boolean(os.executedQuery));
 
       if (os.error) {
         const errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "object-search-error";
         errBox.setAttribute("role", "alert");
-        errBox.textContent = os.error;
+        const errMsg = document.createElement("span");
+        errMsg.textContent = os.error;
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "small-btn";
+        retryBtn.dataset.ui = "object-search-retry";
+        retryBtn.textContent = st("actorActivityRetry");
+        retryBtn.addEventListener("click", () => {
+          runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+        });
+        errBox.appendChild(errMsg);
+        errBox.appendChild(retryBtn);
         streamWrap.appendChild(errBox);
       }
 
@@ -14624,7 +15327,7 @@ function buildObjectPage() {
         return;
       }
 
-      const items = (state.objectRevalidating || serverStale) ? [] : (os.items || []);
+      const items = (state.objectRevalidating || serverStale || isStale) ? [] : (os.items || []);
       if (items.length === 0) {
         if (isLoading) {
           const loadingEl = document.createElement("div");
@@ -14703,35 +15406,51 @@ function buildObjectPage() {
       return;
     }
 
-    if (state.objectRevalidating) {
+    if (state.objectRevalidating || state.objectEntriesLoading) {
       const loadingEl = document.createElement("div");
       loadingEl.className = "actor-empty-hint";
       loadingEl.dataset.ui = "object-stream-loading";
-      loadingEl.textContent = st("actorActivityLoading");
+      loadingEl.textContent = state.objectEntriesLoading
+        ? st("loadingEntries")
+        : st("actorActivityLoading");
       streamWrap.appendChild(loadingEl);
       return;
     }
 
-    if (state.objectLoadError && (state.objectEntries || []).length === 0) {
+    if (state.objectEntriesError || (state.objectLoadError && (state.objectEntries || []).length === 0)) {
+      const isStreamOnlyError = Boolean(state.objectEntriesError) && !state.objectLoadError;
       const errBox = document.createElement("div");
       errBox.className = "actor-error-box";
       errBox.dataset.ui = "object-stream-error";
+      errBox.setAttribute("role", "alert");
       const errMsg = document.createElement("span");
-      errMsg.textContent = state.objectLoadError;
+      errMsg.textContent = state.objectEntriesError || state.objectLoadError;
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "small-btn";
+      retryBtn.dataset.ui = "object-stream-retry";
       retryBtn.textContent = st("actorActivityRetry");
       retryBtn.addEventListener("click", () => {
-        state.objectRevalidating = true;
-        state.objectLoadError = null;
-        render();
-        void selectObjectByRef(card.ref, false, {
-          silent: true,
-          skipUrlSync: true,
-          preserveLoadedCount: true,
-          revalidating: true,
-        });
+        if (isStreamOnlyError) {
+          state.objectEntries = [];
+          state.objectEntriesLoading = true;
+          state.objectEntriesError = null;
+          render();
+          void loadObjectEntries(card.ref, true, { clearOnFailure: true }).then((loadRes) => {
+            if (!loadRes || !loadRes.stale) render();
+          });
+        } else {
+          state.objectRevalidating = true;
+          state.objectLoadError = null;
+          state.objectEntriesError = null;
+          render();
+          void selectObjectByRef(card.ref, false, {
+            silent: true,
+            skipUrlSync: true,
+            preserveLoadedCount: true,
+            revalidating: true,
+          });
+        }
       });
       errBox.appendChild(errMsg);
       errBox.appendChild(retryBtn);
@@ -14753,10 +15472,8 @@ function buildObjectPage() {
         clr.type = "button";
         clr.className = "object-proposals-link-btn";
         clr.textContent = st("clearFilter");
-        clr.addEventListener("click", async () => {
-          state.objectEntryKindFilter = "all";
-          await loadObjectEntries(card.ref, true);
-          render();
+        clr.addEventListener("click", () => {
+          void applyObjectKindFilter("all");
         });
         empty.appendChild(clr);
       } else {
@@ -14793,11 +15510,14 @@ function buildObjectPage() {
       btn.addEventListener("click", async () => {
         if (state.objectEntriesLoadingMore) return;
         const lockedScrollTop = scroll.scrollTop;
+        const myMoreSeq = (state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1);
         state.objectEntriesLoadingMore = true;
         btn.disabled = true;
         btn.textContent = st("loadingMoreEntries");
         const loadRes = await loadObjectEntries(card.ref, false);
-        state.objectEntriesLoadingMore = false;
+        if (myMoreSeq === state.objectEntriesLoadMoreSeq) {
+          state.objectEntriesLoadingMore = false;
+        }
         if (!loadRes || loadRes.stale) return;
         if (!loadRes.ok) {
           state.objectEntriesHasMore = true;
@@ -19930,6 +20650,8 @@ function renderModal() {
       panel.classList.add("attachment-preview-audio");
     } else if (mode === "html-sandbox") {
       panel.classList.add("attachment-preview-html");
+    } else if (mode === "markdown") {
+      panel.classList.add("attachment-preview-markdown");
     }
 
     const header = document.createElement("div");
@@ -19960,14 +20682,16 @@ function renderModal() {
     const actions = document.createElement("div");
     actions.className = "attachment-preview-actions";
 
+    const previewEntryId = state.attachmentPreview?.entryId || null;
+    const previewDive = Boolean(state.attachmentPreview?.includeDescendantSeabed);
+
     if (
       mode === "image" ||
       mode === "video" ||
       mode === "audio" ||
-      mode === "html-sandbox"
+      mode === "html-sandbox" ||
+      mode === "markdown"
     ) {
-      const previewEntryId = state.attachmentPreview?.entryId || null;
-      const previewDive = Boolean(state.attachmentPreview?.includeDescendantSeabed);
       const dlBtn = makeIconBtn(
         ICONS.download(15),
         st("attachmentDownload"),
@@ -20064,6 +20788,236 @@ function renderModal() {
       iframe.title = filename || st("attachmentsLabel");
       iframe.src = ticket.url;
       stage.appendChild(iframe);
+    } else if (mode === "markdown") {
+      stage.classList.add("attachment-stage-markdown");
+      stage.dataset.ui = "attachment-markdown-stage";
+
+      const loadingEl = document.createElement("div");
+      loadingEl.className = "attachment-preview-md-loading";
+      loadingEl.dataset.ui = "attachment-preview-loading";
+      loadingEl.textContent = st("attachmentMarkdownLoading");
+      stage.appendChild(loadingEl);
+
+      const showMarkdownFallback = (msgText, uiTag = "attachment-preview-error", isError = true) => {
+        clearEl(stage);
+        const box = document.createElement("div");
+        box.className = "attachment-preview-md-fallback";
+        const msgP = document.createElement("p");
+        msgP.className = isError ? "attachment-preview-error" : "attachment-preview-md-notice";
+        msgP.dataset.ui = uiTag;
+        if (isError) msgP.setAttribute("role", "alert");
+        msgP.textContent = msgText;
+        box.appendChild(msgP);
+        const fallbackDlBtn = document.createElement("button");
+        fallbackDlBtn.type = "button";
+        fallbackDlBtn.className = "meru-btn attachment-preview-md-dl-btn";
+        fallbackDlBtn.dataset.ui = "attachment-preview-fallback-download";
+        fallbackDlBtn.appendChild(ICONS.download(14));
+        const dlLbl = document.createElement("span");
+        dlLbl.textContent = st("attachmentDownload");
+        fallbackDlBtn.appendChild(dlLbl);
+        fallbackDlBtn.addEventListener("click", (ev) => {
+          void downloadAttachmentByClick(
+            attachment,
+            previewEntryId,
+            ev?.currentTarget || fallbackDlBtn,
+            { includeDescendantSeabed: previewDive },
+          );
+        });
+        box.appendChild(fallbackDlBtn);
+        stage.appendChild(box);
+      };
+
+      const maxMdBytes =
+        typeof MAX_MARKDOWN_PREVIEW_BYTES === "number" ? MAX_MARKDOWN_PREVIEW_BYTES : 262144;
+      if (state.attachmentMarkdownAbort) {
+        try {
+          state.attachmentMarkdownAbort.abort();
+        } catch {}
+        state.attachmentMarkdownAbort = null;
+      }
+      const mdFetchSeq = (state.attachmentMarkdownFetchSeq = (state.attachmentMarkdownFetchSeq || 0) + 1);
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      state.attachmentMarkdownAbort = controller;
+      const myNavEpoch = state.navEpoch;
+      const hasPreviewFreshnessGen =
+        typeof state.attachmentPreview?.freshnessGen === "number";
+      const myFreshnessGen = hasPreviewFreshnessGen
+        ? state.attachmentPreview.freshnessGen
+        : (state.previewFreshnessGen ?? 0);
+      const myServerChangeGen = state.serverChangeGen ?? 0;
+      const myAttId = String(attachment?.id || "");
+      const isStillCurrent = () =>
+        mdFetchSeq === state.attachmentMarkdownFetchSeq &&
+        state.navEpoch === myNavEpoch &&
+        (state.previewFreshnessGen ?? 0) ===
+          (typeof state.attachmentPreview?.freshnessGen === "number"
+            ? state.attachmentPreview.freshnessGen
+            : myFreshnessGen) &&
+        (hasPreviewFreshnessGen || (state.serverChangeGen ?? 0) === myServerChangeGen) &&
+        state.modal === "attachment-preview" &&
+        String(state.attachmentPreview?.attachment?.id || "") === myAttId &&
+        state.attachmentPreview?.ticket?.url === ticket.url;
+
+      const winOrigin =
+        typeof window !== "undefined" && window.location && typeof window.location.origin === "string"
+          ? window.location.origin
+          : "";
+      let sameOriginOk = false;
+      if (winOrigin && winOrigin !== "null") {
+        try {
+          const parsedUrl = new URL(ticket.url, winOrigin);
+          sameOriginOk =
+            parsedUrl.origin === winOrigin &&
+            (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:");
+        } catch {
+          sameOriginOk = false;
+        }
+      }
+
+      if (!sameOriginOk) {
+        if (state.attachmentMarkdownAbort === controller) state.attachmentMarkdownAbort = null;
+        showMarkdownFallback(st("attachmentMarkdownFailed"), "attachment-preview-error", true);
+      } else if (typeof ticket.bytes === "number" && Number.isFinite(ticket.bytes) && ticket.bytes > maxMdBytes) {
+        if (state.attachmentMarkdownAbort === controller) state.attachmentMarkdownAbort = null;
+        showMarkdownFallback(st("attachmentMarkdownTooLarge"), "attachment-preview-too-large", false);
+      } else {
+        void (async () => {
+          let reader = null;
+          try {
+            const fetchOpts = {
+              credentials: "omit",
+              redirect: "error",
+              cache: "no-store",
+            };
+            if (controller) fetchOpts.signal = controller.signal;
+            const res = await fetch(ticket.url, fetchOpts);
+            if (!isStillCurrent()) return;
+            if (!res.ok) {
+              const errMsg = res.status === 404
+                ? st("attachmentNotFound")
+                : (res.status === 403 || res.status === 401
+                  ? st("attachmentForbidden")
+                  : st("attachmentMarkdownFailed"));
+              showMarkdownFallback(errMsg, "attachment-preview-error", true);
+              return;
+            }
+
+            const clHeader = res.headers && typeof res.headers.get === "function"
+              ? res.headers.get("content-length")
+              : null;
+            if (clHeader !== null && /^\d+$/.test(clHeader.trim()) && Number(clHeader.trim()) > maxMdBytes) {
+              if (res.body && typeof res.body.cancel === "function") {
+                try { await res.body.cancel(); } catch {}
+              }
+              if (controller) {
+                try { controller.abort(); } catch {}
+              }
+              if (!isStillCurrent()) return;
+              showMarkdownFallback(st("attachmentMarkdownTooLarge"), "attachment-preview-too-large", false);
+              return;
+            }
+
+            let mergedBytes = null;
+            let tooLarge = false;
+            if (res.body && typeof res.body.getReader === "function") {
+              reader = res.body.getReader();
+              const chunks = [];
+              let totalBytes = 0;
+              while (true) {
+                const step = await reader.read();
+                if (!isStillCurrent()) {
+                  chunks.length = 0;
+                  try { await reader.cancel(); } catch {}
+                  return;
+                }
+                if (step.done) break;
+                const val = step.value;
+                if (!val || !val.byteLength) continue;
+                totalBytes += val.byteLength;
+                if (totalBytes > maxMdBytes) {
+                  tooLarge = true;
+                  chunks.length = 0;
+                  try { await reader.cancel(); } catch {}
+                  if (controller) {
+                    try { controller.abort(); } catch {}
+                  }
+                  break;
+                }
+                chunks.push(
+                  val instanceof Uint8Array
+                    ? val
+                    : new Uint8Array(val.buffer, val.byteOffset, val.byteLength),
+                );
+              }
+              reader = null;
+              if (!isStillCurrent()) return;
+              if (tooLarge) {
+                showMarkdownFallback(st("attachmentMarkdownTooLarge"), "attachment-preview-too-large", false);
+                return;
+              }
+              mergedBytes = new Uint8Array(totalBytes);
+              let offset = 0;
+              for (const c of chunks) {
+                mergedBytes.set(c, offset);
+                offset += c.byteLength;
+              }
+              chunks.length = 0;
+            } else {
+              if (res.body && typeof res.body.cancel === "function") {
+                try { await res.body.cancel(); } catch {}
+              }
+              if (controller) {
+                try { controller.abort(); } catch {}
+              }
+              if (!isStillCurrent()) return;
+              showMarkdownFallback(st("attachmentMarkdownFailed"), "attachment-preview-error", false);
+              return;
+            }
+
+            const decodedText = new TextDecoder("utf-8", { fatal: false }).decode(mergedBytes);
+            mergedBytes = null;
+            if (!isStillCurrent()) return;
+
+            if (typeof loadMarkdownTools === "function") {
+              try {
+                await loadMarkdownTools();
+              } catch {
+                // <meru-markdown> preserves safe plain-text fallback on offline/load failure
+              }
+            }
+            if (!isStillCurrent()) return;
+
+            clearEl(stage);
+            const mdWrap = document.createElement("div");
+            mdWrap.className = "attachment-preview-md-body";
+            mdWrap.dataset.ui = "attachment-preview-md-body";
+
+            const mdEl = document.createElement("meru-markdown");
+            mdEl.className = "attachment-preview-md-el";
+            mdEl.dataset.ui = "attachment-preview-markdown";
+            mdEl.setAttribute("data-mermaid", "off");
+            mdEl.enableMermaid = false;
+            mdEl.theme =
+              typeof document !== "undefined" && document.documentElement?.dataset?.theme === "dark"
+                ? "dark"
+                : "light";
+            mdEl.source = decodedText;
+            mdWrap.appendChild(mdEl);
+            stage.appendChild(mdWrap);
+          } catch (err) {
+            if (reader) {
+              try { await reader.cancel(); } catch {}
+            }
+            if (err?.name === "AbortError" || !isStillCurrent()) return;
+            showMarkdownFallback(st("attachmentMarkdownFailed"), "attachment-preview-error", true);
+          } finally {
+            if (state.attachmentMarkdownAbort === controller) {
+              state.attachmentMarkdownAbort = null;
+            }
+          }
+        })();
+      }
     }
     panel.appendChild(stage);
 
@@ -20643,13 +21597,29 @@ async function applyUrlStateFromLocation() {
 
 client.pump.subscribe((snap) => {
   const prevStatus = state.pumpStatus;
+  const prevGeneration = state.pumpGeneration;
+  const prevCursorSeq = state.pumpCursorSeq;
+  const prevTopologyVersion =
+    typeof state.pumpTopologyVersion === "number" ? state.pumpTopologyVersion : null;
   state.pumpStatus = snap.status;
   state.pumpGeneration = snap.generation ?? state.pumpGeneration;
   state.pumpCursorSeq = snap.cursorSeq ?? state.pumpCursorSeq;
+  const topologyChanged =
+    prevTopologyVersion !== null &&
+    typeof snap.topologyVersion === "number" &&
+    snap.topologyVersion !== prevTopologyVersion;
+  if (typeof snap.topologyVersion === "number") {
+    state.pumpTopologyVersion = snap.topologyVersion;
+  }
   const nextPulseRefreshSeq = typeof snap.pulseRefreshSeq === "number" ? snap.pulseRefreshSeq : 0;
   const pulseRefreshAdvanced = nextPulseRefreshSeq > (state.pumpPulseRefreshSeq || 0);
   if (pulseRefreshAdvanced) {
     state.pumpPulseRefreshSeq = nextPulseRefreshSeq;
+  }
+  const nextResetSeq = typeof snap.resetSeq === "number" ? snap.resetSeq : 0;
+  const resetAdvanced = nextResetSeq > (state.pumpResetSeq || 0);
+  if (resetAdvanced) {
+    state.pumpResetSeq = nextResetSeq;
   }
   if (snap.status === "auth-required") {
     advanceNavEpoch();
@@ -20664,17 +21634,114 @@ client.pump.subscribe((snap) => {
   } else if (prevStatus !== snap.status) {
     render();
   }
-  if (snap.lastFrames && snap.lastFrames.length > 0) {
+  const hasFrames = Array.isArray(snap.lastFrames) && snap.lastFrames.length > 0;
+  const implicitReset =
+    !hasFrames &&
+    ((prevGeneration !== null &&
+      prevGeneration !== undefined &&
+      snap.generation !== undefined &&
+      snap.generation !== prevGeneration) ||
+      (typeof prevCursorSeq === "number" &&
+        typeof snap.cursorSeq === "number" &&
+        snap.cursorSeq > prevCursorSeq));
+  const isReset = resetAdvanced || implicitReset || topologyChanged;
+  if (hasFrames || isReset) {
+    const prevServerChangeGen = state.serverChangeGen;
     state.serverChangeGen += 1;
+    const checkAffects = (target) =>
+      typeof framesCouldAffectPreview === "function"
+        ? framesCouldAffectPreview(snap.lastFrames, target, isReset)
+        : true;
+    const pendingAffected =
+      Boolean(state.pendingAttachmentPreview) &&
+      checkAffects(state.pendingAttachmentPreview);
+    const openAffected =
+      state.modal === "attachment-preview" &&
+      checkAffects(state.attachmentPreview);
+    if (pendingAffected || openAffected) {
+      state.previewFreshnessGen = (state.previewFreshnessGen || 0) + 1;
+    }
+    if (pendingAffected) {
+      state.attachmentTicketSeq = (state.attachmentTicketSeq || 0) + 1;
+      if (
+        !openAffected &&
+        state.modal === "attachment-preview" &&
+        state.attachmentPreview &&
+        typeof state.attachmentPreview.freshnessGen === "number"
+      ) {
+        state.attachmentPreview.freshnessGen = state.previewFreshnessGen;
+      }
+    }
+    if (openAffected) {
+      state.attachmentMarkdownFetchSeq = (state.attachmentMarkdownFetchSeq || 0) + 1;
+      if (state.attachmentMarkdownAbort) {
+        try {
+          state.attachmentMarkdownAbort.abort();
+        } catch {}
+        state.attachmentMarkdownAbort = null;
+      }
+      if (
+        !pendingAffected &&
+        state.pendingAttachmentPreview &&
+        typeof state.pendingAttachmentPreview.freshnessGen === "number"
+      ) {
+        state.pendingAttachmentPreview.freshnessGen = state.previewFreshnessGen;
+      }
+      if (typeof closeAttachmentPreviewIfStale === "function") {
+        closeAttachmentPreviewIfStale(null, { onlyOpenModal: true });
+      }
+    }
     if (state.actorActivity) {
       state.actorActivity.syncDirty = true;
     }
-    const wsEntryRevalidated = Boolean(state.openEntry?.id || state.focusedEntry?.id);
-    if (state.openEntry?.id) {
+    const buildActiveEntryTarget = (entry) => {
+      if (!entry || typeof entry.id !== "string" || !entry.id.trim()) return null;
+      const eid = entry.id.trim();
+      const pid = typeof entry.parentEntryId === "string" && entry.parentEntryId.trim()
+        ? entry.parentEntryId.trim()
+        : null;
+      const isDirectAtt = eid.startsWith("att_");
+      return {
+        entryId: eid,
+        parentEntryId: pid,
+        hasResolvedParent: isDirectAtt ? Boolean(pid) : true,
+        targetIds: Array.from(new Set([eid, pid].filter(Boolean))),
+      };
+    };
+    const isOpenActive = Boolean(state.openEntry?.id);
+    const activeEntryObj = isOpenActive
+      ? state.openEntry
+      : (state.focusedEntry?.id ? state.focusedEntry : null);
+    const activeEntryTarget = buildActiveEntryTarget(activeEntryObj);
+    const activeEntryHasPriorError = isOpenActive
+      ? Boolean(state.readerRevalidatingError)
+      : Boolean(state.focusedRevalidatingError);
+    const activeEntryAffected =
+      Boolean(activeEntryTarget) &&
+      (activeEntryHasPriorError || checkAffects(activeEntryTarget));
+    if (isOpenActive && activeEntryAffected) {
       void revalidateOpenEntryOnWsChange(state.openEntry.id);
-    } else if (state.focusedEntry?.id) {
+    } else if (!isOpenActive && state.focusedEntry?.id && activeEntryAffected) {
       void revalidateFocusedEntryOnWsChange(state.focusedEntry.id);
+    } else if (
+      isOpenActive &&
+      !activeEntryAffected &&
+      !state.readerRevalidatingError &&
+      state.readerSyncedEntryId === state.openEntry.id &&
+      state.readerSyncedChangeGen === prevServerChangeGen
+    ) {
+      state.readerSyncedChangeGen = state.serverChangeGen;
+    } else if (
+      !isOpenActive &&
+      state.focusedEntry?.id &&
+      !activeEntryAffected &&
+      !state.focusedRevalidatingError &&
+      state.focusedSyncedEntryId === state.focusedEntry.id &&
+      state.focusedSyncedChangeGen === prevServerChangeGen
+    ) {
+      state.focusedSyncedChangeGen = state.serverChangeGen;
     }
+    const wsEntryRevalidated = Boolean(activeEntryTarget);
     void refreshAll({
       skipUrlSync: true,
       background: true,
@@ -20834,7 +21901,8 @@ async function boot() {
     if (initialUrl.entryId || initialUrl.objectRef) {
       void syncStudioSelfCursor({ refreshList: true });
     }
-    client.pump.start(state.whoami.latestSeq || 0);
+    state.pumpCursorSeq = state.whoami.latestSeq || 0;
+    client.pump.start(state.pumpCursorSeq);
   } catch {
     state.whoami = null;
     render();

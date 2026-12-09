@@ -815,6 +815,14 @@ export interface DbPort {
     includeSuperseded: boolean;
   }): number;
   searchFtsUnified(params: UnifiedFtsSearchParams): UnifiedFtsSearchResult;
+  matchFtsTexts?(
+    ftsExpression: string,
+    normalizedTexts: readonly string[],
+  ): Set<number>;
+  matchFtsTextsBatch?(
+    ftsExpressions: readonly string[],
+    normalizedTexts: readonly string[],
+  ): Set<number>[];
   listEntriesByDateWindow(params: DateWindowQueryParams): DateWindowQueryResult;
   clearFtsIndex(): void;
 

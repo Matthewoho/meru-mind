@@ -25,6 +25,7 @@ import {
   type LedgerRecord,
   type LsEntry,
   type LsResult,
+  type MatchedAttachmentHint,
   type MindObject,
   type ObjectTreeNode,
   type RealmTreeCounts,
@@ -57,6 +58,16 @@ function formatDateLabel(occurredAt: string | null): string {
 function formatAttachmentCountBadge(count?: number): string {
   if (!count || count <= 0) return "";
   return count === 1 ? " [1 attachment]" : ` [${count} attachments]`;
+}
+
+function formatMatchedAttachmentsLine(
+  matched?: ReadonlyArray<MatchedAttachmentHint>,
+): string | null {
+  if (!matched || matched.length === 0) return null;
+  const parts = matched.map(
+    (m) => `\`${m.id}\` ${formatMarkdownCodeSpan(m.filename)} (${m.matchedIn})`,
+  );
+  return `  - Matched attachments: ${parts.join(", ")}`;
 }
 
 function formatBytes(bytes: number): string {
@@ -836,6 +847,12 @@ export function formatRecallMarkdown(res: RecallResult): string {
       lines.push(
         `- ${badge} \`${item.id}\` **${item.title}**${archivedSuffix} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${attBadge}${inactiveSuffix}`,
       );
+      const matchedAttLine = formatMatchedAttachmentsLine(
+        item.matchedAttachments,
+      );
+      if (matchedAttLine) {
+        lines.push(matchedAttLine);
+      }
     }
     if (res.omittedCount > 0) {
       lines.push(
@@ -1646,6 +1663,12 @@ export function formatSearchMarkdown(res: SearchResult): string {
       lines.push(
         `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${truncBadge}${attBadge}${inactiveSuffix}`,
       );
+      const matchedAttLine = formatMatchedAttachmentsLine(
+        item.matchedAttachments,
+      );
+      if (matchedAttLine) {
+        lines.push(matchedAttLine);
+      }
     }
     if (res.omittedCount > 0 && res.nextCursor) {
       lines.push(

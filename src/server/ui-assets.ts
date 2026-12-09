@@ -194,6 +194,7 @@ export function createMindClient(options = {}) {
     topologyVersion: 1,
     lastFrames: [],
     pulseRefreshSeq: 0,
+    resetSeq: 0,
     error: null,
   };
   let running = false;
@@ -202,6 +203,7 @@ export function createMindClient(options = {}) {
   let pollAbort = null;
   let reprobeTimer = null;
   let reconnectTimer = null;
+  let handshakeTimer = null;
 
   function emit(patch) {
     state = { ...state, ...patch };
@@ -217,7 +219,7 @@ export function createMindClient(options = {}) {
   }
 
   async function runLongPollLoop() {
-    emit({ status: "long-poll", error: null });
+    emit({ status: "long-poll", lastFrames: [], error: null });
     if (reprobeTimer) clearTimeout(reprobeTimer);
     reprobeTimer = setTimeout(() => {
       if (running && state.status === "long-poll") {
@@ -240,13 +242,43 @@ export function createMindClient(options = {}) {
           signal: pollAbort.signal,
         });
         if (!running) break;
-        const frames = Array.isArray(res.entries) ? res.entries : [];
-        const nextCursor = frames.length > 0 ? frames[frames.length - 1].seq : Math.max(state.cursorSeq, res.latestSeq || 0);
+        const isValidSafeSeq = (v) =>
+          typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+        const isValidFrame = (f) =>
+          Boolean(f && typeof f === "object" && !Array.isArray(f) && isValidSafeSeq(f.seq));
+        if (!res || typeof res !== "object" || Array.isArray(res)) {
+          emit({
+            lastFrames: [],
+            resetSeq: (state.resetSeq || 0) + 1,
+          });
+          continue;
+        }
+        const rawEntries = res.entries;
+        const hasBadLatestSeq =
+          res.latestSeq !== undefined && !isValidSafeSeq(res.latestSeq);
+        const malformedBatch =
+          hasBadLatestSeq ||
+          (!Boolean(res.resetRequired) &&
+            (!Array.isArray(rawEntries) || !rawEntries.every(isValidFrame)));
+        if (malformedBatch) {
+          emit({
+            lastFrames: [],
+            resetSeq: (state.resetSeq || 0) + 1,
+          });
+          continue;
+        }
+        const isReset = Boolean(res.resetRequired);
+        const frames = isReset ? [] : rawEntries;
+        const safeLatest = isValidSafeSeq(res.latestSeq) ? res.latestSeq : state.cursorSeq;
+        const nextCursor = isReset
+          ? safeLatest
+          : (frames.length > 0 ? frames[frames.length - 1].seq : Math.max(state.cursorSeq, safeLatest));
         emit({
-          generation: res.generation,
+          generation: res.generation ?? state.generation,
           cursorSeq: nextCursor,
           topologyVersion: res.topologyVersion ?? state.topologyVersion,
-          lastFrames: frames,
+          lastFrames: isReset ? [] : frames,
+          ...(isReset ? { resetSeq: (state.resetSeq || 0) + 1 } : {}),
         });
       } catch (err) {
         if (!running) break;
@@ -267,24 +299,30 @@ export function createMindClient(options = {}) {
       void runLongPollLoop();
       return;
     }
-    emit({ status: "connecting", error: null });
+    emit({ status: "connecting", lastFrames: [], error: null });
     let opened = false;
     let settled = false;
     const socket = new WebSocket(wsUrl());
     ws = socket;
 
-    const handshakeTimer = setTimeout(() => {
-      if (!opened && !settled) {
-        settled = true;
-        try { socket.close(); } catch {}
-        wsFailures += 1;
-        void runLongPollLoop();
-      }
+    if (handshakeTimer) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+    const myHandshakeTimer = setTimeout(() => {
+      if (handshakeTimer === myHandshakeTimer) handshakeTimer = null;
+      if (!running || opened || settled) return;
+      settled = true;
+      try { socket.close(); } catch {}
+      wsFailures += 1;
+      void runLongPollLoop();
     }, WS_HANDSHAKE_TIMEOUT_MS);
+    handshakeTimer = myHandshakeTimer;
 
     socket.addEventListener("open", () => {
       opened = true;
-      clearTimeout(handshakeTimer);
+      clearTimeout(myHandshakeTimer);
+      if (handshakeTimer === myHandshakeTimer) handshakeTimer = null;
       wsFailures = 0;
       socket.send(JSON.stringify({
         type: "hello",
@@ -294,44 +332,80 @@ export function createMindClient(options = {}) {
     });
 
     socket.addEventListener("message", (ev) => {
+      const isValidSafeSeq = (v) =>
+        typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+      const isValidFrame = (f) =>
+        Boolean(f && typeof f === "object" && !Array.isArray(f) && isValidSafeSeq(f.seq));
+      const emitMalformedReset = () => {
+        emit({
+          lastFrames: [],
+          resetSeq: (state.resetSeq || 0) + 1,
+        });
+      };
       let msg;
-      try { msg = JSON.parse(String(ev.data)); } catch { return; }
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        emitMalformedReset();
+        return;
+      }
+      if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.type !== "string") {
+        emitMalformedReset();
+        return;
+      }
       if (msg.type === "welcome") {
         emit({
           status: "ws",
           generation: msg.generation,
           topologyVersion: msg.topologyVersion ?? state.topologyVersion,
+          lastFrames: [],
         });
       } else if (msg.type === "ping") {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: "pong" }));
         }
       } else if (msg.type === "reset") {
+        if (msg.latestSeq !== undefined && !isValidSafeSeq(msg.latestSeq)) {
+          emitMalformedReset();
+          return;
+        }
         emit({
-          generation: msg.generation,
-          cursorSeq: msg.latestSeq || 0,
+          generation: msg.generation ?? state.generation,
+          cursorSeq: isValidSafeSeq(msg.latestSeq) ? msg.latestSeq : state.cursorSeq,
           topologyVersion: msg.topologyVersion ?? state.topologyVersion,
           lastFrames: [],
+          resetSeq: (state.resetSeq || 0) + 1,
         });
       } else if (msg.type === "frames") {
-        const frames = Array.isArray(msg.frames) ? msg.frames : [];
-        const nextCursor = frames.length > 0 ? frames[frames.length - 1].seq : state.cursorSeq;
-        emit({
-          generation: msg.generation,
-          cursorSeq: nextCursor,
-          topologyVersion: msg.topologyVersion ?? state.topologyVersion,
-          lastFrames: frames,
-        });
+        const rawFrames = msg.frames;
+        const hasBadLatestSeq =
+          msg.latestSeq !== undefined && !isValidSafeSeq(msg.latestSeq);
+        const malformedBatch =
+          hasBadLatestSeq || !Array.isArray(rawFrames) || !rawFrames.every(isValidFrame);
+        if (malformedBatch) {
+          emitMalformedReset();
+        } else {
+          const nextCursor = rawFrames.length > 0 ? rawFrames[rawFrames.length - 1].seq : state.cursorSeq;
+          emit({
+            generation: msg.generation,
+            cursorSeq: nextCursor,
+            topologyVersion: msg.topologyVersion ?? state.topologyVersion,
+            lastFrames: rawFrames,
+          });
+        }
       } else if (msg.type === "pulse_refresh") {
         emit({
           lastFrames: [],
           pulseRefreshSeq: (state.pulseRefreshSeq || 0) + 1,
         });
+      } else {
+        emitMalformedReset();
       }
     });
 
     socket.addEventListener("close", (ev) => {
-      clearTimeout(handshakeTimer);
+      clearTimeout(myHandshakeTimer);
+      if (handshakeTimer === myHandshakeTimer) handshakeTimer = null;
       if (settled || !running) return;
       settled = true;
       if (ev.code === 4001) {
@@ -369,8 +443,9 @@ export function createMindClient(options = {}) {
     },
     stop() {
       running = false;
-      if (reprobeTimer) clearTimeout(reprobeTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+      if (reprobeTimer) { clearTimeout(reprobeTimer); reprobeTimer = null; }
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       if (pollAbort) pollAbort.abort();
       if (ws) { try { ws.close(); } catch {} ws = null; }
       emit({ status: "disconnected" });

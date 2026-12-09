@@ -124,6 +124,15 @@ const SEGMENT_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*/gu;
 
 export const CJK_COVERAGE_THRESHOLD = 0.75;
+/** Max total inserted CJK characters allowed between ordered >=2-char blocks in an intact CJK run (v0.9.2). */
+export const CJK_COMPOUND_MAX_INSERTIONS = 4;
+
+export interface ConceptTextEvaluation {
+  /** Continuous coverage score in [0, 1] (bigram ratio for CJK, 0 or 1 for non-CJK) */
+  ratio: number;
+  /** Unified coverage verdict (bigram ratio >= threshold OR bounded ordered CJK compound alignment) */
+  covered: boolean;
+}
 
 export interface SearchConcept {
   raw: string;
@@ -140,7 +149,9 @@ export interface SearchConcept {
   isIdentifier: boolean;
   /** Continuous coverage score in [0, 1]; optional pre-lowercased text avoids repeated .toLowerCase() */
   scoreText(text: string, lowerText?: string): number;
-  /** Covered per pre-registered threshold (>= 0.75 for CJK, 1.0 for non-CJK) */
+  /** Single-pass evaluation returning both continuous ratio and unified coverage verdict */
+  evaluateText(text: string, lowerText?: string): ConceptTextEvaluation;
+  /** Covered per unified coverage rule (>= 0.75 or ordered CJK compound for intact L>=4 runs; 1.0 for non-CJK) */
   matchText(text: string, lowerText?: string): boolean;
 }
 
@@ -410,7 +421,67 @@ function quoteFtsPhrase(phrase: string): string {
   return `"${phrase.replace(/"/g, '""')}"`;
 }
 
-function formatCjkFtsTerm(term: string): string {
+export interface DiacriticFoldMap {
+  folded: string;
+  startMap: number[];
+  endMap: number[];
+}
+
+const COMBINING_MARK_SINGLE_RE = /^[\p{Mn}\uFF9E\uFF9F]$/u;
+const DIACRITIC_STRIP_KEEP_KANA_RE = /(?![\u3099\u309A])\p{Mn}/gu;
+
+/**
+ * Folds non-kana combining diacritics + NFKC while preserving exact half-open
+ * UTF-16 source ranges `[startMap[mStart], endMap[mEnd - 1]]` for every
+ * UTF-16 code unit emitted into `folded`.
+ *
+ * Groups each base code point with any immediately following `\p{Mn}` combining
+ * marks into one source cluster so trailing combining marks (`e\u0301`),
+ * surrogate pairs (`😀`), NFKC ligatures (`ﬁ` -> `fi`), and Japanese kana
+ * voicing marks (`\u3099`/`\u309A`, e.g. `が`) all map with exact UTF-16 fidelity.
+ */
+export function buildDiacriticFoldMap(text: string): DiacriticFoldMap {
+  const parts: string[] = [];
+  const startMap: number[] = [];
+  const endMap: number[] = [];
+
+  for (let i = 0; i < text.length; ) {
+    const clusterStart = i;
+    const cp = text.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+
+    while (i < text.length) {
+      const nextCp = text.codePointAt(i)!;
+      const nextStep = nextCp > 0xffff ? 2 : 1;
+      const nextCh = text.slice(i, i + nextStep);
+      if (!COMBINING_MARK_SINGLE_RE.test(nextCh)) break;
+      i += nextStep;
+    }
+
+    const clusterEnd = i;
+    const cluster = text.slice(clusterStart, clusterEnd);
+    const foldedCluster = cluster
+      .normalize("NFD")
+      .replace(DIACRITIC_STRIP_KEEP_KANA_RE, "")
+      .normalize("NFKC");
+
+    if (foldedCluster.length > 0) {
+      parts.push(foldedCluster);
+      for (let j = 0; j < foldedCluster.length; j += 1) {
+        startMap.push(clusterStart);
+        endMap.push(clusterEnd);
+      }
+    }
+  }
+
+  return {
+    folded: parts.join(""),
+    startMap,
+    endMap,
+  };
+}
+
+export function formatCjkFtsTerm(term: string): string {
   const chars = Array.from(term);
   if (chars.length === 1) {
     return `${quoteFtsPhrase(term)}*`;
@@ -482,10 +553,245 @@ function extractCjkNonFillerTerms(segment: string): string[] {
   return terms;
 }
 
+function isCjkCodePoint(cp: number, ch: string): boolean {
+  if (cp < 0x1100) return false;
+  if (
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0x3041 && cp <= 0x3096) ||
+    (cp >= 0x30a1 && cp <= 0x30fa)
+  ) {
+    return true;
+  }
+  return CJK_CHAR_RE.test(ch);
+}
+
+/**
+ * Supplemental ordered compound coverage for intact CJK runs (L >= 4, untouched by stopword masking):
+ * checks whether `qChars` can be partitioned into contiguous blocks of length >= 2 that appear
+ * in-order, non-overlapping, inside a SINGLE contiguous CJK run in `lowerText`, with at most
+ * `CJK_COMPOUND_MAX_INSERTIONS` total inserted CJK characters between blocks.
+ * Any non-CJK character (whitespace, newline `\n`, punctuation, Latin/digit) immediately terminates
+ * the candidate run so cross-field stitching and punctuation-bridged false positives never trigger.
+ */
+function matchesOrderedCjkCompound(
+  lowerText: string,
+  qChars: readonly string[],
+  qBigrams: readonly string[],
+  qPrefixUtf16: Int32Array,
+  firstBigram: string,
+  lastBigram: string,
+  firstCharUtf16Len: number,
+): boolean {
+  const qLen = qChars.length;
+  if (qLen < 4) return false;
+
+  const firstPos = lowerText.indexOf(firstBigram, 0);
+  if (firstPos === -1) return false;
+
+  const lastIdx = qLen - 2;
+  const lastMinDelta = qPrefixUtf16[lastIdx]!;
+  const lastMaxDelta = lastMinDelta + CJK_COMPOUND_MAX_INSERTIONS * 2;
+  let lastBgPos = lowerText.indexOf(lastBigram, firstPos + lastMinDelta);
+  if (lastBgPos === -1) return false;
+
+  // Necessary-condition theorem (O(L)): because every block has length >= 2,
+  // every character position m in 0..qLen-1 must belong to at least one present
+  // bigram (`bgPresent[m-1] || bgPresent[m]`).
+  const bgCount = qLen - 1;
+  const bgPresent = new Uint8Array(bgCount);
+  bgPresent[0] = 1;
+  bgPresent[lastIdx] = 1;
+  const bgCache = new Map<string, number>();
+  bgCache.set(firstBigram, 1);
+  bgCache.set(lastBigram, 1);
+  const interiorSearchStart = firstPos + firstCharUtf16Len;
+  for (let m = 1; m < lastIdx; m += 1) {
+    const bg = qBigrams[m]!;
+    let present = bgCache.get(bg);
+    if (present === undefined) {
+      present = lowerText.indexOf(bg, interiorSearchStart) !== -1 ? 1 : 0;
+      bgCache.set(bg, present);
+    }
+    bgPresent[m] = present;
+    if (present === 0 && bgPresent[m - 1] === 0) {
+      return false;
+    }
+  }
+
+  // Mandatory interior anchor: any present bigram adjacent to an absent bigram MUST
+  // appear at character offset [m, m + CJK_COMPOUND_MAX_INSERTIONS] in every valid match.
+  let extraAnchor:
+    | {
+        idx: number;
+        bg: string;
+        c0: string;
+        c1: string;
+        minDelta: number;
+        maxDelta: number;
+        pos: number;
+      }
+    | null = null;
+  for (let m = lastIdx - 1; m >= 1; m -= 1) {
+    if (
+      bgPresent[m] === 1 &&
+      (bgPresent[m - 1] === 0 || bgPresent[m + 1] === 0)
+    ) {
+      const bg = qBigrams[m]!;
+      const minDelta = qPrefixUtf16[m]!;
+      const maxDelta = minDelta + CJK_COMPOUND_MAX_INSERTIONS * 2;
+      const anchorPos = lowerText.indexOf(bg, firstPos + minDelta);
+      if (anchorPos === -1) return false;
+      if (
+        !extraAnchor ||
+        (bg !== firstBigram && extraAnchor.bg === firstBigram) ||
+        anchorPos > extraAnchor.pos
+      ) {
+        extraAnchor = {
+          idx: m,
+          bg,
+          c0: qChars[m]!,
+          c1: qChars[m + 1]!,
+          minDelta,
+          maxDelta,
+          pos: anchorPos,
+        };
+      }
+    }
+  }
+
+  const maxWindow = qLen + CJK_COMPOUND_MAX_INSERTIONS;
+  const ready = new Uint8Array(qLen + 1);
+  const windowChars: string[] = [];
+  const qLast0 = qChars[lastIdx]!;
+  const qLast1 = qChars[lastIdx + 1]!;
+  let pos = firstPos;
+
+  while (pos !== -1) {
+    if (lastBgPos < pos + lastMinDelta) {
+      lastBgPos = lowerText.indexOf(lastBigram, pos + lastMinDelta);
+      if (lastBgPos === -1) return false;
+    }
+    if (lastBgPos - pos > lastMaxDelta) {
+      const jumpTo = Math.max(pos + firstCharUtf16Len, lastBgPos - lastMaxDelta);
+      pos = lowerText.indexOf(firstBigram, jumpTo);
+      continue;
+    }
+    if (extraAnchor) {
+      if (extraAnchor.pos < pos + extraAnchor.minDelta) {
+        extraAnchor.pos = lowerText.indexOf(
+          extraAnchor.bg,
+          pos + extraAnchor.minDelta,
+        );
+        if (extraAnchor.pos === -1) return false;
+      }
+      if (extraAnchor.pos - pos > extraAnchor.maxDelta) {
+        const jumpTo = Math.max(
+          pos + firstCharUtf16Len,
+          extraAnchor.pos - extraAnchor.maxDelta,
+        );
+        pos = lowerText.indexOf(firstBigram, jumpTo);
+        continue;
+      }
+    }
+
+    windowChars.length = 0;
+    let cursor = pos;
+    while (cursor < lowerText.length && windowChars.length < maxWindow) {
+      const cp = lowerText.codePointAt(cursor)!;
+      const ch = String.fromCodePoint(cp);
+      if (!isCjkCodePoint(cp, ch)) break;
+      windowChars.push(ch);
+      cursor += cp > 0xffff ? 2 : 1;
+    }
+
+    const wLen = windowChars.length;
+    if (wLen >= qLen) {
+      let hasTailBigram = false;
+      for (let t = lastIdx; t <= wLen - 2; t += 1) {
+        if (windowChars[t] === qLast0 && windowChars[t + 1] === qLast1) {
+          hasTailBigram = true;
+          break;
+        }
+      }
+      if (hasTailBigram && extraAnchor) {
+        let hasExtra = false;
+        const maxT = Math.min(
+          wLen - 2,
+          extraAnchor.idx + CJK_COMPOUND_MAX_INSERTIONS,
+        );
+        for (let t = extraAnchor.idx; t <= maxT; t += 1) {
+          if (
+            windowChars[t] === extraAnchor.c0 &&
+            windowChars[t + 1] === extraAnchor.c1
+          ) {
+            hasExtra = true;
+            break;
+          }
+        }
+        if (!hasExtra) hasTailBigram = false;
+      }
+      if (hasTailBigram) {
+        ready.fill(0);
+        // Initial >=2-char block matches windowChars[0..1] === qChars[0..1] with gap 0.
+        ready[2] = 1;
+        for (let i = 2; i < qLen; i += 1) {
+          const mask = ready[i]!;
+          if (mask === 0) {
+            if (ready[i + 1] === 0) break;
+            continue;
+          }
+          const qc = qChars[i]!;
+          const canStartBlock = i + 2 <= qLen;
+          const qNext = canStartBlock ? qChars[i + 1]! : "";
+          for (let g = 0; g <= CJK_COMPOUND_MAX_INSERTIONS; g += 1) {
+            if ((mask & (1 << g)) === 0) continue;
+            // Extend the current (>=2-char) block by 1 char with zero additional gap.
+            const tExtend = i + g;
+            if (tExtend < wLen && windowChars[tExtend] === qc) {
+              ready[i + 1] = ready[i + 1]! | (1 << g);
+            }
+            // Close the current block and open a new >=2-char block after >=1 inserted CJK char.
+            if (canStartBlock) {
+              for (let g2 = g + 1; g2 <= CJK_COMPOUND_MAX_INSERTIONS; g2 += 1) {
+                const tStart = i + g2;
+                if (tStart + 1 >= wLen) break;
+                if (
+                  windowChars[tStart] === qc &&
+                  windowChars[tStart + 1] === qNext
+                ) {
+                  ready[i + 2] = ready[i + 2]! | (1 << g2);
+                }
+              }
+            }
+          }
+        }
+        if (ready[qLen] !== 0) {
+          return true;
+        }
+      }
+    }
+
+    pos = lowerText.indexOf(firstBigram, pos + firstCharUtf16Len);
+  }
+  return false;
+}
+
 function makeCjkConcept(raw: string): SearchConcept | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const chars = Array.from(trimmed);
+
+  let hasStopwordMask = false;
+  if (chars.length >= 3) {
+    for (let i = 0; i <= chars.length - 2; i += 1) {
+      if (CJK_BIGRAM_STOPWORDS.has(`${chars[i]!}${chars[i + 1]!}`)) {
+        hasStopwordMask = true;
+        break;
+      }
+    }
+  }
 
   let terms: string[];
   if (chars.length <= 2) {
@@ -500,6 +806,26 @@ function makeCjkConcept(raw: string): SearchConcept | null {
 
   const ftsPhrase = terms.join(" ");
   const lowerRaw = trimmed.toLowerCase();
+  const lowerChars = Array.from(lowerRaw);
+  const canTryCompoundCoverage = lowerChars.length >= 4 && !hasStopwordMask;
+  const compoundBigrams: string[] = [];
+  const compoundPrefixUtf16 = canTryCompoundCoverage
+    ? new Int32Array(lowerChars.length)
+    : new Int32Array(0);
+  if (canTryCompoundCoverage) {
+    for (let i = 0; i < lowerChars.length - 1; i += 1) {
+      compoundBigrams.push(`${lowerChars[i]!}${lowerChars[i + 1]!}`);
+    }
+    for (let i = 1; i < lowerChars.length; i += 1) {
+      compoundPrefixUtf16[i] =
+        compoundPrefixUtf16[i - 1]! + lowerChars[i - 1]!.length;
+    }
+  }
+  const firstBigram = canTryCompoundCoverage ? compoundBigrams[0]! : "";
+  const lastBigram = canTryCompoundCoverage
+    ? compoundBigrams[compoundBigrams.length - 1]!
+    : "";
+  const firstCharUtf16Len = canTryCompoundCoverage ? lowerChars[0]!.length : 1;
   const lowerTerms = terms.map((t) => t.toLowerCase());
   const ftsTokens = terms.map((t) => formatCjkFtsTerm(t));
   const ftsGroupExpr =
@@ -522,6 +848,32 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     return matched / lowerTerms.length;
   };
 
+  const evaluateText = (
+    text: string,
+    preLower?: string,
+  ): ConceptTextEvaluation => {
+    const lowerText = preLower ?? text.toLowerCase();
+    const ratio = scoreText(text, lowerText);
+    if (ratio >= CJK_COVERAGE_THRESHOLD) {
+      return { ratio, covered: true };
+    }
+    if (canTryCompoundCoverage && ratio > 0) {
+      return {
+        ratio,
+        covered: matchesOrderedCjkCompound(
+          lowerText,
+          lowerChars,
+          compoundBigrams,
+          compoundPrefixUtf16,
+          firstBigram,
+          lastBigram,
+          firstCharUtf16Len,
+        ),
+      };
+    }
+    return { ratio, covered: false };
+  };
+
   return {
     raw: trimmed,
     ftsPhrase,
@@ -530,8 +882,9 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     isCjk: true,
     isIdentifier: false,
     scoreText,
+    evaluateText,
     matchText: (text: string, preLower?: string) =>
-      scoreText(text, preLower) >= CJK_COVERAGE_THRESHOLD,
+      evaluateText(text, preLower).covered,
   };
 }
 
@@ -563,6 +916,7 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
       `(?<![${ASCII_WORD_CLASS}])${escapeRegExp(ftsTokens[0]!)}(?![${ASCII_WORD_CLASS}])`,
       "i",
     );
+    prefilterTerms = [ftsTokens[0]!];
   } else {
     const phrasePattern = ftsTokens
       .map(escapeRegExp)
@@ -582,7 +936,20 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
     prefilterTerms = [longest];
   }
 
-  const scoreText = (text: string): number => (boundaryRe.test(text) ? 1.0 : 0.0);
+  const testText = (text: string): boolean => {
+    const candidate = /[^\x00-\x7f]/.test(text)
+      ? text
+          .normalize("NFD")
+          .replace(/(?![\u3099\u309A])\p{Mn}/gu, "")
+          .normalize("NFKC")
+      : text;
+    return boundaryRe.test(candidate);
+  };
+  const evaluateText = (text: string): ConceptTextEvaluation => {
+    const hit = testText(text);
+    return { ratio: hit ? 1.0 : 0.0, covered: hit };
+  };
+  const scoreText = (text: string): number => (testText(text) ? 1.0 : 0.0);
 
   return {
     raw: trimmed,
@@ -594,7 +961,8 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
     isCjk: false,
     isIdentifier,
     scoreText,
-    matchText: (text: string) => boundaryRe.test(text),
+    evaluateText,
+    matchText: testText,
   };
 }
 

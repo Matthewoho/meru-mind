@@ -306,6 +306,7 @@ export interface MindServerHandle {
   readonly host: string;
   readonly port: number;
   readonly sandboxAllowed: boolean;
+  readonly markdownPreviewAllowed: boolean;
   readonly homeDir: string;
   readonly orgId: string;
   readonly engine: MindEngine;
@@ -804,6 +805,18 @@ export async function startMindServer(
     const sandboxAllowed =
       hasValidatedSplitOriginPair ||
       (isLoopbackHost(host) && !hasRawPublicBaseUrl && !hasRawContentBaseUrl);
+    // Bounded same-origin Markdown preview is allowed ONLY when using the built-in default
+    // local attachment adapter and content is served same-origin with Studio (never external
+    // storage or split-origin content hosts). Direct navigation still downloads via attachment disposition.
+    const markdownPreviewAllowed =
+      options.attachmentStorage === undefined &&
+      (!hasRawPublicBaseUrl || Boolean(configuredPublicParsed)) &&
+      (!hasRawContentBaseUrl ||
+        Boolean(
+          configuredContentParsed &&
+            configuredPublicParsed &&
+            configuredContentParsed.origin === configuredPublicParsed.origin,
+        ));
 
     const extraContentOrigins = [
       ...(configuredContentParsed ? [configuredContentParsed.origin] : []),
@@ -976,6 +989,7 @@ export async function startMindServer(
         },
         ownsEngine: false,
         sandboxAllowed,
+        markdownPreviewAllowed,
       });
       const {
         sessionTag,
@@ -1701,6 +1715,10 @@ export async function startMindServer(
             if (method === "GET" && pathname === "/v1/ls") {
               const onlyRaw = sp.get("only");
               const modeRaw = sp.get("mode");
+              const lsKindParams = sp
+                .getAll("kind")
+                .map((v) => v.trim())
+                .filter(Boolean);
               const out = await surface.ls({
                 ref: sp.get("ref") ?? undefined,
                 only: (onlyRaw ?? undefined) as LsOnlyFilter | undefined,
@@ -1715,7 +1733,8 @@ export async function startMindServer(
                   "declaredNone",
                   "declared_none",
                 ),
-                kind: sp.get("kind") ?? undefined,
+                kind:
+                  lsKindParams.length > 0 ? lsKindParams.join(",") : undefined,
                 about: sp.get("about") ?? undefined,
                 since: sp.get("since") ?? undefined,
                 until: sp.get("until") ?? undefined,
@@ -1764,11 +1783,18 @@ export async function startMindServer(
                   'Query parameter "query" is required',
                 );
               }
+              const searchKindParams = sp
+                .getAll("kind")
+                .map((v) => v.trim())
+                .filter(Boolean);
               const out = await surface.search({
                 query,
                 in: sp.get("in") ?? undefined,
                 about: sp.get("about") ?? undefined,
-                kind: sp.get("kind") ?? undefined,
+                kind:
+                  searchKindParams.length > 0
+                    ? searchKindParams.join(",")
+                    : undefined,
                 since: sp.get("since") ?? undefined,
                 until: sp.get("until") ?? undefined,
                 history: parseOptionalBool(sp.get("history")),
@@ -3319,6 +3345,7 @@ export async function startMindServer(
       host,
       port: boundPort,
       sandboxAllowed,
+      markdownPreviewAllowed,
       homeDir,
       orgId,
       engine,

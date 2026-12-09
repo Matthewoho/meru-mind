@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import {
-  CJK_COVERAGE_THRESHOLD,
   parseSearchQuery,
   type DateConcept,
   type SearchConcept,
@@ -99,6 +98,7 @@ import {
 } from "../types.js";
 import {
   appendAttachmentText,
+  findLexicalMatchedAttachments,
   OPAQUE_ATTACHMENT_NOT_FOUND,
   resolvePreviewMode,
   toAttachmentCard,
@@ -1373,6 +1373,7 @@ export class SeaEngine {
         recordsById?: Map<string, LedgerRecord>;
         seabedById?: Map<string, SeabedEntry>;
         attachmentsByEntry?: Map<string, EntryAttachmentRecord[]>;
+        lexicalQuery?: string;
       },
     ): RecallItem[] => {
       if (items.length === 0 || !viewerRealm) return items;
@@ -1604,6 +1605,51 @@ export class SeaEngine {
           const cnt = attachmentCountsByEntry.get(it.id);
           if (cnt && cnt > 0) {
             it.attachmentCount = cnt;
+          }
+        }
+        if (
+          preloaded?.attachmentsByEntry &&
+          preloaded.lexicalQuery &&
+          preloaded.lexicalQuery.trim()
+        ) {
+          const eligibleAttachmentSet = new Set(eligibleAttachmentIds);
+          for (const it of items) {
+            if (
+              !eligibleAttachmentSet.has(it.id) ||
+              !it.matchedBy.includes("fts")
+            ) {
+              continue;
+            }
+            const blobs = preloaded.attachmentsByEntry.get(it.id);
+            if (!blobs || blobs.length === 0) continue;
+            const visibleBlobs = blobs.filter(
+              (b) => b.orgId === viewerRealm.orgId && b.redactedAt === null,
+            );
+            if (visibleBlobs.length === 0) continue;
+            const matched = findLexicalMatchedAttachments(
+              preloaded.lexicalQuery,
+              visibleBlobs,
+              undefined,
+              this.db.matchFtsTextsBatch || this.db.matchFtsTexts
+                ? {
+                    ...(this.db.matchFtsTextsBatch
+                      ? {
+                          matchFtsTextsBatch: (exprs, texts) =>
+                            this.db.matchFtsTextsBatch!(exprs, texts),
+                        }
+                      : {}),
+                    ...(this.db.matchFtsTexts
+                      ? {
+                          matchFtsTexts: (expr, texts) =>
+                            this.db.matchFtsTexts!(expr, texts),
+                        }
+                      : {}),
+                  }
+                : undefined,
+            );
+            if (matched.length > 0) {
+              it.matchedAttachments = matched;
+            }
           }
         }
       }
@@ -2245,12 +2291,13 @@ export class SeaEngine {
 
       // Title coverage & occurredAt date matches apply globally across all passages
       const titleScores: number[] = [];
+      const titleCovered: boolean[] = [];
       let textTitleAllCovered = concepts.length > 0;
       for (const c of concepts) {
-        const threshold = c.isCjk ? CJK_COVERAGE_THRESHOLD : 1.0;
-        const ts = c.scoreText(titleForScore, titleLower);
-        titleScores.push(ts);
-        if (ts < threshold) {
+        const ev = c.evaluateText(titleForScore, titleLower);
+        titleScores.push(ev.ratio);
+        titleCovered.push(ev.covered);
+        if (!ev.covered) {
           textTitleAllCovered = false;
         }
       }
@@ -2283,14 +2330,13 @@ export class SeaEngine {
         const fullLower = `${titleLower}\n${bodyLower}`;
         for (let i = 0; i < concepts.length; i += 1) {
           const c = concepts[i]!;
-          const threshold = c.isCjk ? CJK_COVERAGE_THRESHOLD : 1.0;
-          const fullScore = c.scoreText(fullText, fullLower);
-          if (fullScore < threshold) {
+          const ev = c.evaluateText(fullText, fullLower);
+          if (!ev.covered) {
             textFullAllCovered = false;
           } else {
             matchedConceptFlags[i] = 1;
           }
-          scoreSum += fullScore;
+          scoreSum += ev.ratio;
         }
         if (hasDates) {
           for (let j = 0; j < dateConcepts.length; j += 1) {
@@ -2314,15 +2360,16 @@ export class SeaEngine {
         const activeBodyConcepts: Array<{
           conceptIdx: number;
           concept: SearchConcept;
-          threshold: number;
           titleScore: number;
+          titleCovered: boolean;
           needsTitleUnion: boolean;
         }> = [];
         for (let i = 0; i < concepts.length; i += 1) {
           const c = concepts[i]!;
-          const threshold = c.isCjk ? CJK_COVERAGE_THRESHOLD : 1.0;
           const ts = titleScores[i]!;
+          const tc = titleCovered[i]!;
           if (ts >= 1.0) {
+            // Only ratio === 1.0 guarantees no later body window can improve ratio or coverage.
             baseTitleScoreSum += ts;
             baseTitleCoveredCount += 1;
             matchedConceptFlags[i] = 1;
@@ -2332,7 +2379,7 @@ export class SeaEngine {
           // already discovers absent concepts in a single pass without scanning bodyLower twice.
           if (hasDates && c.scoreText(bodyForScore, bodyLower) === 0) {
             baseTitleScoreSum += ts;
-            if (ts >= threshold) {
+            if (tc) {
               baseTitleCoveredCount += 1;
               matchedConceptFlags[i] = 1;
             } else {
@@ -2343,8 +2390,8 @@ export class SeaEngine {
           activeBodyConcepts.push({
             conceptIdx: i,
             concept: c,
-            threshold,
             titleScore: ts,
+            titleCovered: tc,
             needsTitleUnion: ts > 0 && c.isCjk,
           });
         }
@@ -2419,15 +2466,20 @@ export class SeaEngine {
             let winLexCoveredCount = baseTitleCoveredCount;
             for (let k = 0; k < activeBodyConcepts.length; k += 1) {
               const ac = activeBodyConcepts[k]!;
-              const s = ac.needsTitleUnion
-                ? ac.concept.scoreText(winText, winLower)
-                : Math.max(
-                    ac.titleScore,
-                    ac.concept.isCjk
-                      ? ac.concept.scoreText(slice, sliceLower)
-                      : ac.concept.scoreText(boundarySlice),
-                  );
-              if (s >= ac.threshold) {
+              let s: number;
+              let covered: boolean;
+              if (ac.needsTitleUnion) {
+                const ev = ac.concept.evaluateText(winText, winLower);
+                s = ev.ratio;
+                covered = ev.covered;
+              } else {
+                const sliceEv = ac.concept.isCjk
+                  ? ac.concept.evaluateText(slice, sliceLower)
+                  : ac.concept.evaluateText(boundarySlice);
+                s = Math.max(ac.titleScore, sliceEv.ratio);
+                covered = ac.titleCovered || sliceEv.covered;
+              }
+              if (covered) {
                 winLexCoveredCount += 1;
                 winHitScratch[k] = 1;
               } else {
@@ -2508,13 +2560,24 @@ export class SeaEngine {
             }
           };
 
-          if (!needTitleUnion && activeBodyDates.length === 0 && numWindows > 4) {
+          const hasDiacriticNonCjkBody =
+            activeBodyConcepts.some((a) => !a.concept.isCjk) &&
+            /(?![\u3099\u309a])\p{Mn}|[\u00c0-\u024f\u1e00-\u1eff]/u.test(
+              bodyLower,
+            );
+          if (
+            !needTitleUnion &&
+            activeBodyDates.length === 0 &&
+            numWindows > 4 &&
+            !hasDiacriticNonCjkBody
+          ) {
             // Exact branch-and-bound pre-filter: mark windows containing >=1 term per active concept
             // via SIMD indexOf (jumping past already-marked blocks), then evaluate highest-hit buckets first.
             const winHits = new Uint16Array(numWindows);
             const winSeen = new Int32Array(numWindows).fill(-1);
             let maxHits = 0;
             for (let k = 0; k < activeBodyConcepts.length; k += 1) {
+              const seamPad = activeBodyConcepts[k]!.concept.isCjk ? 0 : 1;
               const terms =
                 activeBodyConcepts[k]!.concept.prefilterTerms ??
                 activeBodyConcepts[k]!.concept.terms;
@@ -2526,12 +2589,13 @@ export class SeaEngine {
                 while (pos !== -1) {
                   const wMax = Math.min(
                     numWindows - 1,
-                    Math.floor(pos / PASSAGE_STRIDE_CHARS),
+                    Math.floor((pos + seamPad) / PASSAGE_STRIDE_CHARS),
                   );
                   const wMin = Math.max(
                     0,
                     Math.ceil(
-                      (pos + nLen - PASSAGE_WINDOW_CHARS) / PASSAGE_STRIDE_CHARS,
+                      (pos + nLen - seamPad - PASSAGE_WINDOW_CHARS) /
+                        PASSAGE_STRIDE_CHARS,
                     ),
                   );
                   for (let w = wMin; w <= wMax; w += 1) {
@@ -2543,7 +2607,10 @@ export class SeaEngine {
                     }
                   }
                   if (wMax >= numWindows - 1) break;
-                  const nextFrom = (wMax + 1) * PASSAGE_STRIDE_CHARS;
+                  const nextFrom = Math.max(
+                    pos + 1,
+                    (wMax + 1) * PASSAGE_STRIDE_CHARS - seamPad,
+                  );
                   if (nextFrom >= bodyLen) break;
                   pos = bodyLower.indexOf(needle, nextFrom);
                 }
@@ -2555,11 +2622,18 @@ export class SeaEngine {
             } else {
               for (let h = maxHits; h >= 1; h -= 1) {
                 const upperScore = baseTitleScoreSum + h;
+                if (
+                  bestAllCovered === 1 &&
+                  baseTitleCoveredCount + h < concepts.length
+                ) {
+                  break;
+                }
                 if (bestTotalScore > upperScore) break;
                 if (
-                  bestTotalScore >= upperScore &&
+                  bestTotalScore === upperScore &&
                   (bestAllCovered === 1 ||
-                    baseTitleCoveredCount + h < concepts.length)
+                    (baseTitleCoveredCount + h < concepts.length &&
+                      bestLexCoveredCount > baseTitleCoveredCount + h))
                 ) {
                   break;
                 }
@@ -2569,7 +2643,10 @@ export class SeaEngine {
                     evaluateWindow(w);
                     if (
                       bestTotalScore >= upperScore &&
-                      bestLexCoveredCount >= baseTitleCoveredCount + h
+                      bestLexCoveredCount >= baseTitleCoveredCount + h &&
+                      (bestTotalScore > upperScore ||
+                        bestLexCoveredCount > baseTitleCoveredCount + h ||
+                        w * PASSAGE_STRIDE_CHARS >= bestStart)
                     ) {
                       bucketSaturated = true;
                       break;
@@ -3206,6 +3283,7 @@ export class SeaEngine {
         recordsById: pageRecordsById,
         seabedById: pageSeabedById,
         attachmentsByEntry: hydratedAttachments,
+        lexicalQuery: query.query,
       },
     );
 
@@ -4636,6 +4714,7 @@ export class SeaEngine {
     includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
+    markdownPreviewAllowed?: boolean;
   }): Promise<CatResult> {
     const target = params.target.trim();
     if (!target) {
@@ -4758,7 +4837,13 @@ export class SeaEngine {
             .filter(
               (b) => b.orgId === viewerRealm.orgId && b.redactedAt === null,
             )
-            .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)))
+            .map((b) =>
+              toAttachmentCard(
+                b,
+                Boolean(params.sandboxAllowed),
+                Boolean(params.markdownPreviewAllowed),
+              ),
+            )
         : [];
       return {
         kind: "record",
@@ -4844,7 +4929,13 @@ export class SeaEngine {
             .filter(
               (b) => b.orgId === viewerRealm.orgId && b.redactedAt === null,
             )
-            .map((b) => toAttachmentCard(b, Boolean(params.sandboxAllowed)))
+            .map((b) =>
+              toAttachmentCard(
+                b,
+                Boolean(params.sandboxAllowed),
+                Boolean(params.markdownPreviewAllowed),
+              ),
+            )
         : [];
       return {
         kind: "seabed",
@@ -5513,6 +5604,7 @@ export class SeaEngine {
     includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
+    markdownPreviewAllowed?: boolean;
   }): ResolveVisibleAttachmentResult {
     const attId = params.attachmentId.trim();
     const realms = this.db.listRealms();
@@ -5574,6 +5666,10 @@ export class SeaEngine {
           blob.mime,
           blob.channel,
           Boolean(params.sandboxAllowed),
+          {
+            bytes: blob.bytes,
+            markdownPreviewAllowed: Boolean(params.markdownPreviewAllowed),
+          },
         ),
       };
     }
@@ -5596,6 +5692,10 @@ export class SeaEngine {
           blob.mime,
           blob.channel,
           Boolean(params.sandboxAllowed),
+          {
+            bytes: blob.bytes,
+            markdownPreviewAllowed: Boolean(params.markdownPreviewAllowed),
+          },
         ),
       };
     }
@@ -5618,6 +5718,7 @@ export class SeaEngine {
     includeStaleNarrative?: boolean;
     scopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
+    markdownPreviewAllowed?: boolean;
   }): Promise<ShowResult> {
     const rawWith = params.with ?? [];
     if (rawWith.length > 10) {
@@ -6368,6 +6469,7 @@ export class SeaEngine {
         includeDescendantSeabed,
         scopeCeiling: params.scopeCeiling,
         sandboxAllowed: params.sandboxAllowed,
+        markdownPreviewAllowed: params.markdownPreviewAllowed,
       });
       const { blob, parentRealmId, parentRealmPath, previewMode } = resolvedAtt;
 
@@ -6441,6 +6543,7 @@ export class SeaEngine {
       includeDescendantSeabed,
       scopeCeiling: params.scopeCeiling,
       sandboxAllowed: params.sandboxAllowed,
+      markdownPreviewAllowed: params.markdownPreviewAllowed,
     });
 
     // Normalize drive:// sourceRef to canonical file:... for verbatim round-trip

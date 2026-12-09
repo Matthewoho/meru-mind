@@ -1,3 +1,9 @@
+import {
+  buildDiacriticFoldMap,
+  parseSearchQuery,
+  type DiacriticFoldMap,
+} from "../query/fts-query.js";
+
 export const DEFAULT_SHOW_LIMIT = 3500;
 export const MAX_SHOW_LIMIT = 200000;
 
@@ -9,6 +15,8 @@ export interface SnippetConceptLike {
   matchRegex?: RegExp;
   /** Optional continuous coverage scorer (matches SeaEngine threshold: >= 0.75 CJK, 1.0 non-CJK) */
   scoreText?: (text: string, lowerText?: string) => number;
+  /** Optional unified coverage matcher (includes ordered CJK compound coverage) */
+  matchText?: (text: string, lowerText?: string) => boolean;
 }
 
 export interface SnippetWithMeta {
@@ -356,27 +364,171 @@ interface MatchSpan {
   conceptIdx: number;
 }
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+
+function collectFoldedRegexSpans(
+  foldMap: DiacriticFoldMap,
+  matchRegex: RegExp,
+  conceptIdx: number,
+  maxSpans = 8,
+): MatchSpan[] {
+  const globalFlags = matchRegex.flags.includes("g")
+    ? matchRegex.flags
+    : `${matchRegex.flags}g`;
+  const re = new RegExp(matchRegex.source, globalFlags);
+  const out: MatchSpan[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(foldMap.folded)) !== null && out.length < maxSpans) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    const mStart = m.index;
+    const mEnd = mStart + m[0].length;
+    if (
+      mStart < foldMap.startMap.length &&
+      mEnd > mStart &&
+      mEnd - 1 < foldMap.endMap.length
+    ) {
+      const pos = foldMap.startMap[mStart]!;
+      const end = foldMap.endMap[mEnd - 1]!;
+      if (end > pos) {
+        const key = `${pos}:${end}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ pos, end, conceptIdx });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function collectFoldedNeedleSpans(
+  foldMap: DiacriticFoldMap,
+  foldedLower: string,
+  needles: readonly string[],
+  conceptIdx: number,
+  seen: Set<string>,
+  maxPerNeedle = 8,
+): MatchSpan[] {
+  const out: MatchSpan[] = [];
+  for (const needle of needles) {
+    if (!needle) continue;
+    let from = 0;
+    let count = 0;
+    while (from < foldedLower.length && count < maxPerNeedle) {
+      const found = foldedLower.indexOf(needle, from);
+      if (found === -1) break;
+      const mEnd = found + needle.length;
+      if (
+        found < foldMap.startMap.length &&
+        mEnd > found &&
+        mEnd - 1 < foldMap.endMap.length
+      ) {
+        const pos = foldMap.startMap[found]!;
+        const end = foldMap.endMap[mEnd - 1]!;
+        if (end > pos) {
+          const key = `${pos}:${end}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            out.push({ pos, end, conceptIdx });
+          }
+        }
+      }
+      from = found + Math.max(1, needle.length);
+      count += 1;
+    }
+  }
+  return out;
+}
+
 function collectLegacySpans(
+  sourceText: string,
   lowerText: string,
   concepts: SnippetConceptLike[],
+  getFoldMap?: () => DiacriticFoldMap | null,
 ): MatchSpan[] {
   const spans: MatchSpan[] = [];
+  const hasNonAscii = NON_ASCII_RE.test(sourceText);
+  let localFoldMap: DiacriticFoldMap | null | undefined;
+  let localFoldedLower: string | null = null;
+  const resolveFoldMap = (): DiacriticFoldMap | null => {
+    if (!hasNonAscii) return null;
+    if (getFoldMap) return getFoldMap();
+    if (localFoldMap === undefined) {
+      localFoldMap = buildDiacriticFoldMap(sourceText);
+    }
+    return localFoldMap;
+  };
+  const resolveFoldedLower = (): string => {
+    if (localFoldedLower === null) {
+      const fm = resolveFoldMap();
+      localFoldedLower = fm ? fm.folded.toLowerCase() : lowerText;
+    }
+    return localFoldedLower;
+  };
+
   for (let idx = 0; idx < concepts.length; idx += 1) {
     const c = concepts[idx]!;
+    if (!c.isCjk && c.matchRegex) {
+      const fm = resolveFoldMap();
+      if (fm) {
+        spans.push(...collectFoldedRegexSpans(fm, c.matchRegex, idx, 8));
+      } else {
+        const globalFlags = c.matchRegex.flags.includes("g")
+          ? c.matchRegex.flags
+          : `${c.matchRegex.flags}g`;
+        const re = new RegExp(c.matchRegex.source, globalFlags);
+        let count = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(sourceText)) !== null && count < 12) {
+          const len = Math.max(1, m[0].length);
+          spans.push({ pos: m.index, end: m.index + len, conceptIdx: idx });
+          count += 1;
+          if (m[0].length === 0) re.lastIndex += 1;
+        }
+      }
+      continue;
+    }
+
+    const seen = new Set<string>();
     const needles = Array.from(
       new Set(
         [c.raw, ...(c.terms ?? [])]
-          .map((t) => t.trim().toLowerCase())
+          .map((t) => buildDiacriticFoldMap(t.trim()).folded.toLowerCase())
           .filter(Boolean),
       ),
     );
+    if (hasNonAscii) {
+      const fm = resolveFoldMap();
+      if (fm) {
+        spans.push(
+          ...collectFoldedNeedleSpans(
+            fm,
+            resolveFoldedLower(),
+            needles,
+            idx,
+            seen,
+            12,
+          ),
+        );
+        continue;
+      }
+    }
     for (const needle of needles) {
       let from = 0;
       let count = 0;
       while (from < lowerText.length && count < 12) {
         const found = lowerText.indexOf(needle, from);
         if (found === -1) break;
-        spans.push({ pos: found, end: found + needle.length, conceptIdx: idx });
+        const end = found + needle.length;
+        const key = `${found}:${end}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          spans.push({ pos: found, end, conceptIdx: idx });
+        }
         from = found + Math.max(1, needle.length);
         count += 1;
       }
@@ -391,9 +543,23 @@ function collectExactSpansForConcept(
   lowerText: string,
   concept: SnippetConceptLike,
   conceptIdx: number,
+  getFoldMap?: () => DiacriticFoldMap | null,
 ): MatchSpan[] {
   const out: MatchSpan[] = [];
+  const hasNonAscii = NON_ASCII_RE.test(sourceText);
+  const resolveFoldMap = (): DiacriticFoldMap | null => {
+    if (!hasNonAscii) return null;
+    if (getFoldMap) return getFoldMap();
+    return buildDiacriticFoldMap(sourceText);
+  };
+
   if (concept.matchRegex) {
+    if (!concept.isCjk && hasNonAscii) {
+      const fm = resolveFoldMap();
+      if (fm) {
+        return collectFoldedRegexSpans(fm, concept.matchRegex, conceptIdx, 8);
+      }
+    }
     const globalFlags = concept.matchRegex.flags.includes("g")
       ? concept.matchRegex.flags
       : `${concept.matchRegex.flags}g`;
@@ -410,20 +576,79 @@ function collectExactSpansForConcept(
   }
 
   // Prefer exact `raw` occurrence first for CJK / plain terms before falling back to bigrams
-  const rawLower = concept.raw.trim().toLowerCase();
+  const rawLower = buildDiacriticFoldMap(concept.raw.trim()).folded.toLowerCase();
   if (rawLower) {
-    let from = 0;
-    let count = 0;
-    while (from < lowerText.length && count < 12) {
-      const found = lowerText.indexOf(rawLower, from);
-      if (found === -1) break;
-      out.push({ pos: found, end: found + rawLower.length, conceptIdx });
-      from = found + Math.max(1, rawLower.length);
-      count += 1;
+    const seen = new Set<string>();
+    if (hasNonAscii) {
+      const fm = resolveFoldMap();
+      if (fm) {
+        out.push(
+          ...collectFoldedNeedleSpans(
+            fm,
+            fm.folded.toLowerCase(),
+            [rawLower],
+            conceptIdx,
+            seen,
+            12,
+          ),
+        );
+      }
+    } else {
+      let from = 0;
+      let count = 0;
+      while (from < lowerText.length && count < 12) {
+        const found = lowerText.indexOf(rawLower, from);
+        if (found === -1) break;
+        const end = found + rawLower.length;
+        const key = `${found}:${end}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ pos: found, end, conceptIdx });
+        }
+        from = found + Math.max(1, rawLower.length);
+        count += 1;
+      }
     }
-    if (out.length > 0) return out;
+    if (out.length > 0) {
+      out.sort((a, b) => a.pos - b.pos);
+      return out;
+    }
   }
 
+  // For CJK concepts with unified matchText (e.g. ordered compounds where raw isn't literal),
+  // scan by the first bigram and collect up to 8 genuinely covered local spans without letting
+  // early uncovered decoys (such as reversed pairs) exhaust the 8-span budget.
+  if (concept.isCjk && concept.matchText && rawLower) {
+    const rawChars = Array.from(rawLower);
+    if (rawChars.length >= 2) {
+      const firstBigram = `${rawChars[0]!}${rawChars[1]!}`;
+      const firstCharStep = Math.max(1, rawChars[0]!.length);
+      const localWindowLen = rawLower.length + 12;
+      const coveredSpans: MatchSpan[] = [];
+      let from = 0;
+      while (from < lowerText.length && coveredSpans.length < 8) {
+        const found = lowerText.indexOf(firstBigram, from);
+        if (found === -1) break;
+        const wEnd = Math.min(sourceText.length, found + localWindowLen);
+        if (
+          concept.matchText(
+            sourceText.slice(found, wEnd),
+            lowerText.slice(found, wEnd),
+          )
+        ) {
+          coveredSpans.push({ pos: found, end: wEnd, conceptIdx });
+          from = found + Math.max(1, firstBigram.length);
+        } else {
+          from = found + firstCharStep;
+        }
+      }
+      if (coveredSpans.length > 0) {
+        return coveredSpans;
+      }
+    }
+  }
+
+  const seenTerms = new Set<string>();
   const needles = Array.from(
     new Set(
       (concept.terms ?? [])
@@ -437,11 +662,46 @@ function collectExactSpansForConcept(
     while (from < lowerText.length && count < 8) {
       const found = lowerText.indexOf(needle, from);
       if (found === -1) break;
-      out.push({ pos: found, end: found + needle.length, conceptIdx });
+      const end = found + needle.length;
+      const key = `${found}:${end}`;
+      if (!seenTerms.has(key)) {
+        seenTerms.add(key);
+        out.push({ pos: found, end, conceptIdx });
+      }
       from = found + Math.max(1, needle.length);
       count += 1;
     }
   }
+  if (!concept.isCjk && hasNonAscii && needles.length > 0) {
+    const fm = resolveFoldMap();
+    if (fm) {
+      out.push(
+        ...collectFoldedNeedleSpans(
+          fm,
+          fm.folded.toLowerCase(),
+          needles,
+          conceptIdx,
+          seenTerms,
+          8,
+        ),
+      );
+    }
+  }
+  if (concept.isCjk && concept.matchText && out.length > 0) {
+    const pad = Math.max(24, rawLower.length + 12);
+    const coveredSpans = out.filter((sp) => {
+      const wStart = Math.max(0, sp.pos - pad);
+      const wEnd = Math.min(sourceText.length, sp.end + pad);
+      return concept.matchText!(
+        sourceText.slice(wStart, wEnd),
+        lowerText.slice(wStart, wEnd),
+      );
+    });
+    if (coveredSpans.length > 0) {
+      return coveredSpans;
+    }
+  }
+  out.sort((a, b) => a.pos - b.pos);
   return out;
 }
 
@@ -451,15 +711,22 @@ function conceptMatchesText(
   concept: SnippetConceptLike,
 ): boolean {
   if (!text || !lowerText) return false;
+  const evalText =
+    concept.isCjk && NON_ASCII_RE.test(text) ? text.normalize("NFKC") : text;
+  const evalLower =
+    evalText === text ? lowerText : evalText.toLowerCase();
+  if (concept.matchText) {
+    return concept.matchText(evalText, evalLower);
+  }
   if (concept.scoreText) {
     const threshold = concept.isCjk ? 0.75 : 1.0;
-    return concept.scoreText(text, lowerText) >= threshold;
+    return concept.scoreText(evalText, evalLower) >= threshold;
   }
   if (concept.matchRegex) {
-    return concept.matchRegex.test(text);
+    return concept.matchRegex.test(evalText);
   }
   const rawLower = concept.raw.trim().toLowerCase();
-  if (rawLower && lowerText.includes(rawLower)) {
+  if (rawLower && evalLower.includes(rawLower)) {
     return true;
   }
   const terms = (concept.terms ?? [])
@@ -468,17 +735,18 @@ function conceptMatchesText(
   if (terms.length === 0) return false;
   let hits = 0;
   for (const t of terms) {
-    if (lowerText.includes(t)) hits += 1;
+    if (evalLower.includes(t)) hits += 1;
   }
   return hits / terms.length >= 0.75;
 }
 
 function collectMatchSpans(
-  _sourceText: string,
+  sourceText: string,
   lowerText: string,
   concepts: SnippetConceptLike[],
+  getFoldMap?: () => DiacriticFoldMap | null,
 ): MatchSpan[] {
-  return collectLegacySpans(lowerText, concepts);
+  return collectLegacySpans(sourceText, lowerText, concepts, getFoldMap);
 }
 
 function snapWindowStart(text: string, rawStart: number): number {
@@ -632,7 +900,16 @@ export function buildSnippetWithMeta(params: {
   }
 
   const lower = source.toLowerCase();
-  const spans = collectMatchSpans(source, lower, concepts);
+  let cachedFoldMap: DiacriticFoldMap | null | undefined;
+  const getFoldMap = (): DiacriticFoldMap | null => {
+    if (cachedFoldMap === undefined) {
+      cachedFoldMap = NON_ASCII_RE.test(source)
+        ? buildDiacriticFoldMap(source)
+        : null;
+    }
+    return cachedFoldMap;
+  };
+  const spans = collectMatchSpans(source, lower, concepts, getFoldMap);
   if (spans.length === 0) {
     const end = snapWindowEnd(source, maxLen - 3);
     return {
@@ -677,7 +954,13 @@ export function buildSnippetWithMeta(params: {
   for (const idx of uncovered) {
     exactUncoveredSpans.set(
       idx,
-      collectExactSpansForConcept(source, lower, concepts[idx]!, idx),
+      collectExactSpansForConcept(
+        source,
+        lower,
+        concepts[idx]!,
+        idx,
+        getFoldMap,
+      ),
     );
   }
 
@@ -956,9 +1239,13 @@ export function windowText(params: {
 
   if (hasAround) {
     const trimmedAround = params.around!.trim();
-    const concepts: SnippetConceptLike[] =
+    const parsedAround =
       params.aroundConcepts && params.aroundConcepts.length > 0
         ? params.aroundConcepts
+        : parseSearchQuery(trimmedAround).concepts;
+    const concepts: SnippetConceptLike[] =
+      parsedAround.length > 0
+        ? parsedAround
         : trimmedAround
             .split(/\s+/)
             .filter(Boolean)

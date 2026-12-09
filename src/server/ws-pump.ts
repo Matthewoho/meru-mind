@@ -349,6 +349,7 @@ export function attachPumpWebSocketServer(
     let wakePending = false;
     let unsubBus: (() => void) | null = null;
     let subscribedTopoVer = -1;
+    let lastSentTopologyVersion: number | null = null;
     let lastClientActivityMs = Date.now();
     let recvBuf: Buffer = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
     let closed = false;
@@ -446,6 +447,7 @@ export function attachPumpWebSocketServer(
           if (batch.resetRequired) {
             clientGen = batch.generation;
             cursorSeq = batch.latestSeq;
+            lastSentTopologyVersion = batch.topologyVersion;
             await sendJsonFrame({
               type: "reset",
               generation: batch.generation,
@@ -455,8 +457,14 @@ export function attachPumpWebSocketServer(
             return;
           }
           clientGen = batch.generation;
-          if (batch.frames.length > 0) {
-            cursorSeq = batch.frames[batch.frames.length - 1]!.seq;
+          const topologyChanged =
+            lastSentTopologyVersion !== null &&
+            batch.topologyVersion !== lastSentTopologyVersion;
+          if (batch.frames.length > 0 || topologyChanged) {
+            if (batch.frames.length > 0) {
+              cursorSeq = batch.frames[batch.frames.length - 1]!.seq;
+            }
+            lastSentTopologyVersion = batch.topologyVersion;
             await sendJsonFrame({
               type: "frames",
               generation: batch.generation,
@@ -512,10 +520,12 @@ export function attachPumpWebSocketServer(
           clientGen = Math.floor(obj.generation);
         }
         helloReceived = true;
+        const welcomeTopoVer = options.db.getTopologyVersion();
+        lastSentTopologyVersion = welcomeTopoVer;
         void sendJsonFrame({
           type: "welcome",
           generation: options.db.getChangeLogGeneration(),
-          topologyVersion: options.db.getTopologyVersion(),
+          topologyVersion: welcomeTopoVer,
           cursorSeq,
         }).then(() => scheduleDrain());
         return;

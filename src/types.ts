@@ -588,6 +588,12 @@ export interface RecallQuery {
 
 export type RecallItemStatus = "active" | "superseded" | "retracted" | "evidence";
 
+export interface MatchedAttachmentHint {
+  id: string;
+  filename: string;
+  matchedIn: "filename" | "caption" | "both";
+}
+
 export interface RecallItem {
   id: string;
   behaviorClass?: BehaviorClass;
@@ -630,6 +636,8 @@ export interface RecallItem {
   realmArchived?: boolean;
   /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
   attachmentCount?: number;
+  /** Verifiable bounded lexical attachment matches for FTS hits; omitted when empty or non-FTS. */
+  matchedAttachments?: MatchedAttachmentHint[];
 }
 
 export interface RecallResult {
@@ -1832,6 +1840,7 @@ export type AttachmentPreviewMode =
   | "video"
   | "audio"
   | "html-sandbox"
+  | "markdown"
   | "download";
 
 export interface EntryAttachmentRecord {

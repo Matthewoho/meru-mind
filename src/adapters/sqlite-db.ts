@@ -183,6 +183,9 @@ export class SqliteDb implements DbPort {
   private inTransaction = false;
   private queryCount = 0;
   private ftsQueryCount = 0;
+  private ftsProbeDb: DatabaseSync | null = null;
+  private ftsProbeInsertStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+  private ftsProbeMatchStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   private pendingCommitEvents: ChangeCommittedEvent[] = [];
   private readonly changeCommittedListeners = new Set<
     (events: ChangeCommittedEvent[]) => void
@@ -1811,6 +1814,16 @@ export class SqliteDb implements DbPort {
   }
 
   close(): void {
+    if (this.ftsProbeDb) {
+      try {
+        this.ftsProbeDb.close();
+      } catch {
+        // ignore probe close error
+      }
+      this.ftsProbeDb = null;
+      this.ftsProbeInsertStmt = null;
+      this.ftsProbeMatchStmt = null;
+    }
     this.db.close();
   }
 
@@ -7179,6 +7192,116 @@ export class SqliteDb implements DbPort {
       )
       .get(...sqlParams) as { c: number };
     return Number(row.c);
+  }
+
+  private ensureFtsProbeDb(): {
+    db: DatabaseSync;
+    insertStmt: ReturnType<DatabaseSync["prepare"]>;
+    matchStmt: ReturnType<DatabaseSync["prepare"]>;
+  } {
+    if (!this.ftsProbeDb) {
+      const probe = new DatabaseSync(":memory:");
+      probe.exec(
+        `CREATE VIRTUAL TABLE probe USING fts5(content, tokenize='unicode61');`,
+      );
+      this.ftsProbeDb = probe;
+      this.ftsProbeInsertStmt = probe.prepare(
+        `INSERT INTO probe(rowid, content) VALUES (?, ?)`,
+      );
+      this.ftsProbeMatchStmt = probe.prepare(
+        `SELECT rowid FROM probe WHERE probe MATCH ?`,
+      );
+    }
+    return {
+      db: this.ftsProbeDb,
+      insertStmt: this.ftsProbeInsertStmt!,
+      matchStmt: this.ftsProbeMatchStmt!,
+    };
+  }
+
+  matchFtsTextsBatch(
+    ftsExpressions: readonly string[],
+    normalizedTexts: readonly string[],
+  ): Set<number>[] {
+    if (ftsExpressions.length === 0) return [];
+    if (normalizedTexts.length === 0) {
+      return ftsExpressions.map(() => new Set<number>());
+    }
+    let hasNonEmptyExpr = false;
+    for (let i = 0; i < ftsExpressions.length; i += 1) {
+      if (ftsExpressions[i]!.trim().length > 0) {
+        hasNonEmptyExpr = true;
+        break;
+      }
+    }
+    if (!hasNonEmptyExpr) {
+      return ftsExpressions.map(() => new Set<number>());
+    }
+    const { db, insertStmt, matchStmt } = this.ensureFtsProbeDb();
+    let inTx = false;
+    try {
+      db.exec("BEGIN");
+      inTx = true;
+      let insertedAny = false;
+      for (let i = 0; i < normalizedTexts.length; i += 1) {
+        const txt = normalizedTexts[i];
+        if (!txt) continue;
+        insertStmt.run(i + 1, txt);
+        insertedAny = true;
+      }
+      if (!insertedAny) {
+        return ftsExpressions.map(() => new Set<number>());
+      }
+      const cache = new Map<string, Set<number>>();
+      const results: Set<number>[] = new Array(ftsExpressions.length);
+      for (let i = 0; i < ftsExpressions.length; i += 1) {
+        const expr = ftsExpressions[i]!.trim();
+        if (!expr) {
+          results[i] = new Set<number>();
+          continue;
+        }
+        const cached = cache.get(expr);
+        if (cached) {
+          results[i] = new Set<number>(cached);
+          continue;
+        }
+        const matched = new Set<number>();
+        try {
+          const rows = matchStmt.all(expr) as Array<{ rowid: number }>;
+          for (const row of rows) {
+            const idx = Number(row.rowid) - 1;
+            if (idx >= 0 && idx < normalizedTexts.length) {
+              matched.add(idx);
+            }
+          }
+        } catch {
+          // Invalid FTS5 syntax fails closed to an empty set for this expression only
+        }
+        cache.set(expr, matched);
+        results[i] = matched;
+      }
+      return results;
+    } catch {
+      return ftsExpressions.map(() => new Set<number>());
+    } finally {
+      if (inTx) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // ignore probe rollback error
+        }
+      }
+    }
+  }
+
+  matchFtsTexts(
+    ftsExpression: string,
+    normalizedTexts: readonly string[],
+  ): Set<number> {
+    return (
+      this.matchFtsTextsBatch([ftsExpression], normalizedTexts)[0] ??
+      new Set<number>()
+    );
   }
 
   searchFtsUnified(params: UnifiedFtsSearchParams): UnifiedFtsSearchResult {

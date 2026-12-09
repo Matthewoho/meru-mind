@@ -158,6 +158,8 @@ export interface LocalMindSurfaceOptions {
   ownsEngine?: boolean;
   /** Whether isolated HTML/SVG preview sandboxing is permitted for this deployment (default: false, fail-closed) */
   sandboxAllowed?: boolean;
+  /** Whether bounded same-origin Markdown preview is permitted for this deployment (default: false, fail-closed) */
+  markdownPreviewAllowed?: boolean;
 }
 
 const ATTACHMENT_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -243,6 +245,7 @@ export class LocalMindSurface implements MindSurface {
   private readonly ownsWakeBusSubscription: (() => void) | null;
   private readonly ownsEngine: boolean;
   private readonly sandboxAllowed: boolean;
+  private readonly markdownPreviewAllowed: boolean;
   private readonly defaultWorkspaceHint: string | null;
   private readonly storeDescriptor: { path: string; localOnly: boolean };
   private lastReadSeq = 0;
@@ -254,6 +257,7 @@ export class LocalMindSurface implements MindSurface {
       options.workRegistry ?? WorkProviderRegistry.createDefault();
     this.ownsEngine = options.ownsEngine ?? false;
     this.sandboxAllowed = Boolean(options.sandboxAllowed);
+    this.markdownPreviewAllowed = Boolean(options.markdownPreviewAllowed);
     this.defaultWorkspaceHint = options.defaultWorkspaceHint ?? null;
     this.storeDescriptor = options.storeDescriptor ?? {
       path: options.engine.homeDir,
@@ -496,6 +500,7 @@ export class LocalMindSurface implements MindSurface {
       includeStaleNarrative: params.includeStaleNarrative,
       scopeCeiling: ctx.scope,
       sandboxAllowed: this.sandboxAllowed,
+      markdownPreviewAllowed: this.markdownPreviewAllowed,
     });
     this.updateLastReadSeq(ctx.scope);
     return res;
@@ -2132,6 +2137,7 @@ export class LocalMindSurface implements MindSurface {
       includeDescendantSeabed,
       scopeCeiling: ctx.scope,
       sandboxAllowed: this.sandboxAllowed,
+      markdownPreviewAllowed: this.markdownPreviewAllowed,
     });
     const effectivePreviewMode =
       options?.download === true ? "download" : resolved.previewMode;
