@@ -231,6 +231,8 @@ export interface MindObject {
   name: string;
   /** Optional single-line human-authored scope (<= 280 chars). Omitted when null for v0.7.0 JSON parity. */
   scope?: string;
+  /** Optional explicit aliases populated by tree({ includeObjects: true }) when non-empty. */
+  aliases?: string[];
   createdAt: string;
   /** Omitted when active (byte-identical JSON when 0 inactive objects exist) */
   state?: ObjectState;

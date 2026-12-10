@@ -1195,10 +1195,10 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.9.2");
-    expect(MERU_MIND_VERSION).toBe("0.9.2");
+    expect(pkg.version).toBe("0.9.3");
+    expect(MERU_MIND_VERSION).toBe("0.9.3");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.2"',
+      'return "0.9.3"',
     );
 
     for (const rel of [
@@ -1208,7 +1208,8 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       "docs/deployment-and-frontend.md",
     ]) {
       const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.2}");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.3}");
+      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.2");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.9.1");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.9.0");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.8.17");
@@ -1222,7 +1223,7 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       "## [0.8.12] - 2026-12-04",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain(
-      "Known Limitations (`v0.9.2`)",
+      "Known Limitations (`v0.9.3`)",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.12`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.13`**:");
@@ -1231,9 +1232,10 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.0`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.1`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.2`**:");
+    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.3`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.14`**:");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain(
-      "已知局限（`v0.9.2`）",
+      "已知局限（`v0.9.3`）",
     );
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.12`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.13`**：");
@@ -1242,6 +1244,7 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.9.0`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.9.1`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.9.2`**：");
+    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.9.3`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.14`**：");
 
     // Schema v17, 31 tables, 37 indexes, 0 sqlite_stat%

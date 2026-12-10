@@ -3814,11 +3814,29 @@ export class SeaEngine {
       orgId: org.id,
       realmIds: scope.readableLedgerIds,
     });
+    const sanitizedObjects = vis.sanitizeObjects(rawObjects);
+    const aliasesByObjectId = new Map<string, string[]>();
+    if (includeObjects && sanitizedObjects.length > 0) {
+      const aliasRows = this.db.listObjectAliases(
+        sanitizedObjects.map((o) => o.id),
+      );
+      for (const row of aliasRows) {
+        if (!(row.isExplicit || !row.isName)) continue;
+        const arr = aliasesByObjectId.get(row.objectId);
+        if (arr) {
+          if (!arr.includes(row.alias)) arr.push(row.alias);
+        } else {
+          aliasesByObjectId.set(row.objectId, [row.alias]);
+        }
+      }
+    }
     // Omit `objects.scope` from `tree` output so 500-object trees stay compact (scope surfaces in `show <object>`, `ls --only objects`, and `show /realm` objectIndex).
-    const visibleObjects = vis.sanitizeObjects(rawObjects).map((o) => {
-      if (o.scope === undefined) return o;
+    // Attach explicit aliases ONLY when `includeObjects` is true and non-empty so Studio/picker alias lookup stays fresh and visibility-scoped after invalidation.
+    const visibleObjects = sanitizedObjects.map((o) => {
+      const aliases = includeObjects ? aliasesByObjectId.get(o.id) : undefined;
+      if (o.scope === undefined && !aliases) return o;
       const { scope: _omitScope, ...rest } = o;
-      return rest;
+      return aliases ? { ...rest, aliases } : rest;
     });
 
     // Batch GROUP BY aggregate queries (3-4 SQL queries TOTAL regardless of DB size!)

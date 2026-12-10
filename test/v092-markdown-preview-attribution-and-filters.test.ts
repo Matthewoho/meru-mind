@@ -607,7 +607,7 @@ afterEach(async () => {
 });
 
 describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unified Kind Filters, CJK Compound Ranking & Scrollbar Stability", () => {
-  it("Gate 1: Version 0.9.2 parity, hard budgets (Schema v18, 0-diff policy.ts vs HEAD, MCP 7 tools <= 6000 & stdio/HTTP deep equality, TOP_LEVEL_HELP <= 30, SKILL.md 25) & OSS hygiene", async () => {
+  it("Gate 1: Version 0.9.3 parity, hard budgets (Schema v18, 0-diff policy.ts vs HEAD, MCP 7 tools <= 6000 & stdio/HTTP deep equality, TOP_LEVEL_HELP <= 30, SKILL.md 25) & OSS hygiene", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
@@ -615,10 +615,10 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.9.2");
-    expect(MERU_MIND_VERSION).toBe("0.9.2");
+    expect(pkg.version).toBe("0.9.3");
+    expect(MERU_MIND_VERSION).toBe("0.9.3");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.2"',
+      'return "0.9.3"',
     );
 
     for (const rel of [
@@ -629,12 +629,14 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
     ]) {
       const txt = fs.readFileSync(path.resolve(rel), "utf8");
       expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.2}",
+        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.3}",
       );
+      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.2");
       expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.1");
     }
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
+    expect(changelog).toContain("## [0.9.3] - 2026-12-10");
     expect(changelog).toContain("## [0.9.2] - 2026-12-09");
     expect(changelog).toContain("## [0.9.1] - 2026-12-09");
     expect(changelog).toContain("## [0.9.0] - 2026-12-08");
@@ -644,17 +646,19 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
     expect(changelog).toContain("scrollbar-gutter: stable");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.2`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.2`)");
+    expect(readme).toContain("Known Limitations (`v0.9.3`)");
+    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.3`)");
     expect(readme).toContain("- **`v0.9.1`**:");
     expect(readme).toContain("- **`v0.9.2`**:");
+    expect(readme).toContain("- **`v0.9.3`**:");
     expect(readme).toContain("256 KiB");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.2`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.2`）");
+    expect(readmeZh).toContain("已知局限（`v0.9.3`）");
+    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.3`）");
     expect(readmeZh).toContain("- **`v0.9.1`**：");
     expect(readmeZh).toContain("- **`v0.9.2`**：");
+    expect(readmeZh).toContain("- **`v0.9.3`**：");
     expect(readmeZh).toContain("256 KiB");
 
     const threatModel = fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8");
@@ -690,7 +694,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
       version: string;
     };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.2");
+    expect(healthJson.version).toBe("0.9.3");
 
     const dbCheck = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
       readOnly: true,
@@ -734,7 +738,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
     // 1d. CLI --version, TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.2");
+    expect(cliVer.stdout.trim()).toContain("0.9.3");
 
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
@@ -2781,29 +2785,35 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
     }
   });
 
-  it("Gate 6: Desktop Studio scrollbar-gutter CSS rule & Studio asset hygiene", () => {
+  it("Gate 6: Desktop Studio scrollbar-gutter CSS rules (v0.9.3 expanded) & Studio asset hygiene", () => {
     const rawCss = fs.readFileSync(
       path.resolve("src/ui/shell/styles.css"),
       "utf8",
     );
-    const expectedBlockRe =
+    const workspaceBlockRe =
       /@media\s*\(\s*width\s*>\s*780px\s*\)\s*\{\s*\.workspace-scroll\s*\{\s*scrollbar-gutter:\s*stable;\s*\}\s*\}/;
+    const secondaryBlockRe =
+      /@media\s*\(\s*width\s*>\s*780px\s*\)\s*\{\s*\.reader-scroll,\s*\.modal-body,\s*\.attachment-stage-markdown\s*\{\s*scrollbar-gutter:\s*stable;\s*\}\s*\}/;
 
-    expect(rawCss).toMatch(expectedBlockRe);
-    expect(DEFAULT_SHELL_CSS).toMatch(expectedBlockRe);
+    expect(rawCss).toMatch(workspaceBlockRe);
+    expect(DEFAULT_SHELL_CSS).toMatch(workspaceBlockRe);
+    expect(rawCss).toMatch(secondaryBlockRe);
+    expect(DEFAULT_SHELL_CSS).toMatch(secondaryBlockRe);
 
-    // Ensure scrollbar-gutter appears ONLY once (exclusively on .workspace-scroll)
-    // and is NOT applied to .sidebar-scroll, .inspector-scroll, or .modal-body!
+    // Ensure scrollbar-gutter appears ONLY in the 2 intentional desktop @media (width > 780px) rules
+    // (.workspace-scroll and .reader-scroll, .modal-body, .attachment-stage-markdown),
+    // still excluding .sidebar-scroll, .presence-scroll, .inspector-scroll, .picker-option-list, and narrow viewports!
     const rawOccurrences = rawCss.match(/scrollbar-gutter\s*:/g) ?? [];
     const genOccurrences =
       DEFAULT_SHELL_CSS.match(/scrollbar-gutter\s*:/g) ?? [];
-    expect(rawOccurrences).toHaveLength(1);
-    expect(genOccurrences).toHaveLength(1);
+    expect(rawOccurrences).toHaveLength(2);
+    expect(genOccurrences).toHaveLength(2);
 
     for (const forbiddenSelector of [
       ".sidebar-scroll",
+      ".presence-scroll",
       ".inspector-scroll",
-      ".modal-body",
+      ".picker-option-list",
     ]) {
       const selRe = new RegExp(
         `${forbiddenSelector.replace(".", "\\.")}[^{]*\\{[^}]*scrollbar-gutter`,

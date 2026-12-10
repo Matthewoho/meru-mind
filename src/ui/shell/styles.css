@@ -13,6 +13,7 @@
   --meru-surface-subtle: #f5f7fa;
   --meru-surface-control: rgba(20, 23, 31, 0.045);
   --meru-surface-hover: rgba(20, 23, 31, 0.075);
+  --meru-surface-active: rgba(20, 23, 31, 0.11);
   --meru-surface-floating: rgba(255, 255, 255, 0.96);
 
   --meru-border: rgba(20, 23, 31, 0.09);
@@ -68,6 +69,7 @@ html[data-theme="dark"] {
   --meru-surface-subtle: #11151d;
   --meru-surface-control: rgba(255, 255, 255, 0.055);
   --meru-surface-hover: rgba(255, 255, 255, 0.09);
+  --meru-surface-active: rgba(255, 255, 255, 0.13);
   --meru-surface-floating: rgba(24, 28, 38, 0.97);
 
   --meru-border: rgba(255, 255, 255, 0.095);
@@ -396,6 +398,42 @@ button, input, textarea {
     opacity: 1;
   }
 }
+@keyframes meruDelayedReveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes meruBackdropEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes meruModalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes meruPopoverEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
 .meru-panel-enter {
   animation: meruPanelEnter 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -411,6 +449,18 @@ button, input, textarea {
 .meru-view-fade {
   animation: meruViewFade 150ms ease-out;
 }
+.meru-loading-delayed {
+  animation: meruDelayedReveal 140ms ease 120ms both;
+}
+.meru-backdrop-enter {
+  animation: meruBackdropEnter 130ms ease-out;
+}
+.meru-modal-enter {
+  animation: meruModalEnter 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.meru-popover-enter {
+  animation: meruPopoverEnter 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
 @media (prefers-reduced-motion: reduce) {
   .meru-icon-switch-thumb,
   .meru-panel-enter,
@@ -418,12 +468,22 @@ button, input, textarea {
   .meru-tab-enter-right,
   .meru-tab-enter-left,
   .meru-view-fade,
+  .meru-backdrop-enter,
+  .meru-modal-enter,
+  .meru-popover-enter,
+  .meru-toast,
+  .reader-canvas,
+  .profile-switch-thumb,
+  .attachment-preview-img,
+  .rules-whisper-chev,
+  .rules-whisper-chev > svg,
   .studio-shell,
   .studio-sidebar,
   .sidebar-resize-handle::after,
   .nav-subtree,
   .realm-chevron-btn > svg,
   .obj-kind-chev > svg,
+  .object-dir-chev,
   .presence-collapse-btn > svg,
   .presence-drawer-btn > svg,
   .realm-row,
@@ -438,6 +498,15 @@ button, input, textarea {
   .workspace-nav-progress::after {
     transition: none !important;
     animation: none !important;
+  }
+  .object-dir-row:hover .object-dir-chev,
+  .object-dir-row:focus-visible .object-dir-chev,
+  .object-dir-cell:hover .object-dir-chev,
+  .object-dir-cell:focus-visible .object-dir-chev {
+    transform: none !important;
+  }
+  .meru-loading-delayed {
+    animation: meruDelayedReveal 1ms step-end 120ms both !important;
   }
   .workspace-nav-progress.is-loading::after {
     width: 100%;
@@ -479,6 +548,10 @@ button, input, textarea {
 }
 .small-btn:hover {
   background: var(--meru-surface-hover);
+}
+.small-btn:not(:disabled):active {
+  background: var(--meru-surface-active);
+  border-color: var(--meru-border-strong);
 }
 .small-btn:focus-visible {
   outline: 2px solid var(--meru-data-hue);
@@ -689,7 +762,9 @@ button, input, textarea {
 }
 
 .presence-actor-row.active,
-.presence-session-row.active {
+.presence-session-row.active,
+.presence-actor-row.active:hover,
+.presence-session-row.active:hover {
   background: var(--meru-surface-active);
   color: var(--meru-fg);
 }
@@ -716,6 +791,10 @@ button, input, textarea {
 .presence-collapse-btn:hover {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
+}
+.presence-collapse-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 .presence-collapse-btn > svg {
   transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -1448,6 +1527,11 @@ html[data-theme="dark"] .status-dot.turn-ended {
   border-color: var(--meru-border);
   color: var(--meru-fg);
 }
+.meru-icon-btn:not(:disabled):active {
+  background: var(--meru-surface-active);
+  border-color: var(--meru-border);
+  color: var(--meru-fg);
+}
 .meru-icon-btn:focus-visible {
   outline: 2px solid var(--meru-data-hue);
   outline-offset: 1px;
@@ -1713,11 +1797,19 @@ html[data-theme="dark"] .status-dot.turn-ended {
 .workspace-scroll {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 18px 28px 36px;
 }
 @media (width > 780px) {
   .workspace-scroll {
+    scrollbar-gutter: stable;
+  }
+}
+@media (width > 780px) {
+  .reader-scroll,
+  .modal-body,
+  .attachment-stage-markdown {
     scrollbar-gutter: stable;
   }
 }
@@ -1778,7 +1870,14 @@ html[data-theme="dark"] .status-dot.turn-ended {
 
 .rules-whisper-chev {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--meru-fg-muted);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.rules-whisper-toggle[aria-expanded="true"] .rules-whisper-chev,
+.rules-whisper-toggle.is-expanded .rules-whisper-chev {
+  transform: rotate(90deg);
 }
 
 .rules-whisper-list {
@@ -1835,6 +1934,11 @@ html[data-theme="dark"] .status-dot.turn-ended {
 .kind-filter-btn.active {
   background: var(--meru-surface-hover);
   border-color: var(--meru-border);
+  color: var(--meru-fg);
+}
+.kind-filter-btn:not(:disabled):active {
+  background: var(--meru-surface-active);
+  border-color: var(--meru-border-strong);
   color: var(--meru-fg);
 }
 .kind-filter-btn:focus-visible {
@@ -2355,6 +2459,11 @@ html[data-theme="dark"] .status-dot.turn-ended {
 }
 .signal-pill.active {
   background: var(--meru-surface-hover);
+  border-color: var(--meru-border-strong);
+  color: var(--meru-fg);
+}
+.signal-pill:not(:disabled):active {
+  background: var(--meru-surface-active);
   border-color: var(--meru-border-strong);
   color: var(--meru-fg);
 }
@@ -3039,10 +3148,14 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 110ms ease, opacity 110ms ease;
+  transition: background 110ms ease, border-color 110ms ease, opacity 110ms ease;
 }
 .meru-btn:hover {
   background: var(--meru-surface-hover);
+}
+.meru-btn:not(.primary):not(:disabled):active {
+  background: var(--meru-surface-active);
+  border-color: var(--meru-border-strong);
 }
 .meru-btn.primary {
   background: var(--meru-accent);
@@ -3052,6 +3165,9 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 .meru-btn.primary:hover {
   opacity: 0.9;
 }
+.meru-btn.primary:not(:disabled):active {
+  opacity: 0.88;
+}
 .meru-btn.secondary {
   background: var(--meru-surface-control);
   border-color: var(--meru-border);
@@ -3059,6 +3175,11 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 }
 .meru-btn.secondary:hover {
   background: var(--meru-surface-hover);
+  border-color: var(--meru-border-strong);
+  color: var(--meru-fg);
+}
+.meru-btn.secondary:not(:disabled):active {
+  background: var(--meru-surface-active);
   border-color: var(--meru-border-strong);
   color: var(--meru-fg);
 }
@@ -3513,6 +3634,11 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   border-color: var(--meru-border-strong);
   color: var(--meru-fg);
 }
+.load-more-pill:not(:disabled):not([aria-disabled="true"]):active {
+  background: var(--meru-surface-active);
+  border-color: var(--meru-border-strong);
+  color: var(--meru-fg);
+}
 .load-more-pill:disabled,
 .load-more-pill[aria-disabled="true"] {
   opacity: 0.55;
@@ -3661,6 +3787,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 .reader-back-btn:hover {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
+}
+.reader-back-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 
 .reader-toolbar-right {
@@ -3845,6 +3975,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
 }
+.prop-value-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -1px;
+}
 
 .rail-focus-excerpt {
   margin: 0 0 12px;
@@ -3902,6 +4036,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 .rail-ref-chip:hover {
   border-color: var(--meru-border-strong);
   color: var(--meru-fg);
+}
+.rail-ref-chip:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 
 .rail-peer-list {
@@ -4054,6 +4192,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 }
 .chain-node:hover {
   border-color: var(--meru-border-strong);
+}
+.chain-node:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 
 .chain-node-title {
@@ -4346,6 +4488,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
 }
+.popover-sibling-row:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -1px;
+}
 
 .popover-session-realm {
   display: inline-flex;
@@ -4367,6 +4513,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 .popover-session-realm:hover {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
+}
+.popover-session-realm:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 
 .popover-head {
@@ -4498,6 +4648,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
 .menu-item:hover {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
+}
+.menu-item:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -1px;
 }
 .menu-item.danger {
   color: var(--meru-status-err);
@@ -4699,6 +4853,10 @@ html[data-theme="dark"] .freshness-badge.is-fresh {
   background: var(--meru-surface);
   color: var(--meru-fg);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.search-pill-btn:not(:disabled):active {
+  background: var(--meru-surface-active);
+  color: var(--meru-fg);
 }
 .search-pill-btn:focus-visible {
   outline: 2px solid var(--meru-data-hue);
@@ -4973,6 +5131,10 @@ mark.meru-hl {
 .search-promote-btn:hover {
   background: var(--meru-surface-hover);
 }
+.search-promote-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
+}
 
 /* Canvas Full Search Results Mode (?q=...) */
 .canvas-search-header {
@@ -5003,6 +5165,10 @@ mark.meru-hl {
 }
 .canvas-search-query-chip:hover {
   background: var(--meru-surface-hover);
+}
+.canvas-search-query-chip:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 .canvas-search-query-text {
   overflow: hidden;
@@ -5056,6 +5222,10 @@ mark.meru-hl {
 .canvas-search-entity-chip:hover {
   background: var(--meru-surface-hover);
   border-color: var(--meru-border-strong);
+}
+.canvas-search-entity-chip:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
 }
 
 /* ==================== Linear-Style Calm Composer Modal ==================== */
@@ -5269,6 +5439,10 @@ mark.meru-hl {
   background: var(--meru-surface-control);
   color: var(--meru-fg);
   font-weight: 500;
+}
+.settings-nav-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -1px;
 }
 
 .settings-pane {
@@ -5702,6 +5876,11 @@ mark.meru-hl {
 .object-mention-main:hover .object-mention-title {
   color: var(--meru-data-hue);
 }
+.object-mention-main:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
 
 .object-mention-text {
   flex: 1 1 auto;
@@ -6012,6 +6191,11 @@ mark.meru-hl {
 }
 .unfiled-row-body-btn:hover .unfiled-row-title {
   color: var(--meru-data-hue);
+}
+.unfiled-row-body-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .unfiled-card-tags {
@@ -6486,6 +6670,10 @@ mark.meru-hl {
   border-color: var(--meru-border-strong);
   color: var(--meru-fg);
 }
+.actor-context-chip:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
+}
 .actor-context-chip.is-static {
   cursor: default;
 }
@@ -6671,6 +6859,10 @@ mark.meru-hl {
   background: var(--meru-surface-hover);
   color: var(--meru-fg);
 }
+.actor-trail-row.is-clickable:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: -1px;
+}
 .actor-trail-text {
   flex: 1 1 auto;
   min-width: 0;
@@ -6804,6 +6996,10 @@ mark.meru-hl {
   border-color: var(--meru-border-strong);
   color: var(--meru-fg);
 }
+.actor-history-chip:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
+}
 
 .actor-history-status {
   display: inline-flex;
@@ -6894,6 +7090,11 @@ mark.meru-hl {
 
 .attachment-chip:hover:not(:disabled) {
   background: var(--meru-surface-hover);
+  border-color: var(--meru-border-strong);
+}
+
+.attachment-chip:not(:disabled):not(.is-loading):active {
+  background: var(--meru-surface-active);
   border-color: var(--meru-border-strong);
 }
 
@@ -7104,7 +7305,7 @@ mark.meru-hl {
 
 .attachment-stage-html {
   padding: 0;
-  background: #ffffff;
+  background: var(--meru-surface);
 }
 
 .attachment-stage-markdown {
@@ -7172,6 +7373,10 @@ mark.meru-hl {
   height: auto;
   object-fit: contain;
   border-radius: 4px;
+  transition: opacity 150ms ease-out;
+}
+.attachment-preview-img.is-loading-img {
+  opacity: 0;
 }
 
 .attachment-preview-video-el {
@@ -7195,7 +7400,7 @@ mark.meru-hl {
   height: 100%;
   flex: 1 1 auto;
   border: none;
-  background: #ffffff;
+  background: var(--meru-surface);
 }
 
 .attachment-preview-error {

@@ -3626,6 +3626,10 @@ const state = {
   objectCanonicalRefById: new Map(),
   objectScopeCache: new Map(),
   objectAliasesCache: new Map(),
+  objectMetaReqSeq: 0,
+  objectMetaFloorSeq: 0,
+  objectScopeSeqById: new Map(),
+  objectAliasesSeqById: new Map(),
   expandedObjectKinds: new Set(),
   expandedObjectKindsLoadedForOrgId: null,
   expandedObjectNodeIds: new Set(),
@@ -3657,6 +3661,7 @@ const state = {
   brief: null,
   realmEntries: [],
   realmEntriesLoadedKind: "all",
+  realmEntriesLoadedHistory: false,
   realmEntriesLoading: false,
   realmEntriesTotal: null,
   realmEntriesHasMore: false,
@@ -3667,6 +3672,9 @@ const state = {
   realmEntriesRevalidating: false,
   realmEntriesError: null,
   realmSyncedChangeGen: -1,
+  treeSyncedChangeGen: -1,
+  treeSyncError: null,
+  treeReqSeq: 0,
   entriesReqSeq: 0,
   selectRealmSeq: 0,
   bgRefreshSeq: 0,
@@ -3677,6 +3685,7 @@ const state = {
   rulesBannerExpanded: false,
   realmObjects: [],
   objectFilter: "",
+  objectsFilterKeepMounted: false,
   objectKindFilter: "all",
   showLedgerHistory: false,
   inboxEntries: [],
@@ -3705,6 +3714,7 @@ const state = {
   navEpoch: 0,
   serverChangeGen: 0,
   objectSyncedChangeGen: -1,
+  objectSyncedRef: null,
   pulseSyncedChangeGen: -1,
   readerSyncedChangeGen: -1,
   readerSyncedEntryId: null,
@@ -3716,6 +3726,7 @@ const state = {
   focusedSyncedEntryId: null,
   focusedRevalidatingError: null,
   actorActivity: null, // null | { actorId, displayName, actorKind, focusSessionId, items, nextCursor, hasMore, kindFilter, status, error, desiredCount, syncedChangeGen, syncInFlight, syncDirty, syncDebounceTimer }
+  actorActivityReqSeq: 0,
   openEntry: null, // entry opened full-width in Center Document Reader
   focusedEntryId: null, // list row focused via J/K (or matching openEntry)
   focusedEntry: null, // entry shown in Right Properties Rail
@@ -3732,7 +3743,9 @@ const state = {
   objectStaleCardHistoricMd: null,
   objectStaleCardHistoricCardId: null,
   objectEntries: [],
+  objectEntriesLoadedRef: null,
   objectEntriesLoadedKind: "all",
+  objectEntriesLoadedHistory: false,
   objectEntriesLoading: false,
   objectEntriesError: null,
   objectEntriesTotal: null,
@@ -3945,7 +3958,9 @@ function positionPopoverElement(pop, popoverState) {
 }
 
 let renderedPopoverRef = null;
+let lastAnimatedPopoverRef = null;
 let renderedModalKey = "";
+let lastAnimatedModalType = null;
 
 let renderedPopoverOpenedAt = 0;
 
@@ -3954,10 +3969,12 @@ function renderPopoverLayer(force = true) {
   if (!force && state.popover && state.popover === renderedPopoverRef && layer.firstChild) {
     return;
   }
+  const isNewPopover = Boolean(state.popover && state.popover !== lastAnimatedPopoverRef);
   clearEl(layer);
   renderedPopoverRef = state.popover || null;
   if (!state.popover) {
     renderedPopoverOpenedAt = 0;
+    lastAnimatedPopoverRef = null;
     return;
   }
   renderedPopoverOpenedAt = Date.now();
@@ -3967,12 +3984,17 @@ function renderPopoverLayer(force = true) {
   layer.appendChild(pop);
   positionPopoverElement(pop, state.popover);
   pop.style.visibility = "visible";
+  if (isNewPopover && pop.classList) {
+    pop.classList.add("meru-popover-enter");
+  }
+  lastAnimatedPopoverRef = state.popover;
 }
 
 function closePopover() {
   if (!state.popover && !renderedPopoverRef) return;
   state.popover = null;
   renderedPopoverRef = null;
+  lastAnimatedPopoverRef = null;
   renderPopoverLayer(true);
   if (state.pendingPulsePatch && !state.presenceHovered) {
     const pending = state.pendingPulsePatch;
@@ -4043,9 +4065,25 @@ function renderModalLayer(force = true) {
   activeSearchModalUpdater = null;
   clearEl(layer);
   renderedModalKey = nextKey;
-  if (!nextKey) return;
+  if (!nextKey) {
+    lastAnimatedModalType = null;
+    return;
+  }
+  const isNewModalOpen = Boolean(state.modal && state.modal !== lastAnimatedModalType);
   const modal = renderModal();
-  if (modal) layer.appendChild(modal);
+  if (modal) {
+    if (isNewModalOpen) {
+      if (modal.classList) modal.classList.add("meru-backdrop-enter");
+      const modalPanel = typeof modal.querySelector === "function"
+        ? modal.querySelector(".modal-panel")
+        : null;
+      if (modalPanel && modalPanel.classList) {
+        modalPanel.classList.add("meru-modal-enter");
+      }
+    }
+    layer.appendChild(modal);
+  }
+  lastAnimatedModalType = state.modal || null;
   if (state.modal === "search") {
     const nextBody = layer.querySelector('[data-ui="search-modal-body"]');
     if (nextBody && typeof state.search.scrollTop === "number") {
@@ -4097,6 +4135,7 @@ function closeModal(opts = {}) {
   state.attachmentPreview = null;
   state.modal = null;
   renderedModalKey = "";
+  lastAnimatedModalType = null;
   renderModalLayer(true);
   if (wasSearch && o.restoreFocus !== false && lastSearchOpenerEl && document.contains(lastSearchOpenerEl)) {
     const target = lastSearchOpenerEl;
@@ -4218,11 +4257,21 @@ function isSearchServerStale(s) {
   return Boolean(s && s.syncedChangeGen !== (state?.serverChangeGen ?? 0));
 }
 
+function isTreeDirectoryFresh() {
+  if (state?.treeSyncError) return false;
+  if (typeof state?.treeSyncedChangeGen === "number") {
+    return state.treeSyncedChangeGen === (state?.serverChangeGen ?? 0);
+  }
+  return true;
+}
+
 function clearScopedSearchCache(s) {
   if (!s) return;
   s.items = [];
   s.highlights = {};
   if ("scopeSummary" in s) s.scopeSummary = null;
+  if ("pathAliasMatch" in s) s.pathAliasMatch = null;
+  if ("total" in s) s.total = null;
   s.nextCursor = null;
   s.hasMore = false;
   s.executedSignature = "";
@@ -4255,12 +4304,15 @@ function prepareUnderlyingSurfaceRevalidationIfStale(opts = {}) {
         narrativeCard: null,
       };
       state.objectEntries = [];
+      state.objectEntriesLoadedRef = null;
       state.objectEntriesCursor = null;
       state.objectEntriesHasMore = false;
       state.objectMentionsItems = [];
       state.objectMentionsExpanded = false;
       state.objectRevalidating = true;
       state.objectLoadError = null;
+      state.objectSyncedChangeGen = -1;
+      state.objectSyncedRef = null;
     }
     if (objSearchStale) {
       cancelPendingObjectStreamSearchTimer();
@@ -5053,7 +5105,7 @@ function resetRealmSearch(opts = {}) {
   state.realmSearch.syncedChangeGen = -1;
   state.realmSearch.targetKey = null;
   if (!opts.silent && typeof activeRealmSearchUpdater === "function") {
-    activeRealmSearchUpdater();
+    activeRealmSearchUpdater({ animate: Boolean(opts.animate), reason: "reset" });
   }
 }
 
@@ -5065,7 +5117,7 @@ function scheduleRealmSearch(opts = {}) {
   const q = String(state.entrySearchFilter || "").trim();
   const realmPath = state.activeRealmPath;
   if (!q) {
-    resetRealmSearch();
+    resetRealmSearch({ animate: Boolean(opts.animate) });
     return;
   }
   if (!opts.allowSingleChar && !meetsAutoSearchMinQuery(q)) {
@@ -5076,7 +5128,14 @@ function scheduleRealmSearch(opts = {}) {
   state.realmSearch.status = "loading";
   state.realmSearch.error = null;
   state.realmSearch.targetKey = realmPath;
-  if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
+  if (typeof activeRealmSearchUpdater === "function") {
+    activeRealmSearchUpdater({
+      delayedLoading: opts.delayedLoading !== undefined
+        ? Boolean(opts.delayedLoading)
+        : !opts.background && !opts.fromRetry,
+      reason: "loading",
+    });
+  }
 
   const execute = async () => {
     if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
@@ -5123,7 +5182,12 @@ function scheduleRealmSearch(opts = {}) {
       state.realmSearch.syncedChangeGen = committedGen;
       state.realmSearch.status = "done";
       state.realmSearch.error = null;
-      if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
+      if (typeof activeRealmSearchUpdater === "function") {
+        activeRealmSearchUpdater({
+          animate: !opts.background && !opts.fromRetry && !opts.fromLoadMoreRestart,
+          reason: "done",
+        });
+      }
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
       if (state.realmSearch.abortController === ac) state.realmSearch.abortController = null;
@@ -5140,7 +5204,9 @@ function scheduleRealmSearch(opts = {}) {
       }
       state.realmSearch.status = "error";
       state.realmSearch.error = err?.message || st("searchFailed");
-      if (typeof activeRealmSearchUpdater === "function") activeRealmSearchUpdater();
+      if (typeof activeRealmSearchUpdater === "function") {
+        activeRealmSearchUpdater({ animate: false, reason: "error" });
+      }
     }
   };
 
@@ -5195,7 +5261,7 @@ async function loadMoreRealmEntriesSearch() {
     const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
     if (reqSeq !== state.realmSearch.seq || state.activeRealmPath !== realmPath) return;
     if (state.serverChangeGen !== startGen) {
-      scheduleRealmSearch({ immediate: true, allowSingleChar: true });
+      scheduleRealmSearch({ immediate: true, allowSingleChar: true, fromLoadMoreRestart: true });
       return;
     }
     if (buildRealmSearchSignature(realmPath) !== reqSig) return;
@@ -5297,7 +5363,7 @@ function resetObjectStreamSearch(opts = {}) {
   state.objectStreamSearch.syncedChangeGen = -1;
   state.objectStreamSearch.targetKey = null;
   if (!opts.silent && typeof activeObjectStreamSearchUpdater === "function") {
-    activeObjectStreamSearchUpdater();
+    activeObjectStreamSearchUpdater({ animate: Boolean(opts.animate), reason: "reset" });
   }
 }
 
@@ -5308,7 +5374,7 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
 
   const q = String(state.objectStreamSearchQuery || "").trim();
   if (!q || !objRef) {
-    resetObjectStreamSearch();
+    resetObjectStreamSearch({ animate: Boolean(opts.animate) });
     return;
   }
   if (!opts.allowSingleChar && !meetsAutoSearchMinQuery(q)) {
@@ -5319,7 +5385,14 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
   state.objectStreamSearch.status = "loading";
   state.objectStreamSearch.error = null;
   state.objectStreamSearch.targetKey = objRef;
-  if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
+  if (typeof activeObjectStreamSearchUpdater === "function") {
+    activeObjectStreamSearchUpdater({
+      delayedLoading: opts.delayedLoading !== undefined
+        ? Boolean(opts.delayedLoading)
+        : !opts.background && !opts.fromRetry,
+      reason: "loading",
+    });
+  }
 
   const execute = async () => {
     if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
@@ -5368,7 +5441,12 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
       state.objectStreamSearch.syncedChangeGen = committedGen;
       state.objectStreamSearch.status = "done";
       state.objectStreamSearch.error = null;
-      if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
+      if (typeof activeObjectStreamSearchUpdater === "function") {
+        activeObjectStreamSearchUpdater({
+          animate: !opts.background && !opts.fromRetry && !opts.fromLoadMoreRestart,
+          reason: "done",
+        });
+      }
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
       if (state.objectStreamSearch.abortController === ac) state.objectStreamSearch.abortController = null;
@@ -5385,7 +5463,9 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
       }
       state.objectStreamSearch.status = "error";
       state.objectStreamSearch.error = err?.message || st("searchFailed");
-      if (typeof activeObjectStreamSearchUpdater === "function") activeObjectStreamSearchUpdater();
+      if (typeof activeObjectStreamSearchUpdater === "function") {
+        activeObjectStreamSearchUpdater({ animate: false, reason: "error" });
+      }
     }
   };
 
@@ -5442,7 +5522,7 @@ async function loadMoreObjectStreamSearch(objRef) {
     const res = await client.search(q, params, ac ? { signal: ac.signal } : {});
     if (reqSeq !== state.objectStreamSearch.seq || state.selectedObject?.ref !== objRef) return;
     if (state.serverChangeGen !== startGen) {
-      scheduleObjectStreamSearch(objRef, { immediate: true, allowSingleChar: true });
+      scheduleObjectStreamSearch(objRef, { immediate: true, allowSingleChar: true, fromLoadMoreRestart: true });
       return;
     }
     if (buildObjectStreamSearchSignature(objRef) !== reqSig) return;
@@ -5755,7 +5835,7 @@ function isSimpleRoundTrippableObject(kind, name) {
   return true;
 }
 
-function rebuildVisibleObjectIndexes(objectTree, flatObjects) {
+function rebuildVisibleObjectIndexes(objectTree, flatObjects, opts = {}) {
   state.objectTree = Array.isArray(objectTree) ? objectTree : [];
   const rawFlat = Array.isArray(flatObjects) && flatObjects.length > 0
     ? flatObjects
@@ -5782,10 +5862,20 @@ function rebuildVisibleObjectIndexes(objectTree, flatObjects) {
     if (set.size >= 2) dupKeys.add(k);
   }
 
+  if (!(state.objectScopeSeqById instanceof Map)) state.objectScopeSeqById = new Map();
+  if (!(state.objectAliasesSeqById instanceof Map)) state.objectAliasesSeqById = new Map();
+  const treeMetaSeq =
+    typeof opts?.metaSeq === "number"
+      ? opts.metaSeq
+      : (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+  state.objectMetaFloorSeq = Math.max(state.objectMetaFloorSeq || 0, treeMetaSeq);
+
   const refById = new Map();
+  const liveIds = new Set();
   const enriched = [];
   for (const obj of rawFlat) {
     if (!obj || !obj.id) continue;
+    liveIds.add(obj.id);
     const realmPath = realmPathById.get(obj.realmId) || obj.realmPath || "/";
     const key = String(obj.kind || "").toLowerCase() + ":" + String(obj.name || "").toLowerCase();
     let canonicalRef = obj.id;
@@ -5798,22 +5888,121 @@ function rebuildVisibleObjectIndexes(objectTree, flatObjects) {
       }
     }
     refById.set(obj.id, canonicalRef);
-    if (obj.scope) state.objectScopeCache.set(obj.id, String(obj.scope));
-    if (Array.isArray(obj.aliases) && obj.aliases.length > 0) {
-      state.objectAliasesCache.set(obj.id, obj.aliases.map(String));
+
+    const hasExplicitScope = Object.prototype.hasOwnProperty.call(obj, "scope");
+    const prevScopeSeq = state.objectScopeSeqById.get(obj.id) || 0;
+    let scopeVal = "";
+    if (hasExplicitScope) {
+      if (prevScopeSeq <= treeMetaSeq) {
+        state.objectScopeSeqById.set(obj.id, treeMetaSeq);
+        scopeVal = typeof obj.scope === "string" ? obj.scope : "";
+        if (scopeVal) state.objectScopeCache.set(obj.id, scopeVal);
+        else state.objectScopeCache.delete(obj.id);
+      } else {
+        scopeVal = state.objectScopeCache.get(obj.id) || "";
+      }
+    } else if (prevScopeSeq > treeMetaSeq) {
+      scopeVal = state.objectScopeCache.get(obj.id) || "";
+    } else {
+      state.objectScopeCache.delete(obj.id);
+      scopeVal = "";
     }
+
+    const prevAliasesSeq = state.objectAliasesSeqById.get(obj.id) || 0;
+    let aliasesVal = [];
+    if (prevAliasesSeq <= treeMetaSeq) {
+      state.objectAliasesSeqById.set(obj.id, treeMetaSeq);
+      aliasesVal = Array.isArray(obj.aliases) ? obj.aliases.map(String) : [];
+      if (aliasesVal.length > 0) state.objectAliasesCache.set(obj.id, aliasesVal);
+      else state.objectAliasesCache.delete(obj.id);
+    } else {
+      aliasesVal = state.objectAliasesCache.get(obj.id) || [];
+    }
+
     enriched.push({
       ...obj,
       realmPath,
       canonicalRef,
-      scope: obj.scope || state.objectScopeCache.get(obj.id) || "",
-      aliases: Array.isArray(obj.aliases)
-        ? obj.aliases.map(String)
-        : (state.objectAliasesCache.get(obj.id) || []),
+      scope: scopeVal,
+      aliases: aliasesVal,
     });
+  }
+  for (const cachedId of Array.from(state.objectScopeCache.keys())) {
+    if (!liveIds.has(cachedId)) state.objectScopeCache.delete(cachedId);
+  }
+  for (const cachedId of Array.from(state.objectAliasesCache.keys())) {
+    if (!liveIds.has(cachedId)) state.objectAliasesCache.delete(cachedId);
+  }
+  for (const cachedId of Array.from(state.objectScopeSeqById.keys())) {
+    if (!liveIds.has(cachedId)) state.objectScopeSeqById.delete(cachedId);
+  }
+  for (const cachedId of Array.from(state.objectAliasesSeqById.keys())) {
+    if (!liveIds.has(cachedId)) state.objectAliasesSeqById.delete(cachedId);
   }
   state.objectCanonicalRefById = refById;
   state.visibleObjects = enriched;
+}
+
+function invalidateObjectMetadataCaches() {
+  const floorSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+  state.objectMetaFloorSeq = Math.max(state.objectMetaFloorSeq || 0, floorSeq);
+  if (state.objectScopeCache instanceof Map) state.objectScopeCache.clear();
+  if (state.objectAliasesCache instanceof Map) state.objectAliasesCache.clear();
+  for (const obj of state.visibleObjects || []) {
+    if (obj) {
+      obj.scope = "";
+      obj.aliases = [];
+    }
+  }
+}
+
+function applyObjectMetaUpdate(objId, patch, opts = {}) {
+  if (!objId || !patch) return false;
+  if (typeof opts.sourceGen === "number" && opts.sourceGen !== (state.serverChangeGen ?? 0)) {
+    return false;
+  }
+  const reqSeq =
+    typeof opts.reqSeq === "number"
+      ? opts.reqSeq
+      : (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+  if (!(state.objectScopeSeqById instanceof Map)) state.objectScopeSeqById = new Map();
+  if (!(state.objectAliasesSeqById instanceof Map)) state.objectAliasesSeqById = new Map();
+  const floorSeq = state.objectMetaFloorSeq || 0;
+  let updated = false;
+  let nextScope;
+  let hasScopePatch = false;
+  if (Object.prototype.hasOwnProperty.call(patch, "scope")) {
+    const minScopeSeq = Math.max(floorSeq, state.objectScopeSeqById.get(objId) || 0);
+    if (reqSeq >= minScopeSeq) {
+      state.objectScopeSeqById.set(objId, reqSeq);
+      nextScope = typeof patch.scope === "string" ? patch.scope : "";
+      if (nextScope) state.objectScopeCache.set(objId, nextScope);
+      else state.objectScopeCache.delete(objId);
+      hasScopePatch = true;
+      updated = true;
+    }
+  }
+  let nextAliases;
+  let hasAliasesPatch = false;
+  if (Object.prototype.hasOwnProperty.call(patch, "aliases")) {
+    const minAliasesSeq = Math.max(floorSeq, state.objectAliasesSeqById.get(objId) || 0);
+    if (reqSeq >= minAliasesSeq) {
+      state.objectAliasesSeqById.set(objId, reqSeq);
+      nextAliases = Array.isArray(patch.aliases) ? patch.aliases.map(String) : [];
+      if (nextAliases.length > 0) state.objectAliasesCache.set(objId, nextAliases);
+      else state.objectAliasesCache.delete(objId);
+      hasAliasesPatch = true;
+      updated = true;
+    }
+  }
+  if (updated && Array.isArray(state.visibleObjects) && state.visibleObjects.length > 0) {
+    for (const obj of state.visibleObjects) {
+      if (!obj || obj.id !== objId) continue;
+      if (hasScopePatch) obj.scope = nextScope;
+      if (hasAliasesPatch) obj.aliases = nextAliases;
+    }
+  }
+  return updated;
 }
 
 function getCanonicalRefForObject(obj) {
@@ -6004,21 +6193,28 @@ function toggleObjectNodeExpanded(objectId) {
   );
 }
 
-function cacheObjectScopesFromBriefAndRealm() {
-  for (const o of state.realmObjects || []) {
-    if (o?.id && o?.scope) state.objectScopeCache.set(o.id, String(o.scope));
+function cacheObjectScopesFromBriefAndRealm(opts = {}) {
+  if (typeof opts.sourceGen === "number" && opts.sourceGen !== (state.serverChangeGen ?? 0)) {
+    return;
   }
-  for (const grp of state.brief?.objectIndex || []) {
-    for (const item of grp?.items || []) {
-      if (item?.id && item?.scope) state.objectScopeCache.set(item.id, String(item.scope));
+  const reqSeq =
+    typeof opts.reqSeq === "number"
+      ? opts.reqSeq
+      : (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+  const metaOpts = { sourceGen: opts.sourceGen, reqSeq };
+  if (opts.includeRealmObjects !== false) {
+    for (const o of (opts.realmObjects ?? state.realmObjects ?? [])) {
+      if (!o?.id) continue;
+      applyObjectMetaUpdate(o.id, { scope: typeof o.scope === "string" ? o.scope : "" }, metaOpts);
     }
   }
-  if (state.visibleObjects.length > 0) {
-    for (const obj of state.visibleObjects) {
-      const cachedScope = state.objectScopeCache.get(obj.id);
-      if (cachedScope && !obj.scope) obj.scope = cachedScope;
-      const cachedAliases = state.objectAliasesCache.get(obj.id);
-      if (cachedAliases && cachedAliases.length > 0) obj.aliases = cachedAliases;
+  if (opts.includeBrief !== false) {
+    const briefObj = opts.brief !== undefined ? opts.brief : state.brief;
+    for (const grp of briefObj?.objectIndex || []) {
+      for (const item of grp?.items || []) {
+        if (!item?.id) continue;
+        applyObjectMetaUpdate(item.id, { scope: typeof item.scope === "string" ? item.scope : "" }, metaOpts);
+      }
     }
   }
 }
@@ -6775,9 +6971,9 @@ function getVisibleListEntries() {
     return searchStale(state.canvasSearch) ? [] : (state.canvasSearch.items || []);
   }
   if (state.selectedObject || state.previousObject) {
+    const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || "";
     if (state.objectRevalidating) return [];
     if (state.objectStreamSearchQuery.trim()) {
-      const activeObjRef = state.selectedObject?.ref || state.previousObject?.ref || "";
       const objSearchStale =
         searchStale(state.objectStreamSearch) ||
         state.objectStreamSearch?.status === "error" ||
@@ -6790,7 +6986,10 @@ function getVisibleListEntries() {
       state.objectEntriesError ||
       state.objectLoadError ||
       (state.objectEntriesLoadedKind !== undefined &&
-        state.objectEntriesLoadedKind !== (state.objectEntryKindFilter || "all"))
+        state.objectEntriesLoadedKind !== (state.objectEntryKindFilter || "all")) ||
+      (state.objectEntriesLoadedRef &&
+        activeObjRef &&
+        state.objectEntriesLoadedRef !== activeObjRef)
     ) {
       return [];
     }
@@ -7126,16 +7325,22 @@ function applyPulsePayload(pulseRes, deferIfHovered = false, syncedGen = undefin
 async function loadRealmEntries(realmPath, reset = true, opts = {}) {
   const reqRealm = realmPath;
   const reqToken = ++state.entriesReqSeq;
+  const startNavEpoch = state.navEpoch;
+  const startServerGen = state.serverChangeGen;
   if (reset) {
     state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1;
     state.realmEntriesLoadingMore = false;
   }
   const targetKind = state.entryKindFilter || "all";
+  const targetHistory = Boolean(state.showLedgerHistory);
   const apiKind = targetKind !== "all" ? targetKind : undefined;
   const isStaleReq = () =>
     state.activeRealmPath !== reqRealm ||
     reqToken !== state.entriesReqSeq ||
-    (state.entryKindFilter || "all") !== targetKind;
+    state.navEpoch !== startNavEpoch ||
+    state.serverChangeGen !== startServerGen ||
+    (state.entryKindFilter || "all") !== targetKind ||
+    Boolean(state.showLedgerHistory) !== targetHistory;
   if (reset && opts.preserveLoadedCount) {
     const targetCount = Math.max(25, state.realmEntriesDesiredCount || 25, state.realmEntries.length);
     const collected = [];
@@ -7152,7 +7357,7 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
           limit: pageLimit,
           cursor,
           kind: apiKind,
-          history: state.showLedgerHistory ? "true" : undefined,
+          history: targetHistory ? "true" : undefined,
         });
         if (isStaleReq()) {
           return { ok: false, stale: true };
@@ -7179,9 +7384,13 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
       const kindMismatch =
         state.realmEntriesLoadedKind !== undefined &&
         state.realmEntriesLoadedKind !== targetKind;
+      const historyMismatch =
+        state.realmEntriesLoadedHistory !== undefined &&
+        Boolean(state.realmEntriesLoadedHistory) !== targetHistory;
       if (
         opts.clearOnFailure ||
         kindMismatch ||
+        historyMismatch ||
         state.realmEntriesRevalidating ||
         state.realmSyncedChangeGen !== state.serverChangeGen
       ) {
@@ -7199,6 +7408,7 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
     }
     state.realmEntries = collected;
     state.realmEntriesLoadedKind = targetKind;
+    state.realmEntriesLoadedHistory = targetHistory;
     state.realmEntriesLoading = false;
     state.realmEntriesLoadingMore = false;
     state.realmEntriesTotal = lastTotal;
@@ -7218,7 +7428,7 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
       limit: 25,
       cursor: reset ? undefined : (state.realmEntriesCursor || undefined),
       kind: apiKind,
-      history: state.showLedgerHistory ? "true" : undefined,
+      history: targetHistory ? "true" : undefined,
     });
   } catch (err) {
     if (isStaleReq()) {
@@ -7230,9 +7440,13 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
       const kindMismatch =
         state.realmEntriesLoadedKind !== undefined &&
         state.realmEntriesLoadedKind !== targetKind;
+      const historyMismatch =
+        state.realmEntriesLoadedHistory !== undefined &&
+        Boolean(state.realmEntriesLoadedHistory) !== targetHistory;
       if (
         opts.clearOnFailure ||
         kindMismatch ||
+        historyMismatch ||
         state.realmEntriesRevalidating ||
         state.realmSyncedChangeGen !== state.serverChangeGen
       ) {
@@ -7262,6 +7476,7 @@ async function loadRealmEntries(realmPath, reset = true, opts = {}) {
     state.realmEntriesDesiredCount = Math.max(25, state.realmEntriesDesiredCount || 25, state.realmEntries.length);
   }
   state.realmEntriesLoadedKind = targetKind;
+  state.realmEntriesLoadedHistory = targetHistory;
   state.realmEntriesLoading = false;
   state.realmEntriesTotal = typeof res?.totalMatched === "number"
     ? res.totalMatched
@@ -7439,6 +7654,7 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.objectKindFilter = "all";
       state.entryKindFilter = "all";
       state.realmEntriesLoadedKind = "all";
+      state.realmEntriesLoadedHistory = Boolean(state.showLedgerHistory);
       state.realmEntriesLoading = false;
       state.entrySearchFilter = "";
       resetRealmSearch({ silent: true });
@@ -7486,7 +7702,11 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
           state.actorActivity = null;
         }
         state.objectEntries = [];
+        state.objectEntriesLoadedRef = null;
         state.objectEntriesLoadedKind = "all";
+        state.objectEntriesLoadedHistory = false;
+        state.objectSyncedChangeGen = -1;
+        state.objectSyncedRef = null;
         state.objectEntriesLoading = false;
         state.objectEntriesError = null;
         state.objectEntriesTotal = null;
@@ -7515,6 +7735,8 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         state.selectedObject = null;
         state.selectedObjectActivePeers = [];
         state.previousObject = null;
+        state.objectSyncedChangeGen = -1;
+        state.objectSyncedRef = null;
         if (!opts.keepActor) {
           state.actorActivity = null;
         }
@@ -7562,9 +7784,11 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
     let focusedEntryCheck = null;
     let entriesRes = null;
     let syncedGen = state.serverChangeGen;
+    let realmMetaReqSeq = 0;
     let startFocusedRevalGen = state.focusedRevalGen || 0;
     for (let attempt = 0; attempt < 4; attempt++) {
       syncedGen = state.serverChangeGen;
+      realmMetaReqSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
       startFocusedRevalGen = state.focusedRevalGen || 0;
       briefErr = null;
       [showRes, objRes, inboxRes, openEntryCheck, focusedEntryCheck] = await Promise.all([
@@ -7617,20 +7841,44 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
 
     let briefDirtiedRealm = false;
     if (briefErr) {
-      if (state.realmEntriesRevalidating) {
+      if (
+        state.realmEntriesRevalidating ||
+        state.realmEntriesLoading ||
+        state.realmSyncedChangeGen !== state.serverChangeGen
+      ) {
         state.realmEntries = [];
         state.realmEntriesLoading = false;
+        state.realmEntriesLoadingMore = false;
         state.realmEntriesTotal = null;
         state.realmEntriesCursor = null;
         state.realmEntriesHasMore = false;
         state.realmEntriesRevalidating = false;
         state.realmEntriesError = briefErr?.message || st("loadEntryFailed");
+        state.realmSyncedChangeGen = -1;
+        if (state.brief?.middleMind?.rules?.items?.length) {
+          state.brief = {
+            ...state.brief,
+            middleMind: {
+              ...state.brief.middleMind,
+              rules: { ...state.brief.middleMind.rules, items: [] },
+            },
+          };
+        }
+        if (
+          !state.openEntry &&
+          !state.selectedObject &&
+          !state.actorActivity &&
+          !state.canvasSearch?.active &&
+          typeof activeRealmSearchUpdater === "function"
+        ) {
+          activeRealmSearchUpdater({ animate: false, reason: "error" });
+        }
         briefDirtiedRealm = true;
       }
     } else {
       state.brief = showRes?.refType === "realm" ? showRes.brief : null;
       state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
-      cacheObjectScopesFromBriefAndRealm();
+      cacheObjectScopesFromBriefAndRealm({ sourceGen: syncedGen, reqSeq: realmMetaReqSeq });
       if (inboxRes) state.inboxEntries = inboxRes.items || [];
       if (entriesRes && entriesRes.ok) {
         state.realmSyncedChangeGen = syncedGen;
@@ -7876,14 +8124,30 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       render();
     }
   } catch (err) {
-    if (!isStaleRealm() && state.realmEntriesRevalidating) {
+    if (
+      !isStaleRealm() &&
+      (state.realmEntriesRevalidating ||
+        state.realmEntriesLoading ||
+        state.realmSyncedChangeGen !== state.serverChangeGen)
+    ) {
       state.realmEntries = [];
       state.realmEntriesLoading = false;
+      state.realmEntriesLoadingMore = false;
       state.realmEntriesTotal = null;
       state.realmEntriesCursor = null;
       state.realmEntriesHasMore = false;
       state.realmEntriesRevalidating = false;
       state.realmEntriesError = err?.message || st("loadEntryFailed");
+      state.realmSyncedChangeGen = -1;
+      if (
+        !state.openEntry &&
+        !state.selectedObject &&
+        !state.actorActivity &&
+        !state.canvasSearch?.active &&
+        typeof activeRealmSearchUpdater === "function"
+      ) {
+        activeRealmSearchUpdater({ animate: false, reason: "error" });
+      }
       render();
     }
   } finally {
@@ -7983,6 +8247,8 @@ async function openUnfiledTriageView(opts = {}) {
   state.selectedObject = null;
   state.selectedObjectActivePeers = [];
   state.previousObject = null;
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
   state.actorActivity = null;
   state.focusedEntryId = null;
   state.focusedEntry = null;
@@ -8028,6 +8294,13 @@ async function runBatchObjectLink(entryIds, targetObjectRefs, onItemUpdate) {
     .filter(Boolean);
   const results = [];
   let idx = 0;
+  if (queue.length > 0 && refs.length > 0) {
+    state.objectSyncedChangeGen = -1;
+    state.objectSyncedRef = null;
+    if (state.actorActivity) {
+      state.actorActivity.syncDirty = true;
+    }
+  }
   async function worker() {
     while (idx < queue.length) {
       const current = queue[idx++];
@@ -8139,6 +8412,8 @@ async function batchLinkSelectedUnfiled() {
   }
 
   if (state.activeRealmPath === originRealmPath) {
+    const briefStartGen = state.serverChangeGen;
+    const briefMetaSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
     const [briefRes] = await Promise.all([
       client.brief(originRealmPath).catch(() => null),
       loadUnfiledEntries(originRealmPath, true, { preserveStatus: true }),
@@ -8147,7 +8422,11 @@ async function batchLinkSelectedUnfiled() {
     if (state.activeRealmPath === originRealmPath) {
       if (briefRes?.refType === "realm") {
         state.brief = briefRes.brief;
-        cacheObjectScopesFromBriefAndRealm();
+        cacheObjectScopesFromBriefAndRealm({
+          sourceGen: briefStartGen,
+          reqSeq: briefMetaSeq,
+          includeRealmObjects: false,
+        });
       }
       state.unfiledItemStatus = retainedErrors;
     }
@@ -8214,6 +8493,8 @@ async function batchMarkSelectedUnfiledNone() {
   }
 
   if (state.activeRealmPath === originRealmPath) {
+    const briefStartGen = state.serverChangeGen;
+    const briefMetaSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
     const [briefRes] = await Promise.all([
       client.brief(originRealmPath).catch(() => null),
       loadUnfiledEntries(originRealmPath, true, { preserveStatus: true }),
@@ -8222,7 +8503,11 @@ async function batchMarkSelectedUnfiledNone() {
     if (state.activeRealmPath === originRealmPath) {
       if (briefRes?.refType === "realm") {
         state.brief = briefRes.brief;
-        cacheObjectScopesFromBriefAndRealm();
+        cacheObjectScopesFromBriefAndRealm({
+          sourceGen: briefStartGen,
+          reqSeq: briefMetaSeq,
+          includeRealmObjects: false,
+        });
       }
       state.unfiledItemStatus = retainedErrors;
     }
@@ -8262,21 +8547,30 @@ async function loadObjectMentions(objRef) {
 }
 
 async function loadObjectEntries(objRef, reset = true, opts = {}) {
+  const deferCommit = Boolean(reset && opts.deferCommit);
   const reqToken = ++state.objectEntriesReqSeq;
-  if (reset) {
+  if (reset && !deferCommit) {
     state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1;
     state.objectEntriesLoadingMore = false;
   }
   const startNavEpoch = state.navEpoch;
+  const startServerGen = state.serverChangeGen;
   const hasExplicitKind = opts && opts.kind !== undefined;
   const targetKind = hasExplicitKind
     ? (opts.kind || "all")
     : (state.objectEntryKindFilter || "all");
+  const hasExplicitHistory = opts && opts.history !== undefined;
+  const targetHistory = hasExplicitHistory
+    ? Boolean(opts.history)
+    : Boolean(state.objectShowHistory);
   const apiKind = targetKind !== "all" ? targetKind : undefined;
   const isStaleReq = () =>
     reqToken !== state.objectEntriesReqSeq ||
     state.navEpoch !== startNavEpoch ||
-    (!hasExplicitKind && (state.objectEntryKindFilter || "all") !== targetKind);
+    state.serverChangeGen !== startServerGen ||
+    (!deferCommit && Boolean(state.selectedObject?.ref) && state.selectedObject.ref !== objRef) ||
+    (!hasExplicitKind && (state.objectEntryKindFilter || "all") !== targetKind) ||
+    (!hasExplicitHistory && Boolean(state.objectShowHistory) !== targetHistory);
   if (reset && opts.preserveLoadedCount) {
     const targetCount = Math.max(25, state.objectEntriesDesiredCount || 25, state.objectEntries.length);
     const collected = [];
@@ -8292,7 +8586,7 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
           limit: pageLimit,
           cursor,
           kind: apiKind,
-          history: state.objectShowHistory ? "true" : undefined,
+          history: targetHistory ? "true" : undefined,
         });
         if (isStaleReq()) {
           return { ok: false, stale: true };
@@ -8314,18 +8608,26 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       if (isStaleReq()) {
         return { ok: false, stale: true, error: err };
       }
+      if (deferCommit) {
+        return { ok: false, stale: false, error: err, deferred: true, objectRef: objRef };
+      }
       state.objectEntriesLoading = false;
       state.objectEntriesLoadingMore = false;
       const kindMismatch =
         state.objectEntriesLoadedKind !== undefined &&
         state.objectEntriesLoadedKind !== targetKind;
+      const historyMismatch =
+        state.objectEntriesLoadedHistory !== undefined &&
+        Boolean(state.objectEntriesLoadedHistory) !== targetHistory;
       if (
         opts.clearOnFailure ||
         kindMismatch ||
+        historyMismatch ||
         state.objectRevalidating ||
         state.objectSyncedChangeGen !== state.serverChangeGen
       ) {
         state.objectEntries = [];
+        state.objectEntriesLoadedRef = null;
         state.objectEntriesTotal = null;
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
@@ -8336,15 +8638,32 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
     if (isStaleReq()) {
       return { ok: false, stale: true };
     }
+    const desiredCount = Math.max(25, targetCount, collected.length);
+    if (deferCommit) {
+      return {
+        ok: true,
+        stale: false,
+        deferred: true,
+        objectRef: objRef,
+        items: collected,
+        total: lastTotal,
+        nextCursor: lastNextCursor,
+        desiredCount,
+        kind: targetKind,
+        history: targetHistory,
+      };
+    }
     state.objectEntries = collected;
+    state.objectEntriesLoadedRef = objRef;
     state.objectEntriesLoadedKind = targetKind;
+    state.objectEntriesLoadedHistory = targetHistory;
     state.objectEntriesLoading = false;
     state.objectEntriesLoadingMore = false;
     state.objectEntriesError = null;
     state.objectEntriesTotal = lastTotal;
     state.objectEntriesCursor = lastNextCursor;
     state.objectEntriesHasMore = Boolean(lastNextCursor);
-    state.objectEntriesDesiredCount = Math.max(25, targetCount, collected.length);
+    state.objectEntriesDesiredCount = desiredCount;
     return { ok: true, stale: false };
   }
 
@@ -8355,11 +8674,14 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       limit: 25,
       cursor: reset ? undefined : (state.objectEntriesCursor || undefined),
       kind: apiKind,
-      history: state.objectShowHistory ? "true" : undefined,
+      history: targetHistory ? "true" : undefined,
     });
   } catch (err) {
     if (isStaleReq()) {
       return { ok: false, stale: true, error: err };
+    }
+    if (deferCommit) {
+      return { ok: false, stale: false, error: err, deferred: true, objectRef: objRef };
     }
     if (reset) {
       state.objectEntriesLoading = false;
@@ -8367,13 +8689,18 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
       const kindMismatch =
         state.objectEntriesLoadedKind !== undefined &&
         state.objectEntriesLoadedKind !== targetKind;
+      const historyMismatch =
+        state.objectEntriesLoadedHistory !== undefined &&
+        Boolean(state.objectEntriesLoadedHistory) !== targetHistory;
       if (
         opts.clearOnFailure ||
         kindMismatch ||
+        historyMismatch ||
         state.objectRevalidating ||
         state.objectSyncedChangeGen !== state.serverChangeGen
       ) {
         state.objectEntries = [];
+        state.objectEntriesLoadedRef = null;
         state.objectEntriesTotal = null;
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
@@ -8386,24 +8713,45 @@ async function loadObjectEntries(objRef, reset = true, opts = {}) {
     return { ok: false, stale: true };
   }
   const batch = Array.isArray(res?.items) ? res.items : [];
+  const totalVal = typeof res?.totalMatched === "number"
+    ? res.totalMatched
+    : (typeof res?.total === "number" ? res.total : null);
+  const nextCursorVal = res?.nextCursor || null;
+  if (deferCommit) {
+    return {
+      ok: true,
+      stale: false,
+      deferred: true,
+      objectRef: objRef,
+      items: batch,
+      total: totalVal,
+      nextCursor: nextCursorVal,
+      desiredCount: Math.max(25, batch.length),
+      kind: targetKind,
+      history: targetHistory,
+    };
+  }
   if (reset) {
     state.objectEntries = batch;
     state.objectEntriesDesiredCount = Math.max(25, batch.length);
     state.objectEntriesLoadingMore = false;
   } else {
+    if (state.objectEntriesLoadedRef && state.objectEntriesLoadedRef !== objRef) {
+      return { ok: false, stale: true };
+    }
     const seen = new Set(state.objectEntries.map((x) => x.id));
     for (const item of batch) {
       if (!seen.has(item.id)) state.objectEntries.push(item);
     }
     state.objectEntriesDesiredCount = Math.max(25, state.objectEntriesDesiredCount || 25, state.objectEntries.length);
   }
+  state.objectEntriesLoadedRef = objRef;
   state.objectEntriesLoadedKind = targetKind;
+  state.objectEntriesLoadedHistory = targetHistory;
   state.objectEntriesLoading = false;
   state.objectEntriesError = null;
-  state.objectEntriesTotal = typeof res?.totalMatched === "number"
-    ? res.totalMatched
-    : (typeof res?.total === "number" ? res.total : null);
-  state.objectEntriesCursor = res?.nextCursor || null;
+  state.objectEntriesTotal = totalVal;
+  state.objectEntriesCursor = nextCursorVal;
   state.objectEntriesHasMore = Boolean(state.objectEntriesCursor);
   return { ok: true, stale: false };
 }
@@ -8424,10 +8772,12 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
     let res = null;
     let streamRes = null;
     let syncedGen = state.serverChangeGen;
+    let objMetaReqSeq = 0;
     let showStartPulseRefreshSeq = state.pumpPulseRefreshSeq || 0;
     let showStartPulseApplySeq = state.pulseApplySeq || 0;
     for (let attempt = 0; attempt < 4; attempt++) {
       syncedGen = state.serverChangeGen;
+      objMetaReqSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
       showStartPulseRefreshSeq = state.pumpPulseRefreshSeq || 0;
       showStartPulseApplySeq = state.pulseApplySeq || 0;
       [res, streamRes] = await Promise.all([
@@ -8441,7 +8791,9 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         loadObjectEntries(objRef, true, {
           preserveLoadedCount: Boolean(opts.preserveLoadedCount && isSameObject),
           clearOnFailure: !isSameObject || Boolean(opts.revalidating),
+          deferCommit: !isSameObject,
           kind: !isSameObject ? "all" : undefined,
+          history: !isSameObject ? false : undefined,
         }),
       ]);
       if (isStaleNav()) return false;
@@ -8472,6 +8824,30 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         teardownObjectNarrativeMarkdown();
       }
       state.selectedObject = res.card;
+      const canonicalObjRef = res.card.ref || objRef;
+      if (canonicalChanged) {
+        state.objectEntriesReqSeq = (state.objectEntriesReqSeq || 0) + 1;
+      }
+      if (streamRes?.deferred && streamRes.ok && !streamRes.stale) {
+        state.objectEntries = Array.isArray(streamRes.items) ? streamRes.items : [];
+        state.objectEntriesLoadedRef = canonicalObjRef;
+        state.objectEntriesLoadedKind = streamRes.kind || "all";
+        state.objectEntriesLoadedHistory = Boolean(streamRes.history);
+        state.objectEntriesTotal = streamRes.total ?? null;
+        state.objectEntriesCursor = streamRes.nextCursor || null;
+        state.objectEntriesHasMore = Boolean(streamRes.nextCursor);
+        state.objectEntriesDesiredCount = Math.max(25, streamRes.desiredCount || state.objectEntries.length);
+        state.objectEntriesLoadingMore = false;
+        state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1;
+      } else if (streamRes && streamRes.ok && !streamRes.stale) {
+        state.objectEntriesLoadedRef = canonicalObjRef;
+      } else if (canonicalChanged) {
+        state.objectEntries = [];
+        state.objectEntriesLoadedRef = null;
+        state.objectEntriesTotal = null;
+        state.objectEntriesCursor = null;
+        state.objectEntriesHasMore = false;
+      }
       state.selectedObjectActivePeers = Array.isArray(res.activePeers) ? res.activePeers : [];
       const pulseRefreshArrivedDuringShow =
         (state.pumpPulseRefreshSeq || 0) !== showStartPulseRefreshSeq;
@@ -8494,13 +8870,27 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       state.railCliCommand = null;
       revealObjectInSidebar(res.card, { scrollIntoView: canonicalChanged || !opts.silent });
       if (res.card.object?.id) {
-        if (res.card.object.scope) {
-          state.objectScopeCache.set(res.card.object.id, String(res.card.object.scope));
+        const oid = res.card.object.id;
+        const nextScope = typeof res.card.object.scope === "string" ? res.card.object.scope : "";
+        const nextAliases = Array.isArray(res.card.aliases) ? res.card.aliases.map(String) : [];
+        if (typeof applyObjectMetaUpdate === "function") {
+          applyObjectMetaUpdate(
+            oid,
+            { scope: nextScope, aliases: nextAliases },
+            { sourceGen: syncedGen, reqSeq: objMetaReqSeq },
+          );
+        } else if (syncedGen === (state.serverChangeGen ?? 0)) {
+          if (nextScope) state.objectScopeCache.set(oid, nextScope);
+          else state.objectScopeCache.delete(oid);
+          if (nextAliases.length > 0) state.objectAliasesCache.set(oid, nextAliases);
+          else state.objectAliasesCache.delete(oid);
+          for (const obj of state.visibleObjects || []) {
+            if (obj && obj.id === oid) {
+              obj.scope = nextScope;
+              obj.aliases = nextAliases;
+            }
+          }
         }
-        if (Array.isArray(res.card.aliases) && res.card.aliases.length > 0) {
-          state.objectAliasesCache.set(res.card.object.id, res.card.aliases.map(String));
-        }
-        cacheObjectScopesFromBriefAndRealm();
       }
       if (canonicalChanged) {
         state.objectRulesExpanded = false;
@@ -8532,23 +8922,44 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.objectStaleCardHistoricMd = null;
         state.objectStaleCardHistoricCardId = null;
       }
-      // If initial loadObjectEntries failed or used a non-canonical ref and returned empty while counts.total > 0, retry with canonical ref
-      if (streamRes && !streamRes.ok && res.card.ref && res.card.ref !== objRef) {
-        streamRes = await loadObjectEntries(res.card.ref, true, { clearOnFailure: true });
+      // If initial loadObjectEntries was superseded (stale) or failed on a non-canonical ref, retry with canonical ref
+      if (
+        streamRes &&
+        (!streamRes.ok || streamRes.stale) &&
+        (streamRes.stale || (res.card.ref && res.card.ref !== objRef))
+      ) {
+        streamRes = await loadObjectEntries(canonicalObjRef, true, {
+          clearOnFailure: true,
+          kind: canonicalChanged ? "all" : undefined,
+          history: canonicalChanged ? false : undefined,
+        });
         if (isStaleNav()) return false;
       }
       state.objectRevalidating = false;
       state.objectEntriesLoading = false;
       if (streamRes && !streamRes.ok && !streamRes.stale) {
         state.objectEntries = [];
+        state.objectEntriesLoadedRef = null;
+        state.objectEntriesTotal = null;
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
         state.objectLoadError = streamRes.error?.message || st("loadObjectFailed");
         state.objectEntriesError = streamRes.error?.message || st("loadEntriesFailed");
-      } else {
+        state.objectSyncedChangeGen = -1;
+        state.objectSyncedRef = null;
+      } else if (
+        (!streamRes || (streamRes.ok && !streamRes.stale)) &&
+        state.serverChangeGen === syncedGen
+      ) {
         state.objectLoadError = null;
         state.objectEntriesError = null;
         state.objectSyncedChangeGen = syncedGen;
+        state.objectSyncedRef = canonicalObjRef;
+      } else {
+        state.objectLoadError = null;
+        state.objectEntriesError = null;
+        state.objectSyncedChangeGen = -1;
+        state.objectSyncedRef = null;
       }
       if (openInspector) {
         state.inspectorOpen = true;
@@ -8571,16 +8982,41 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
   } catch (err) {
     if (!isStaleNav()) {
       const wasStaleOrReval = Boolean(
-        opts.revalidating || state.objectRevalidating || state.objectSyncedChangeGen !== state.serverChangeGen,
+        opts.revalidating ||
+          state.objectRevalidating ||
+          state.objectEntriesLoading ||
+          state.objectSyncedChangeGen !== state.serverChangeGen,
       );
       if (wasStaleOrReval && state.selectedObject?.ref === objRef) {
+        const errMsg = err?.message || st("loadObjectFailed");
+        state.selectedObject = {
+          ...state.selectedObject,
+          rules: [],
+          activeDecisions: { items: [], totalCount: 0 },
+          recentProposals: { items: [], totalCount: 0, olderCount: 0 },
+          pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
+          narrativeCard: null,
+        };
         state.objectRevalidating = false;
         state.objectEntriesLoading = false;
+        state.objectEntriesLoadingMore = false;
         state.objectEntries = [];
+        state.objectEntriesLoadedRef = null;
+        state.objectEntriesTotal = null;
         state.objectEntriesCursor = null;
         state.objectEntriesHasMore = false;
-        state.objectLoadError = err?.message || st("loadObjectFailed");
-        if (!opts.skipRender) render();
+        state.objectMentionsItems = [];
+        state.objectMentionsExpanded = false;
+        state.objectLoadError = errMsg;
+        state.objectEntriesError = errMsg;
+        state.objectSyncedChangeGen = -1;
+        state.objectSyncedRef = null;
+        if (!opts.skipRender) {
+          if (typeof activeObjectStreamSearchUpdater === "function") {
+            activeObjectStreamSearchUpdater({ animate: false, reason: "error" });
+          }
+          render();
+        }
       } else if (!opts.silent) {
         showToast(err?.message || st("loadObjectFailed"));
       }
@@ -8705,8 +9141,15 @@ async function fetchFlatEntry(entryId, opts = {}) {
 }
 
 async function refreshAfterEntryObjectMutation(entryId, originRealmPath) {
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  if (state.actorActivity) {
+    state.actorActivity.syncDirty = true;
+  }
   const shouldRefreshUnfiled =
     state.unfiledTriageOpen || state.unfiledEntriesRealmPath === originRealmPath;
+  const briefStartGen = state.serverChangeGen;
+  const briefMetaSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
   const [fetched, briefRes] = await Promise.all([
     fetchFlatEntry(entryId, { revalidate: true }).catch(() => null),
     client.brief(originRealmPath).catch(() => null),
@@ -8724,9 +9167,23 @@ async function refreshAfterEntryObjectMutation(entryId, originRealmPath) {
   }
   if (briefRes?.refType === "realm" && state.activeRealmPath === originRealmPath) {
     state.brief = briefRes.brief;
-    cacheObjectScopesFromBriefAndRealm();
+    cacheObjectScopesFromBriefAndRealm({
+      sourceGen: briefStartGen,
+      reqSeq: briefMetaSeq,
+      includeRealmObjects: false,
+    });
   }
   render();
+  if (!state.openEntry && state.selectedObject?.ref && typeof selectObjectByRef === "function") {
+    void selectObjectByRef(state.selectedObject.ref, false, {
+      silent: true,
+      skipUrlSync: true,
+      preserveLoadedCount: true,
+      revalidating: true,
+    });
+  } else if (!state.openEntry && state.actorActivity && typeof requestActorActivitySync === "function") {
+    void requestActorActivitySync(state.actorActivity, { immediate: true, forceFullWindow: true });
+  }
   if (
     state.popover &&
     state.popover.kind === "reader-object-picker" &&
@@ -8742,6 +9199,11 @@ async function unlinkReaderEntryObject(entryId, objectRef) {
   if (state.readerObjectMutatingRefs.has(key)) return;
   const originRealmPath = state.activeRealmPath;
   state.readerObjectMutatingRefs.add(key);
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  if (state.actorActivity) {
+    state.actorActivity.syncDirty = true;
+  }
   state.readerObjectError = null;
   render();
   try {
@@ -8774,6 +9236,11 @@ async function toggleReaderEntryObject(entryId, objectRef, currentlyLinked) {
   if (state.readerObjectMutatingRefs.has(key)) return;
   const originRealmPath = state.activeRealmPath;
   state.readerObjectMutatingRefs.add(key);
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  if (state.actorActivity) {
+    state.actorActivity.syncDirty = true;
+  }
   state.readerObjectError = null;
   if (state.popover?.kind === "reader-object-picker" && typeof state.popover.syncPopover === "function") {
     state.popover.syncPopover();
@@ -8812,6 +9279,11 @@ async function markReaderEntryNoObject(entryId) {
   if (state.readerObjectMutatingRefs.has(key)) return;
   const originRealmPath = state.activeRealmPath;
   state.readerObjectMutatingRefs.add(key);
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  if (state.actorActivity) {
+    state.actorActivity.syncDirty = true;
+  }
   state.readerObjectError = null;
   try {
     await client.objects.link("none", entryId);
@@ -8953,19 +9425,40 @@ function closeReaderToList(opts = {}) {
     state.actorActivity = null;
   }
   const returnActor = !returnObj ? state.actorActivity : null;
+  const hasPendingLocalMutation = Boolean(
+    (state.readerObjectMutatingRefs && state.readerObjectMutatingRefs.size > 0) ||
+    state.writeSubmitting,
+  );
+  const canReuseReturnActor = Boolean(
+    returnActor &&
+    returnActor.actorId &&
+    !hasPendingLocalMutation &&
+    returnActor.status === "done" &&
+    !returnActor.error &&
+    !returnActor.revalidating &&
+    !returnActor.syncDirty &&
+    !returnActor.syncInFlight &&
+    returnActor.syncedChangeGen === state.serverChangeGen &&
+    (returnActor.syncedKind || "all") === (returnActor.kindFilter || "all") &&
+    Array.isArray(returnActor.items),
+  );
   if (returnActor) {
-    // Physically clear cached rows while preserving loaded depth so failed or held revalidation can never redisplay redacted records.
-    returnActor.desiredCount = Math.max(
-      ACTOR_ACTIVITY_PAGE_SIZE,
-      returnActor.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
-      returnActor.items.length,
-    );
-    returnActor.items = [];
-    returnActor.nextCursor = null;
-    returnActor.hasMore = false;
-    returnActor.revalidating = true;
-    returnActor.status = "loading";
-    returnActor.error = null;
+    returnActor.pendingFilterAnimate = false;
+    returnActor.pendingDelayedLoading = false;
+    if (!canReuseReturnActor) {
+      // Physically clear cached rows while preserving loaded depth so failed or held revalidation can never redisplay redacted records.
+      returnActor.desiredCount = Math.max(
+        ACTOR_ACTIVITY_PAGE_SIZE,
+        returnActor.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
+        returnActor.items.length,
+      );
+      returnActor.items = [];
+      returnActor.nextCursor = null;
+      returnActor.hasMore = false;
+      returnActor.revalidating = true;
+      returnActor.status = "loading";
+      returnActor.error = null;
+    }
   }
   state.openEntry = null;
   state.readerRevalidatingError = null;
@@ -8985,6 +9478,27 @@ function closeReaderToList(opts = {}) {
   const hasActiveRealmSearch = Boolean(
     !returnObj && !returnActor && !state.canvasSearch?.active && String(state.entrySearchFilter || "").trim(),
   );
+  const canReuseReturnObj = Boolean(
+    returnObj &&
+    returnObj.ref &&
+    !hasPendingLocalMutation &&
+    !hasActiveCanvasSearch &&
+    !hasActiveObjSearch &&
+    state.objectSyncedRef === returnObj.ref &&
+    state.objectSyncedChangeGen === state.serverChangeGen &&
+    (!state.objectEntriesLoadedRef || state.objectEntriesLoadedRef === returnObj.ref) &&
+    !state.objectRevalidating &&
+    !state.objectLoadError &&
+    !state.objectEntriesLoading &&
+    !state.objectEntriesError &&
+    !state.objectEntriesLoadingMore &&
+    (state.objectEntriesLoadedKind || "all") === (state.objectEntryKindFilter || "all") &&
+    Boolean(state.objectEntriesLoadedHistory) === Boolean(state.objectShowHistory) &&
+    !state.objectMentionsExpanded &&
+    !state.objectMentionsLoading &&
+    !state.objectStaleCardExpanded &&
+    !state.objectStaleCardLoading,
+  );
   if (hasActiveCanvasSearch) {
     if (returnObj) {
       state.selectedObject = {
@@ -8997,11 +9511,13 @@ function closeReaderToList(opts = {}) {
       };
       state.focusedObjectRef = returnObj.ref || null;
       state.objectEntries = [];
+      state.objectEntriesLoadedRef = null;
       state.objectEntriesCursor = null;
       state.objectEntriesHasMore = false;
       state.objectMentionsItems = [];
       state.objectMentionsExpanded = false;
       state.objectSyncedChangeGen = -1;
+      state.objectSyncedRef = null;
     }
     invalidateSearchGeneration(state.canvasSearch);
     state.canvasSearch.items = [];
@@ -9014,40 +9530,50 @@ function closeReaderToList(opts = {}) {
     state.canvasSearch.status = "loading";
     state.canvasSearch.error = null;
   } else if (returnObj) {
-    state.objectEntriesDesiredCount = Math.max(
-      25,
-      state.objectEntriesDesiredCount || 25,
-      state.objectEntries.length,
-    );
-    // Keep only non-entry shell identity while revalidating; never flash stale rules/decisions/proposals/narrative/stream rows.
-    state.selectedObject = {
-      ...returnObj,
-      rules: [],
-      activeDecisions: { items: [], totalCount: 0 },
-      recentProposals: { items: [], totalCount: 0, olderCount: 0 },
-      pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
-      narrativeCard: null,
-    };
-    state.focusedObjectRef = returnObj.ref || null;
-    state.objectEntries = [];
-    state.objectEntriesCursor = null;
-    state.objectEntriesHasMore = false;
-    state.objectMentionsItems = [];
-    state.objectMentionsExpanded = false;
-    state.objectRevalidating = true;
-    state.objectLoadError = null;
-    if (hasActiveObjSearch) {
-      cancelPendingObjectStreamSearchTimer();
-      state.objectStreamSearch.seq += 1;
-      abortInFlightObjectStreamSearch();
-      state.objectStreamSearch.items = [];
-      state.objectStreamSearch.highlights = {};
-      state.objectStreamSearch.nextCursor = null;
-      state.objectStreamSearch.hasMore = false;
-      state.objectStreamSearch.executedSignature = "";
-      state.objectStreamSearch.syncedChangeGen = -1;
-      state.objectStreamSearch.status = "loading";
-      state.objectStreamSearch.error = null;
+    if (canReuseReturnObj) {
+      state.selectedObject = returnObj;
+      state.focusedObjectRef = returnObj.ref || null;
+      state.objectRevalidating = false;
+      state.objectLoadError = null;
+    } else {
+      state.objectEntriesDesiredCount = Math.max(
+        25,
+        state.objectEntriesDesiredCount || 25,
+        state.objectEntries.length,
+      );
+      // Keep only non-entry shell identity while revalidating; never flash stale rules/decisions/proposals/narrative/stream rows.
+      state.selectedObject = {
+        ...returnObj,
+        rules: [],
+        activeDecisions: { items: [], totalCount: 0 },
+        recentProposals: { items: [], totalCount: 0, olderCount: 0 },
+        pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
+        narrativeCard: null,
+      };
+      state.focusedObjectRef = returnObj.ref || null;
+      state.objectEntries = [];
+      state.objectEntriesLoadedRef = null;
+      state.objectEntriesCursor = null;
+      state.objectEntriesHasMore = false;
+      state.objectMentionsItems = [];
+      state.objectMentionsExpanded = false;
+      state.objectRevalidating = true;
+      state.objectLoadError = null;
+      state.objectSyncedChangeGen = -1;
+      state.objectSyncedRef = null;
+      if (hasActiveObjSearch) {
+        cancelPendingObjectStreamSearchTimer();
+        state.objectStreamSearch.seq += 1;
+        abortInFlightObjectStreamSearch();
+        state.objectStreamSearch.items = [];
+        state.objectStreamSearch.highlights = {};
+        state.objectStreamSearch.nextCursor = null;
+        state.objectStreamSearch.hasMore = false;
+        state.objectStreamSearch.executedSignature = "";
+        state.objectStreamSearch.syncedChangeGen = -1;
+        state.objectStreamSearch.status = "loading";
+        state.objectStreamSearch.error = null;
+      }
     }
   } else if (!returnActor) {
     if (hasActiveRealmSearch) {
@@ -9063,7 +9589,7 @@ function closeReaderToList(opts = {}) {
       state.realmSearch.status = "loading";
       state.realmSearch.error = null;
     }
-    if (state.realmSyncedChangeGen !== state.serverChangeGen) {
+    if (hasPendingLocalMutation || state.realmSyncedChangeGen !== state.serverChangeGen) {
       state.realmEntriesDesiredCount = Math.max(
         25,
         state.realmEntriesDesiredCount || 25,
@@ -9091,14 +9617,14 @@ function closeReaderToList(opts = {}) {
       void syncStudioSelfCursor({ refreshList: true });
     }
   }
-  if (returnActor && state.actorActivity === returnActor) {
+  if (returnActor && !canReuseReturnActor && state.actorActivity === returnActor) {
     const progressToken = opts.silent ? null : startWorkspaceNavProgress();
     void requestActorActivitySync(returnActor, { immediate: true, forceFullWindow: true }).finally(() => {
       if (progressToken !== null) stopWorkspaceNavProgress(progressToken);
     });
   } else if (hasActiveCanvasSearch) {
     runCanvasSearch({ immediate: true, allowSingleChar: true });
-  } else if (returnObj && state.selectedObject?.ref === returnObj.ref) {
+  } else if (returnObj && !canReuseReturnObj && state.selectedObject?.ref === returnObj.ref) {
     if (hasActiveObjSearch) {
       runObjectStreamSearch(returnObj.ref, { immediate: true, allowSingleChar: true });
     }
@@ -9172,36 +9698,52 @@ function commitActorActivityUiIfVisible(aa) {
 function requestActorActivitySync(aa, opts = {}) {
   if (!aa || state.actorActivity !== aa) return Promise.resolve(false);
   aa.syncDirty = true;
-  if (opts.forceFullWindow) {
+  const forceFull = Boolean(opts.forceFullWindow);
+  if (forceFull) {
     aa.forceFullWindowNext = true;
   }
   if (aa.syncDebounceTimer) {
     clearTimeout(aa.syncDebounceTimer);
     aa.syncDebounceTimer = null;
   }
+  if (forceFull) {
+    const reqSeq = (state.actorActivityReqSeq = (state.actorActivityReqSeq || 0) + 1);
+    return runActorActivitySync(aa, { ...opts, reqSeq });
+  }
   if (aa.syncInFlight && aa.syncPromise) {
     return aa.syncPromise;
   }
   const immediate = opts.immediate !== false;
+  const reqSeq = (state.actorActivityReqSeq = (state.actorActivityReqSeq || 0) + 1);
   if (!immediate && !aa.syncInFlight && (aa.desiredCount || 0) > ACTOR_ACTIVITY_REFRESH_PAGE_SIZE) {
     return new Promise((resolve) => {
       aa.syncDebounceTimer = setTimeout(() => {
         aa.syncDebounceTimer = null;
-        void runActorActivitySync(aa, opts).then(resolve);
+        if (state.actorActivity !== aa || reqSeq !== (state.actorActivityReqSeq || 0)) {
+          resolve(false);
+          return;
+        }
+        void runActorActivitySync(aa, { ...opts, reqSeq }).then(resolve);
       }, ACTOR_ACTIVITY_DEEP_DEBOUNCE_MS);
     });
   }
-  return runActorActivitySync(aa, opts);
+  return runActorActivitySync(aa, { ...opts, reqSeq });
 }
 
 function runActorActivitySync(aa, opts = {}) {
   if (!aa || state.actorActivity !== aa) return Promise.resolve(false);
-  if (aa.syncInFlight && aa.syncPromise) return aa.syncPromise;
+  if (!opts.forceFullWindow && aa.syncInFlight && aa.syncPromise) return aa.syncPromise;
+  const myReqSeq =
+    typeof opts.reqSeq === "number"
+      ? opts.reqSeq
+      : (state.actorActivityReqSeq = (state.actorActivityReqSeq || 0) + 1);
+  const isSuperseded = () =>
+    state.actorActivity !== aa || myReqSeq !== (state.actorActivityReqSeq || 0);
   aa.syncInFlight = true;
   const p = (async () => {
     let lastOk = true;
     try {
-      while (state.actorActivity === aa && aa.syncDirty) {
+      while (!isSuperseded() && aa.syncDirty) {
         aa.syncDirty = false;
         const forceFull = Boolean(opts.forceFullWindow || aa.forceFullWindowNext);
         aa.forceFullWindowNext = false;
@@ -9228,7 +9770,7 @@ function runActorActivitySync(aa, opts = {}) {
               cursor: aa.nextCursor,
               ...kindParam,
             });
-            if (state.actorActivity !== aa) return false;
+            if (isSuperseded()) return false;
             if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
               aa.syncDirty = true;
               continue;
@@ -9253,7 +9795,7 @@ function runActorActivitySync(aa, opts = {}) {
             }
             commitActorActivityUiIfVisible(aa);
           } catch (err) {
-            if (state.actorActivity !== aa) return false;
+            if (isSuperseded()) return false;
             if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
               aa.syncDirty = true;
               continue;
@@ -9274,7 +9816,7 @@ function runActorActivitySync(aa, opts = {}) {
         let resolvedActor = null;
         let abortedForNewerChange = false;
         try {
-          while (state.actorActivity === aa) {
+          while (!isSuperseded()) {
             const currentDesired = Math.max(
               ACTOR_ACTIVITY_PAGE_SIZE,
               aa.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE,
@@ -9288,7 +9830,7 @@ function runActorActivitySync(aa, opts = {}) {
               cursor,
               ...kindParam,
             });
-            if (state.actorActivity !== aa) return false;
+            if (isSuperseded()) return false;
             if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
               abortedForNewerChange = true;
               aa.syncDirty = true;
@@ -9323,7 +9865,7 @@ function runActorActivitySync(aa, opts = {}) {
             if (collected.length >= updatedDesired) break;
             cursor = lastNextCursor;
           }
-          if (state.actorActivity !== aa) return false;
+          if (isSuperseded()) return false;
           if (abortedForNewerChange || state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
             aa.syncDirty = true;
             continue;
@@ -9360,7 +9902,11 @@ function runActorActivitySync(aa, opts = {}) {
             commitActorActivityUiIfVisible(aa);
           }
         } catch (err) {
-          if (state.actorActivity !== aa) return false;
+          if (isSuperseded()) return false;
+          if (state.serverChangeGen !== startGen || (aa.kindFilter || "all") !== startKind) {
+            aa.syncDirty = true;
+            continue;
+          }
           const cacheIsStale = Boolean(aa.revalidating || aa.syncedChangeGen !== state.serverChangeGen);
           aa.revalidating = false;
           if (cacheIsStale) {
@@ -9376,11 +9922,13 @@ function runActorActivitySync(aa, opts = {}) {
         opts = {};
       }
     } finally {
-      aa.syncInFlight = false;
-      aa.syncPromise = null;
-      if (aa.status === "loading-more") {
-        aa.status = "done";
-        commitActorActivityUiIfVisible(aa);
+      if (aa.syncPromise === p) {
+        aa.syncInFlight = false;
+        aa.syncPromise = null;
+        if (!isSuperseded() && aa.status === "loading-more") {
+          aa.status = "done";
+          commitActorActivityUiIfVisible(aa);
+        }
       }
     }
     return lastOk;
@@ -9429,6 +9977,8 @@ async function openActorActivityInCenter(actorId, opts = {}) {
   state.selectedObject = null;
   state.selectedObjectActivePeers = [];
   state.previousObject = null;
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
   state.unfiledTriageOpen = false;
   state.focusedEntryId = null;
   state.focusedEntry = null;
@@ -9488,6 +10038,7 @@ async function openActorActivityInCenter(actorId, opts = {}) {
     forceFullWindowNext: false,
     syncDebounceTimer: null,
   };
+  state.actorActivityReqSeq = (state.actorActivityReqSeq || 0) + 1;
   state.actorActivity = aa;
 
   if (!opts.skipUrlSync) {
@@ -9577,6 +10128,8 @@ async function focusEntryInList(entryId, summaryHint = null) {
   state.focusedEntryId = entryId;
   state.selectedObject = null;
   state.focusedObjectRef = null;
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
   state.railCliCommand = null;
   if (summaryHint) {
     state.focusedEntry = summaryHint;
@@ -9874,32 +10427,214 @@ async function refreshAll(opts = {}) {
   const pulseReqSeq = ++state.pulseListSeq;
   const pulseStartGen = state.serverChangeGen;
   const pulseTargetRefreshSeq = state.pumpPulseRefreshSeq || 0;
-  // Decouple MindPulse refresh from /v1/tree so a slow or failing /v1/tree cannot stall live pulse freshness.
-  const pulsePromise = client.pulse
+  // Decouple MindPulse refresh from /v1/tree in BOTH directions so neither a slow/failing /v1/tree
+  // nor a slow/stalled /v1/pulse can block the other channel from committing fresh state.
+  void client.pulse
     .list()
     .then((pulseRes) => {
       if (pulseRes?.pulses && pulseReqSeq === state.pulseListSeq) {
         applyPulsePayload(pulseRes, Boolean(opts.background), pulseStartGen, pulseTargetRefreshSeq);
-        if (opts.background) {
-          updatePresencePanel();
-          updateActorLiveSectionInPlace();
-          if (typeof updateContextualPeerViewsInPlace === "function") {
-            updateContextualPeerViewsInPlace();
-          }
+        updatePresencePanel();
+        updateActorLiveSectionInPlace();
+        if (typeof updateContextualPeerViewsInPlace === "function") {
+          updateContextualPeerViewsInPlace();
         }
       }
       return pulseRes;
     })
     .catch(() => null);
-  const [treeRes] = await Promise.all([
-    client.tree({ ref: "/", depth: "all", objects: true }),
-    pulsePromise,
-  ]);
+  const myTreeReqSeq = (state.treeReqSeq = (state.treeReqSeq || 0) + 1);
+  const treeStartGen = state.serverChangeGen ?? 0;
+  const treeStartMetaSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+  let treeRes = null;
+  try {
+    treeRes = await client.tree({ ref: "/", depth: "all", objects: true });
+  } catch (treeErr) {
+    if (myTreeReqSeq !== (state.treeReqSeq || 0)) {
+      if (!opts.background) throw treeErr;
+      return;
+    }
+    const errMsg = treeErr?.message || st("loadEntryFailed");
+    const isColdBootFailure =
+      !opts.background &&
+      (state.realms || []).length === 0 &&
+      !state.selectedObject &&
+      !state.actorActivity &&
+      !state.realmEntriesLoading &&
+      !state.objectEntriesLoading &&
+      !state.canvasSearch?.active;
+    if (!isColdBootFailure && (state.serverChangeGen ?? 0) === treeStartGen) {
+      state.treeSyncedChangeGen = -1;
+      state.treeSyncError = errMsg;
+      if (state.modal === "search" && typeof activeSearchModalUpdater === "function") {
+        activeSearchModalUpdater();
+      }
+      if (!state.openEntry && state.canvasSearch?.active && typeof activeCanvasSearchUpdater === "function") {
+        activeCanvasSearchUpdater();
+      }
+    }
+    if (opts.background && (state.selectRealmSeq !== startSeq || state.foregroundRealmInFlight > 0)) {
+      return;
+    }
+    if (!state.openEntry && !isColdBootFailure) {
+      if (state.canvasSearch?.active) {
+        if (typeof activeCanvasSearchUpdater === "function") {
+          activeCanvasSearchUpdater();
+        }
+        if (typeof render === "function") render();
+      } else if (state.selectedObject) {
+        const hasObjQ = Boolean(String(state.objectStreamSearchQuery || "").trim());
+        const objSearchStale = Boolean(
+          hasObjQ &&
+            (state.objectStreamSearch?.status === "loading" ||
+              (typeof isSearchServerStale === "function" && isSearchServerStale(state.objectStreamSearch))),
+        );
+        const objNeedsFailClosed = Boolean(
+          state.objectSyncedChangeGen !== state.serverChangeGen ||
+            state.objectEntriesLoading ||
+            state.objectRevalidating ||
+            objSearchStale,
+        );
+        if (objNeedsFailClosed) {
+          state.selectedObject = {
+            ...state.selectedObject,
+            rules: [],
+            activeDecisions: { items: [], totalCount: 0 },
+            recentProposals: { items: [], totalCount: 0, olderCount: 0 },
+            pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
+            narrativeCard: null,
+          };
+          state.objectEntries = [];
+          state.objectEntriesLoadedRef = null;
+          state.objectEntriesTotal = null;
+          state.objectEntriesCursor = null;
+          state.objectEntriesHasMore = false;
+          state.objectEntriesLoading = false;
+          state.objectEntriesLoadingMore = false;
+          state.objectRevalidating = false;
+          state.objectEntriesError = errMsg;
+          state.objectLoadError = errMsg;
+          state.objectSyncedChangeGen = -1;
+          state.objectSyncedRef = null;
+          state.objectMentionsItems = [];
+          state.objectMentionsExpanded = false;
+          if (objSearchStale && state.objectStreamSearch) {
+            state.objectStreamSearch.items = [];
+            state.objectStreamSearch.highlights = {};
+            state.objectStreamSearch.nextCursor = null;
+            state.objectStreamSearch.hasMore = false;
+            state.objectStreamSearch.executedSignature = "";
+            state.objectStreamSearch.syncedChangeGen = -1;
+            state.objectStreamSearch.status = "error";
+            state.objectStreamSearch.error = errMsg;
+          }
+          if (typeof activeObjectStreamSearchUpdater === "function") {
+            activeObjectStreamSearchUpdater({ animate: false, reason: "error" });
+          }
+          if (typeof render === "function") render();
+        }
+      } else if (state.actorActivity) {
+        const aa = state.actorActivity;
+        if (
+          aa.syncDirty ||
+          aa.revalidating ||
+          aa.status === "loading" ||
+          aa.syncedChangeGen !== state.serverChangeGen
+        ) {
+          state.actorActivityReqSeq = (state.actorActivityReqSeq || 0) + 1;
+          aa.items = [];
+          aa.nextCursor = null;
+          aa.hasMore = false;
+          aa.syncDirty = false;
+          aa.revalidating = false;
+          aa.status = "error";
+          aa.error = errMsg;
+          aa.syncedChangeGen = -1;
+          aa.pendingFilterAnimate = false;
+          aa.pendingDelayedLoading = false;
+          if (typeof commitActorActivityUiIfVisible === "function") {
+            commitActorActivityUiIfVisible(aa);
+          } else if (typeof render === "function") {
+            render();
+          }
+        }
+      } else {
+        const hasRealmQ = Boolean(String(state.entrySearchFilter || "").trim());
+        const realmSearchStale = Boolean(
+          hasRealmQ &&
+            (state.realmSearch?.status === "loading" ||
+              (typeof isSearchServerStale === "function" && isSearchServerStale(state.realmSearch))),
+        );
+        const realmNeedsFailClosed = Boolean(
+          state.realmSyncedChangeGen !== state.serverChangeGen ||
+            state.realmEntriesLoading ||
+            state.realmEntriesRevalidating ||
+            realmSearchStale,
+        );
+        if (realmNeedsFailClosed) {
+          state.realmEntries = [];
+          state.realmEntriesTotal = null;
+          state.realmEntriesCursor = null;
+          state.realmEntriesHasMore = false;
+          state.realmEntriesLoading = false;
+          state.realmEntriesLoadingMore = false;
+          state.realmEntriesRevalidating = false;
+          state.realmEntriesError = errMsg;
+          state.realmSyncedChangeGen = -1;
+          if (state.brief?.middleMind?.rules?.items?.length) {
+            state.brief = {
+              ...state.brief,
+              middleMind: {
+                ...state.brief.middleMind,
+                rules: { ...state.brief.middleMind.rules, items: [] },
+              },
+            };
+          }
+          if (state.activeTab === "inbox") {
+            state.inboxEntries = [];
+          }
+          if (state.unfiledTriageOpen) {
+            state.unfiledEntries = [];
+          }
+          if (realmSearchStale && state.realmSearch) {
+            state.realmSearch.items = [];
+            state.realmSearch.highlights = {};
+            state.realmSearch.nextCursor = null;
+            state.realmSearch.hasMore = false;
+            state.realmSearch.executedSignature = "";
+            state.realmSearch.syncedChangeGen = -1;
+            state.realmSearch.status = "error";
+            state.realmSearch.error = errMsg;
+          }
+          if (typeof activeRealmSearchUpdater === "function") {
+            activeRealmSearchUpdater({ animate: false, reason: "error" });
+          }
+          if (typeof render === "function") render();
+        }
+      }
+    }
+    if (!opts.background) throw treeErr;
+    return;
+  }
+  if (
+    myTreeReqSeq !== (state.treeReqSeq || 0) ||
+    (state.serverChangeGen ?? 0) !== treeStartGen
+  ) {
+    return;
+  }
   state.realms = treeRes.realms || [];
   state.realmTree = Array.isArray(treeRes.realmTree) ? treeRes.realmTree : [];
   state.realmCounts = flattenRealmTreeCounts(state.realmTree);
-  rebuildVisibleObjectIndexes(treeRes.objectTree, treeRes.objects);
+  rebuildVisibleObjectIndexes(treeRes.objectTree, treeRes.objects, { metaSeq: treeStartMetaSeq });
+  state.treeSyncedChangeGen = treeStartGen;
+  state.treeSyncError = null;
   state.hasInboxRealm = state.realms.some((r) => r.path === "/inbox");
+  if (state.canvasSearch?.active && !state.openEntry && typeof activeCanvasSearchUpdater === "function") {
+    activeCanvasSearchUpdater();
+  }
+  if (state.modal === "search" && typeof activeSearchModalUpdater === "function") {
+    activeSearchModalUpdater();
+  }
   if (opts.background && (state.selectRealmSeq !== startSeq || state.foregroundRealmInFlight > 0)) {
     return;
   }
@@ -9981,6 +10716,7 @@ async function refreshAll(opts = {}) {
     !state.openEntry &&
     state.canvasSearch?.active &&
     String(state.canvasSearch.q || "").trim() &&
+    state.canvasSearch.status !== "loading" &&
     isSearchServerStale(state.canvasSearch)
   ) {
     runCanvasSearch({ immediate: true, allowSingleChar: true, background: Boolean(opts.background) });
@@ -9989,6 +10725,7 @@ async function refreshAll(opts = {}) {
     state.modal === "search" &&
     !state.search.objectOnly &&
     String(state.search.q || "").trim() &&
+    state.search.status !== "loading" &&
     isSearchServerStale(state.search)
   ) {
     scheduleGlobalSearch({
@@ -10340,28 +11077,6 @@ function renderAuthScreen() {
   brand.appendChild(mark);
   brand.appendChild(word);
   card.appendChild(brand);
-
-  if (state.readerRevalidatingError) {
-    const errBox = document.createElement("div");
-    errBox.className = "actor-error-box";
-    errBox.dataset.ui = "reader-revalidation-error";
-    errBox.setAttribute("role", "alert");
-    const errMsg = document.createElement("span");
-    errMsg.textContent = state.readerRevalidatingError;
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "small-btn";
-    retryBtn.textContent = st("actorActivityRetry");
-    retryBtn.addEventListener("click", () => {
-      void revalidateOpenEntryOnWsChange(e.id);
-    });
-    errBox.appendChild(errMsg);
-    errBox.appendChild(retryBtn);
-    canvas.appendChild(errBox);
-    scroll.appendChild(canvas);
-    main.appendChild(scroll);
-    return main;
-  }
 
   const h1 = document.createElement("h1");
   h1.className = "auth-title";
@@ -12285,8 +13000,8 @@ function buildRulesWhisperBanner(rules) {
 
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
-  toggleBtn.className = "rules-whisper-toggle";
-  toggleBtn.setAttribute("aria-expanded", String(state.rulesBannerExpanded));
+  toggleBtn.className = "rules-whisper-toggle" + (state.rulesBannerExpanded ? " is-expanded" : "");
+  toggleBtn.setAttribute("aria-expanded", String(Boolean(state.rulesBannerExpanded)));
   toggleBtn.title = state.rulesBannerExpanded ? st("rulesBannerCollapse") : st("rulesBannerHint");
 
   const left = document.createElement("span");
@@ -12298,17 +13013,9 @@ function buildRulesWhisperBanner(rules) {
 
   const chev = document.createElement("span");
   chev.className = "rules-whisper-chev";
-  chev.appendChild(state.rulesBannerExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
+  chev.appendChild(ICONS.chevronRight());
 
-  toggleBtn.appendChild(left);
-  toggleBtn.appendChild(chev);
-  toggleBtn.addEventListener("click", () => {
-    state.rulesBannerExpanded = !state.rulesBannerExpanded;
-    render();
-  });
-  box.appendChild(toggleBtn);
-
-  if (state.rulesBannerExpanded) {
+  const buildRulesListEl = () => {
     const list = document.createElement("div");
     list.className = "rules-whisper-list";
     rules.forEach((rule, idx) => {
@@ -12336,7 +13043,38 @@ function buildRulesWhisperBanner(rules) {
       row.addEventListener("click", () => { void openEntryInCenter(rule.id); });
       list.appendChild(row);
     });
-    box.appendChild(list);
+    return list;
+  };
+
+  let listEl = null;
+
+  toggleBtn.appendChild(left);
+  toggleBtn.appendChild(chev);
+  toggleBtn.addEventListener("click", () => {
+    state.rulesBannerExpanded = !state.rulesBannerExpanded;
+    const expanded = Boolean(state.rulesBannerExpanded);
+    box.classList.toggle("expanded", expanded);
+    toggleBtn.classList.toggle("is-expanded", expanded);
+    toggleBtn.setAttribute("aria-expanded", String(expanded));
+    toggleBtn.title = expanded ? st("rulesBannerCollapse") : st("rulesBannerHint");
+    if (expanded) {
+      if (listEl) {
+        box.removeChild(listEl);
+        listEl = null;
+      }
+      listEl = buildRulesListEl();
+      if (listEl.classList) listEl.classList.add("meru-panel-enter");
+      box.appendChild(listEl);
+    } else if (listEl) {
+      box.removeChild(listEl);
+      listEl = null;
+    }
+  });
+  box.appendChild(toggleBtn);
+
+  if (state.rulesBannerExpanded) {
+    listEl = buildRulesListEl();
+    box.appendChild(listEl);
   }
 
   return box;
@@ -12597,7 +13335,12 @@ function buildObjectsSection() {
   const toolbarLeft = document.createElement("div");
   toolbarLeft.className = "objects-toolbar-left";
 
-  if (enrichedRealmObjects.length > 3 || state.objectFilter.trim()) {
+  if (
+    enrichedRealmObjects.length > 3 ||
+    state.objectFilter.trim() ||
+    state.objectsFilterKeepMounted ||
+    (typeof document !== "undefined" && document.activeElement?.dataset?.ui === "objects-filter-input")
+  ) {
     const inp = document.createElement("input");
     inp.className = "entries-search-input objects-search-input";
     inp.dataset.ui = "objects-filter-input";
@@ -12637,13 +13380,14 @@ function buildObjectsSection() {
     cnt.textContent = fmtNum(count);
     btn.appendChild(cnt);
     btn.addEventListener("click", () => {
+      if (state.objectKindFilter === key) return;
       state.objectKindFilter = key;
       for (const sibling of pillsWrap.querySelectorAll(".objects-kind-pill")) {
         const active = sibling.dataset.kindFilter === key;
         sibling.classList.toggle("active", active);
         sibling.setAttribute("aria-selected", String(active));
       }
-      renderObjectsDirectory();
+      renderObjectsDirectory({ animate: true });
     });
     return btn;
   };
@@ -12674,8 +13418,15 @@ function buildObjectsSection() {
   listWrap.className = "objects-directory-groups";
   listWrap.dataset.ui = "objects-directory-groups";
 
-  function renderObjectsDirectory() {
+  function renderObjectsDirectory(opts = {}) {
     clearEl(listWrap);
+    if (listWrap.classList) {
+      listWrap.classList.remove("meru-panel-enter");
+      if (opts && opts.animate) {
+        void listWrap.offsetWidth;
+        listWrap.classList.add("meru-panel-enter");
+      }
+    }
     const q = state.objectFilter.trim().toLowerCase();
     const filtered = enrichedRealmObjects.filter((o) => {
       if (state.objectKindFilter !== "all" && o.normalizedKind !== state.objectKindFilter) {
@@ -12942,9 +13693,78 @@ function buildEntriesSection(rules, rc) {
   realmLoadingBar.setAttribute("aria-hidden", "true");
 
   const listWrap = document.createElement("div");
+  let listTransitionSeq = 0;
+  let listHoldMinHeight = 0;
+  let listTransitionPending = false;
+  let realmListRenderCount = 0;
+  let searchInpEl = null;
+  let clearInpBtnEl = null;
+  let histCbEl = null;
+  let syncRealmKindFilterButtons = () => {};
+  let applyRealmEntriesTransition = () => {};
+
+  const isSectionMounted = () =>
+    sec.isConnected !== false &&
+    (typeof document === "undefined" || typeof document.contains !== "function" || document.contains(sec));
+
+  const getWorkspaceScrollEl = () =>
+    (typeof sec.closest === "function" ? sec.closest(".workspace-scroll") : null) ||
+    (typeof document !== "undefined" && typeof document.querySelector === "function"
+      ? document.querySelector(".workspace-scroll")
+      : null);
+
+  const hasPopulatedListContent = () => {
+    if (listTransitionPending || listHoldMinHeight > 0) return true;
+    const kids = listWrap.children || listWrap.childNodes || [];
+    if (kids.length === 0) return false;
+    const firstUi = kids[0]?.dataset?.ui || "";
+    if (
+      firstUi === "realm-entries-error" ||
+      firstUi === "realm-search-error" ||
+      firstUi === "realm-entries-loading" ||
+      firstUi === "realm-search-loading"
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const holdListWrapHeight = () => {
+    const measured =
+      typeof listWrap.getBoundingClientRect === "function"
+        ? Math.round(listWrap.getBoundingClientRect().height)
+        : 0;
+    if (measured > 0 && listWrap.style) {
+      listHoldMinHeight = Math.max(listHoldMinHeight, measured);
+      listWrap.style.minHeight = listHoldMinHeight + "px";
+    }
+    listTransitionPending = true;
+    listWrap.setAttribute("aria-busy", "true");
+  };
+
+  const releaseListWrapHeight = () => {
+    listTransitionPending = false;
+    if (listHoldMinHeight > 0 || (listWrap.style && listWrap.style.minHeight)) {
+      listHoldMinHeight = 0;
+      if (listWrap.style) listWrap.style.minHeight = "";
+    }
+    if (typeof listWrap.removeAttribute === "function") {
+      listWrap.removeAttribute("aria-busy");
+    } else if (typeof listWrap.setAttribute === "function") {
+      listWrap.setAttribute("aria-busy", "false");
+    }
+  };
+
+  const markPanelEnter = (el) => {
+    if (!el || !el.classList) return;
+    el.classList.remove("meru-panel-enter");
+    void el.offsetWidth;
+    el.classList.add("meru-panel-enter");
+  };
 
   function renderEntriesList(restoreFocus = false, opts = {}) {
-    const wsScroll = opts.preserveScroll ? document.querySelector(".workspace-scroll") : null;
+    realmListRenderCount += 1;
+    const wsScroll = (opts.preserveScroll || restoreFocus) ? getWorkspaceScrollEl() : null;
     const prevScrollTop = wsScroll ? wsScroll.scrollTop : null;
     clearEl(listWrap);
     const activeQuery = String(state.entrySearchFilter || "").trim();
@@ -12964,6 +13784,7 @@ function buildEntriesSection(rules, rc) {
         ((serverStale || isStale) && rs.status !== "error" && Boolean(rs.executedQuery));
 
       if (rs.error) {
+        releaseListWrapHeight();
         const errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "realm-search-error";
@@ -12976,7 +13797,7 @@ function buildEntriesSection(rules, rc) {
         retryBtn.dataset.ui = "realm-search-retry";
         retryBtn.textContent = st("actorActivityRetry");
         retryBtn.addEventListener("click", () => {
-          runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+          runRealmEntriesSearch({ immediate: true, allowSingleChar: true, fromRetry: true });
         });
         errBox.appendChild(errMsg);
         errBox.appendChild(retryBtn);
@@ -12984,6 +13805,7 @@ function buildEntriesSection(rules, rc) {
       }
 
       if (!meetsAutoSearchMinQuery(activeQuery) && rs.status === "idle") {
+        releaseListWrapHeight();
         const shortHint = document.createElement("div");
         shortHint.className = "search-short-hint";
         shortHint.textContent = st("searchShortQueryHint");
@@ -12994,13 +13816,15 @@ function buildEntriesSection(rules, rc) {
       const items = (state.realmEntriesRevalidating || serverStale || isStale) ? [] : (rs.items || []);
       if (items.length === 0) {
         if (isLoading) {
+          listWrap.setAttribute("aria-busy", "true");
           const loadingEl = document.createElement("div");
-          loadingEl.className = "empty-state";
+          loadingEl.className = "empty-state" + (opts.delayedLoading ? " meru-loading-delayed" : "");
           loadingEl.dataset.ui = "realm-search-loading";
           loadingEl.textContent = st("searchLoading");
           listWrap.appendChild(loadingEl);
           return;
         }
+        releaseListWrapHeight();
         if (!rs.error) {
           const empty = document.createElement("div");
           empty.className = "empty-state empty-filter-row";
@@ -13012,33 +13836,18 @@ function buildEntriesSection(rules, rc) {
           clearBtn.className = "meru-btn";
           clearBtn.textContent = st("clearFilter");
           clearBtn.addEventListener("click", () => {
-            const needKindReload = state.entryKindFilter !== "all";
-            state.entryKindFilter = "all";
-            state.entrySearchFilter = "";
-            state.realmEntriesDesiredCount = 25;
-            resetRealmSearch({ silent: true });
-            if (needKindReload) {
-              state.realmEntries = [];
-              state.realmEntriesLoading = true;
-              state.realmEntriesError = null;
-              state.realmEntriesLoadingMore = false;
-              state.realmEntriesTotal = null;
-              state.realmEntriesCursor = null;
-              state.realmEntriesHasMore = false;
-            }
-            render();
-            if (needKindReload) {
-              void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
-                if (loadRes && !loadRes.stale) render();
-              });
-            }
+            applyRealmEntriesTransition({ kind: "all", clearSearch: true });
           });
           empty.appendChild(clearBtn);
+          if (opts.animate) markPanelEnter(empty);
           listWrap.appendChild(empty);
         }
         return;
       }
 
+      if (!isLoading) {
+        releaseListWrapHeight();
+      }
       const statusLine = document.createElement("div");
       statusLine.className = "scoped-search-status";
       statusLine.dataset.ui = "realm-search-status";
@@ -13060,6 +13869,9 @@ function buildEntriesSection(rules, rc) {
             disabled: isStale,
           }),
         );
+      }
+      if (opts.animate && !isLoading && !isStale && !rs.error && rs.status === "done") {
+        markPanelEnter(list);
       }
       listWrap.appendChild(list);
 
@@ -13088,8 +13900,9 @@ function buildEntriesSection(rules, rc) {
     }
 
     if (state.realmEntriesRevalidating || state.realmEntriesLoading) {
+      listWrap.setAttribute("aria-busy", "true");
       const loadingEl = document.createElement("div");
-      loadingEl.className = "actor-empty-hint";
+      loadingEl.className = "actor-empty-hint" + (opts.delayedLoading ? " meru-loading-delayed" : "");
       loadingEl.dataset.ui = "realm-entries-loading";
       loadingEl.textContent = state.realmEntriesLoading
         ? st("loadingEntries")
@@ -13097,6 +13910,8 @@ function buildEntriesSection(rules, rc) {
       listWrap.appendChild(loadingEl);
       return;
     }
+
+    releaseListWrapHeight();
 
     if (state.realmEntriesError) {
       const errBox = document.createElement("div");
@@ -13121,12 +13936,53 @@ function buildEntriesSection(rules, rc) {
             preserveLoadedCount: true,
           });
         } else {
+          const myTransSeq = ++listTransitionSeq;
+          const targetRealm = state.activeRealmPath;
+          const targetKind = state.entryKindFilter || "all";
+          const targetHistory = Boolean(state.showLedgerHistory);
+          const startNavEpoch = state.navEpoch;
+          const startServerGen = state.serverChangeGen;
           state.realmEntries = [];
           state.realmEntriesLoading = true;
           state.realmEntriesError = null;
-          render();
-          void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
-            if (loadRes && !loadRes.stale) render();
+          state.realmEntriesLoadingMore = false;
+          state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1;
+          releaseListWrapHeight();
+          listWrap.setAttribute("aria-busy", "true");
+          renderEntriesList(false, { delayedLoading: false });
+          void loadRealmEntries(targetRealm, true, { clearOnFailure: true }).then((loadRes) => {
+            if (
+              !isSectionMounted() ||
+              myTransSeq !== listTransitionSeq ||
+              (loadRes && loadRes.stale) ||
+              state.navEpoch !== startNavEpoch ||
+              state.serverChangeGen !== startServerGen ||
+              state.activeRealmPath !== targetRealm ||
+              (state.entryKindFilter || "all") !== targetKind ||
+              Boolean(state.showLedgerHistory) !== targetHistory
+            ) {
+              if (
+                isSectionMounted() &&
+                myTransSeq === listTransitionSeq &&
+                state.serverChangeGen !== startServerGen
+              ) {
+                if (state.realmEntriesError) {
+                  state.realmEntriesLoading = false;
+                  state.realmEntriesRevalidating = false;
+                  releaseListWrapHeight();
+                  if (!String(state.entrySearchFilter || "").trim()) {
+                    renderEntriesList(false, { animate: false });
+                  }
+                } else if (!state.realmEntriesLoading && !state.realmEntriesRevalidating) {
+                  releaseListWrapHeight();
+                }
+              }
+              return;
+            }
+            syncRealmKindFilterButtons({ preserveExistingExtra: false });
+            if (String(state.entrySearchFilter || "").trim()) return;
+            releaseListWrapHeight();
+            renderEntriesList(false, { animate: false });
           });
         }
       });
@@ -13136,7 +13992,14 @@ function buildEntriesSection(rules, rc) {
       return;
     }
 
-    if (!hasAnyEntries && !hasActiveFilter && hasSubtreeEntries) {
+    const liveNonRuleEntries = (state.realmEntries || []).filter((x) => x.kind !== "rule");
+    const liveHasAnyEntries = liveNonRuleEntries.length > 0;
+    const liveHasActiveFilter =
+      (state.entryKindFilter || "all") !== "all" ||
+      Boolean(String(state.entrySearchFilter || "").trim()) ||
+      Boolean(state.showLedgerHistory);
+
+    if (!liveHasAnyEntries && !liveHasActiveFilter && hasSubtreeEntries) {
       const empty = document.createElement("div");
       empty.className = "teaching-empty";
       empty.dataset.ui = "empty-entries";
@@ -13163,6 +14026,7 @@ function buildEntriesSection(rules, rc) {
       createBtn.addEventListener("click", () => openWriteModal());
       actions.appendChild(createBtn);
       empty.appendChild(actions);
+      if (opts.animate) markPanelEnter(empty);
       listWrap.appendChild(empty);
       return;
     }
@@ -13175,35 +14039,17 @@ function buildEntriesSection(rules, rc) {
       const txt = document.createElement("span");
       txt.textContent = st("noFilteredEntries");
       empty.appendChild(txt);
-      if (state.entryKindFilter !== "all" || state.entrySearchFilter.trim()) {
+      if ((state.entryKindFilter || "all") !== "all" || String(state.entrySearchFilter || "").trim()) {
         const clearBtn = document.createElement("button");
         clearBtn.type = "button";
         clearBtn.className = "meru-btn";
         clearBtn.textContent = st("clearFilter");
         clearBtn.addEventListener("click", () => {
-          const needKindReload = state.entryKindFilter !== "all";
-          state.entryKindFilter = "all";
-          state.entrySearchFilter = "";
-          state.realmEntriesDesiredCount = 25;
-          resetRealmSearch({ silent: true });
-          if (needKindReload) {
-            state.realmEntries = [];
-            state.realmEntriesLoading = true;
-            state.realmEntriesError = null;
-            state.realmEntriesLoadingMore = false;
-            state.realmEntriesTotal = null;
-            state.realmEntriesCursor = null;
-            state.realmEntriesHasMore = false;
-          }
-          render();
-          if (needKindReload) {
-            void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
-              if (loadRes && !loadRes.stale) render();
-            });
-          }
+          applyRealmEntriesTransition({ kind: "all", clearSearch: true });
         });
         empty.appendChild(clearBtn);
       }
+      if (opts.animate) markPanelEnter(empty);
       listWrap.appendChild(empty);
       return;
     }
@@ -13213,10 +14059,11 @@ function buildEntriesSection(rules, rc) {
     for (const item of items) {
       list.appendChild(buildStudioEntryRow(item));
     }
+    if (opts.animate) markPanelEnter(list);
     listWrap.appendChild(list);
 
-    const hasSearchQuery = Boolean(state.entrySearchFilter.trim());
-    const localRuleCount = state.realmEntries.length - state.realmEntries.filter((x) => x.kind !== "rule").length;
+    const hasSearchQuery = Boolean(String(state.entrySearchFilter || "").trim());
+    const localRuleCount = state.realmEntries.length - liveNonRuleEntries.length;
     const effectiveTotal = (!hasSearchQuery && typeof state.realmEntriesTotal === "number")
       ? Math.max(items.length, state.realmEntriesTotal - localRuleCount)
       : null;
@@ -13236,7 +14083,10 @@ function buildEntriesSection(rules, rc) {
           : st("loadMoreShownOnly", fmtNum(items.length)));
       btn.addEventListener("click", async () => {
         if (state.realmEntriesLoadingMore) return;
+        const loadScroll = getWorkspaceScrollEl();
+        const lockedScrollTop = loadScroll ? loadScroll.scrollTop : null;
         const myMoreSeq = (state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1);
+        const startTransSeq = listTransitionSeq;
         state.realmEntriesLoadingMore = true;
         btn.disabled = true;
         btn.textContent = st("loadingMoreEntries");
@@ -13244,14 +14094,16 @@ function buildEntriesSection(rules, rc) {
         if (myMoreSeq === state.realmEntriesLoadMoreSeq) {
           state.realmEntriesLoadingMore = false;
         }
-        if (!loadRes || loadRes.stale) return;
+        if (!loadRes || loadRes.stale || !isSectionMounted() || startTransSeq !== listTransitionSeq) return;
         if (!loadRes.ok) {
           state.realmEntriesHasMore = true;
-          renderEntriesList(false);
+          renderEntriesList(false, { preserveScroll: true });
+          if (loadScroll && lockedScrollTop !== null) loadScroll.scrollTop = lockedScrollTop;
           showToast(loadRes.error?.message || st("loadMoreFailed"));
           return;
         }
-        renderEntriesList(true);
+        renderEntriesList(true, { preserveScroll: true });
+        if (loadScroll && lockedScrollTop !== null) loadScroll.scrollTop = lockedScrollTop;
         const tabCnt = document.querySelector('.tab-btn[data-tab="entries"] .tab-count');
         if (tabCnt) {
           const nonRuleCount = state.realmEntries.filter((x) => x.kind !== "rule").length;
@@ -13281,6 +14133,9 @@ function buildEntriesSection(rules, rc) {
         endEl.focus({ preventScroll: true });
       }
     }
+    if (wsScroll && prevScrollTop !== null) {
+      wsScroll.scrollTop = prevScrollTop;
+    }
   }
 
   // Clean filter/kind toolbar shown when entries or subtree entries exist (or filters active)
@@ -13291,70 +14146,201 @@ function buildEntriesSection(rules, rc) {
   const leftTools = document.createElement("div");
   leftTools.className = "entries-toolbar-left";
 
-  const presentKinds = new Set(
-    allNonRuleEntries.map((x) => String(x.kind || "").toLowerCase()).filter(Boolean),
-  );
   const coreRealmKinds = ["finding", "decision", "proposal"];
-  const extraRealmKinds = ["claim", "verdict"].filter(
-    (k) => presentKinds.has(k) || state.entryKindFilter === k,
-  );
-  const filterableKinds = [...coreRealmKinds, ...extraRealmKinds];
+  const kindBtnMap = new Map();
+  const mountedExtraKinds = new Set();
+  let filterGroupEl = null;
+
+  const makeRealmKindButton = (k) => {
+    const curKind = state.entryKindFilter || "all";
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "kind-filter-btn" + (curKind === k ? " active" : "");
+    b.dataset.kind = k;
+    b.setAttribute("aria-pressed", String(curKind === k));
+    if (k === "all") {
+      b.textContent = st("kindAll");
+    } else {
+      const km = kindMeta(k);
+      b.appendChild(km.icon(13));
+      const lbl = document.createElement("span");
+      lbl.textContent = km.label;
+      b.appendChild(lbl);
+    }
+    b.addEventListener("click", () => {
+      applyRealmEntriesTransition({ kind: k });
+    });
+    return b;
+  };
+
+  syncRealmKindFilterButtons = (syncOpts = {}) => {
+    const curKind = state.entryKindFilter || "all";
+    if (filterGroupEl) {
+      const livePresent = new Set(
+        (state.realmEntries || [])
+          .filter((x) => x.kind !== "rule")
+          .map((x) => String(x.kind || "").toLowerCase())
+          .filter(Boolean),
+      );
+      const preserveExtra = Boolean(syncOpts.preserveExistingExtra);
+      for (const extraK of ["claim", "verdict"]) {
+        const shouldMount =
+          livePresent.has(extraK) ||
+          curKind === extraK ||
+          (preserveExtra && mountedExtraKinds.has(extraK));
+        if (shouldMount && !mountedExtraKinds.has(extraK)) {
+          let btn = kindBtnMap.get(extraK);
+          if (!btn) {
+            btn = makeRealmKindButton(extraK);
+            kindBtnMap.set(extraK, btn);
+          }
+          filterGroupEl.appendChild(btn);
+          mountedExtraKinds.add(extraK);
+        } else if (!shouldMount && mountedExtraKinds.has(extraK)) {
+          const btn = kindBtnMap.get(extraK);
+          if (btn) {
+            filterGroupEl.removeChild(btn);
+          }
+          mountedExtraKinds.delete(extraK);
+        }
+      }
+      for (const [k, btn] of kindBtnMap.entries()) {
+        const isAct = curKind === k;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-pressed", String(isAct));
+      }
+    }
+    if (histCbEl) {
+      histCbEl.checked = Boolean(state.showLedgerHistory);
+    }
+  };
+
+  applyRealmEntriesTransition = (changes = {}) => {
+    const prevKind = state.entryKindFilter || "all";
+    const prevHistory = Boolean(state.showLedgerHistory);
+    const nextKind = changes.kind !== undefined ? changes.kind : prevKind;
+    const nextHistory = changes.history !== undefined ? Boolean(changes.history) : prevHistory;
+    const clearSearch = Boolean(changes.clearSearch);
+
+    if (!clearSearch && nextKind === prevKind && nextHistory === prevHistory) {
+      return;
+    }
+
+    const hadContent = hasPopulatedListContent();
+    if (clearSearch) {
+      state.entrySearchFilter = "";
+      if (searchInpEl) searchInpEl.value = "";
+      if (clearInpBtnEl) clearInpBtnEl.hidden = true;
+      if (typeof resetRealmSearch === "function") {
+        resetRealmSearch({ silent: true });
+      }
+    }
+
+    const needEntriesReload =
+      nextKind !== prevKind ||
+      nextHistory !== prevHistory ||
+      Boolean(state.realmEntriesLoading) ||
+      Boolean(state.realmEntriesError) ||
+      (state.realmEntriesLoadedKind !== undefined && state.realmEntriesLoadedKind !== nextKind) ||
+      (state.realmEntriesLoadedHistory !== undefined && Boolean(state.realmEntriesLoadedHistory) !== nextHistory);
+
+    state.entryKindFilter = nextKind;
+    state.showLedgerHistory = nextHistory;
+
+    if (!needEntriesReload) {
+      listTransitionSeq += 1;
+      syncRealmKindFilterButtons({ preserveExistingExtra: false });
+      releaseListWrapHeight();
+      renderEntriesList(false, { animate: true });
+      return;
+    }
+
+    if (hadContent) {
+      holdListWrapHeight();
+    } else {
+      listWrap.setAttribute("aria-busy", "true");
+    }
+
+    state.realmEntries = [];
+    state.realmEntriesLoading = true;
+    state.realmEntriesError = null;
+    state.realmEntriesDesiredCount = 25;
+    state.realmEntriesLoadingMore = false;
+    state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1;
+    state.realmEntriesTotal = null;
+    state.realmEntriesCursor = null;
+    state.realmEntriesHasMore = false;
+
+    syncRealmKindFilterButtons({ preserveExistingExtra: true });
+
+    const myTransSeq = ++listTransitionSeq;
+    const targetRealm = state.activeRealmPath;
+    const startNavEpoch = state.navEpoch;
+    const startServerGen = state.serverChangeGen;
+    const hasQuery = Boolean(String(state.entrySearchFilter || "").trim());
+
+    if (hasQuery && typeof runRealmEntriesSearch === "function") {
+      const beforeRender = realmListRenderCount;
+      runRealmEntriesSearch({ immediate: true, allowSingleChar: true, delayedLoading: hadContent });
+      if (realmListRenderCount === beforeRender) {
+        renderEntriesList(false, { delayedLoading: hadContent });
+      }
+    } else {
+      renderEntriesList(false, { delayedLoading: hadContent });
+    }
+
+    void loadRealmEntries(targetRealm, true, { clearOnFailure: true }).then((loadRes) => {
+      if (
+        !isSectionMounted() ||
+        myTransSeq !== listTransitionSeq ||
+        (loadRes && loadRes.stale) ||
+        state.navEpoch !== startNavEpoch ||
+        state.serverChangeGen !== startServerGen ||
+        state.activeRealmPath !== targetRealm ||
+        (state.entryKindFilter || "all") !== nextKind ||
+        Boolean(state.showLedgerHistory) !== nextHistory
+      ) {
+        if (
+          isSectionMounted() &&
+          myTransSeq === listTransitionSeq &&
+          state.serverChangeGen !== startServerGen
+        ) {
+          if (state.realmEntriesError) {
+            state.realmEntriesLoading = false;
+            state.realmEntriesRevalidating = false;
+            releaseListWrapHeight();
+            if (!String(state.entrySearchFilter || "").trim()) {
+              renderEntriesList(false, { animate: false });
+            }
+          } else if (!state.realmEntriesLoading && !state.realmEntriesRevalidating) {
+            releaseListWrapHeight();
+          }
+        }
+        return;
+      }
+      syncRealmKindFilterButtons({ preserveExistingExtra: false });
+      if (String(state.entrySearchFilter || "").trim()) {
+        return;
+      }
+      releaseListWrapHeight();
+      renderEntriesList(false, { animate: !state.realmEntriesError });
+    });
+  };
+
   if (hasAnyEntries || hasSubtreeEntries || hasActiveFilter || hasPendingOrError) {
     const filterGroup = document.createElement("div");
     filterGroup.className = "kind-filter-group";
     filterGroup.dataset.ui = "realm-kind-filter-group";
     filterGroup.setAttribute("role", "group");
     filterGroup.setAttribute("aria-label", st("composerKindLabel"));
+    filterGroupEl = filterGroup;
 
-    const applyRealmKindFilter = (nextKind) => {
-      if ((state.entryKindFilter || "all") === nextKind) return;
-      state.entryKindFilter = nextKind;
-      state.realmEntries = [];
-      state.realmEntriesLoading = true;
-      state.realmEntriesError = null;
-      state.realmEntriesDesiredCount = 25;
-      state.realmEntriesLoadingMore = false;
-      state.realmEntriesTotal = null;
-      state.realmEntriesCursor = null;
-      state.realmEntriesHasMore = false;
-      if (state.entrySearchFilter.trim()) {
-        runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
-      }
-      render();
-      void loadRealmEntries(state.activeRealmPath, true, { clearOnFailure: true }).then((loadRes) => {
-        if (loadRes && !loadRes.stale) {
-          render();
-        }
-      });
-    };
-
-    const allBtn = document.createElement("button");
-    allBtn.type = "button";
-    allBtn.className = "kind-filter-btn" + (state.entryKindFilter === "all" ? " active" : "");
-    allBtn.dataset.kind = "all";
-    allBtn.setAttribute("aria-pressed", String(state.entryKindFilter === "all"));
-    allBtn.textContent = st("kindAll");
-    allBtn.addEventListener("click", () => {
-      applyRealmKindFilter("all");
-    });
-    filterGroup.appendChild(allBtn);
-
-    for (const k of filterableKinds) {
-      const km = kindMeta(k);
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "kind-filter-btn" + (state.entryKindFilter === k ? " active" : "");
-      b.dataset.kind = k;
-      b.setAttribute("aria-pressed", String(state.entryKindFilter === k));
-      b.appendChild(km.icon(13));
-      const lbl = document.createElement("span");
-      lbl.textContent = km.label;
-      b.appendChild(lbl);
-      b.addEventListener("click", () => {
-        applyRealmKindFilter(k);
-      });
-      filterGroup.appendChild(b);
+    for (const k of ["all", ...coreRealmKinds]) {
+      const btn = makeRealmKindButton(k);
+      kindBtnMap.set(k, btn);
+      filterGroup.appendChild(btn);
     }
+    syncRealmKindFilterButtons({ preserveExistingExtra: false });
     leftTools.appendChild(filterGroup);
   }
 
@@ -13368,6 +14354,7 @@ function buildEntriesSection(rules, rc) {
     searchInp.dataset.ui = "realm-entries-search-input";
     searchInp.placeholder = st("realmSearchPlaceholder");
     searchInp.value = state.entrySearchFilter;
+    searchInpEl = searchInp;
 
     const clearInpBtn = makeIconBtn(
       ICONS.close(12),
@@ -13376,13 +14363,18 @@ function buildEntriesSection(rules, rc) {
         searchInp.value = "";
         state.entrySearchFilter = "";
         clearInpBtn.hidden = true;
-        resetRealmSearch();
+        const beforeRender = realmListRenderCount;
+        resetRealmSearch({ animate: true });
+        if (realmListRenderCount === beforeRender) {
+          renderEntriesList(false, { animate: true });
+        }
         searchInp.focus();
       },
       "scoped-search-clear-btn",
     );
     clearInpBtn.dataset.ui = "realm-search-clear-btn";
     clearInpBtn.hidden = searchInp.value.length === 0;
+    clearInpBtnEl = clearInpBtn;
 
     let isComposing = false;
     searchInp.addEventListener("compositionstart", () => {
@@ -13393,19 +14385,35 @@ function buildEntriesSection(rules, rc) {
       isComposing = false;
       state.entrySearchFilter = searchInp.value;
       clearInpBtn.hidden = searchInp.value.length === 0;
-      runRealmEntriesSearch({ immediate: false });
-      renderEntriesList();
+      const beforeRender = realmListRenderCount;
+      const hasVal = Boolean(searchInp.value.trim());
+      if (!hasVal) {
+        resetRealmSearch({ animate: true });
+      } else {
+        const hadPopulated = hasPopulatedListContent();
+        if (hadPopulated) holdListWrapHeight();
+        runRealmEntriesSearch({ immediate: false, delayedLoading: hadPopulated });
+      }
+      if (realmListRenderCount === beforeRender) {
+        renderEntriesList(false, { delayedLoading: hasVal && listTransitionPending });
+      }
     });
     searchInp.addEventListener("input", () => {
       state.entrySearchFilter = searchInp.value;
       clearInpBtn.hidden = searchInp.value.length === 0;
       if (isComposing) return;
-      if (!searchInp.value.trim()) {
-        resetRealmSearch();
+      const beforeRender = realmListRenderCount;
+      const hasVal = Boolean(searchInp.value.trim());
+      if (!hasVal) {
+        resetRealmSearch({ animate: true });
       } else {
-        runRealmEntriesSearch({ immediate: false });
+        const hadPopulated = hasPopulatedListContent();
+        if (hadPopulated) holdListWrapHeight();
+        runRealmEntriesSearch({ immediate: false, delayedLoading: hadPopulated });
       }
-      renderEntriesList();
+      if (realmListRenderCount === beforeRender) {
+        renderEntriesList(false, { delayedLoading: hasVal && listTransitionPending });
+      }
     });
     searchInp.addEventListener("keydown", (ev) => {
       if (isImeComposingEvent(ev, isComposing)) return;
@@ -13414,7 +14422,9 @@ function buildEntriesSection(rules, rc) {
         if (q) {
           ev.preventDefault();
           state.entrySearchFilter = searchInp.value;
-          runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
+          const hadPopulated = hasPopulatedListContent();
+          if (hadPopulated) holdListWrapHeight();
+          runRealmEntriesSearch({ immediate: true, allowSingleChar: true, delayedLoading: hadPopulated });
         }
       } else if (ev.key === "Escape" && searchInp.value) {
         ev.preventDefault();
@@ -13422,7 +14432,11 @@ function buildEntriesSection(rules, rc) {
         searchInp.value = "";
         state.entrySearchFilter = "";
         clearInpBtn.hidden = true;
-        resetRealmSearch();
+        const beforeRender = realmListRenderCount;
+        resetRealmSearch({ animate: true });
+        if (realmListRenderCount === beforeRender) {
+          renderEntriesList(false, { animate: true });
+        }
       }
     });
 
@@ -13439,13 +14453,9 @@ function buildEntriesSection(rules, rc) {
   cb.type = "checkbox";
   cb.dataset.ui = "entries-history-toggle";
   cb.checked = state.showLedgerHistory;
-  cb.addEventListener("change", async () => {
-    state.showLedgerHistory = cb.checked;
-    if (state.entrySearchFilter.trim()) {
-      runRealmEntriesSearch({ immediate: true, allowSingleChar: true });
-    }
-    await loadRealmEntries(state.activeRealmPath, true);
-    render();
+  histCbEl = cb;
+  cb.addEventListener("change", () => {
+    applyRealmEntriesTransition({ history: cb.checked });
   });
   const histLbl = document.createElement("span");
   histLbl.textContent = st("showHistory");
@@ -13454,8 +14464,12 @@ function buildEntriesSection(rules, rc) {
   toolbar.appendChild(histToggle);
 
   activeRealmSearchUpdater = (opts = {}) => {
-    if (!document.contains(sec)) return;
-    renderEntriesList(false, opts);
+    if (!isSectionMounted()) return;
+    const effectiveDelayed = Boolean(opts.delayedLoading) && hasPopulatedListContent();
+    if (effectiveDelayed) {
+      holdListWrapHeight();
+    }
+    renderEntriesList(false, { ...opts, delayedLoading: effectiveDelayed });
   };
 
   sec.appendChild(toolbar);
@@ -14021,7 +15035,7 @@ function getObjectActivePeers(card) {
   return Array.from(bySession.values());
 }
 
-function buildObjectSignalBarEl(card) {
+function buildObjectSignalBarEl(card, opts = {}) {
   if (!card) return null;
   const rules = Array.isArray(card.rules) ? card.rules : [];
   const objectPeers = getObjectActivePeers(card);
@@ -14040,7 +15054,7 @@ function buildObjectSignalBarEl(card) {
     rulesBtn.type = "button";
     rulesBtn.className = "signal-pill" + (state.objectRulesExpanded ? " active" : "");
     rulesBtn.dataset.ui = "signal-rules-btn";
-    rulesBtn.setAttribute("aria-expanded", String(state.objectRulesExpanded));
+    rulesBtn.setAttribute("aria-expanded", String(Boolean(state.objectRulesExpanded)));
     rulesBtn.appendChild(ICONS.kindRule(14));
     const lbl = document.createElement("span");
     lbl.className = "signal-pill-label";
@@ -14057,7 +15071,24 @@ function buildObjectSignalBarEl(card) {
     rulesBtn.appendChild(chev);
     rulesBtn.addEventListener("click", () => {
       state.objectRulesExpanded = !state.objectRulesExpanded;
-      render();
+      const expanded = Boolean(state.objectRulesExpanded);
+      rulesBtn.classList.toggle("active", expanded);
+      rulesBtn.setAttribute("aria-expanded", String(expanded));
+      clearEl(chev);
+      chev.appendChild(expanded ? ICONS.chevronDown() : ICONS.chevronRight());
+      if (opts && typeof opts.onToggleRules === "function") {
+        opts.onToggleRules(expanded);
+        return;
+      }
+      const rulesHost =
+        typeof document !== "undefined" && typeof document.querySelector === "function"
+          ? document.querySelector('[data-ui="object-rules-host"]')
+          : null;
+      if (rulesHost && typeof rulesHost._syncRulesPanel === "function") {
+        rulesHost._syncRulesPanel(expanded);
+      } else if (typeof render === "function") {
+        render();
+      }
     });
     signalBar.appendChild(rulesBtn);
   }
@@ -14321,28 +15352,6 @@ function buildObjectPage() {
   titleIcon.appendChild(iconForObjectKind(card.kind, 20));
   titleRow.appendChild(titleIcon);
 
-  if (state.readerRevalidatingError) {
-    const errBox = document.createElement("div");
-    errBox.className = "actor-error-box";
-    errBox.dataset.ui = "reader-revalidation-error";
-    errBox.setAttribute("role", "alert");
-    const errMsg = document.createElement("span");
-    errMsg.textContent = state.readerRevalidatingError;
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "small-btn";
-    retryBtn.textContent = st("actorActivityRetry");
-    retryBtn.addEventListener("click", () => {
-      void revalidateOpenEntryOnWsChange(e.id);
-    });
-    errBox.appendChild(errMsg);
-    errBox.appendChild(retryBtn);
-    canvas.appendChild(errBox);
-    scroll.appendChild(canvas);
-    main.appendChild(scroll);
-    return main;
-  }
-
   const h1 = document.createElement("h1");
   h1.className = "object-page-title";
   h1.dataset.ui = "object-page-title";
@@ -14388,22 +15397,19 @@ function buildObjectPage() {
   const objectPeers = getObjectActivePeers(card);
   const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
 
-  const signalHost = document.createElement("div");
-  signalHost.dataset.ui = "object-signal-bar-host";
-  const signalBarEl = typeof buildObjectSignalBarEl === "function"
-    ? buildObjectSignalBarEl(card)
-    : null;
-  if (signalBarEl) {
-    signalHost.appendChild(signalBarEl);
-  } else {
-    signalHost.hidden = true;
-  }
-  canvas.appendChild(signalHost);
+  // Expandable Untruncated Rules Drawer host (in-place toggle, zero full render)
+  const objectRulesHost = document.createElement("div");
+  objectRulesHost.dataset.ui = "object-rules-host";
 
-  // Expandable Untruncated Rules Drawer (grouped: Wall / Object & ancestors / --with)
-  if (state.objectRulesExpanded && rules.length > 0) {
+  const renderObjectRulesPanel = (animateOpen = false) => {
+    clearEl(objectRulesHost);
+    if (!state.objectRulesExpanded || rules.length === 0) {
+      objectRulesHost.hidden = true;
+      return;
+    }
+    objectRulesHost.hidden = false;
     const rulesPanel = document.createElement("section");
-    rulesPanel.className = "object-rules-panel";
+    rulesPanel.className = "object-rules-panel" + (animateOpen ? " meru-panel-enter" : "");
     rulesPanel.dataset.ui = "object-rules-panel";
 
     const groups = [
@@ -14458,8 +15464,24 @@ function buildObjectPage() {
       gWrap.appendChild(gList);
       rulesPanel.appendChild(gWrap);
     }
-    canvas.appendChild(rulesPanel);
+    objectRulesHost.appendChild(rulesPanel);
+  };
+  objectRulesHost._syncRulesPanel = renderObjectRulesPanel;
+
+  const signalHost = document.createElement("div");
+  signalHost.dataset.ui = "object-signal-bar-host";
+  const signalBarEl = typeof buildObjectSignalBarEl === "function"
+    ? buildObjectSignalBarEl(card, { onToggleRules: renderObjectRulesPanel })
+    : null;
+  if (signalBarEl) {
+    signalHost.appendChild(signalBarEl);
+  } else {
+    signalHost.hidden = true;
   }
+  canvas.appendChild(signalHost);
+
+  renderObjectRulesPanel(false);
+  canvas.appendChild(objectRulesHost);
 
   // Expandable Active Peers Drawer (hosted for live in-place pulse_refresh updates)
   const objectPeersHost = document.createElement("div");
@@ -14579,6 +15601,11 @@ function buildObjectPage() {
           const originNavEpoch = state.navEpoch;
           const lockedScroll = scroll.scrollTop;
           state.objectMentionsItemStatus.set(item.id, { status: "linking" });
+          state.objectSyncedChangeGen = -1;
+          state.objectSyncedRef = null;
+          if (state.actorActivity) {
+            state.actorActivity.syncDirty = true;
+          }
           render();
           try {
             await client.objects.link(targetObjRef, item.id);
@@ -14589,6 +15616,8 @@ function buildObjectPage() {
                 ? state.selectedObject.unfiledMentionsCount
                 : 0;
               state.selectedObject.unfiledMentionsCount = Math.max(0, curCnt - 1);
+              state.objectSyncedChangeGen = -1;
+              state.objectSyncedRef = null;
             }
             showToast(st("mentionLinkedToast", targetObjRef));
             render();
@@ -14598,6 +15627,8 @@ function buildObjectPage() {
             }
 
             // Quietly reconcile object brief, record stream & sidebar unfiled count
+            const reconcileStartGen = state.serverChangeGen;
+            const reconcileMetaSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
             const [freshCard, freshBrief] = await Promise.all([
               client.show(targetObjRef, {}, { revalidate: true }).catch(() => null),
               client.brief(originRealmPath).catch(() => null),
@@ -14607,7 +15638,11 @@ function buildObjectPage() {
             ]);
             if (freshBrief?.refType === "realm" && state.activeRealmPath === originRealmPath) {
               state.brief = freshBrief.brief;
-              cacheObjectScopesFromBriefAndRealm();
+              cacheObjectScopesFromBriefAndRealm({
+                sourceGen: reconcileStartGen,
+                reqSeq: reconcileMetaSeq,
+                includeRealmObjects: false,
+              });
             }
             if (
               freshCard?.refType === "object"
@@ -14616,6 +15651,18 @@ function buildObjectPage() {
               && state.selectedObject?.ref === targetObjRef
             ) {
               state.selectedObject = freshCard.card;
+              if (freshCard.card.object?.id && typeof applyObjectMetaUpdate === "function") {
+                applyObjectMetaUpdate(
+                  freshCard.card.object.id,
+                  {
+                    scope: typeof freshCard.card.object.scope === "string" ? freshCard.card.object.scope : "",
+                    aliases: Array.isArray(freshCard.card.aliases) ? freshCard.card.aliases : [],
+                  },
+                  { sourceGen: reconcileStartGen, reqSeq: reconcileMetaSeq },
+                );
+              }
+              state.objectSyncedChangeGen = -1;
+              state.objectSyncedRef = null;
               if (!freshCard.card.unfiledMentionsCount) {
                 state.objectMentionsExpanded = false;
               }
@@ -14669,33 +15716,15 @@ function buildObjectPage() {
     canvas.appendChild(mentionsPanel);
   }
 
-  const filterObjectStreamToProposals = async () => {
-    state.objectEntryKindFilter = "proposal";
-    state.objectEntries = [];
-    state.objectEntriesLoading = true;
-    state.objectEntriesError = null;
-    state.objectEntriesDesiredCount = 25;
-    state.objectEntriesLoadingMore = false;
-    state.objectEntriesTotal = null;
-    state.objectEntriesCursor = null;
-    state.objectEntriesHasMore = false;
-    if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
-      runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+  let applyObjectStreamTransition = null;
+  const filterObjectStreamToProposals = () => {
+    if (typeof applyObjectStreamTransition === "function") {
+      return applyObjectStreamTransition({ kind: "proposal", scrollToStream: true });
     }
-    render();
-    const loadRes = await loadObjectEntries(card.ref, true, { clearOnFailure: true });
-    if (!loadRes || !loadRes.stale) {
-      render();
-    }
-    requestAnimationFrame(() => {
-      const targetSec = document.querySelector('[data-section="object-record-stream"]');
-      if (targetSec && typeof targetSec.scrollIntoView === "function") {
-        targetSec.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-    });
+    return Promise.resolve();
   };
 
-  // 3. Active Decisions (pinned top 5 + expand-more toggle; omitted if 0)
+  // 3. Active Decisions (pinned top 5 + in-place expand-more toggle; omitted if 0)
   if (activeDecTotal > 0 && activeDecItems.length > 0) {
     const sec = document.createElement("section");
     sec.className = "object-section";
@@ -14713,12 +15742,32 @@ function buildObjectPage() {
     secHead.appendChild(secCount);
     sec.appendChild(secHead);
 
-    const visibleDecs = state.objectDecisionsExpanded ? activeDecItems : activeDecItems.slice(0, 5);
     const list = document.createElement("div");
     list.className = "object-brief-list";
-    for (const item of visibleDecs) {
-      list.appendChild(buildObjectBriefSummaryRow(item, "decision"));
-    }
+    const renderDecisionRows = (animateReveal = false) => {
+      const expanded = Boolean(state.objectDecisionsExpanded);
+      if (animateReveal && expanded && activeDecItems.length > 5) {
+        const existingCount = (list.children || list.childNodes || []).length;
+        if (existingCount === 5) {
+          for (let i = 5; i < activeDecItems.length; i += 1) {
+            const row = buildObjectBriefSummaryRow(activeDecItems[i], "decision");
+            if (row && row.classList) row.classList.add("meru-panel-enter");
+            list.appendChild(row);
+          }
+          return;
+        }
+      }
+      clearEl(list);
+      const visibleDecs = expanded ? activeDecItems : activeDecItems.slice(0, 5);
+      for (let i = 0; i < visibleDecs.length; i += 1) {
+        const row = buildObjectBriefSummaryRow(visibleDecs[i], "decision");
+        if (animateReveal && expanded && i >= 5 && row && row.classList) {
+          row.classList.add("meru-panel-enter");
+        }
+        list.appendChild(row);
+      }
+    };
+    renderDecisionRows(false);
     sec.appendChild(list);
 
     if (activeDecItems.length > 5 || activeDecTotal > 5) {
@@ -14727,13 +15776,18 @@ function buildObjectPage() {
       moreBtn.type = "button";
       moreBtn.className = "object-expand-btn";
       moreBtn.dataset.ui = "object-decisions-expand";
-      moreBtn.setAttribute("aria-expanded", String(state.objectDecisionsExpanded));
+      moreBtn.setAttribute("aria-expanded", String(Boolean(state.objectDecisionsExpanded)));
       moreBtn.textContent = state.objectDecisionsExpanded
         ? st("showFewerDecisions")
         : st("showMoreDecisions", moreCount);
       moreBtn.addEventListener("click", () => {
         state.objectDecisionsExpanded = !state.objectDecisionsExpanded;
-        render();
+        const expanded = Boolean(state.objectDecisionsExpanded);
+        moreBtn.setAttribute("aria-expanded", String(expanded));
+        moreBtn.textContent = expanded
+          ? st("showFewerDecisions")
+          : st("showMoreDecisions", moreCount);
+        renderDecisionRows(expanded);
       });
       sec.appendChild(moreBtn);
     }
@@ -15039,58 +16093,28 @@ function buildObjectPage() {
   streamTitle.textContent = st("objSecRecordStream");
   streamHeadLeft.appendChild(streamTitle);
 
-  const objPresentKinds = new Set(
-    (state.objectEntries || []).map((x) => String(x.kind || "").toLowerCase()).filter(Boolean),
-  );
   const objCoreKinds = ["finding", "decision", "proposal"];
-  const objExtraKinds = ["claim", "verdict"].filter(
-    (k) => objPresentKinds.has(k) || state.objectEntryKindFilter === k,
-  );
-  const objFilterableKinds = [...objCoreKinds, ...objExtraKinds];
-  const activeObjKind = state.objectEntryKindFilter || "all";
+  const objKindBtnMap = new Map();
+  const objMountedExtraKinds = new Set();
+  let objFilterChipEl = null;
+  let objStreamTransSeq = 0;
+  let objStreamHoldMinHeight = 0;
+  let objStreamTransitionPending = false;
+  let objStreamRenderCount = 0;
+  let histCb = null;
 
-  const applyObjectKindFilter = async (nextKind) => {
-    if ((state.objectEntryKindFilter || "all") === nextKind) return;
-    state.objectEntryKindFilter = nextKind;
-    state.objectEntries = [];
-    state.objectEntriesLoading = true;
-    state.objectEntriesError = null;
-    state.objectEntriesDesiredCount = 25;
-    state.objectEntriesLoadingMore = false;
-    state.objectEntriesTotal = null;
-    state.objectEntriesCursor = null;
-    state.objectEntriesHasMore = false;
-    if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
-      runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
-    }
-    render();
-    const loadRes = await loadObjectEntries(card.ref, true, { clearOnFailure: true });
-    if (!loadRes || !loadRes.stale) {
-      render();
-    }
-  };
+  const isPageMounted = () =>
+    main.isConnected !== false &&
+    (typeof document === "undefined" || typeof document.contains !== "function" || document.contains(main));
 
-  if (activeObjKind !== "all" && !objFilterableKinds.includes(activeObjKind)) {
-    const fKm = kindMeta(activeObjKind);
-    const filterChip = document.createElement("button");
-    filterChip.type = "button";
-    filterChip.className = "object-stream-filter-chip";
-    filterChip.dataset.ui = "object-stream-kind-filter-chip";
-    filterChip.dataset.filterKind = activeObjKind;
-    filterChip.title = st("objStreamFilterClear");
-    filterChip.appendChild(fKm.icon(12));
-    const chipLbl = document.createElement("span");
-    chipLbl.textContent = activeObjKind === "proposal"
-      ? st("objStreamFilterProposals")
-      : fKm.label;
-    filterChip.appendChild(chipLbl);
-    filterChip.appendChild(ICONS.close());
-    filterChip.addEventListener("click", () => {
-      void applyObjectKindFilter("all");
-    });
-    streamHeadLeft.appendChild(filterChip);
-  }
-  streamHead.appendChild(streamHeadLeft);
+  const isReducedMotionEnabled = () =>
+    typeof prefersReducedMotion === "function"
+      ? prefersReducedMotion()
+      : Boolean(
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+        );
 
   const objKindFilterBar = document.createElement("div");
   objKindFilterBar.className = "object-kind-filter-bar";
@@ -15100,34 +16124,119 @@ function buildObjectPage() {
   objFilterGroup.setAttribute("role", "group");
   objFilterGroup.setAttribute("aria-label", st("composerKindLabel"));
 
-  const objAllBtn = document.createElement("button");
-  objAllBtn.type = "button";
-  objAllBtn.className = "kind-filter-btn" + (activeObjKind === "all" ? " active" : "");
-  objAllBtn.dataset.kind = "all";
-  objAllBtn.setAttribute("aria-pressed", String(activeObjKind === "all"));
-  objAllBtn.textContent = st("kindAll");
-  objAllBtn.addEventListener("click", () => {
-    void applyObjectKindFilter("all");
-  });
-  objFilterGroup.appendChild(objAllBtn);
+  const applyObjectKindFilter = (nextKind) =>
+    applyObjectStreamTransition({ kind: nextKind });
 
-  for (const k of objFilterableKinds) {
-    const km = kindMeta(k);
+  const makeObjKindButton = (k) => {
+    const curKind = state.objectEntryKindFilter || "all";
     const b = document.createElement("button");
     b.type = "button";
-    b.className = "kind-filter-btn" + (activeObjKind === k ? " active" : "");
+    b.className = "kind-filter-btn" + (curKind === k ? " active" : "");
     b.dataset.kind = k;
-    b.setAttribute("aria-pressed", String(activeObjKind === k));
-    b.appendChild(km.icon(13));
-    const lbl = document.createElement("span");
-    lbl.textContent = km.label;
-    b.appendChild(lbl);
+    b.setAttribute("aria-pressed", String(curKind === k));
+    if (k === "all") {
+      b.textContent = st("kindAll");
+    } else {
+      const km = kindMeta(k);
+      b.appendChild(km.icon(13));
+      const lbl = document.createElement("span");
+      lbl.textContent = km.label;
+      b.appendChild(lbl);
+    }
     b.addEventListener("click", () => {
       void applyObjectKindFilter(k);
     });
-    objFilterGroup.appendChild(b);
+    return b;
+  };
+
+  for (const k of ["all", ...objCoreKinds]) {
+    const btn = makeObjKindButton(k);
+    objKindBtnMap.set(k, btn);
+    objFilterGroup.appendChild(btn);
   }
   objKindFilterBar.appendChild(objFilterGroup);
+
+  const syncObjectStreamToolbar = (syncOpts = {}) => {
+    const curKind = state.objectEntryKindFilter || "all";
+    const ownedEntries =
+      state.objectEntriesLoadedRef && card?.ref && state.objectEntriesLoadedRef !== card.ref
+        ? []
+        : (state.objectEntries || []);
+    const livePresent = new Set(
+      ownedEntries.map((x) => String(x.kind || "").toLowerCase()).filter(Boolean),
+    );
+    const preserveExtra = Boolean(syncOpts.preserveExistingExtra);
+    const desiredExtraKinds = [];
+    for (const extraK of ["claim", "verdict"]) {
+      const shouldMount =
+        livePresent.has(extraK) ||
+        curKind === extraK ||
+        (preserveExtra && objMountedExtraKinds.has(extraK));
+      if (shouldMount) {
+        desiredExtraKinds.push(extraK);
+        if (!objMountedExtraKinds.has(extraK)) {
+          let btn = objKindBtnMap.get(extraK);
+          if (!btn) {
+            btn = makeObjKindButton(extraK);
+            objKindBtnMap.set(extraK, btn);
+          }
+          objFilterGroup.appendChild(btn);
+          objMountedExtraKinds.add(extraK);
+        }
+      } else if (objMountedExtraKinds.has(extraK)) {
+        const btn = objKindBtnMap.get(extraK);
+        if (btn) {
+          objFilterGroup.removeChild(btn);
+        }
+        objMountedExtraKinds.delete(extraK);
+      }
+    }
+    for (const [k, btn] of objKindBtnMap.entries()) {
+      const isAct = curKind === k;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", String(isAct));
+    }
+
+    const renderedKinds = ["all", ...objCoreKinds, ...desiredExtraKinds];
+    const needFallbackChip = curKind !== "all" && !renderedKinds.includes(curKind);
+    if (needFallbackChip) {
+      if (!objFilterChipEl || objFilterChipEl.dataset.filterKind !== curKind) {
+        if (objFilterChipEl) {
+          streamHeadLeft.removeChild(objFilterChipEl);
+          objFilterChipEl = null;
+        }
+        const fKm = kindMeta(curKind);
+        const filterChip = document.createElement("button");
+        filterChip.type = "button";
+        filterChip.className = "object-stream-filter-chip";
+        filterChip.dataset.ui = "object-stream-kind-filter-chip";
+        filterChip.dataset.filterKind = curKind;
+        filterChip.title = st("objStreamFilterClear");
+        filterChip.appendChild(fKm.icon(12));
+        const chipLbl = document.createElement("span");
+        chipLbl.textContent = curKind === "proposal"
+          ? st("objStreamFilterProposals")
+          : fKm.label;
+        filterChip.appendChild(chipLbl);
+        filterChip.appendChild(ICONS.close());
+        filterChip.addEventListener("click", () => {
+          void applyObjectKindFilter("all");
+        });
+        streamHeadLeft.appendChild(filterChip);
+        objFilterChipEl = filterChip;
+      }
+    } else if (objFilterChipEl) {
+      streamHeadLeft.removeChild(objFilterChipEl);
+      objFilterChipEl = null;
+    }
+
+    if (histCb) {
+      histCb.checked = Boolean(state.objectShowHistory);
+    }
+  };
+
+  syncObjectStreamToolbar({ preserveExistingExtra: false });
+  streamHead.appendChild(streamHeadLeft);
 
   const initialObjStreamQuery = String(state.objectStreamSearchQuery || "");
   const initialObjStreamOpen = Boolean(state.objectStreamSearchOpen);
@@ -15149,6 +16258,58 @@ function buildObjectPage() {
   streamSearchInp.placeholder = st("objectStreamSearchPlaceholder");
   streamSearchInp.value = initialObjStreamQuery;
 
+  const streamWrap = document.createElement("div");
+  streamWrap.dataset.ui = "object-stream-wrap";
+
+  const hasPopulatedStreamContent = () => {
+    if (objStreamTransitionPending || objStreamHoldMinHeight > 0) return true;
+    const kids = streamWrap.children || streamWrap.childNodes || [];
+    if (kids.length === 0) return false;
+    const firstUi = kids[0]?.dataset?.ui || "";
+    if (
+      firstUi === "object-stream-error" ||
+      firstUi === "object-search-error" ||
+      firstUi === "object-stream-loading" ||
+      firstUi === "object-search-loading"
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const holdStreamWrapHeight = () => {
+    const measured =
+      typeof streamWrap.getBoundingClientRect === "function"
+        ? Math.round(streamWrap.getBoundingClientRect().height)
+        : 0;
+    if (measured > 0 && streamWrap.style) {
+      objStreamHoldMinHeight = Math.max(objStreamHoldMinHeight, measured);
+      streamWrap.style.minHeight = objStreamHoldMinHeight + "px";
+    }
+    objStreamTransitionPending = true;
+    streamWrap.setAttribute("aria-busy", "true");
+  };
+
+  const releaseStreamWrapHeight = () => {
+    objStreamTransitionPending = false;
+    if (objStreamHoldMinHeight > 0 || (streamWrap.style && streamWrap.style.minHeight)) {
+      objStreamHoldMinHeight = 0;
+      if (streamWrap.style) streamWrap.style.minHeight = "";
+    }
+    if (typeof streamWrap.removeAttribute === "function") {
+      streamWrap.removeAttribute("aria-busy");
+    } else if (typeof streamWrap.setAttribute === "function") {
+      streamWrap.setAttribute("aria-busy", "false");
+    }
+  };
+
+  const markStreamPanelEnter = (el) => {
+    if (!el || !el.classList) return;
+    el.classList.remove("meru-panel-enter");
+    void el.offsetWidth;
+    el.classList.add("meru-panel-enter");
+  };
+
   const streamClearBtn = makeIconBtn(
     ICONS.close(12),
     st("searchClear"),
@@ -15156,7 +16317,13 @@ function buildObjectPage() {
       streamSearchInp.value = "";
       state.objectStreamSearchQuery = "";
       streamClearBtn.hidden = true;
-      if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+      const beforeRender = objStreamRenderCount;
+      if (typeof resetObjectStreamSearch === "function") {
+        resetObjectStreamSearch({ animate: true });
+      }
+      if (objStreamRenderCount === beforeRender) {
+        renderObjectStreamList(false, { animate: true });
+      }
       streamSearchInp.focus();
     },
     "scoped-search-clear-btn",
@@ -15172,21 +16339,38 @@ function buildObjectPage() {
   streamSearchInp.addEventListener("compositionend", () => {
     streamComposing = false;
     state.objectStreamSearchQuery = streamSearchInp.value;
-    streamClearBtn.hidden = String(streamSearchInp.value || "").length === 0;
-    if (typeof runObjectStreamSearch === "function") runObjectStreamSearch(card.ref, { immediate: false });
-    renderObjectStreamList(false);
+    const val = String(streamSearchInp.value || "");
+    streamClearBtn.hidden = val.length === 0;
+    const beforeRender = objStreamRenderCount;
+    const hasVal = Boolean(val.trim());
+    if (!hasVal) {
+      if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch({ animate: true });
+    } else if (typeof runObjectStreamSearch === "function") {
+      const hadPopulated = hasPopulatedStreamContent();
+      if (hadPopulated) holdStreamWrapHeight();
+      runObjectStreamSearch(card.ref, { immediate: false, delayedLoading: hadPopulated });
+    }
+    if (objStreamRenderCount === beforeRender) {
+      renderObjectStreamList(false, { delayedLoading: hasVal && objStreamTransitionPending });
+    }
   });
   streamSearchInp.addEventListener("input", () => {
     state.objectStreamSearchQuery = streamSearchInp.value;
     const val = String(streamSearchInp.value || "");
     streamClearBtn.hidden = val.length === 0;
     if (streamComposing) return;
-    if (!val.trim()) {
-      if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+    const beforeRender = objStreamRenderCount;
+    const hasVal = Boolean(val.trim());
+    if (!hasVal) {
+      if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch({ animate: true });
     } else if (typeof runObjectStreamSearch === "function") {
-      runObjectStreamSearch(card.ref, { immediate: false });
+      const hadPopulated = hasPopulatedStreamContent();
+      if (hadPopulated) holdStreamWrapHeight();
+      runObjectStreamSearch(card.ref, { immediate: false, delayedLoading: hadPopulated });
     }
-    renderObjectStreamList(false);
+    if (objStreamRenderCount === beforeRender) {
+      renderObjectStreamList(false, { delayedLoading: hasVal && objStreamTransitionPending });
+    }
   });
   streamSearchInp.addEventListener("keydown", (ev) => {
     if (isImeComposingEvent(ev, streamComposing)) return;
@@ -15196,7 +16380,9 @@ function buildObjectPage() {
         ev.preventDefault();
         state.objectStreamSearchQuery = streamSearchInp.value;
         if (typeof runObjectStreamSearch === "function") {
-          runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+          const hadPopulated = hasPopulatedStreamContent();
+          if (hadPopulated) holdStreamWrapHeight();
+          runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true, delayedLoading: hadPopulated });
         }
       }
     } else if (ev.key === "Escape") {
@@ -15206,7 +16392,11 @@ function buildObjectPage() {
         streamSearchInp.value = "";
         state.objectStreamSearchQuery = "";
         streamClearBtn.hidden = true;
-        if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+        const beforeRender = objStreamRenderCount;
+        if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch({ animate: true });
+        if (objStreamRenderCount === beforeRender) {
+          renderObjectStreamList(false, { animate: true });
+        }
       } else {
         state.objectStreamSearchOpen = false;
         streamSearchBar.hidden = true;
@@ -15233,11 +16423,18 @@ function buildObjectPage() {
         streamSearchBar.hidden = false;
         streamSearchInp.focus();
       } else {
+        const hadQ = Boolean(String(state.objectStreamSearchQuery || "").trim());
         streamSearchInp.value = "";
         state.objectStreamSearchQuery = "";
         streamClearBtn.hidden = true;
         streamSearchBar.hidden = true;
-        if (typeof resetObjectStreamSearch === "function") resetObjectStreamSearch();
+        const beforeRender = objStreamRenderCount;
+        if (typeof resetObjectStreamSearch === "function") {
+          resetObjectStreamSearch({ animate: hadQ });
+        }
+        if (hadQ && objStreamRenderCount === beforeRender) {
+          renderObjectStreamList(false, { animate: true });
+        }
       }
     },
     "object-stream-search-toggle" + (initialObjStreamOpen || initialObjStreamQuery ? " active" : ""),
@@ -15248,17 +16445,12 @@ function buildObjectPage() {
 
   const histToggle = document.createElement("label");
   histToggle.className = "history-toggle";
-  const histCb = document.createElement("input");
+  histCb = document.createElement("input");
   histCb.type = "checkbox";
   histCb.dataset.ui = "object-history-toggle";
   histCb.checked = state.objectShowHistory;
-  histCb.addEventListener("change", async () => {
-    state.objectShowHistory = histCb.checked;
-    if (String(state.objectStreamSearchQuery || "").trim() && typeof runObjectStreamSearch === "function") {
-      runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
-    }
-    await loadObjectEntries(card.ref, true);
-    renderObjectStreamList(false);
+  histCb.addEventListener("change", () => {
+    void applyObjectStreamTransition({ history: histCb.checked });
   });
   const histLbl = document.createElement("span");
   histLbl.textContent = st("showHistory");
@@ -15277,10 +16469,113 @@ function buildObjectPage() {
   streamLoadingBar.setAttribute("aria-hidden", "true");
   streamSec.appendChild(streamLoadingBar);
 
-  const streamWrap = document.createElement("div");
-  streamWrap.dataset.ui = "object-stream-wrap";
+  applyObjectStreamTransition = async (changes = {}) => {
+    const prevKind = state.objectEntryKindFilter || "all";
+    const prevHistory = Boolean(state.objectShowHistory);
+    const nextKind = changes.kind !== undefined ? changes.kind : prevKind;
+    const nextHistory = changes.history !== undefined ? Boolean(changes.history) : prevHistory;
+    const scrollToStream = Boolean(changes.scrollToStream);
+    const startNavEpoch = state.navEpoch;
+
+    const triggerScrollToStream = () => {
+      if (!scrollToStream) return;
+      const reduced = isReducedMotionEnabled();
+      requestAnimationFrame(() => {
+        if (!isPageMounted() || state.navEpoch !== startNavEpoch || state.selectedObject?.ref !== card.ref) {
+          return;
+        }
+        const targetSec =
+          (typeof document !== "undefined" && typeof document.querySelector === "function"
+            ? document.querySelector('[data-section="object-record-stream"]')
+            : null) || streamSec;
+        if (targetSec && typeof targetSec.scrollIntoView === "function") {
+          targetSec.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+        }
+      });
+    };
+
+    if (nextKind === prevKind && nextHistory === prevHistory) {
+      triggerScrollToStream();
+      return;
+    }
+
+    const hadContent = hasPopulatedStreamContent();
+    if (hadContent) {
+      holdStreamWrapHeight();
+    } else {
+      streamWrap.setAttribute("aria-busy", "true");
+    }
+
+    state.objectEntryKindFilter = nextKind;
+    state.objectShowHistory = nextHistory;
+    state.objectEntries = [];
+    state.objectEntriesLoading = true;
+    state.objectEntriesError = null;
+    state.objectEntriesDesiredCount = 25;
+    state.objectEntriesLoadingMore = false;
+    state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1;
+    state.objectEntriesTotal = null;
+    state.objectEntriesCursor = null;
+    state.objectEntriesHasMore = false;
+
+    syncObjectStreamToolbar({ preserveExistingExtra: true });
+
+    const myTransSeq = ++objStreamTransSeq;
+    const targetRef = card.ref;
+    const startServerGen = state.serverChangeGen;
+    const hasQuery = Boolean(String(state.objectStreamSearchQuery || "").trim());
+
+    if (hasQuery && typeof runObjectStreamSearch === "function") {
+      const beforeRender = objStreamRenderCount;
+      runObjectStreamSearch(targetRef, { immediate: true, allowSingleChar: true, delayedLoading: hadContent });
+      if (objStreamRenderCount === beforeRender) {
+        renderObjectStreamList(false, { delayedLoading: hadContent });
+      }
+    } else {
+      renderObjectStreamList(false, { delayedLoading: hadContent });
+    }
+
+    triggerScrollToStream();
+
+    const loadRes = await loadObjectEntries(targetRef, true, { clearOnFailure: true });
+    if (
+      !isPageMounted() ||
+      myTransSeq !== objStreamTransSeq ||
+      (loadRes && loadRes.stale) ||
+      state.navEpoch !== startNavEpoch ||
+      state.serverChangeGen !== startServerGen ||
+      state.selectedObject?.ref !== targetRef ||
+      (state.objectEntryKindFilter || "all") !== nextKind ||
+      Boolean(state.objectShowHistory) !== nextHistory
+    ) {
+      if (
+        isPageMounted() &&
+        myTransSeq === objStreamTransSeq &&
+        state.serverChangeGen !== startServerGen
+      ) {
+        if (state.objectEntriesError || state.objectLoadError) {
+          state.objectEntriesLoading = false;
+          state.objectRevalidating = false;
+          releaseStreamWrapHeight();
+          if (!String(state.objectStreamSearchQuery || "").trim()) {
+            renderObjectStreamList(false, { animate: false });
+          }
+        } else if (!state.objectEntriesLoading && !state.objectRevalidating) {
+          releaseStreamWrapHeight();
+        }
+      }
+      return;
+    }
+    syncObjectStreamToolbar({ preserveExistingExtra: false });
+    if (String(state.objectStreamSearchQuery || "").trim()) {
+      return;
+    }
+    releaseStreamWrapHeight();
+    renderObjectStreamList(false, { animate: !state.objectEntriesError });
+  };
 
   function renderObjectStreamList(restoreFocus = false, opts = {}) {
+    objStreamRenderCount += 1;
     const prevScrollTop = scroll.scrollTop;
     clearEl(streamWrap);
     const activeQuery = String(state.objectStreamSearchQuery || "").trim();
@@ -15300,6 +16595,7 @@ function buildObjectPage() {
         ((serverStale || isStale) && os.status !== "error" && Boolean(os.executedQuery));
 
       if (os.error) {
+        releaseStreamWrapHeight();
         const errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "object-search-error";
@@ -15312,7 +16608,7 @@ function buildObjectPage() {
         retryBtn.dataset.ui = "object-search-retry";
         retryBtn.textContent = st("actorActivityRetry");
         retryBtn.addEventListener("click", () => {
-          runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true });
+          runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true, fromRetry: true });
         });
         errBox.appendChild(errMsg);
         errBox.appendChild(retryBtn);
@@ -15320,6 +16616,7 @@ function buildObjectPage() {
       }
 
       if (!meetsAutoSearchMinQuery(activeQuery) && os.status === "idle") {
+        releaseStreamWrapHeight();
         const shortHint = document.createElement("div");
         shortHint.className = "search-short-hint";
         shortHint.textContent = st("searchShortQueryHint");
@@ -15330,13 +16627,15 @@ function buildObjectPage() {
       const items = (state.objectRevalidating || serverStale || isStale) ? [] : (os.items || []);
       if (items.length === 0) {
         if (isLoading) {
+          streamWrap.setAttribute("aria-busy", "true");
           const loadingEl = document.createElement("div");
-          loadingEl.className = "empty-state";
+          loadingEl.className = "empty-state" + (opts.delayedLoading ? " meru-loading-delayed" : "");
           loadingEl.dataset.ui = "object-search-loading";
           loadingEl.textContent = st("searchLoading");
           streamWrap.appendChild(loadingEl);
           return;
         }
+        releaseStreamWrapHeight();
         if (!os.error) {
           const empty = document.createElement("div");
           empty.className = "empty-state empty-filter-row";
@@ -15352,14 +16651,24 @@ function buildObjectPage() {
             streamSearchInp.value = "";
             state.objectStreamSearchQuery = "";
             streamClearBtn.hidden = true;
-            resetObjectStreamSearch();
+            const beforeRender = objStreamRenderCount;
+            if (typeof resetObjectStreamSearch === "function") {
+              resetObjectStreamSearch({ animate: true });
+            }
+            if (objStreamRenderCount === beforeRender) {
+              renderObjectStreamList(false, { animate: true });
+            }
           });
           empty.appendChild(clr);
+          if (opts.animate) markStreamPanelEnter(empty);
           streamWrap.appendChild(empty);
         }
         return;
       }
 
+      if (!isLoading) {
+        releaseStreamWrapHeight();
+      }
       const statusLine = document.createElement("div");
       statusLine.className = "scoped-search-status";
       statusLine.dataset.ui = "object-search-status";
@@ -15380,6 +16689,9 @@ function buildObjectPage() {
             disabled: isStale,
           }),
         );
+      }
+      if (opts.animate && !isLoading && !isStale && !os.error && os.status === "done") {
+        markStreamPanelEnter(list);
       }
       streamWrap.appendChild(list);
 
@@ -15407,8 +16719,9 @@ function buildObjectPage() {
     }
 
     if (state.objectRevalidating || state.objectEntriesLoading) {
+      streamWrap.setAttribute("aria-busy", "true");
       const loadingEl = document.createElement("div");
-      loadingEl.className = "actor-empty-hint";
+      loadingEl.className = "actor-empty-hint" + (opts.delayedLoading ? " meru-loading-delayed" : "");
       loadingEl.dataset.ui = "object-stream-loading";
       loadingEl.textContent = state.objectEntriesLoading
         ? st("loadingEntries")
@@ -15416,6 +16729,8 @@ function buildObjectPage() {
       streamWrap.appendChild(loadingEl);
       return;
     }
+
+    releaseStreamWrapHeight();
 
     if (state.objectEntriesError || (state.objectLoadError && (state.objectEntries || []).length === 0)) {
       const isStreamOnlyError = Boolean(state.objectEntriesError) && !state.objectLoadError;
@@ -15432,12 +16747,53 @@ function buildObjectPage() {
       retryBtn.textContent = st("actorActivityRetry");
       retryBtn.addEventListener("click", () => {
         if (isStreamOnlyError) {
+          const myTransSeq = ++objStreamTransSeq;
+          const targetRef = card.ref;
+          const targetKind = state.objectEntryKindFilter || "all";
+          const targetHistory = Boolean(state.objectShowHistory);
+          const startNavEpoch = state.navEpoch;
+          const startServerGen = state.serverChangeGen;
           state.objectEntries = [];
           state.objectEntriesLoading = true;
           state.objectEntriesError = null;
-          render();
-          void loadObjectEntries(card.ref, true, { clearOnFailure: true }).then((loadRes) => {
-            if (!loadRes || !loadRes.stale) render();
+          state.objectEntriesLoadingMore = false;
+          state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1;
+          releaseStreamWrapHeight();
+          streamWrap.setAttribute("aria-busy", "true");
+          renderObjectStreamList(false, { delayedLoading: false });
+          void loadObjectEntries(targetRef, true, { clearOnFailure: true }).then((loadRes) => {
+            if (
+              !isPageMounted() ||
+              myTransSeq !== objStreamTransSeq ||
+              (loadRes && loadRes.stale) ||
+              state.navEpoch !== startNavEpoch ||
+              state.serverChangeGen !== startServerGen ||
+              state.selectedObject?.ref !== targetRef ||
+              (state.objectEntryKindFilter || "all") !== targetKind ||
+              Boolean(state.objectShowHistory) !== targetHistory
+            ) {
+              if (
+                isPageMounted() &&
+                myTransSeq === objStreamTransSeq &&
+                state.serverChangeGen !== startServerGen
+              ) {
+                if (state.objectEntriesError || state.objectLoadError) {
+                  state.objectEntriesLoading = false;
+                  state.objectRevalidating = false;
+                  releaseStreamWrapHeight();
+                  if (!String(state.objectStreamSearchQuery || "").trim()) {
+                    renderObjectStreamList(false, { animate: false });
+                  }
+                } else if (!state.objectEntriesLoading && !state.objectRevalidating) {
+                  releaseStreamWrapHeight();
+                }
+              }
+              return;
+            }
+            syncObjectStreamToolbar({ preserveExistingExtra: false });
+            if (String(state.objectStreamSearchQuery || "").trim()) return;
+            releaseStreamWrapHeight();
+            renderObjectStreamList(false, { animate: false });
           });
         } else {
           state.objectRevalidating = true;
@@ -15458,7 +16814,10 @@ function buildObjectPage() {
       return;
     }
 
-    const items = state.objectEntries || [];
+    const items =
+      state.objectEntriesLoadedRef && card?.ref && state.objectEntriesLoadedRef !== card.ref
+        ? []
+        : (state.objectEntries || []);
 
     if (items.length === 0) {
       const empty = document.createElement("div");
@@ -15479,6 +16838,7 @@ function buildObjectPage() {
       } else {
         empty.textContent = st("objEmptyStream");
       }
+      if (opts.animate) markStreamPanelEnter(empty);
       streamWrap.appendChild(empty);
       return;
     }
@@ -15488,6 +16848,7 @@ function buildObjectPage() {
     for (const item of items) {
       list.appendChild(buildStudioEntryRow(item, { fromObject: true, currentObjectRef: card.ref }));
     }
+    if (opts.animate) markStreamPanelEnter(list);
     streamWrap.appendChild(list);
 
     const effectiveTotal = typeof state.objectEntriesTotal === "number"
@@ -15511,6 +16872,7 @@ function buildObjectPage() {
         if (state.objectEntriesLoadingMore) return;
         const lockedScrollTop = scroll.scrollTop;
         const myMoreSeq = (state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1);
+        const startTransSeq = objStreamTransSeq;
         state.objectEntriesLoadingMore = true;
         btn.disabled = true;
         btn.textContent = st("loadingMoreEntries");
@@ -15518,15 +16880,15 @@ function buildObjectPage() {
         if (myMoreSeq === state.objectEntriesLoadMoreSeq) {
           state.objectEntriesLoadingMore = false;
         }
-        if (!loadRes || loadRes.stale) return;
+        if (!loadRes || loadRes.stale || !isPageMounted() || startTransSeq !== objStreamTransSeq) return;
         if (!loadRes.ok) {
           state.objectEntriesHasMore = true;
-          renderObjectStreamList(false);
+          renderObjectStreamList(false, { preserveScroll: true });
           scroll.scrollTop = lockedScrollTop;
           showToast(loadRes.error?.message || st("loadMoreFailed"));
           return;
         }
-        renderObjectStreamList(true);
+        renderObjectStreamList(true, { preserveScroll: true });
         scroll.scrollTop = lockedScrollTop;
       });
       foot.appendChild(btn);
@@ -15548,14 +16910,18 @@ function buildObjectPage() {
         endEl.focus({ preventScroll: true });
       }
     }
-    if (restoreFocus) {
+    if (restoreFocus || opts.preserveScroll) {
       scroll.scrollTop = prevScrollTop;
     }
   }
 
   activeObjectStreamSearchUpdater = (opts = {}) => {
-    if (!document.contains(streamSec)) return;
-    renderObjectStreamList(false, opts);
+    if (!isPageMounted()) return;
+    const effectiveDelayed = Boolean(opts.delayedLoading) && hasPopulatedStreamContent();
+    if (effectiveDelayed) {
+      holdStreamWrapHeight();
+    }
+    renderObjectStreamList(false, { ...opts, delayedLoading: effectiveDelayed });
   };
 
   renderObjectStreamList(false);
@@ -15611,27 +16977,6 @@ function buildUnfiledTriageView() {
 
   const titleRow = document.createElement("div");
   titleRow.className = "title-row";
-  if (state.readerRevalidatingError) {
-    const errBox = document.createElement("div");
-    errBox.className = "actor-error-box";
-    errBox.dataset.ui = "reader-revalidation-error";
-    errBox.setAttribute("role", "alert");
-    const errMsg = document.createElement("span");
-    errMsg.textContent = state.readerRevalidatingError;
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "small-btn";
-    retryBtn.textContent = st("actorActivityRetry");
-    retryBtn.addEventListener("click", () => {
-      void revalidateOpenEntryOnWsChange(e.id);
-    });
-    errBox.appendChild(errMsg);
-    errBox.appendChild(retryBtn);
-    canvas.appendChild(errBox);
-    scroll.appendChild(canvas);
-    main.appendChild(scroll);
-    return main;
-  }
 
   const h1 = document.createElement("h1");
   h1.className = "page-title";
@@ -16194,20 +17539,64 @@ function buildCanvasSearchView() {
   body.dataset.ui = "canvas-search-body";
   scroll.appendChild(body);
 
+  const getCanvasQuickStripState = (q, effScope, serverStale, hasSearchErr) => {
+    const treeFresh =
+      typeof isTreeDirectoryFresh === "function"
+        ? isTreeDirectoryFresh()
+        : !state.treeSyncError &&
+          (typeof state.treeSyncedChangeGen !== "number" ||
+            state.treeSyncedChangeGen === (state.serverChangeGen ?? 0));
+    const objMatches = effScope === "all" && q && treeFresh
+      ? matchVisibleObjectsForPalette(q, 8)
+      : [];
+    const pathAliasObj =
+      effScope === "all" &&
+      q &&
+      !serverStale &&
+      !hasSearchErr &&
+      cs.pathAliasMatch &&
+      cs.pathAliasMatch.query === q
+        ? cs.pathAliasMatch.card
+        : null;
+    const combinedObjects = objMatches.slice();
+    if (pathAliasObj && !combinedObjects.some((m) => m.ref === pathAliasObj.ref)) {
+      combinedObjects.unshift({
+        obj: {
+          kind: pathAliasObj.kind,
+          name: pathAliasObj.name,
+          realmPath: pathAliasObj.realmPath || "/",
+        },
+        ref: pathAliasObj.ref,
+        scopeText: pathAliasObj.object?.scope || "",
+        aliasMatch: q,
+        isPathAlias: true,
+      });
+    }
+    const realmMatches = effScope === "all" && q && treeFresh
+      ? matchRealmsForPalette(q, 4)
+      : [];
+    return { treeFresh, combinedObjects, realmMatches };
+  };
+
   const syncHeaderAndFilters = () => {
     const q = String(cs.q || "").trim();
+    const effScopeForCount = getEffectiveSearchScope(cs);
+    const serverStale = isSearchServerStale(cs);
     const isStale = isSearchResultStale(cs);
-    const showLoading = cs.status === "loading" || isStale;
+    const quick = getCanvasQuickStripState(q, effScopeForCount, serverStale, Boolean(cs.error));
+    const treeLoading = effScopeForCount === "all" && Boolean(q) && !quick.treeFresh && !state.treeSyncError;
+    const showLoading =
+      cs.status === "loading" ||
+      isStale ||
+      (serverStale && cs.status !== "error" && Boolean(cs.executedQuery));
+    const visibleItemsCount = (serverStale || cs.status === "error") ? 0 : cs.items.length;
     chipText.textContent = q;
-    loadingBar.classList.toggle("is-loading", showLoading);
-    if (showLoading) {
+    loadingBar.classList.toggle("is-loading", showLoading || treeLoading);
+    if (showLoading || (treeLoading && visibleItemsCount === 0)) {
       countEl.textContent = st("searchLoading");
     } else if (cs.status === "done" || cs.status === "loading-more") {
-      const effScopeForCount = getEffectiveSearchScope(cs);
-      const entityTotal = effScopeForCount === "all" && q
-        ? (matchVisibleObjectsForPalette(q, 8).length + matchRealmsForPalette(q, 4).length)
-        : 0;
-      const totalHits = cs.items.length + (cs.items.length === 0 ? entityTotal : 0);
+      const entityTotal = quick.combinedObjects.length + quick.realmMatches.length;
+      const totalHits = visibleItemsCount + (visibleItemsCount === 0 ? entityTotal : 0);
       countEl.textContent = st("searchResultsCount", totalHits, cs.hasMore);
     } else {
       countEl.textContent = "";
@@ -16230,19 +17619,48 @@ function buildCanvasSearchView() {
     const q = String(cs.q || "").trim();
     const effScope = getEffectiveSearchScope(cs);
     const serverStale = isSearchServerStale(cs);
-    const items = serverStale ? [] : (cs.items || []);
+    const items = (serverStale || cs.status === "error") ? [] : (cs.items || []);
     const isStale = isSearchResultStale(cs);
     const isLoading =
       cs.status === "loading" ||
       (serverStale && cs.status !== "error" && Boolean(cs.executedQuery));
     const showLoadingVisual = isLoading || isStale;
+    const quick = getCanvasQuickStripState(q, effScope, serverStale, Boolean(cs.error));
+    const treeErr = effScope === "all" && Boolean(q) && !quick.treeFresh ? state.treeSyncError : null;
+    const treeLoading = effScope === "all" && Boolean(q) && !quick.treeFresh && !state.treeSyncError;
 
-    if (cs.error) {
+    if (cs.error || treeErr) {
       const errBox = document.createElement("div");
-      errBox.className = "search-inline-error";
+      errBox.className = "actor-error-box search-inline-error";
       errBox.dataset.ui = "canvas-search-error";
       errBox.setAttribute("role", "alert");
-      errBox.textContent = cs.error;
+      const errMsg = document.createElement("span");
+      errMsg.textContent = cs.error || treeErr;
+      errBox.appendChild(errMsg);
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "small-btn";
+      retryBtn.dataset.ui = "canvas-search-retry";
+      retryBtn.textContent = st("actorActivityRetry");
+      retryBtn.addEventListener("click", () => {
+        const needTreeRetry = Boolean(treeErr);
+        const needSearchRetry = Boolean(q && (cs.error || isSearchServerStale(cs)));
+        if (needTreeRetry) {
+          state.treeSyncError = null;
+        }
+        if (needSearchRetry) {
+          cs.error = null;
+          if (cs.status === "error") cs.status = "loading";
+        }
+        renderCanvasBody();
+        if (needTreeRetry && typeof refreshAll === "function") {
+          void refreshAll({ background: true, skipUrlSync: true });
+        }
+        if (needSearchRetry && typeof runCanvasSearch === "function") {
+          runCanvasSearch({ immediate: true, allowSingleChar: true });
+        }
+      });
+      errBox.appendChild(retryBtn);
       body.appendChild(errBox);
     }
 
@@ -16250,25 +17668,7 @@ function buildCanvasSearchView() {
 
     // Matching visible Objects & Realms strip when scope === "all"
     if (effScope === "all" && q) {
-      const objMatches = matchVisibleObjectsForPalette(q, 8);
-      const pathAliasObj = cs.pathAliasMatch && cs.pathAliasMatch.query === q
-        ? cs.pathAliasMatch.card
-        : null;
-      const combinedObjects = objMatches.slice();
-      if (pathAliasObj && !combinedObjects.some((m) => m.ref === pathAliasObj.ref)) {
-        combinedObjects.unshift({
-          obj: {
-            kind: pathAliasObj.kind,
-            name: pathAliasObj.name,
-            realmPath: pathAliasObj.realmPath || "/",
-          },
-          ref: pathAliasObj.ref,
-          scopeText: pathAliasObj.object?.scope || "",
-          aliasMatch: q,
-          isPathAlias: true,
-        });
-      }
-      const realmMatches = matchRealmsForPalette(q, 4);
+      const { combinedObjects, realmMatches } = quick;
 
       if (combinedObjects.length > 0 || realmMatches.length > 0) {
         renderedAny = true;
@@ -16403,9 +17803,9 @@ function buildCanvasSearchView() {
     if (!renderedAny) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
-      if (isLoading) {
+      if (isLoading || treeLoading) {
         empty.textContent = st("searchLoading");
-      } else if (!cs.error) {
+      } else if (!cs.error && !treeErr) {
         empty.textContent = st("searchNoMatches", q);
       }
       if (empty.textContent) body.appendChild(empty);
@@ -16909,6 +18309,26 @@ function populateActorHistorySection(histSec, aa) {
       fBtn.addEventListener("click", () => {
         const cur = state.actorActivity;
         if (!cur || (cur.kindFilter || "all") === opt.key) return;
+        const hadPriorContent = Boolean(
+          histBody.dataset.transitionPending === "1" ||
+          (parseInt(histBody.dataset.holdMinHeight || "0", 10) || 0) > 0 ||
+          histBody.querySelector(".actor-day-group") ||
+          histBody.querySelector('[data-ui="actor-history-empty"]'),
+        );
+        const prevH =
+          typeof histBody.getBoundingClientRect === "function"
+            ? Math.round(histBody.getBoundingClientRect().height)
+            : 0;
+        if (hadPriorContent && prevH > 0 && histBody.style) {
+          const curHold = parseInt(histBody.dataset.holdMinHeight || "0", 10) || 0;
+          const nextHold = Math.max(curHold, prevH);
+          histBody.dataset.holdMinHeight = String(nextHold);
+          histBody.style.minHeight = nextHold + "px";
+        }
+        if (hadPriorContent) {
+          histBody.dataset.transitionPending = "1";
+        }
+        histBody.setAttribute("aria-busy", "true");
         cur.kindFilter = opt.key;
         cur.items = [];
         cur.nextCursor = null;
@@ -16918,6 +18338,8 @@ function populateActorHistorySection(histSec, aa) {
         cur.revalidating = false;
         cur.error = null;
         cur.syncedChangeGen = -1;
+        cur.pendingFilterAnimate = true;
+        cur.pendingDelayedLoading = hadPriorContent;
         if (!hydrateActorActivityPageInPlace()) render();
         const progTok = startWorkspaceNavProgress();
         void requestActorActivitySync(cur, { immediate: true, forceFullWindow: true }).finally(() => {
@@ -16935,6 +18357,19 @@ function populateActorHistorySection(histSec, aa) {
     histSec.appendChild(histBody);
   }
 
+  const releaseActorHistoryHold = () => {
+    histBody.dataset.transitionPending = "";
+    histBody.dataset.holdMinHeight = "";
+    if (histBody.style && histBody.style.minHeight) {
+      histBody.style.minHeight = "";
+    }
+    if (typeof histBody.removeAttribute === "function") {
+      histBody.removeAttribute("aria-busy");
+    } else if (typeof histBody.setAttribute === "function") {
+      histBody.setAttribute("aria-busy", "false");
+    }
+  };
+
   // Sync active/aria-pressed on the persistent filter buttons in place (zero DOM detach!)
   const activeFilter = aa.kindFilter || "all";
   for (const fBtn of histHead.querySelectorAll('[data-ui="actor-kind-filter"]')) {
@@ -16947,8 +18382,10 @@ function populateActorHistorySection(histSec, aa) {
   clearEl(histBody);
 
   if (aa.revalidating || (aa.status === "loading" && aa.items.length === 0)) {
+    if (histBody.classList) histBody.classList.remove("meru-panel-enter");
+    histBody.setAttribute("aria-busy", "true");
     const loadingEl = document.createElement("div");
-    loadingEl.className = "actor-empty-hint";
+    loadingEl.className = "actor-empty-hint" + (aa.pendingDelayedLoading ? " meru-loading-delayed" : "");
     loadingEl.dataset.ui = "actor-history-loading";
     loadingEl.textContent = st("actorActivityLoading");
     histBody.appendChild(loadingEl);
@@ -16956,7 +18393,12 @@ function populateActorHistorySection(histSec, aa) {
     return;
   }
 
+  releaseActorHistoryHold();
+
   if (aa.status === "error" && aa.items.length === 0) {
+    aa.pendingFilterAnimate = false;
+    aa.pendingDelayedLoading = false;
+    if (histBody.classList) histBody.classList.remove("meru-panel-enter");
     const errBox = document.createElement("div");
     errBox.className = "actor-error-box";
     errBox.dataset.ui = "actor-history-error";
@@ -16971,6 +18413,8 @@ function populateActorHistorySection(histSec, aa) {
       if (!cur) return;
       cur.status = "loading";
       cur.error = null;
+      cur.pendingFilterAnimate = false;
+      cur.pendingDelayedLoading = false;
       if (!hydrateActorActivityPageInPlace()) render();
       const progTok = startWorkspaceNavProgress();
       void requestActorActivitySync(cur, { immediate: true, forceFullWindow: true }).finally(() => {
@@ -16982,6 +18426,19 @@ function populateActorHistorySection(histSec, aa) {
     histBody.appendChild(errBox);
     restoreActorHistoryFocus(histBody, focusSnap);
     return;
+  }
+
+  const shouldAnimateFilterCommit = Boolean(
+    aa.pendingFilterAnimate && aa.status === "done" && !aa.revalidating && !aa.error,
+  );
+  aa.pendingFilterAnimate = false;
+  aa.pendingDelayedLoading = false;
+  if (histBody.classList) {
+    histBody.classList.remove("meru-panel-enter");
+    if (shouldAnimateFilterCommit) {
+      void histBody.offsetWidth;
+      histBody.classList.add("meru-panel-enter");
+    }
   }
 
   const filtered = getFilteredActorActivityItems();
@@ -17156,6 +18613,8 @@ function populateActorHistorySection(histSec, aa) {
     moreBtn.addEventListener("click", () => {
       const cur = state.actorActivity;
       if (!cur || cur !== aa || cur.status === "loading-more") return;
+      cur.pendingFilterAnimate = false;
+      cur.pendingDelayedLoading = false;
       cur.desiredCount = Math.max(cur.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE, cur.items.length) + ACTOR_ACTIVITY_PAGE_SIZE;
       cur.status = "loading-more";
       moreBtn.setAttribute("aria-disabled", "true");
@@ -17395,28 +18854,6 @@ function buildActorActivityPage() {
   av.dataset.ui = "actor-page-avatar";
   titleRow.appendChild(av);
 
-  if (state.readerRevalidatingError) {
-    const errBox = document.createElement("div");
-    errBox.className = "actor-error-box";
-    errBox.dataset.ui = "reader-revalidation-error";
-    errBox.setAttribute("role", "alert");
-    const errMsg = document.createElement("span");
-    errMsg.textContent = state.readerRevalidatingError;
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "small-btn";
-    retryBtn.textContent = st("actorActivityRetry");
-    retryBtn.addEventListener("click", () => {
-      void revalidateOpenEntryOnWsChange(e.id);
-    });
-    errBox.appendChild(errMsg);
-    errBox.appendChild(retryBtn);
-    canvas.appendChild(errBox);
-    scroll.appendChild(canvas);
-    main.appendChild(scroll);
-    return main;
-  }
-
   const h1 = document.createElement("h1");
   h1.className = "actor-page-title";
   h1.dataset.ui = "actor-page-title";
@@ -17520,27 +18957,6 @@ function buildWorkspace() {
 
   const titleRow = document.createElement("div");
   titleRow.className = "title-row";
-  if (state.readerRevalidatingError) {
-    const errBox = document.createElement("div");
-    errBox.className = "actor-error-box";
-    errBox.dataset.ui = "reader-revalidation-error";
-    errBox.setAttribute("role", "alert");
-    const errMsg = document.createElement("span");
-    errMsg.textContent = state.readerRevalidatingError;
-    const retryBtn = document.createElement("button");
-    retryBtn.type = "button";
-    retryBtn.className = "small-btn";
-    retryBtn.textContent = st("actorActivityRetry");
-    retryBtn.addEventListener("click", () => {
-      void revalidateOpenEntryOnWsChange(e.id);
-    });
-    errBox.appendChild(errMsg);
-    errBox.appendChild(retryBtn);
-    canvas.appendChild(errBox);
-    scroll.appendChild(canvas);
-    main.appendChild(scroll);
-    return main;
-  }
 
   const h1 = document.createElement("h1");
   h1.className = "page-title";
@@ -18281,11 +19697,33 @@ function updateContextualPeerViewsInPlace() {
   const objectCard = state.selectedObject;
   const objectSignalHost = document.querySelector('[data-ui="object-signal-bar-host"]');
   if (objectSignalHost && typeof buildObjectSignalBarEl === "function") {
+    const activeEl = document.activeElement;
+    const isFocusInsideSignalBar = Boolean(
+      activeEl &&
+        ((typeof objectSignalHost.contains === "function" && objectSignalHost.contains(activeEl)) ||
+          (typeof activeEl.closest === "function" &&
+            activeEl.closest('[data-ui="object-signal-bar-host"]') === objectSignalHost)),
+    );
+    const focusedSignalUi = isFocusInsideSignalBar
+      ? (activeEl.dataset?.ui ||
+          (typeof activeEl.closest === "function" ? activeEl.closest("[data-ui]")?.dataset?.ui : null) ||
+          null)
+      : null;
     clearEl(objectSignalHost);
     const sigEl = objectCard ? buildObjectSignalBarEl(objectCard) : null;
     if (sigEl) {
       objectSignalHost.hidden = false;
       objectSignalHost.appendChild(sigEl);
+      if (focusedSignalUi) {
+        const escapedUi =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(focusedSignalUi)
+            : focusedSignalUi;
+        const restoreBtn = sigEl.querySelector('[data-ui="' + escapedUi + '"]');
+        if (restoreBtn && typeof restoreBtn.focus === "function") {
+          restoreBtn.focus({ preventScroll: true });
+        }
+      }
     } else {
       objectSignalHost.hidden = true;
     }
@@ -19415,6 +20853,11 @@ async function submitComposer() {
     return;
   }
   state.writeSubmitting = true;
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  if (state.actorActivity) {
+    state.actorActivity.syncDirty = true;
+  }
   state.writeError = null;
   renderModalLayer();
   const targetRealm = state.writeTargetRealmPath || state.activeRealmPath;
@@ -19443,6 +20886,11 @@ async function submitComposer() {
     state.writeError = null;
     closeModal();
     showToast(st("composerSavedToast", targetRealm));
+    state.objectSyncedChangeGen = -1;
+    state.objectSyncedRef = null;
+    if (state.actorActivity) {
+      state.actorActivity.syncDirty = true;
+    }
     await refreshAll();
     if (prevObjRef) {
       const [freshObj] = await Promise.all([
@@ -19450,6 +20898,8 @@ async function submitComposer() {
         loadObjectEntries(prevObjRef, true, { preserveLoadedCount: state.objectEntries.length > 25 }).catch(() => null),
       ]);
       if (freshObj?.refType === "object" && freshObj.card) {
+        state.objectSyncedChangeGen = -1;
+        state.objectSyncedRef = null;
         if (state.selectedObject?.ref === prevObjRef) {
           state.selectedObject = freshObj.card;
         }
@@ -19692,27 +21142,41 @@ function renderModal() {
       const q = String(state.search.q || "").trim();
       const effScope = getEffectiveSearchScope(state.search);
       const isObjectOnly = Boolean(state.search.objectOnly);
+      const treeFresh =
+        typeof isTreeDirectoryFresh === "function"
+          ? isTreeDirectoryFresh()
+          : !state.treeSyncError &&
+            (typeof state.treeSyncedChangeGen !== "number" ||
+              state.treeSyncedChangeGen === (state.serverChangeGen ?? 0));
+      const showInstantGroups = isObjectOnly || effScope === "all";
       const serverStale = !isObjectOnly && isSearchServerStale(state.search);
       const isStale = !isObjectOnly && isSearchResultStale(state.search);
-      const isLoading =
+      const isRecordLoading =
         !isObjectOnly &&
         (state.search.status === "loading" ||
           (serverStale && state.search.status !== "error" && Boolean(state.search.executedQuery)));
-      const showLoadingVisual = isLoading || isStale;
-      loadingBar.classList.toggle("is-loading", showLoadingVisual);
+      const isTreeLoading = showInstantGroups && Boolean(q) && !treeFresh && !state.treeSyncError;
+      const showRecordStaleVisual = isRecordLoading || isStale;
+      loadingBar.classList.toggle("is-loading", showRecordStaleVisual || isTreeLoading);
       syncClearBtn();
 
-      const showInstantGroups = isObjectOnly || effScope === "all";
-      const objMatches = showInstantGroups
+      const objMatches = showInstantGroups && treeFresh
         ? matchVisibleObjectsForPalette(q, isObjectOnly ? 24 : 8)
         : [];
-      const realmMatches = showInstantGroups && !isObjectOnly
+      const realmMatches = showInstantGroups && !isObjectOnly && treeFresh
         ? matchRealmsForPalette(q, 4)
         : [];
-      const pathAliasObj = !isObjectOnly && state.search.pathAliasMatch && state.search.pathAliasMatch.query === q
-        ? state.search.pathAliasMatch.card
-        : null;
-      const items = (!isObjectOnly && !serverStale) ? (state.search.items || []) : [];
+      const pathAliasObj =
+        !isObjectOnly &&
+        !serverStale &&
+        state.search.status !== "error" &&
+        state.search.pathAliasMatch &&
+        state.search.pathAliasMatch.query === q
+          ? state.search.pathAliasMatch.card
+          : null;
+      const items = (!isObjectOnly && !serverStale && state.search.status !== "error")
+        ? (state.search.items || [])
+        : [];
 
       if (!q && items.length === 0) {
         const hint = document.createElement("div");
@@ -19727,12 +21191,40 @@ function renderModal() {
         return;
       }
 
-      if (state.search.error) {
+      const modalTreeErr = showInstantGroups && !treeFresh ? state.treeSyncError : null;
+      if (state.search.error || modalTreeErr) {
         const errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "search-inline-error";
         errBox.setAttribute("role", "alert");
-        errBox.textContent = state.search.error;
+        const errMsg = document.createElement("span");
+        errMsg.textContent = state.search.error || modalTreeErr;
+        errBox.appendChild(errMsg);
+        const needSearchRetry = Boolean(!isObjectOnly && q && (state.search.error || isSearchServerStale(state.search)));
+        if (modalTreeErr || needSearchRetry) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "small-btn";
+          retryBtn.dataset.ui = "search-modal-retry";
+          retryBtn.textContent = st("actorActivityRetry");
+          retryBtn.addEventListener("click", () => {
+            if (modalTreeErr) {
+              state.treeSyncError = null;
+            }
+            if (needSearchRetry) {
+              state.search.error = null;
+              if (state.search.status === "error") state.search.status = "loading";
+            }
+            renderSearchModalBody();
+            if (modalTreeErr && typeof refreshAll === "function") {
+              void refreshAll({ background: true, skipUrlSync: true });
+            }
+            if (needSearchRetry && typeof scheduleGlobalSearch === "function") {
+              scheduleGlobalSearch({ immediate: true, allowSingleChar: true });
+            }
+          });
+          errBox.appendChild(retryBtn);
+        }
         body.appendChild(errBox);
       }
 
@@ -19864,7 +21356,7 @@ function renderModal() {
       // 3. Full-text Live Record Search Results
       if (!isObjectOnly && items.length > 0) {
         const entriesContainer = document.createElement("div");
-        entriesContainer.className = "search-entries-block" + (showLoadingVisual ? " is-stale-loading" : "");
+        entriesContainer.className = "search-entries-block" + (showRecordStaleVisual ? " is-stale-loading" : "");
         if (isStale) {
           entriesContainer.setAttribute("aria-busy", "true");
         }
@@ -19914,7 +21406,7 @@ function renderModal() {
             moreBtn.type = "button";
             moreBtn.className = "load-more-pill";
             moreBtn.dataset.ui = "search-modal-load-more";
-            moreBtn.disabled = state.search.status === "loading-more" || isLoading || isStale;
+            moreBtn.disabled = state.search.status === "loading-more" || isRecordLoading || isStale;
             moreBtn.textContent = state.search.status === "loading-more"
               ? st("loadingMoreEntries")
               : st("searchLoadMore");
@@ -19936,9 +21428,9 @@ function renderModal() {
       } else if (!renderedAny) {
         const none = document.createElement("div");
         none.className = "empty-state";
-        if (isLoading) {
+        if (isRecordLoading || isTreeLoading) {
           none.textContent = st("searchLoading");
-        } else if (state.search.error) {
+        } else if (state.search.error || modalTreeErr) {
           // error alert already rendered above
         } else {
           none.textContent = isObjectOnly
@@ -20753,8 +22245,18 @@ function renderModal() {
       img.dataset.ui = "attachment-preview-img";
       img.alt = filename;
       img.setAttribute("referrerpolicy", "no-referrer");
-      img.addEventListener("error", showStageError, { once: true });
+      const revealImg = () => {
+        if (img.classList) img.classList.remove("is-loading-img");
+      };
+      img.addEventListener("load", revealImg, { once: true });
+      img.addEventListener("error", () => {
+        revealImg();
+        showStageError();
+      }, { once: true });
       img.src = ticket.url;
+      if (!img.complete && img.classList) {
+        img.classList.add("is-loading-img");
+      }
       stage.appendChild(img);
     } else if (mode === "video") {
       stage.classList.add("attachment-stage-video");
@@ -20793,7 +22295,7 @@ function renderModal() {
       stage.dataset.ui = "attachment-markdown-stage";
 
       const loadingEl = document.createElement("div");
-      loadingEl.className = "attachment-preview-md-loading";
+      loadingEl.className = "attachment-preview-md-loading meru-loading-delayed";
       loadingEl.dataset.ui = "attachment-preview-loading";
       loadingEl.textContent = st("attachmentMarkdownLoading");
       stage.appendChild(loadingEl);
@@ -20990,7 +22492,7 @@ function renderModal() {
 
             clearEl(stage);
             const mdWrap = document.createElement("div");
-            mdWrap.className = "attachment-preview-md-body";
+            mdWrap.className = "attachment-preview-md-body meru-panel-enter";
             mdWrap.dataset.ui = "attachment-preview-md-body";
 
             const mdEl = document.createElement("meru-markdown");
@@ -21108,7 +22610,8 @@ function render() {
     document.activeElement &&
     document.activeElement.tagName === "INPUT" &&
     (document.activeElement.dataset?.ui === "realm-entries-search-input" ||
-      document.activeElement.dataset?.ui === "object-stream-search-input")
+      document.activeElement.dataset?.ui === "object-stream-search-input" ||
+      document.activeElement.dataset?.ui === "objects-filter-input")
       ? {
           ui: document.activeElement.dataset.ui,
           start: document.activeElement.selectionStart,
@@ -21136,7 +22639,12 @@ function render() {
 
   const sheet = document.createElement("div");
   sheet.className = "studio-sheet" + (state.inspectorOpen ? "" : " inspector-hidden");
-  sheet.appendChild(buildWorkspace());
+  state.objectsFilterKeepMounted = Boolean(activeScopedInput?.ui === "objects-filter-input");
+  try {
+    sheet.appendChild(buildWorkspace());
+  } finally {
+    state.objectsFilterKeepMounted = false;
+  }
   if (state.inspectorOpen) {
     sheet.appendChild(buildInspector());
   }
@@ -21306,6 +22814,8 @@ window.addEventListener("keydown", (ev) => {
       state.focusedEntry = null;
       state.focusedObjectRef = null;
       state.selectedObject = null;
+      state.objectSyncedChangeGen = -1;
+      state.objectSyncedRef = null;
       state.selectedChain = null;
       if (!state.inspectorPinned) {
         state.inspectorOpen = false;
@@ -21451,6 +22961,8 @@ async function applyUrlStateFromLocation() {
       state.selectedObject = null;
       state.selectedObjectActivePeers = [];
       state.previousObject = null;
+      state.objectSyncedChangeGen = -1;
+      state.objectSyncedRef = null;
       state.focusedObjectRef = null;
     }
   }
@@ -21571,6 +23083,8 @@ async function applyUrlStateFromLocation() {
     state.selectedObject = null;
     state.selectedObjectActivePeers = [];
     state.previousObject = null;
+    state.objectSyncedChangeGen = -1;
+    state.objectSyncedRef = null;
     state.focusedObjectRef = null;
     if (!state.inspectorPinned) state.inspectorOpen = false;
     const triggerUnderlying =
@@ -21648,6 +23162,37 @@ client.pump.subscribe((snap) => {
   if (hasFrames || isReset) {
     const prevServerChangeGen = state.serverChangeGen;
     state.serverChangeGen += 1;
+    if (typeof invalidateObjectMetadataCaches === "function") {
+      invalidateObjectMetadataCaches();
+    } else {
+      const floorSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+      state.objectMetaFloorSeq = Math.max(state.objectMetaFloorSeq || 0, floorSeq);
+      if (state.objectScopeCache instanceof Map) state.objectScopeCache.clear();
+      if (state.objectAliasesCache instanceof Map) state.objectAliasesCache.clear();
+    }
+    if (state.canvasSearch?.active && !state.openEntry && typeof activeCanvasSearchUpdater === "function") {
+      activeCanvasSearchUpdater();
+    }
+    if (state.modal === "search" && typeof activeSearchModalUpdater === "function") {
+      activeSearchModalUpdater();
+    }
+    // Dispatch independent record-search revalidation immediately (never gated behind /v1/tree or /v1/pulse)
+    if (
+      !state.openEntry &&
+      state.canvasSearch?.active &&
+      String(state.canvasSearch.q || "").trim() &&
+      typeof runCanvasSearch === "function"
+    ) {
+      runCanvasSearch({ immediate: true, allowSingleChar: true, background: true });
+    }
+    if (
+      state.modal === "search" &&
+      !state.search?.objectOnly &&
+      String(state.search?.q || "").trim() &&
+      typeof scheduleGlobalSearch === "function"
+    ) {
+      scheduleGlobalSearch({ immediate: true, allowSingleChar: true, background: true });
+    }
     const checkAffects = (target) =>
       typeof framesCouldAffectPreview === "function"
         ? framesCouldAffectPreview(snap.lastFrames, target, isReset)
