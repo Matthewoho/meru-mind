@@ -208,8 +208,8 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
     };
-    expect(pkg.version).toBe("0.9.3");
-    expect(MERU_MIND_VERSION).toBe("0.9.3");
+    expect(pkg.version).toBe("0.9.4");
+    expect(MERU_MIND_VERSION).toBe("0.9.4");
     expect(pkg.devDependencies?.mermaid).toBe("11.17.2");
     expect(pkg.dependencies?.mermaid).toBeUndefined();
 
@@ -300,7 +300,7 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
 
     // Docs & Threat Model synced to v0.9.3
     expect(fs.readFileSync(path.resolve("docs/deployment-and-frontend.md"), "utf8")).toContain(
-      "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.3}",
+      "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.4}",
     );
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain(
       "Opaque-Origin Offline Mermaid Sandbox",

@@ -809,10 +809,10 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.9.3");
-    expect(MERU_MIND_VERSION).toBe("0.9.3");
+    expect(pkg.version).toBe("0.9.4");
+    expect(MERU_MIND_VERSION).toBe("0.9.4");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.3"',
+      'return "0.9.4"',
     );
 
     const homeDir = makeTempDir("meru-v0815-schema-");

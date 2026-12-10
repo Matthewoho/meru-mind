@@ -45,11 +45,11 @@
   --meru-radius: 10px;
   --meru-radius-sheet: 14px;
 
-  --meru-fs-xs: 12px;
-  --meru-fs-sm: 13px;
-  --meru-fs-base: 14px;
-  --meru-fs-md: 16px;
-  --meru-fs-lg: 22px;
+  --meru-fs-xs: 13px;
+  --meru-fs-sm: 14.5px;
+  --meru-fs-base: 15.5px;
+  --meru-fs-md: 17.5px;
+  --meru-fs-lg: 24px;
 
   --meru-font: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
   --meru-mono: "IBM Plex Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -111,7 +111,7 @@ html, body {
   color: var(--meru-fg);
   font-family: var(--meru-font);
   font-size: var(--meru-fs-base);
-  line-height: 1.5;
+  line-height: 1.56;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -350,6 +350,13 @@ button, input, textarea {
   outline-offset: 1px;
 }
 
+:root {
+  --meru-slot-enter-from: 0.8;
+  --meru-stale-start: 1;
+  --meru-slot-from: 0.8;
+  --meru-slot-enter-shift: 4px;
+}
+
 @keyframes meruPanelEnter {
   from {
     opacity: 0;
@@ -461,7 +468,58 @@ button, input, textarea {
 .meru-popover-enter {
   animation: meruPopoverEnter 130ms cubic-bezier(0.16, 1, 0.3, 1);
 }
+.meru-slot-host {
+  position: relative;
+}
+.meru-slot-stale {
+  animation: meruSlotDim 160ms ease-out 100ms both;
+  pointer-events: none;
+  user-select: none;
+}
+.actor-history-body-slot > .meru-slot-stale {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+@keyframes meruSlotDim {
+  from {
+    opacity: var(--meru-stale-start, 1);
+  }
+  to {
+    opacity: 0.5;
+  }
+}
+.meru-slot-loading-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+.meru-slot-loading-overlay.meru-loading-delayed {
+  animation: meruDelayedReveal 140ms ease 220ms both;
+}
+.meru-slot-enter {
+  animation: meruSlotEnter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes meruSlotEnter {
+  from {
+    opacity: var(--meru-slot-from, var(--meru-slot-enter-from));
+    transform: translateY(var(--meru-slot-enter-shift));
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
+  .meru-slot-stale {
+    animation: meruSlotDim 1ms step-end 100ms both;
+  }
+  .meru-slot-enter {
+    animation: none;
+  }
   .meru-icon-switch-thumb,
   .meru-panel-enter,
   .meru-view-enter,
@@ -507,6 +565,9 @@ button, input, textarea {
   }
   .meru-loading-delayed {
     animation: meruDelayedReveal 1ms step-end 120ms both !important;
+  }
+  .meru-slot-loading-overlay.meru-loading-delayed {
+    animation: meruDelayedReveal 1ms step-end 220ms both !important;
   }
   .workspace-nav-progress.is-loading::after {
     width: 100%;
@@ -625,9 +686,23 @@ button, input, textarea {
 }
 
 .sidebar-realm-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+@keyframes meruRealmFadeIn {
+  0% { opacity: 0.42; }
+  100% { opacity: 1; }
+}
+
+.realm-row {
+  transition: background 180ms ease, box-shadow 180ms ease, color 160ms ease, opacity 180ms ease;
+}
+
+.realm-row.active.is-realm-fade-in {
+  animation: meruRealmFadeIn 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .nav-tree-item {
@@ -7444,4 +7519,939 @@ mark.meru-hl {
   .attachment-chip-name {
     max-width: 180px;
   }
+}
+
+
+/* ==================== Liquid Glass Surface Theme (A/B Opt-In) ==================== */
+
+/* 1. Unified Global Surface Tokens (Light Frosted; typography scale stays global on :root) */
+html[data-surface="liquid-glass"] {
+  --meru-radius-sm: 9px;
+  --meru-radius: 13px;
+  --meru-radius-sheet: 18px;
+
+  --meru-frame: #edf1f7;
+  --meru-sheet: rgba(255, 255, 255, 0.64);
+  --meru-surface: rgba(255, 255, 255, 0.72);
+  --meru-surface-subtle: rgba(255, 255, 255, 0.36);
+  --meru-surface-control: rgba(15, 23, 42, 0.048);
+  --meru-surface-hover: rgba(255, 255, 255, 0.56);
+  --meru-surface-active: rgba(255, 255, 255, 0.80);
+  --meru-surface-floating: rgba(252, 254, 255, 0.80);
+
+  --meru-border: rgba(15, 23, 42, 0.085);
+  --meru-border-strong: rgba(15, 23, 42, 0.145);
+  --meru-rule: rgba(15, 23, 42, 0.065);
+  --meru-chip-bg: rgba(15, 23, 42, 0.055);
+
+  --meru-lg-spec-top: rgba(255, 255, 255, 0.86);
+  --meru-lg-spec-rim: rgba(255, 255, 255, 0.72);
+  --meru-lg-glass-pill: rgba(255, 255, 255, 0.86);
+  --meru-lg-glass-pill-shadow: 0 2px 8px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --meru-lg-sheet-shadow: 0 16px 40px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --meru-shadow-float: 0 20px 48px rgba(15, 23, 42, 0.14), 0 3px 10px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+/* 1b. Unified Global Tokens (Dark Obsidian) */
+html[data-theme="dark"][data-surface="liquid-glass"] {
+  --meru-frame: #080a10;
+  --meru-sheet: rgba(19, 23, 33, 0.66);
+  --meru-surface: rgba(255, 255, 255, 0.08);
+  --meru-surface-subtle: rgba(255, 255, 255, 0.035);
+  --meru-surface-control: rgba(255, 255, 255, 0.055);
+  --meru-surface-hover: rgba(255, 255, 255, 0.095);
+  --meru-surface-active: rgba(255, 255, 255, 0.145);
+  --meru-surface-floating: rgba(20, 25, 36, 0.80);
+
+  --meru-border: rgba(255, 255, 255, 0.095);
+  --meru-border-strong: rgba(255, 255, 255, 0.16);
+  --meru-rule: rgba(255, 255, 255, 0.07);
+  --meru-chip-bg: rgba(255, 255, 255, 0.08);
+
+  --meru-fg: #f3f6fb;
+  --meru-fg-secondary: #cfd8e6;
+  --meru-fg-muted: #98a6bc;
+
+  --meru-lg-spec-top: rgba(255, 255, 255, 0.15);
+  --meru-lg-spec-rim: rgba(255, 255, 255, 0.13);
+  --meru-lg-glass-pill: rgba(255, 255, 255, 0.14);
+  --meru-lg-glass-pill-shadow: 0 2px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  --meru-lg-sheet-shadow: 0 20px 48px rgba(0, 0, 0, 0.42), 0 2px 10px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --meru-shadow-float: 0 24px 56px rgba(0, 0, 0, 0.56), 0 3px 12px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+/* 2. Clean Neutral Backdrop & Zero White Scrollbar Corners (Zero Fluorescent Glow) */
+html[data-surface="liquid-glass"] body {
+  background-color: var(--meru-frame);
+  background-image: none;
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] body {
+  background-color: var(--meru-frame);
+  background-image: none;
+}
+
+html[data-surface="liquid-glass"] ::-webkit-scrollbar-corner {
+  background: transparent !important;
+}
+
+html[data-surface="liquid-glass"] .studio-shell,
+html[data-surface="liquid-glass"] .studio-sidebar {
+  background: transparent;
+}
+
+/* 2b. Bottom-Left MindPulse Dock & Drawer — Pure Crystal Light & Dark Shadow Relief */
+html[data-surface="liquid-glass"] .presence-pane {
+  margin: 6px 2px 2px;
+  padding: 9px 7px 7px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  background: rgba(255, 255, 255, 0.56);
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.06),
+    0 8px 20px rgba(0, 0, 0, 0.09),
+    0 20px 40px rgba(0, 0, 0, 0.07),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1.5px 2px rgba(0, 0, 0, 0.07);
+  overflow: hidden;
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .presence-pane {
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(7, 8, 11, 0.82);
+  backdrop-filter: blur(22px) saturate(125%);
+  -webkit-backdrop-filter: blur(22px) saturate(125%);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.80),
+    0 12px 28px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1.5px 2px rgba(0, 0, 0, 0.78);
+}
+
+html[data-surface="liquid-glass"] .presence-pane::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 2;
+  background: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.40) 0%,
+    rgba(255, 255, 255, 0.04) 36%,
+    rgba(0, 0, 0, 0.03) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.06);
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .presence-pane::before {
+  background: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.045) 0%,
+    rgba(255, 255, 255, 0.005) 26%,
+    rgba(0, 0, 0, 0.24) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65);
+}
+
+html[data-surface="liquid-glass"] .presence-pane .presence-header,
+html[data-surface="liquid-glass"] .presence-pane .presence-scroll,
+html[data-surface="liquid-glass"] .presence-pane .presence-empty,
+html[data-surface="liquid-glass"] .presence-pane .presence-section-hint,
+html[data-surface="liquid-glass"] .presence-pane .presence-section-divider {
+  background: transparent !important;
+}
+
+html[data-surface="liquid-glass"] .presence-pane.collapsed {
+  height: 38px;
+  padding: 0 8px;
+}
+
+html[data-surface="liquid-glass"] .presence-pane.is-drawer {
+  inset: 0;
+  margin: 0;
+  padding: 10px 8px 8px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.08),
+    0 14px 32px rgba(0, 0, 0, 0.14),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1.5px 2px rgba(0, 0, 0, 0.08);
+  overflow: hidden;
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .presence-pane.is-drawer {
+  background: rgba(6, 7, 10, 0.90);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.84),
+    0 16px 36px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -1.5px 2px rgba(0, 0, 0, 0.82);
+}
+
+/* 3. WebGL2 Optical Host Layer (.search-trigger, .modal-panel, .presence-pane, .floating-popover) */
+html[data-surface="liquid-glass"] [data-lg-host="1"]:not(.floating-popover):not(.meru-toast):not(.is-drawer) {
+  position: relative;
+}
+
+html[data-surface="liquid-glass"] [data-lg-host="1"] {
+  isolation: isolate;
+}
+
+html[data-surface="liquid-glass"] [data-lg-host="1"] > :not(.lg-canvas-layer) {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-surface="liquid-glass"] [data-lg-host="1"]:not([data-lg-ready="1"]) > .lg-canvas-layer {
+  opacity: 0;
+}
+
+.lg-canvas-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  border-radius: inherit;
+  display: block;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.lg-canvas-layer.lg-canvas-fixed {
+  position: fixed;
+  inset: auto;
+  z-index: 74;
+  pointer-events: none;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+/* 4. Open Borderless Topbar (Zero Glass-on-Glass) + Hero Floating Search Capsule */
+html[data-surface="liquid-glass"] .studio-topbar {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-surface="liquid-glass"] .search-trigger {
+  height: 34px;
+  padding: 0 12px 0 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.56);
+  border: 1px solid var(--meru-lg-spec-rim);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06), inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .search-trigger {
+  background: rgba(24, 29, 42, 0.56);
+  border: 1px solid var(--meru-lg-spec-rim);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.34), inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .search-trigger:hover {
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.10), inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .search-trigger:hover {
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+html[data-surface="liquid-glass"] .meru-icon-btn {
+  border-radius: 9px;
+}
+
+html[data-surface="liquid-glass"] .meru-icon-btn:hover {
+  background: var(--meru-surface-hover);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .meru-icon-btn.active {
+  background: var(--meru-lg-glass-pill);
+  border-color: var(--meru-border);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
+}
+
+/* 5. Main Translucent Glass Sheet, Sidebar Rows, Entries, Rules Banner & Tabs */
+html[data-surface="liquid-glass"] .studio-sheet {
+  background: var(--meru-sheet);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+  border: 1px solid var(--meru-lg-spec-rim);
+  box-shadow: var(--meru-lg-sheet-shadow);
+}
+
+html[data-surface="liquid-glass"] .inspector-col {
+  background: var(--meru-surface-subtle);
+  border-left: 1px solid var(--meru-rule);
+}
+
+html[data-surface="liquid-glass"] .realm-row,
+html[data-surface="liquid-glass"] .sidebar-unfiled-btn {
+  border-radius: 10px;
+  min-height: 32px;
+}
+
+html[data-surface="liquid-glass"] .realm-row:hover,
+html[data-surface="liquid-glass"] .sidebar-unfiled-btn:hover {
+  background: var(--meru-surface-hover);
+}
+
+/* Clean obsidian / frosted active realm highlight with smooth fade-in */
+html[data-surface="liquid-glass"] .realm-row.active,
+html[data-surface="liquid-glass"] .sidebar-unfiled-btn.active {
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 2px 8px rgba(15, 23, 42, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.65);
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .realm-row.active,
+html[data-theme="dark"][data-surface="liquid-glass"] .sidebar-unfiled-btn.active {
+  background: linear-gradient(
+    165deg,
+    rgba(28, 30, 36, 0.88) 0%,
+    rgba(12, 13, 17, 0.92) 60%,
+    rgba(8, 9, 12, 0.96) 100%
+  );
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.54),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -1px 1.5px rgba(0, 0, 0, 0.74),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/* Luminous internal crystal glow on press (:active) — matches Liquid Glass "Play" button feel */
+html[data-surface="liquid-glass"] .search-trigger,
+html[data-surface="liquid-glass"] .topbar-icon-btn,
+html[data-surface="liquid-glass"] .meru-btn,
+html[data-surface="liquid-glass"] .load-more-pill,
+html[data-surface="liquid-glass"] .presence-drawer-btn,
+html[data-surface="liquid-glass"] .small-btn {
+  transition:
+    background 160ms ease,
+    box-shadow 180ms ease,
+    border-color 160ms ease,
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .search-trigger:active,
+html[data-theme="dark"][data-surface="liquid-glass"] .topbar-icon-btn:active,
+html[data-theme="dark"][data-surface="liquid-glass"] .meru-btn:active,
+html[data-theme="dark"][data-surface="liquid-glass"] .load-more-pill:active,
+html[data-theme="dark"][data-surface="liquid-glass"] .presence-drawer-btn:active,
+html[data-theme="dark"][data-surface="liquid-glass"] .small-btn:active {
+  transform: scale(0.965);
+  background: radial-gradient(
+    ellipse at 50% 45%,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(215, 224, 238, 0.20) 58%,
+    rgba(160, 172, 192, 0.14) 100%
+  ) !important;
+  border-color: rgba(255, 255, 255, 0.42) !important;
+  box-shadow:
+    0 0 22px rgba(255, 255, 255, 0.18),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.52),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.22),
+    inset 0 0 14px rgba(255, 255, 255, 0.18) !important;
+}
+
+html[data-surface="liquid-glass"]:not([data-theme="dark"]) .search-trigger:active,
+html[data-surface="liquid-glass"]:not([data-theme="dark"]) .topbar-icon-btn:active,
+html[data-surface="liquid-glass"]:not([data-theme="dark"]) .meru-btn:active,
+html[data-surface="liquid-glass"]:not([data-theme="dark"]) .load-more-pill:active,
+html[data-surface="liquid-glass"]:not([data-theme="dark"]) .presence-drawer-btn:active,
+html[data-surface="liquid-glass"]:not([data-theme="dark"]) .small-btn:active {
+  transform: scale(0.965);
+  background: rgba(255, 255, 255, 0.92) !important;
+  box-shadow:
+    0 0 18px rgba(255, 255, 255, 0.65),
+    inset 0 1.5px 1px rgba(255, 255, 255, 1),
+    inset 0 0 12px rgba(255, 255, 255, 0.55) !important;
+}
+
+
+html[data-surface="liquid-glass"] .studio-entry-row {
+  border-radius: 12px;
+  padding: 14px 12px;
+  margin: 2px 0;
+  border-bottom-color: var(--meru-rule);
+  transition: background 140ms ease, box-shadow 140ms ease;
+}
+
+html[data-surface="liquid-glass"] .studio-entry-row:hover {
+  background: var(--meru-surface-hover);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .studio-entry-row.selected {
+  background: var(--meru-data-tint);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top), inset 0 0 0 1px var(--meru-border);
+}
+
+html[data-surface="liquid-glass"] .rules-whisper-banner {
+  border-radius: 12px;
+  border: 1px solid var(--meru-border);
+  background: var(--meru-surface-subtle);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .rules-whisper-toggle {
+  padding: 10px 14px;
+}
+
+html[data-surface="liquid-glass"] .rules-whisper-list {
+  background: transparent;
+  border-top: 1px solid var(--meru-rule);
+}
+
+html[data-surface="liquid-glass"] .tab-bar {
+  border-bottom: 1px solid var(--meru-rule);
+}
+
+html[data-surface="liquid-glass"] .tab-bar.has-ink .tab-ink {
+  height: 2.5px;
+  border-radius: 999px;
+  box-shadow: 0 1px 8px rgba(94, 106, 210, 0.28);
+}
+
+html[data-surface="liquid-glass"] .tab-count {
+  font-size: 12px;
+  padding: 1px 7px;
+  background: var(--meru-surface-control);
+  border: 1px solid var(--meru-rule);
+}
+
+html[data-surface="liquid-glass"] .kind-filter-btn {
+  height: 29px;
+  padding: 0 12px;
+  border-radius: 999px;
+}
+
+html[data-surface="liquid-glass"] .kind-filter-btn:hover {
+  background: var(--meru-surface-hover);
+}
+
+html[data-surface="liquid-glass"] .kind-filter-btn.active {
+  background: var(--meru-lg-glass-pill);
+  border-color: var(--meru-border);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
+}
+
+html[data-surface="liquid-glass"] .entries-search-input {
+  height: 31px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--meru-surface-subtle);
+  border: 1px solid var(--meru-border);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+
+html[data-surface="liquid-glass"] .entries-search-input:focus {
+  background: var(--meru-surface);
+  border-color: var(--meru-border-strong);
+  box-shadow: 0 0 0 3px var(--meru-data-tint), inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .meru-icon-switch {
+  border-radius: 999px;
+  padding: 2px;
+}
+
+html[data-surface="liquid-glass"] .meru-icon-switch-thumb {
+  border-radius: 999px;
+  background: var(--meru-lg-glass-pill);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
+}
+
+html[data-surface="liquid-glass"] .meru-icon-switch-btn {
+  border-radius: 999px;
+}
+
+html[data-surface="liquid-glass"] .peer-chip,
+html[data-surface="liquid-glass"] .search-objects-only-chip,
+html[data-surface="liquid-glass"] .canvas-search-query-chip,
+html[data-surface="liquid-glass"] .canvas-search-entity-chip {
+  background: var(--meru-surface-subtle);
+  border: 1px solid var(--meru-border);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .peer-chip:hover,
+html[data-surface="liquid-glass"] .search-objects-only-chip:hover,
+html[data-surface="liquid-glass"] .canvas-search-query-chip:hover,
+html[data-surface="liquid-glass"] .canvas-search-entity-chip:hover {
+  background: var(--meru-surface-hover);
+  border-color: var(--meru-border-strong);
+}
+
+/* 6. Floating Popovers & Dropdown Lists: True WebGL2 Liquid Glass (Zero Overflow / Zero White Corner) */
+html[data-surface="liquid-glass"] #meru-popover-layer > .floating-popover,
+html[data-surface="liquid-glass"] .floating-popover {
+  border-radius: 16px;
+  overflow-x: hidden !important;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--meru-border-strong) transparent;
+  background: rgba(252, 254, 255, 0.80);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 20px 50px rgba(15, 23, 42, 0.14),
+    0 3px 10px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.04);
+  padding: 10px;
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] #meru-popover-layer > .floating-popover,
+html[data-theme="dark"][data-surface="liquid-glass"] .floating-popover {
+  background: rgba(20, 25, 36, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 24px 56px rgba(0, 0, 0, 0.56),
+    0 4px 12px rgba(0, 0, 0, 0.30),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.24);
+}
+
+html[data-surface="liquid-glass"] .floating-popover::-webkit-scrollbar {
+  width: 4px;
+  height: 0;
+}
+
+html[data-surface="liquid-glass"] .floating-popover::-webkit-scrollbar-track,
+html[data-surface="liquid-glass"] .floating-popover::-webkit-scrollbar-corner {
+  background: transparent !important;
+}
+
+html[data-surface="liquid-glass"] .floating-popover::-webkit-scrollbar-thumb {
+  background: var(--meru-border-strong);
+  border-radius: 999px;
+}
+
+html[data-surface="liquid-glass"] .realm-picker-trigger {
+  border-radius: 999px;
+  background: var(--meru-surface-subtle);
+  border: 1px solid var(--meru-border);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .realm-picker-trigger:hover {
+  background: var(--meru-surface-hover);
+  border-color: var(--meru-border-strong);
+}
+
+html[data-surface="liquid-glass"] .menu-item {
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+html[data-surface="liquid-glass"] .menu-item:hover {
+  background: var(--meru-surface-hover);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .popover-session-item {
+  padding: 9px 10px;
+  border-radius: 10px;
+  border-top-color: var(--meru-rule);
+}
+
+html[data-surface="liquid-glass"] .popover-session-item:hover {
+  background: var(--meru-surface-hover);
+}
+
+/* 6b. Apple iOS 26 / Tactile Liquid Glass Toggle Switches & Glass Checkboxes */
+html[data-surface="liquid-glass"] .history-toggle {
+  gap: 8px;
+  color: var(--meru-fg-secondary);
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: rgba(15, 23, 42, 0.13);
+  box-shadow:
+    inset 0 1px 3px rgba(15, 23, 42, 0.18),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.45);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .history-toggle input[type="checkbox"] {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 4px rgba(0, 0, 0, 0.42),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.10);
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.98) 0%,
+    rgba(241, 246, 255, 0.90) 56%,
+    rgba(224, 234, 250, 0.94) 100%
+  );
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.24),
+    0 0.5px 1.5px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0.5px rgba(255, 255, 255, 1),
+    inset 0 -1px 1px rgba(15, 23, 42, 0.10);
+  transition:
+    transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    width 180ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 200ms ease;
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"]:checked {
+  border-color: rgba(94, 106, 210, 0.55);
+  background: linear-gradient(135deg, rgba(94, 106, 210, 0.92), rgba(79, 134, 247, 0.92));
+  box-shadow:
+    inset 0 1px 3px rgba(15, 23, 42, 0.18),
+    0 0 12px rgba(94, 106, 210, 0.28);
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"]:checked::after {
+  transform: translateX(12px);
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"]:active::after {
+  width: 27px;
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"]:checked:active::after {
+  transform: translateX(9px);
+  width: 27px;
+}
+
+html[data-surface="liquid-glass"] .history-toggle input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 2px;
+}
+
+/* Profile Private-Browsing Switch -> Matching Liquid Glass Switch */
+html[data-surface="liquid-glass"] .profile-switch-track {
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: rgba(15, 23, 42, 0.13);
+  box-shadow:
+    inset 0 1px 3px rgba(15, 23, 42, 0.18),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.45);
+  transition: background 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
+}
+
+html[data-theme="dark"][data-surface="liquid-glass"] .profile-switch-track {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.13);
+  box-shadow:
+    inset 0 1px 4px rgba(0, 0, 0, 0.42),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.10);
+}
+
+html[data-surface="liquid-glass"] .profile-switch-track.is-on {
+  border-color: rgba(94, 106, 210, 0.55);
+  background: linear-gradient(135deg, rgba(94, 106, 210, 0.92), rgba(79, 134, 247, 0.92));
+  box-shadow:
+    inset 0 1px 3px rgba(15, 23, 42, 0.18),
+    0 0 12px rgba(94, 106, 210, 0.28);
+}
+
+html[data-surface="liquid-glass"] .profile-switch-thumb {
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.98) 0%,
+    rgba(241, 246, 255, 0.90) 56%,
+    rgba(224, 234, 250, 0.94) 100%
+  );
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.24),
+    0 0.5px 1.5px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0.5px rgba(255, 255, 255, 1),
+    inset 0 -1px 1px rgba(15, 23, 42, 0.10);
+  transition:
+    transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    width 180ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+html[data-surface="liquid-glass"] .profile-switch-track.is-on .profile-switch-thumb {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.99) 0%,
+    rgba(243, 248, 255, 0.92) 56%,
+    rgba(226, 236, 252, 0.95) 100%
+  );
+  transform: translateX(12px);
+}
+
+html[data-surface="liquid-glass"] .profile-stealth-item:active .profile-switch-thumb {
+  width: 27px;
+}
+
+html[data-surface="liquid-glass"] .profile-stealth-item:active .profile-switch-track.is-on .profile-switch-thumb {
+  transform: translateX(9px);
+  width: 27px;
+}
+
+/* Batch Multi-Select Row Checkboxes -> Crisp Rounded Liquid Glass Checkboxes */
+html[data-surface="liquid-glass"] [data-ui="unfiled-select-all"],
+html[data-surface="liquid-glass"] [data-ui="unfiled-row-checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1px solid var(--meru-border-strong);
+  background: var(--meru-surface-control);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.10), inset 0 1px 0 var(--meru-lg-spec-top);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+html[data-surface="liquid-glass"] [data-ui="unfiled-select-all"]:checked,
+html[data-surface="liquid-glass"] [data-ui="unfiled-select-all"]:indeterminate,
+html[data-surface="liquid-glass"] [data-ui="unfiled-row-checkbox"]:checked {
+  border-color: rgba(94, 106, 210, 0.65);
+  background: linear-gradient(135deg, rgba(94, 106, 210, 0.94), rgba(79, 134, 247, 0.94));
+  box-shadow: 0 2px 6px rgba(94, 106, 210, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+html[data-surface="liquid-glass"] [data-ui="unfiled-select-all"]:checked::after,
+html[data-surface="liquid-glass"] [data-ui="unfiled-row-checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 2px;
+  width: 4.5px;
+  height: 8.5px;
+  border: solid #ffffff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(42deg);
+}
+
+html[data-surface="liquid-glass"] [data-ui="unfiled-select-all"]:indeterminate::after {
+  content: "";
+  position: absolute;
+  left: 3.5px;
+  top: 6.5px;
+  width: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: #ffffff;
+}
+
+/* 7. Modals (⌘K Search, Settings, Composer): Unified Glass Shell + Cohesive Internal Controls */
+html[data-surface="liquid-glass"] .modal-backdrop {
+  background: rgba(8, 10, 16, 0.32);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+html[data-surface="liquid-glass"] .modal-panel {
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--meru-surface-floating);
+  border: 1px solid var(--meru-lg-spec-rim);
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  box-shadow: var(--meru-shadow-float);
+}
+
+html[data-surface="liquid-glass"] .search-header,
+html[data-surface="liquid-glass"] .composer-header {
+  border-bottom: 1px solid var(--meru-rule);
+  background: transparent;
+}
+
+html[data-surface="liquid-glass"] .search-filter-bar,
+html[data-surface="liquid-glass"] .search-modal-footer,
+html[data-surface="liquid-glass"] .composer-footer {
+  background: var(--meru-surface-subtle);
+  border-color: var(--meru-rule);
+}
+
+/* Unified Segmented Glass Pill Controls inside Modals & Settings */
+html[data-surface="liquid-glass"] .search-pill-group,
+html[data-surface="liquid-glass"] .meru-choice-group,
+html[data-surface="liquid-glass"] .kind-switcher {
+  padding: 3px;
+  gap: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--meru-border);
+  background: var(--meru-surface-control);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+html[data-surface="liquid-glass"] .search-pill-btn,
+html[data-surface="liquid-glass"] .meru-choice-btn,
+html[data-surface="liquid-glass"] .kind-switcher-btn {
+  border-radius: 999px;
+  padding: 0 11px;
+  height: 27px;
+  line-height: 27px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+html[data-surface="liquid-glass"] .search-pill-btn.active,
+html[data-surface="liquid-glass"] .meru-choice-btn.active,
+html[data-surface="liquid-glass"] .kind-switcher-btn.active {
+  background: var(--meru-lg-glass-pill);
+  color: var(--meru-fg);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
+}
+
+html[data-surface="liquid-glass"] .search-icon-toggle {
+  border-radius: 999px;
+  width: 28px;
+  height: 28px;
+}
+
+html[data-surface="liquid-glass"] .search-icon-toggle.active {
+  background: var(--meru-lg-glass-pill);
+  border-color: var(--meru-border);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
+}
+
+html[data-surface="liquid-glass"] .search-result-row {
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+html[data-surface="liquid-glass"] .search-result-row:hover,
+html[data-surface="liquid-glass"] .search-result-row.is-active {
+  background: var(--meru-surface-hover);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .search-result-row.is-active {
+  box-shadow: inset 2px 0 0 var(--meru-data-hue), inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+/* Soft Recessed Frosted Empty State (Zero Dashed Flat Boxes) */
+html[data-surface="liquid-glass"] .empty-state {
+  padding: 20px 18px;
+  border: 1px solid var(--meru-rule);
+  border-radius: 14px;
+  background: var(--meru-surface-subtle);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+  color: var(--meru-fg-muted);
+}
+
+/* Unified Glass Micro-Chips, Kbd Badges & Buttons */
+html[data-surface="liquid-glass"] .kbd-hint,
+html[data-surface="liquid-glass"] .search-footer-kbd {
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--meru-border);
+  background: var(--meru-surface-control);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .realm-peers-label,
+html[data-surface="liquid-glass"] .peer-chip-age,
+html[data-surface="liquid-glass"] .composer-kbd {
+  font-size: 12px;
+}
+
+html[data-surface="liquid-glass"] .meru-btn,
+html[data-surface="liquid-glass"] .search-promote-btn {
+  border-radius: 999px;
+  height: 32px;
+  padding: 0 14px;
+  background: var(--meru-surface);
+  border: 1px solid var(--meru-border-strong);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+
+html[data-surface="liquid-glass"] .meru-btn.primary {
+  background: var(--meru-accent);
+  color: var(--meru-accent-fg);
+  border-color: transparent;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+html[data-surface="liquid-glass"] .settings-nav-btn {
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+html[data-surface="liquid-glass"] .settings-nav-btn.active {
+  background: var(--meru-lg-glass-pill);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
+}
+
+html[data-surface="liquid-glass"] .composer-supersedes-bar {
+  border-radius: 10px;
+  background: var(--meru-surface-subtle);
+  border: 1px solid var(--meru-border);
+}
+
+html[data-surface="liquid-glass"] .meru-toast.show {
+  border-radius: 999px;
+  background: rgba(18, 22, 32, 0.78);
+  color: #f7f8f8;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(22px) saturate(175%);
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.20);
+}
+
+/* Once WebGL2 renders the optical surface, drop opaque host background while preserving native overflow & shadow */
+html[data-surface="liquid-glass"] [data-lg-ready="1"] {
+  background: transparent !important;
+  border-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-surface="liquid-glass"] [data-ui="surface-toggle"].active {
+  color: var(--meru-data-hue);
+  background: var(--meru-data-tint);
+  border-color: var(--meru-border);
 }

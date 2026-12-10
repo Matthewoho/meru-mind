@@ -391,7 +391,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     expect(healthRes.status).toBe(200);
     const healthJson = (await healthRes.json()) as { ok: boolean; version: string };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.3");
+    expect(healthJson.version).toBe("0.9.4");
 
     const rootRealm = srv1.engine.db.getRealmByPath(srv1.orgId, "/")!;
     const legacyRec = await srv1.engine.ledger.appendRecord({
@@ -515,7 +515,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
 
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.3");
+    expect(cliVer.stdout.trim()).toContain("0.9.4");
 
     const skillLines = fs
       .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
@@ -608,14 +608,14 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       expect(propKeys).not.toContain("attach");
     }
 
-    // 1e. Version 0.9.3 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, ARCHITECTURE, THREAT_MODEL, READMEs & OSS check
+    // 1e. Version 0.9.4 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, ARCHITECTURE, THREAT_MODEL, READMEs & OSS check
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.9.3");
-    expect(MERU_MIND_VERSION).toBe("0.9.3");
+    expect(pkg.version).toBe("0.9.4");
+    expect(MERU_MIND_VERSION).toBe("0.9.4");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.3"',
+      'return "0.9.4"',
     );
     for (const rel of [
       "deploy/docker-compose.yml",
@@ -625,7 +625,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     ]) {
       const txt = fs.readFileSync(path.resolve(rel), "utf8");
       expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.3}",
+        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.4}",
       );
       expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.2");
       expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.1");

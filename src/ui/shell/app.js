@@ -411,9 +411,14 @@ const VOCAB = {
     language: "Language",
     languageDesc: "Switch interface language between English and Simplified Chinese.",
     themeTitle: "Theme",
-    themeDesc: "Monochromatic two-tone light or dark liquid glass.",
+    themeDesc: "Monochromatic two-tone light or dark theme.",
     themeLight: "Light",
     themeDark: "Dark",
+    surfaceTitle: "Surface Material",
+    surfaceDesc: "A/B compare standard UI with real-time WebGL2 optical liquid glass on floating surfaces.",
+    surfaceStandard: "Standard",
+    surfaceLiquidGlass: "Liquid Glass",
+    surfaceToggleTooltip: (on) => (on ? "Liquid Glass ON (click for Standard)" : "Surface: Standard (click for Liquid Glass)"),
     transportTitle: "Realtime Transport",
     transportDesc: "WebSocket primary with automatic Long-Poll fallback.",
     sessionScopeTitle: "Session Scope",
@@ -1001,9 +1006,14 @@ const VOCAB = {
     language: "界面语言",
     languageDesc: "在英文与简体中文之间切换界面文案。",
     themeTitle: "外观主题",
-    themeDesc: "单色调浅色 / 深色液态玻璃主题。",
-    themeLight: "浅色液态玻璃",
-    themeDark: "深色液态玻璃",
+    themeDesc: "单色调浅色 / 深色主题。",
+    themeLight: "浅色",
+    themeDark: "深色",
+    surfaceTitle: "界面材质（A/B）",
+    surfaceDesc: "一键在标准平面与实时 WebGL2 光学液态玻璃之间对比切换。",
+    surfaceStandard: "标准",
+    surfaceLiquidGlass: "液态玻璃",
+    surfaceToggleTooltip: (on) => (on ? "液态玻璃已开启（点击切回标准）" : "界面材质：标准（点击开启液态玻璃）"),
     transportTitle: "实时传输",
     transportDesc: "优先 WebSocket，不可用时自动降级长轮询。",
     sessionScopeTitle: "会话权限",
@@ -1301,6 +1311,7 @@ const ICONS = {
   refresh: () => makeSvg(["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"], 15),
   panelLeft: () => makeSvg(["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z", "M9 3v18"], 15),
   panelRight: () => makeSvg(["M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Z", "M15 3v18"], 15),
+  liquidGlass: () => makeSvg(["M12 2.7l5.65 5.65a8 8 0 1 1-11.3 0Z", "M9.5 14.5a3.2 3.2 0 0 0 3 2"], 15),
   settings: () => makeSvg([
     "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
     "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z",
@@ -3524,17 +3535,31 @@ function createChoiceGroup({ ariaLabel, options, activeKey, onChange, uiId }) {
     btn.className = "meru-choice-btn" + (isSelected ? " active" : "");
     btn.setAttribute("role", "radio");
     btn.setAttribute("aria-checked", String(isSelected));
+    btn.tabIndex = isSelected ? 0 : -1;
     btn.dataset.choice = opt.key;
     btn.textContent = opt.label;
-    btn.addEventListener("click", () => {
-      if (opt.key === currentKey) return;
-      currentKey = opt.key;
+    const selectOption = (nextKey, moveFocus = false) => {
+      if (nextKey === currentKey) return;
+      currentKey = nextKey;
       for (const b of btns) {
         const act = b.dataset.choice === currentKey;
         b.classList.toggle("active", act);
         b.setAttribute("aria-checked", String(act));
+        b.tabIndex = act ? 0 : -1;
+        if (act && moveFocus && typeof b.focus === "function") b.focus();
       }
-      onChange(opt.key);
+      onChange(nextKey);
+    };
+    btn.addEventListener("click", () => selectOption(opt.key, false));
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowRight" || ev.key === "ArrowDown" || ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const curIdx = btns.indexOf(btn);
+        if (curIdx < 0 || btns.length === 0) return;
+        const step = (ev.key === "ArrowRight" || ev.key === "ArrowDown") ? 1 : -1;
+        const nextBtn = btns[(curIdx + step + btns.length) % btns.length];
+        if (nextBtn && nextBtn.dataset.choice) selectOption(nextBtn.dataset.choice, true);
+      }
     });
     btns.push(btn);
     group.appendChild(btn);
@@ -3553,6 +3578,16 @@ const savedTheme = (() => {
   }
 })();
 document.documentElement.dataset.theme = savedTheme;
+
+const SURFACE_STORAGE_KEY = "meru-studio-surface";
+const savedSurface = (() => {
+  try {
+    return localStorage.getItem(SURFACE_STORAGE_KEY) === "standard" ? "standard" : "liquid-glass";
+  } catch {
+    return "liquid-glass";
+  }
+})();
+document.documentElement.dataset.surface = savedSurface;
 
 const SIDEBAR_WIDTH_STORAGE_KEY = "meru-studio-sidebar-w";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "meru-studio-sidebar-collapsed";
@@ -3881,6 +3916,39 @@ function applyTheme(theme) {
     if (el !== activeStudioMarkdownEl && typeof el.setTheme === "function") {
       el.setTheme(normalized);
     }
+  }
+  if (typeof liquidGlassRuntime !== "undefined" && liquidGlassRuntime) {
+    liquidGlassRuntime.markDirty(true);
+  }
+}
+
+function getCurrentSurface() {
+  return document.documentElement.dataset.surface === "standard" ? "standard" : "liquid-glass";
+}
+
+function applySurface(surface) {
+  const normalized = surface === "liquid-glass" ? "liquid-glass" : "standard";
+  document.documentElement.dataset.surface = normalized;
+  try {
+    localStorage.setItem(SURFACE_STORAGE_KEY, normalized);
+  } catch {
+    // ignore storage failures
+  }
+  if (typeof liquidGlassRuntime !== "undefined" && liquidGlassRuntime) {
+    if (normalized === "liquid-glass") {
+      liquidGlassRuntime.enable();
+    } else {
+      liquidGlassRuntime.disable();
+    }
+  }
+  const btn = document.querySelector('[data-ui="surface-toggle"]');
+  if (btn) {
+    const isOn = normalized === "liquid-glass";
+    const tip = st("surfaceToggleTooltip", isOn);
+    btn.classList.toggle("active", isOn);
+    btn.setAttribute("aria-pressed", String(isOn));
+    btn.setAttribute("aria-label", st("surfaceLiquidGlass"));
+    btn.title = tip;
   }
 }
 
@@ -6235,8 +6303,372 @@ function normalizeActorKey(raw) {
   return String(raw || "").trim().normalize("NFC").toLowerCase();
 }
 
+/* ==================== Smooth Slot Controller (Single-Layer Luminance Continuity) ==================== */
+
+const SmoothSlots = (() => {
+  const registry = new Set();
+
+  function isReducedMotion() {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  }
+
+  function readCssEnterCeiling() {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.getComputedStyle === "function" &&
+      typeof document !== "undefined" &&
+      document.documentElement
+    ) {
+      try {
+        const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--meru-slot-enter-from");
+        const parsed = Number.parseFloat(raw);
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+          return parsed;
+        }
+      } catch {
+        // ignore in mock DOM
+      }
+    }
+    return 0.8;
+  }
+
+  function sanitizeStaleSubtree(node) {
+    if (!node || typeof node !== "object") return;
+    if (node.dataset && node.dataset.ui) {
+      const prevUi = node.dataset.ui;
+      if (typeof node.setAttribute === "function") {
+        node.setAttribute("data-stale-ui", prevUi);
+      } else {
+        node.dataset.staleUi = prevUi;
+      }
+      if (typeof node.removeAttribute === "function") {
+        node.removeAttribute("data-ui");
+      }
+      delete node.dataset.ui;
+    } else if (typeof node.getAttribute === "function") {
+      const prevUi = node.getAttribute("data-ui");
+      if (prevUi) {
+        if (typeof node.setAttribute === "function") node.setAttribute("data-stale-ui", prevUi);
+        if (typeof node.removeAttribute === "function") node.removeAttribute("data-ui");
+      }
+    }
+    if (typeof node.removeAttribute === "function") {
+      node.removeAttribute("data-entry-id");
+      node.removeAttribute("data-list-entry-id");
+      node.removeAttribute("id");
+    }
+    if (node.dataset) {
+      if ("entryId" in node.dataset) delete node.dataset.entryId;
+      if ("listEntryId" in node.dataset) delete node.dataset.listEntryId;
+    }
+    if ("id" in node && node.id) {
+      node.id = "";
+    }
+    if ("tabIndex" in node && typeof node.tabIndex === "number" && node.tabIndex >= 0) {
+      node.tabIndex = -1;
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+      node.disabled = true;
+      if (typeof node.setAttribute === "function") node.setAttribute("disabled", "");
+    }
+    if (node.classList) {
+      node.classList.remove("meru-panel-enter");
+      node.classList.remove("meru-slot-enter");
+    }
+    if (node.style && typeof node.style.removeProperty === "function") {
+      node.style.removeProperty("--meru-slot-from");
+    }
+    const kids = Array.from(node.children || node.childNodes || []);
+    for (const child of kids) {
+      sanitizeStaleSubtree(child);
+    }
+  }
+
+  function applySlotEnter(el, fromOpacity) {
+    if (!el || !el.classList) return;
+    el.classList.remove("meru-panel-enter");
+    el.classList.remove("meru-slot-enter");
+    if (isReducedMotion()) {
+      if (el.style && typeof el.style.removeProperty === "function") {
+        el.style.removeProperty("--meru-slot-from");
+      }
+      return;
+    }
+    const ceiling = readCssEnterCeiling();
+    if (ceiling >= 0.98) {
+      if (el.style && typeof el.style.removeProperty === "function") {
+        el.style.removeProperty("--meru-slot-from");
+      }
+      return;
+    }
+    const clampedFrom =
+      typeof fromOpacity === "number" && Number.isFinite(fromOpacity)
+        ? Math.max(0.45, Math.min(fromOpacity, ceiling))
+        : ceiling;
+    if (el.style && typeof el.style.setProperty === "function") {
+      el.style.setProperty("--meru-slot-from", String(Number(clampedFrom.toFixed(3))));
+    }
+    void el.offsetWidth;
+    el.classList.add("meru-panel-enter");
+    el.classList.add("meru-slot-enter");
+  }
+
+  function pruneDisconnected() {
+    for (const ctrl of Array.from(registry)) {
+      if (!ctrl || !ctrl.slotEl || ctrl.slotEl.isConnected === false) {
+        if (ctrl && typeof ctrl.clearImmediate === "function") {
+          ctrl.clearImmediate();
+        }
+        registry.delete(ctrl);
+      }
+    }
+  }
+
+  function failClosedAll() {
+    for (const ctrl of Array.from(registry)) {
+      if (!ctrl || !ctrl.slotEl) {
+        registry.delete(ctrl);
+        continue;
+      }
+      ctrl.clearImmediate();
+      registry.delete(ctrl);
+    }
+  }
+
+  function create(slotEl, config = {}) {
+    pruneDisconnected();
+    if (slotEl && slotEl._meruSmoothSlot) {
+      if (typeof config.onRelease === "function") slotEl._meruSmoothSlot._onRelease = config.onRelease;
+      return slotEl._meruSmoothSlot;
+    }
+
+    const ctrl = {
+      slotEl,
+      _onRelease: typeof config.onRelease === "function" ? config.onRelease : null,
+
+      getStaleEl() {
+        if (!slotEl) return null;
+        const kids = Array.from(slotEl.children || slotEl.childNodes || []);
+        for (const k of kids) {
+          if (k && ((k.dataset && k.dataset.meruStale === "1") || (typeof k.getAttribute === "function" && k.getAttribute("data-meru-stale") === "1"))) {
+            return k;
+          }
+        }
+        return null;
+      },
+
+      hasStale() {
+        return Boolean(this.getStaleEl());
+      },
+
+      readStaleOpacity() {
+        const staleEl = this.getStaleEl();
+        if (!staleEl) return 1;
+        if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+          try {
+            const raw = window.getComputedStyle(staleEl).opacity;
+            const parsed = Number.parseFloat(raw);
+            if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1) {
+              return parsed;
+            }
+          } catch {
+            // ignore in fake DOM
+          }
+        }
+        return 1;
+      },
+
+      freeze() {
+        if (!slotEl) return null;
+        const existing = this.getStaleEl();
+        if (existing) return existing;
+
+        const kids = Array.from(slotEl.children || slotEl.childNodes || []);
+        const contentKids = kids.filter((k) => {
+          if (!k) return false;
+          const ui = (k.dataset && k.dataset.ui) || (typeof k.getAttribute === "function" ? k.getAttribute("data-ui") : "") || "";
+          const isLoadingMarker =
+            (k.dataset && k.dataset.meruSlotLoading === "1") ||
+            ui === "realm-entries-loading" ||
+            ui === "realm-search-loading" ||
+            ui === "object-stream-loading" ||
+            ui === "object-search-loading" ||
+            ui === "actor-history-loading" ||
+            ui === "realm-entries-error" ||
+            ui === "realm-search-error" ||
+            ui === "object-stream-error" ||
+            ui === "object-search-error" ||
+            ui === "actor-history-error";
+          return !isLoadingMarker;
+        });
+        if (contentKids.length === 0) {
+          if (this._onRelease) registry.add(ctrl);
+          return null;
+        }
+
+        let liveOpacity = 1;
+        if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+          for (const child of contentKids) {
+            try {
+              const raw = window.getComputedStyle(child).opacity;
+              const parsed = Number.parseFloat(raw);
+              if (Number.isFinite(parsed) && parsed > 0 && parsed < liveOpacity) {
+                liveOpacity = parsed;
+              }
+            } catch {
+              // ignore in fake DOM
+            }
+          }
+        }
+        liveOpacity = Math.max(0.45, Math.min(1, liveOpacity));
+
+        if (slotEl.classList) slotEl.classList.add("meru-slot-host");
+        const staleWrap = document.createElement("div");
+        staleWrap.className = "meru-slot-stale";
+        staleWrap.dataset.meruStale = "1";
+        staleWrap.inert = true;
+        if (liveOpacity < 0.99 && staleWrap.style && typeof staleWrap.style.setProperty === "function") {
+          staleWrap.style.setProperty("--meru-stale-start", String(Number(liveOpacity.toFixed(3))));
+        }
+        if (typeof staleWrap.setAttribute === "function") {
+          staleWrap.setAttribute("inert", "");
+          staleWrap.setAttribute("aria-hidden", "true");
+        }
+        for (const child of contentKids) {
+          if (typeof slotEl.removeChild === "function" && child.parentNode === slotEl) {
+            slotEl.removeChild(child);
+          }
+          const frozenNode = typeof child.cloneNode === "function" ? child.cloneNode(true) : child;
+          sanitizeStaleSubtree(frozenNode);
+          staleWrap.appendChild(frozenNode);
+        }
+        slotEl.appendChild(staleWrap);
+        registry.add(ctrl);
+        return staleWrap;
+      },
+
+      showLoading(loadingEl) {
+        if (!slotEl || !loadingEl) return;
+        const staleEl = this.getStaleEl();
+        const kids = Array.from(slotEl.children || slotEl.childNodes || []);
+        for (const k of kids) {
+          if (k !== staleEl && typeof slotEl.removeChild === "function") {
+            slotEl.removeChild(k);
+          }
+        }
+        loadingEl.dataset.meruSlotLoading = "1";
+        if (staleEl && loadingEl.classList) {
+          loadingEl.classList.add("meru-slot-loading-overlay");
+        }
+        slotEl.appendChild(loadingEl);
+        registry.add(ctrl);
+      },
+
+      commit(nodes, commitOpts = {}) {
+        pruneDisconnected();
+        if (!slotEl) return null;
+        const mode = commitOpts.mode || "silent"; // "replace" | "append" | "silent"
+        const scrollEl = commitOpts.scrollEl || null;
+        const fromOpacity = this.readStaleOpacity();
+        const keepTop =
+          commitOpts.prevScrollTop !== undefined && commitOpts.prevScrollTop !== null
+            ? commitOpts.prevScrollTop
+            : (scrollEl ? scrollEl.scrollTop : null);
+
+        // Step 1-2: Mount rows + pagination footer while minHeight hold is STILL active
+        clearEl(slotEl);
+        const listNodes = Array.isArray(nodes) ? nodes.filter(Boolean) : (nodes ? [nodes] : []);
+        for (const n of listNodes) {
+          slotEl.appendChild(n);
+        }
+
+        // Step 3: Remove from active registry, release height/busy hold & strip residual enter classes
+        registry.delete(ctrl);
+        if (this._onRelease) {
+          this._onRelease();
+        }
+        const target = commitOpts.enterTarget || listNodes[0] || null;
+        if (slotEl.classList) {
+          slotEl.classList.remove("meru-panel-enter");
+          slotEl.classList.remove("meru-slot-enter");
+        }
+        if (target && target.classList) {
+          target.classList.remove("meru-panel-enter");
+          target.classList.remove("meru-slot-enter");
+        }
+
+        // Step 4: Align or restore scroll on untransformed geometry BEFORE any enter class
+        if (mode === "replace" && scrollEl) {
+          if (
+            typeof slotEl.getBoundingClientRect === "function" &&
+            typeof scrollEl.getBoundingClientRect === "function"
+          ) {
+            const slotTop = slotEl.getBoundingClientRect().top;
+            const vpTop = scrollEl.getBoundingClientRect().top;
+            if (slotTop < vpTop) {
+              scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + (slotTop - vpTop));
+            }
+          }
+        } else if (scrollEl && keepTop !== null && (mode === "append" || commitOpts.prevScrollTop !== undefined)) {
+          scrollEl.scrollTop = keepTop;
+        }
+
+        // Step 5: Apply enter animation LAST (replace only)
+        if (mode === "replace" && target) {
+          applySlotEnter(target, fromOpacity);
+        }
+        return target;
+      },
+
+      clearImmediate() {
+        registry.delete(ctrl);
+        if (!slotEl) return;
+        const staleEl = this.getStaleEl();
+        if (staleEl && typeof slotEl.removeChild === "function" && staleEl.parentNode === slotEl) {
+          slotEl.removeChild(staleEl);
+        }
+        const kids = Array.from(slotEl.children || slotEl.childNodes || []);
+        for (const k of kids) {
+          if (k && k.dataset && k.dataset.meruSlotLoading === "1" && typeof slotEl.removeChild === "function") {
+            slotEl.removeChild(k);
+          }
+        }
+        if (this._onRelease) {
+          this._onRelease();
+        }
+      },
+    };
+
+    if (slotEl) {
+      slotEl._meruSmoothSlot = ctrl;
+    }
+    return ctrl;
+  }
+
+  return {
+    create,
+    failClosedAll,
+    pruneDisconnected,
+    isReducedMotion,
+    readCssEnterCeiling,
+    activeCount: () => registry.size,
+  };
+})();
+
+function createSmoothSlotController(slotEl, config) {
+  return SmoothSlots.create(slotEl, config);
+}
+
 function advanceNavEpoch() {
   state.navEpoch += 1;
+  if (typeof SmoothSlots !== "undefined" && SmoothSlots) {
+    SmoothSlots.failClosedAll();
+  }
   if (typeof invalidateAttachmentPreview === "function") {
     invalidateAttachmentPreview();
   }
@@ -6512,6 +6944,26 @@ function syncTabInkBar(shellEl, nav, interruptedFrom) {
   }
 }
 
+let lastActiveRealmFadePath = null;
+function syncRealmActiveFade(shellEl) {
+  const realmList = shellEl ? shellEl.querySelector(".sidebar-realm-list") : null;
+  if (!realmList) return;
+  const activeRow = realmList.querySelector(".realm-row.active");
+  const curPath = activeRow ? state.activeRealmPath : null;
+  if (
+    activeRow &&
+    !prefersReducedMotion() &&
+    lastActiveRealmFadePath &&
+    curPath &&
+    lastActiveRealmFadePath !== curPath
+  ) {
+    activeRow.classList.remove("is-realm-fade-in");
+    void activeRow.offsetWidth;
+    activeRow.classList.add("is-realm-fade-in");
+  }
+  lastActiveRealmFadePath = curPath;
+}
+
 function applyWorkspaceNavTransition(shellEl, nav) {
   if (!shellEl || !nav || prefersReducedMotion()) return;
   let target = null;
@@ -6702,14 +7154,17 @@ function togglePresenceDrawer(forceOpen = null, opts = {}) {
       const afterRect = pane.getBoundingClientRect();
       const dy = Math.round(beforeRect.top - afterRect.top);
       if (Math.abs(dy) > 2) {
+        pane.style.transformOrigin = "50% 100%";
         const anim = pane.animate(
           [
-            { transform: "translateY(" + dy + "px)" },
-            { transform: "translateY(0)" },
+            { transform: "translateY(" + dy + "px) scaleX(0.94) scaleY(1.06)", offset: 0, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+            { transform: "translateY(-7px) scaleX(0.985) scaleY(1.025)", offset: 0.56, easing: "cubic-bezier(0.34, 1.4, 0.64, 1)" },
+            { transform: "translateY(2.5px) scaleX(1.015) scaleY(0.985)", offset: 0.80, easing: "ease-out" },
+            { transform: "translateY(0) scaleX(1) scaleY(1)", offset: 1 },
           ],
           {
-            duration: 300,
-            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            duration: 320,
+            easing: "linear",
             fill: "none",
           },
         );
@@ -6794,16 +7249,30 @@ function togglePresenceDrawer(forceOpen = null, opts = {}) {
     if (realmScroll && savedRealmScrollTop > 0) {
       realmScroll.scrollTop = savedRealmScrollTop;
     }
+    if (!reduced && typeof pane.animate === "function") {
+      pane.style.transformOrigin = "50% 100%";
+      pane.animate(
+        [
+          { transform: "scaleX(1.035) scaleY(0.91)", offset: 0, easing: "cubic-bezier(0.22, 1.35, 0.36, 1)" },
+          { transform: "scaleX(0.988) scaleY(1.035)", offset: 0.55, easing: "ease-out" },
+          { transform: "scaleX(1) scaleY(1)", offset: 1 },
+        ],
+        { duration: 170, easing: "linear", fill: "none" },
+      );
+    }
   };
 
+  pane.style.transformOrigin = "50% 100%";
   const anim = pane.animate(
     [
-      { transform: "translateY(0)" },
-      { transform: "translateY(" + dy + "px)" },
+      { transform: "translateY(0) scaleX(1) scaleY(1)", offset: 0, easing: "cubic-bezier(0.45, 0, 0.8, 0.25)" },
+      { transform: "translateY(" + Math.round(dy * 0.58) + "px) scaleX(0.945) scaleY(1.06)", offset: 0.48, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+      { transform: "translateY(" + (dy + 4) + "px) scaleX(1.02) scaleY(0.96)", offset: 0.86, easing: "ease-out" },
+      { transform: "translateY(" + dy + "px) scaleX(1) scaleY(1)", offset: 1 },
     ],
     {
-      duration: 220,
-      easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+      duration: 240,
+      easing: "linear",
       fill: "none",
     },
   );
@@ -10421,6 +10890,9 @@ async function revalidateOpenEntryOnWsChange(entryId) {
 }
 
 async function refreshAll(opts = {}) {
+  if (!opts.background && typeof SmoothSlots !== "undefined" && SmoothSlots) {
+    SmoothSlots.failClosedAll();
+  }
   const startSeq = state.selectRealmSeq;
   ensureCollapsedRealmsLoaded();
   ensureExpandedObjectKindsLoaded();
@@ -11040,6 +11512,7 @@ function buildStudioEntryRow(item, opts = {}) {
 
   const openRow = () => {
     if (isDisabled) return;
+    if (typeof row.closest === "function" && row.closest('[data-meru-stale="1"]')) return;
     const sel = typeof window !== "undefined" && window.getSelection ? window.getSelection() : null;
     if (sel && String(sel).trim().length > 0) return;
     void openEntryInCenter(item.id, { fromObject: Boolean(opts.fromObject) });
@@ -11061,6 +11534,9 @@ function buildStudioEntryRow(item, opts = {}) {
 
 function renderAuthScreen() {
   clearEl(app);
+  if (typeof SmoothSlots !== "undefined" && SmoothSlots && typeof SmoothSlots.pruneDisconnected === "function") {
+    SmoothSlots.pruneDisconnected();
+  }
   const screen = document.createElement("main");
   screen.className = "auth-screen";
   const card = document.createElement("section");
@@ -12970,6 +13446,22 @@ function buildTopbar() {
     void refreshAll();
   }));
 
+  const isLiquidGlass = getCurrentSurface() === "liquid-glass";
+  const surfaceBtn = makeIconBtn(
+    ICONS.liquidGlass(),
+    st("surfaceToggleTooltip", isLiquidGlass),
+    () => {
+      const next = getCurrentSurface() === "liquid-glass" ? "standard" : "liquid-glass";
+      applySurface(next);
+      showToast(next === "liquid-glass" ? st("surfaceLiquidGlass") : st("surfaceStandard"));
+    },
+    isLiquidGlass ? "active" : "",
+  );
+  surfaceBtn.dataset.ui = "surface-toggle";
+  surfaceBtn.setAttribute("aria-label", st("surfaceLiquidGlass"));
+  surfaceBtn.setAttribute("aria-pressed", String(isLiquidGlass));
+  actions.appendChild(surfaceBtn);
+
   const inspectorBtn = makeIconBtn(
     ICONS.panelRight(),
     state.inspectorOpen ? st("hideInspectorTooltip") : st("showInspectorTooltip"),
@@ -13417,16 +13909,24 @@ function buildObjectsSection() {
   const listWrap = document.createElement("div");
   listWrap.className = "objects-directory-groups";
   listWrap.dataset.ui = "objects-directory-groups";
+  const objectsSlot = typeof createSmoothSlotController === "function"
+    ? createSmoothSlotController(listWrap)
+    : {
+      commit: (nodes, cOpts = {}) => {
+        clearEl(listWrap);
+        for (const n of nodes || []) { if (n) listWrap.appendChild(n); }
+        if (listWrap.classList) {
+          listWrap.classList.remove("meru-panel-enter");
+          listWrap.classList.remove("meru-slot-enter");
+          if (cOpts.mode === "replace") {
+            void listWrap.offsetWidth;
+            listWrap.classList.add("meru-panel-enter");
+          }
+        }
+      },
+    };
 
   function renderObjectsDirectory(opts = {}) {
-    clearEl(listWrap);
-    if (listWrap.classList) {
-      listWrap.classList.remove("meru-panel-enter");
-      if (opts && opts.animate) {
-        void listWrap.offsetWidth;
-        listWrap.classList.add("meru-panel-enter");
-      }
-    }
     const q = state.objectFilter.trim().toLowerCase();
     const filtered = enrichedRealmObjects.filter((o) => {
       if (state.objectKindFilter !== "all" && o.normalizedKind !== state.objectKindFilter) {
@@ -13448,7 +13948,10 @@ function buildObjectsSection() {
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.textContent = st("emptyObjectsFiltered", state.objectFilter || state.objectKindFilter);
-      listWrap.appendChild(empty);
+      objectsSlot.commit([empty], {
+        mode: opts && opts.animate ? "replace" : "silent",
+        enterTarget: listWrap,
+      });
       return;
     }
 
@@ -13472,6 +13975,7 @@ function buildObjectsSection() {
     );
 
     const showGroupHeaders = state.objectKindFilter === "all";
+    const dirNodes = [];
 
     for (const grp of groups) {
       const grpSec = document.createElement("div");
@@ -13623,8 +14127,12 @@ function buildObjectsSection() {
         grpSec.appendChild(list);
       }
 
-      listWrap.appendChild(grpSec);
+      dirNodes.push(grpSec);
     }
+    objectsSlot.commit(dirNodes, {
+      mode: opts && opts.animate ? "replace" : "silent",
+      enterTarget: listWrap,
+    });
   }
 
   renderObjectsDirectory();
@@ -13714,7 +14222,7 @@ function buildEntriesSection(rules, rc) {
       : null);
 
   const hasPopulatedListContent = () => {
-    if (listTransitionPending || listHoldMinHeight > 0) return true;
+    if (listTransitionPending || listHoldMinHeight > 0 || realmSlot.hasStale()) return true;
     const kids = listWrap.children || listWrap.childNodes || [];
     if (kids.length === 0) return false;
     const firstUi = kids[0]?.dataset?.ui || "";
@@ -13740,6 +14248,7 @@ function buildEntriesSection(rules, rc) {
     }
     listTransitionPending = true;
     listWrap.setAttribute("aria-busy", "true");
+    realmSlot.freeze();
   };
 
   const releaseListWrapHeight = () => {
@@ -13755,18 +14264,36 @@ function buildEntriesSection(rules, rc) {
     }
   };
 
-  const markPanelEnter = (el) => {
-    if (!el || !el.classList) return;
-    el.classList.remove("meru-panel-enter");
-    void el.offsetWidth;
-    el.classList.add("meru-panel-enter");
-  };
+  const realmSlot = typeof createSmoothSlotController === "function"
+    ? createSmoothSlotController(listWrap, {
+      onRelease: releaseListWrapHeight,
+    })
+    : {
+      hasStale: () => false,
+      readStaleOpacity: () => 1,
+      freeze: () => null,
+      showLoading: (el) => { clearEl(listWrap); listWrap.appendChild(el); },
+      clearImmediate: () => releaseListWrapHeight(),
+      commit: (nodes, cOpts = {}) => {
+        clearEl(listWrap);
+        for (const n of nodes || []) { if (n) listWrap.appendChild(n); }
+        releaseListWrapHeight();
+        if (cOpts.mode === "append" && cOpts.scrollEl && typeof cOpts.prevScrollTop === "number") {
+          cOpts.scrollEl.scrollTop = cOpts.prevScrollTop;
+        } else if (cOpts.mode === "replace" && cOpts.enterTarget && cOpts.enterTarget.classList) {
+          cOpts.enterTarget.classList.remove("meru-panel-enter");
+          void cOpts.enterTarget.offsetWidth;
+          cOpts.enterTarget.classList.add("meru-panel-enter");
+        }
+      },
+    };
 
   function renderEntriesList(restoreFocus = false, opts = {}) {
     realmListRenderCount += 1;
-    const wsScroll = (opts.preserveScroll || restoreFocus) ? getWorkspaceScrollEl() : null;
-    const prevScrollTop = wsScroll ? wsScroll.scrollTop : null;
-    clearEl(listWrap);
+    const wsScroll = getWorkspaceScrollEl();
+    const prevScrollTop = opts.prevScrollTop !== undefined && opts.prevScrollTop !== null
+      ? opts.prevScrollTop
+      : ((opts.preserveScroll || restoreFocus) && wsScroll ? wsScroll.scrollTop : null);
     const activeQuery = String(state.entrySearchFilter || "").trim();
     const rs = state.realmSearch || { status: "idle", items: [], highlights: {} };
     const isStale =
@@ -13783,9 +14310,9 @@ function buildEntriesSection(rules, rc) {
         state.realmEntriesRevalidating ||
         ((serverStale || isStale) && rs.status !== "error" && Boolean(rs.executedQuery));
 
+      let errBox = null;
       if (rs.error) {
-        releaseListWrapHeight();
-        const errBox = document.createElement("div");
+        errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "realm-search-error";
         errBox.setAttribute("role", "alert");
@@ -13797,19 +14324,18 @@ function buildEntriesSection(rules, rc) {
         retryBtn.dataset.ui = "realm-search-retry";
         retryBtn.textContent = st("actorActivityRetry");
         retryBtn.addEventListener("click", () => {
+          listTransitionSeq += 1;
           runRealmEntriesSearch({ immediate: true, allowSingleChar: true, fromRetry: true });
         });
         errBox.appendChild(errMsg);
         errBox.appendChild(retryBtn);
-        listWrap.appendChild(errBox);
       }
 
       if (!meetsAutoSearchMinQuery(activeQuery) && rs.status === "idle") {
-        releaseListWrapHeight();
         const shortHint = document.createElement("div");
         shortHint.className = "search-short-hint";
         shortHint.textContent = st("searchShortQueryHint");
-        listWrap.appendChild(shortHint);
+        realmSlot.commit([shortHint], { mode: "silent" });
         return;
       }
 
@@ -13821,40 +14347,47 @@ function buildEntriesSection(rules, rc) {
           loadingEl.className = "empty-state" + (opts.delayedLoading ? " meru-loading-delayed" : "");
           loadingEl.dataset.ui = "realm-search-loading";
           loadingEl.textContent = st("searchLoading");
-          listWrap.appendChild(loadingEl);
+          if (opts.delayedLoading && realmSlot.hasStale()) {
+            realmSlot.showLoading(loadingEl);
+          } else {
+            if (!opts.delayedLoading) realmSlot.clearImmediate();
+            clearEl(listWrap);
+            listWrap.setAttribute("aria-busy", "true");
+            listWrap.appendChild(loadingEl);
+          }
           return;
         }
-        releaseListWrapHeight();
-        if (!rs.error) {
-          const empty = document.createElement("div");
-          empty.className = "empty-state empty-filter-row";
-          const txt = document.createElement("span");
-          txt.textContent = st("searchNoResults", activeQuery);
-          empty.appendChild(txt);
-          const clearBtn = document.createElement("button");
-          clearBtn.type = "button";
-          clearBtn.className = "meru-btn";
-          clearBtn.textContent = st("clearFilter");
-          clearBtn.addEventListener("click", () => {
-            applyRealmEntriesTransition({ kind: "all", clearSearch: true });
-          });
-          empty.appendChild(clearBtn);
-          if (opts.animate) markPanelEnter(empty);
-          listWrap.appendChild(empty);
+        if (errBox) {
+          realmSlot.commit([errBox], { mode: "silent" });
+          return;
         }
+        const empty = document.createElement("div");
+        empty.className = "empty-state empty-filter-row";
+        const txt = document.createElement("span");
+        txt.textContent = st("searchNoResults", activeQuery);
+        empty.appendChild(txt);
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "meru-btn";
+        clearBtn.textContent = st("clearFilter");
+        clearBtn.addEventListener("click", () => {
+          applyRealmEntriesTransition({ kind: "all", clearSearch: true });
+        });
+        empty.appendChild(clearBtn);
+        const commitMode = (opts.preserveScroll || restoreFocus) ? "append" : (opts.animate ? "replace" : "silent");
+        realmSlot.commit([empty], { mode: commitMode, scrollEl: wsScroll, enterTarget: empty, prevScrollTop });
         return;
       }
 
-      if (!isLoading) {
-        releaseListWrapHeight();
-      }
+      const nodes = [];
+      if (errBox) nodes.push(errBox);
       const statusLine = document.createElement("div");
       statusLine.className = "scoped-search-status";
       statusLine.dataset.ui = "realm-search-status";
       statusLine.textContent =
         st("searchResultsCount", items.length, rs.hasMore) +
         (hasSubtreeEntries ? (" · " + st("searchSubtreeNotice", state.activeRealmPath)) : "");
-      listWrap.appendChild(statusLine);
+      nodes.push(statusLine);
 
       const list = document.createElement("div");
       list.className = "entry-list" + (showLoadingVisual ? " is-stale-loading" : "");
@@ -13870,10 +14403,7 @@ function buildEntriesSection(rules, rc) {
           }),
         );
       }
-      if (opts.animate && !isLoading && !isStale && !rs.error && rs.status === "done") {
-        markPanelEnter(list);
-      }
-      listWrap.appendChild(list);
+      nodes.push(list);
 
       if (rs.hasMore) {
         const foot = document.createElement("div");
@@ -13890,12 +14420,12 @@ function buildEntriesSection(rules, rc) {
           void loadMoreRealmEntriesSearch();
         });
         foot.appendChild(btn);
-        listWrap.appendChild(foot);
+        nodes.push(foot);
       }
-
-      if (wsScroll && prevScrollTop !== null) {
-        wsScroll.scrollTop = prevScrollTop;
-      }
+      const searchMode = (opts.preserveScroll || restoreFocus)
+        ? "append"
+        : (opts.animate && !isLoading && !isStale && !rs.error && rs.status === "done" ? "replace" : "silent");
+      realmSlot.commit(nodes, { mode: searchMode, scrollEl: wsScroll, enterTarget: list, prevScrollTop });
       return;
     }
 
@@ -13907,11 +14437,16 @@ function buildEntriesSection(rules, rc) {
       loadingEl.textContent = state.realmEntriesLoading
         ? st("loadingEntries")
         : st("actorActivityLoading");
-      listWrap.appendChild(loadingEl);
+      if (opts.delayedLoading && realmSlot.hasStale()) {
+        realmSlot.showLoading(loadingEl);
+      } else {
+        if (!opts.delayedLoading) realmSlot.clearImmediate();
+        clearEl(listWrap);
+        listWrap.setAttribute("aria-busy", "true");
+        listWrap.appendChild(loadingEl);
+      }
       return;
     }
-
-    releaseListWrapHeight();
 
     if (state.realmEntriesError) {
       const errBox = document.createElement("div");
@@ -13942,15 +14477,27 @@ function buildEntriesSection(rules, rc) {
           const targetHistory = Boolean(state.showLedgerHistory);
           const startNavEpoch = state.navEpoch;
           const startServerGen = state.serverChangeGen;
+          const startSearchSeq = state.realmSearch?.seq || 0;
           state.realmEntries = [];
           state.realmEntriesLoading = true;
           state.realmEntriesError = null;
           state.realmEntriesLoadingMore = false;
           state.realmEntriesLoadMoreSeq = (state.realmEntriesLoadMoreSeq || 0) + 1;
-          releaseListWrapHeight();
+          realmSlot.clearImmediate();
           listWrap.setAttribute("aria-busy", "true");
           renderEntriesList(false, { delayedLoading: false });
           void loadRealmEntries(targetRealm, true, { clearOnFailure: true }).then((loadRes) => {
+            const settleRealmSearchIfIdle = () => {
+              const rsNow = state.realmSearch;
+              const searchInFlight =
+                Boolean(rsNow && rsNow.status === "loading") ||
+                Boolean(rsNow && rsNow.debounceTimer) ||
+                (typeof realmSearchDebounceTimer !== "undefined" && Boolean(realmSearchDebounceTimer)) ||
+                Boolean(rsNow && (rsNow.seq || 0) !== startSearchSeq);
+              if (!searchInFlight && (realmSlot.hasStale() || listWrap.getAttribute("aria-busy") === "true")) {
+                renderEntriesList(false, { animate: false });
+              }
+            };
             if (
               !isSectionMounted() ||
               myTransSeq !== listTransitionSeq ||
@@ -13969,26 +14516,33 @@ function buildEntriesSection(rules, rc) {
                 if (state.realmEntriesError) {
                   state.realmEntriesLoading = false;
                   state.realmEntriesRevalidating = false;
-                  releaseListWrapHeight();
                   if (!String(state.entrySearchFilter || "").trim()) {
                     renderEntriesList(false, { animate: false });
+                  } else {
+                    settleRealmSearchIfIdle();
                   }
                 } else if (!state.realmEntriesLoading && !state.realmEntriesRevalidating) {
-                  releaseListWrapHeight();
+                  if (!String(state.entrySearchFilter || "").trim()) {
+                    realmSlot.clearImmediate();
+                  } else {
+                    settleRealmSearchIfIdle();
+                  }
                 }
               }
               return;
             }
             syncRealmKindFilterButtons({ preserveExistingExtra: false });
-            if (String(state.entrySearchFilter || "").trim()) return;
-            releaseListWrapHeight();
+            if (String(state.entrySearchFilter || "").trim()) {
+              settleRealmSearchIfIdle();
+              return;
+            }
             renderEntriesList(false, { animate: false });
           });
         }
       });
       errBox.appendChild(errMsg);
       errBox.appendChild(retryBtn);
-      listWrap.appendChild(errBox);
+      realmSlot.commit([errBox], { mode: "silent" });
       return;
     }
 
@@ -14026,8 +14580,8 @@ function buildEntriesSection(rules, rc) {
       createBtn.addEventListener("click", () => openWriteModal());
       actions.appendChild(createBtn);
       empty.appendChild(actions);
-      if (opts.animate) markPanelEnter(empty);
-      listWrap.appendChild(empty);
+      const commitMode = (opts.preserveScroll || restoreFocus) ? "append" : (opts.animate ? "replace" : "silent");
+      realmSlot.commit([empty], { mode: commitMode, scrollEl: wsScroll, enterTarget: empty, prevScrollTop });
       return;
     }
 
@@ -14049,8 +14603,8 @@ function buildEntriesSection(rules, rc) {
         });
         empty.appendChild(clearBtn);
       }
-      if (opts.animate) markPanelEnter(empty);
-      listWrap.appendChild(empty);
+      const commitMode = (opts.preserveScroll || restoreFocus) ? "append" : (opts.animate ? "replace" : "silent");
+      realmSlot.commit([empty], { mode: commitMode, scrollEl: wsScroll, enterTarget: empty, prevScrollTop });
       return;
     }
 
@@ -14059,8 +14613,7 @@ function buildEntriesSection(rules, rc) {
     for (const item of items) {
       list.appendChild(buildStudioEntryRow(item));
     }
-    if (opts.animate) markPanelEnter(list);
-    listWrap.appendChild(list);
+    const commitNodes = [list];
 
     const hasSearchQuery = Boolean(String(state.entrySearchFilter || "").trim());
     const localRuleCount = state.realmEntries.length - liveNonRuleEntries.length;
@@ -14068,6 +14621,7 @@ function buildEntriesSection(rules, rc) {
       ? Math.max(items.length, state.realmEntriesTotal - localRuleCount)
       : null;
 
+    let focusAfterCommit = null;
     if (state.realmEntriesHasMore) {
       const foot = document.createElement("div");
       foot.className = "entries-pagination-footer";
@@ -14097,13 +14651,11 @@ function buildEntriesSection(rules, rc) {
         if (!loadRes || loadRes.stale || !isSectionMounted() || startTransSeq !== listTransitionSeq) return;
         if (!loadRes.ok) {
           state.realmEntriesHasMore = true;
-          renderEntriesList(false, { preserveScroll: true });
-          if (loadScroll && lockedScrollTop !== null) loadScroll.scrollTop = lockedScrollTop;
+          renderEntriesList(false, { preserveScroll: true, prevScrollTop: lockedScrollTop });
           showToast(loadRes.error?.message || st("loadMoreFailed"));
           return;
         }
-        renderEntriesList(true, { preserveScroll: true });
-        if (loadScroll && lockedScrollTop !== null) loadScroll.scrollTop = lockedScrollTop;
+        renderEntriesList(true, { preserveScroll: true, prevScrollTop: lockedScrollTop });
         const tabCnt = document.querySelector('.tab-btn[data-tab="entries"] .tab-count');
         if (tabCnt) {
           const nonRuleCount = state.realmEntries.filter((x) => x.kind !== "rule").length;
@@ -14115,10 +14667,8 @@ function buildEntriesSection(rules, rc) {
         }
       });
       foot.appendChild(btn);
-      listWrap.appendChild(foot);
-      if (restoreFocus && typeof btn.focus === "function") {
-        btn.focus({ preventScroll: true });
-      }
+      commitNodes.push(foot);
+      if (restoreFocus) focusAfterCommit = btn;
     } else if (items.length > 25) {
       const foot = document.createElement("div");
       foot.className = "entries-pagination-footer";
@@ -14128,13 +14678,19 @@ function buildEntriesSection(rules, rc) {
       endEl.tabIndex = -1;
       endEl.textContent = st("allEntriesShown", fmtNum(items.length));
       foot.appendChild(endEl);
-      listWrap.appendChild(foot);
-      if (restoreFocus && typeof endEl.focus === "function") {
-        endEl.focus({ preventScroll: true });
-      }
+      commitNodes.push(foot);
+      if (restoreFocus) focusAfterCommit = endEl;
     }
-    if (wsScroll && prevScrollTop !== null) {
-      wsScroll.scrollTop = prevScrollTop;
+
+    const commitMode = (opts.preserveScroll || restoreFocus) ? "append" : (opts.animate ? "replace" : "silent");
+    realmSlot.commit(commitNodes, {
+      mode: commitMode,
+      scrollEl: wsScroll,
+      enterTarget: list,
+      prevScrollTop,
+    });
+    if (focusAfterCommit && typeof focusAfterCommit.focus === "function") {
+      focusAfterCommit.focus({ preventScroll: true });
     }
   }
 
@@ -14289,7 +14845,19 @@ function buildEntriesSection(rules, rc) {
       renderEntriesList(false, { delayedLoading: hadContent });
     }
 
+    const startSearchSeq = state.realmSearch?.seq || 0;
     void loadRealmEntries(targetRealm, true, { clearOnFailure: true }).then((loadRes) => {
+      const settleRealmSearchIfIdle = () => {
+        const rsNow = state.realmSearch;
+        const searchInFlight =
+          Boolean(rsNow && rsNow.status === "loading") ||
+          Boolean(rsNow && rsNow.debounceTimer) ||
+          (typeof realmSearchDebounceTimer !== "undefined" && Boolean(realmSearchDebounceTimer)) ||
+          Boolean(rsNow && (rsNow.seq || 0) !== startSearchSeq);
+        if (!searchInFlight && (realmSlot.hasStale() || listWrap.getAttribute("aria-busy") === "true")) {
+          renderEntriesList(false, { animate: false });
+        }
+      };
       if (
         !isSectionMounted() ||
         myTransSeq !== listTransitionSeq ||
@@ -14308,21 +14876,26 @@ function buildEntriesSection(rules, rc) {
           if (state.realmEntriesError) {
             state.realmEntriesLoading = false;
             state.realmEntriesRevalidating = false;
-            releaseListWrapHeight();
             if (!String(state.entrySearchFilter || "").trim()) {
               renderEntriesList(false, { animate: false });
+            } else {
+              settleRealmSearchIfIdle();
             }
           } else if (!state.realmEntriesLoading && !state.realmEntriesRevalidating) {
-            releaseListWrapHeight();
+            if (!String(state.entrySearchFilter || "").trim()) {
+              realmSlot.clearImmediate();
+            } else {
+              settleRealmSearchIfIdle();
+            }
           }
         }
         return;
       }
       syncRealmKindFilterButtons({ preserveExistingExtra: false });
       if (String(state.entrySearchFilter || "").trim()) {
+        settleRealmSearchIfIdle();
         return;
       }
-      releaseListWrapHeight();
       renderEntriesList(false, { animate: !state.realmEntriesError });
     });
   };
@@ -14360,6 +14933,7 @@ function buildEntriesSection(rules, rc) {
       ICONS.close(12),
       st("searchClear"),
       () => {
+        listTransitionSeq += 1;
         searchInp.value = "";
         state.entrySearchFilter = "";
         clearInpBtn.hidden = true;
@@ -14383,6 +14957,7 @@ function buildEntriesSection(rules, rc) {
     });
     searchInp.addEventListener("compositionend", () => {
       isComposing = false;
+      listTransitionSeq += 1;
       state.entrySearchFilter = searchInp.value;
       clearInpBtn.hidden = searchInp.value.length === 0;
       const beforeRender = realmListRenderCount;
@@ -14402,6 +14977,7 @@ function buildEntriesSection(rules, rc) {
       state.entrySearchFilter = searchInp.value;
       clearInpBtn.hidden = searchInp.value.length === 0;
       if (isComposing) return;
+      listTransitionSeq += 1;
       const beforeRender = realmListRenderCount;
       const hasVal = Boolean(searchInp.value.trim());
       if (!hasVal) {
@@ -14421,6 +14997,7 @@ function buildEntriesSection(rules, rc) {
         const q = searchInp.value.trim();
         if (q) {
           ev.preventDefault();
+          listTransitionSeq += 1;
           state.entrySearchFilter = searchInp.value;
           const hadPopulated = hasPopulatedListContent();
           if (hadPopulated) holdListWrapHeight();
@@ -14429,6 +15006,7 @@ function buildEntriesSection(rules, rc) {
       } else if (ev.key === "Escape" && searchInp.value) {
         ev.preventDefault();
         ev.stopPropagation();
+        listTransitionSeq += 1;
         searchInp.value = "";
         state.entrySearchFilter = "";
         clearInpBtn.hidden = true;
@@ -16262,7 +16840,7 @@ function buildObjectPage() {
   streamWrap.dataset.ui = "object-stream-wrap";
 
   const hasPopulatedStreamContent = () => {
-    if (objStreamTransitionPending || objStreamHoldMinHeight > 0) return true;
+    if (objStreamTransitionPending || objStreamHoldMinHeight > 0 || streamSlot.hasStale()) return true;
     const kids = streamWrap.children || streamWrap.childNodes || [];
     if (kids.length === 0) return false;
     const firstUi = kids[0]?.dataset?.ui || "";
@@ -16288,6 +16866,7 @@ function buildObjectPage() {
     }
     objStreamTransitionPending = true;
     streamWrap.setAttribute("aria-busy", "true");
+    streamSlot.freeze();
   };
 
   const releaseStreamWrapHeight = () => {
@@ -16303,17 +16882,35 @@ function buildObjectPage() {
     }
   };
 
-  const markStreamPanelEnter = (el) => {
-    if (!el || !el.classList) return;
-    el.classList.remove("meru-panel-enter");
-    void el.offsetWidth;
-    el.classList.add("meru-panel-enter");
-  };
+  const streamSlot = typeof createSmoothSlotController === "function"
+    ? createSmoothSlotController(streamWrap, {
+      onRelease: releaseStreamWrapHeight,
+    })
+    : {
+      hasStale: () => false,
+      readStaleOpacity: () => 1,
+      freeze: () => null,
+      showLoading: (el) => { clearEl(streamWrap); streamWrap.appendChild(el); },
+      clearImmediate: () => releaseStreamWrapHeight(),
+      commit: (nodes, cOpts = {}) => {
+        clearEl(streamWrap);
+        for (const n of nodes || []) { if (n) streamWrap.appendChild(n); }
+        releaseStreamWrapHeight();
+        if (cOpts.mode === "append" && cOpts.scrollEl && typeof cOpts.prevScrollTop === "number") {
+          cOpts.scrollEl.scrollTop = cOpts.prevScrollTop;
+        } else if (cOpts.mode === "replace" && cOpts.enterTarget && cOpts.enterTarget.classList) {
+          cOpts.enterTarget.classList.remove("meru-panel-enter");
+          void cOpts.enterTarget.offsetWidth;
+          cOpts.enterTarget.classList.add("meru-panel-enter");
+        }
+      },
+    };
 
   const streamClearBtn = makeIconBtn(
     ICONS.close(12),
     st("searchClear"),
     () => {
+      objStreamTransSeq += 1;
       streamSearchInp.value = "";
       state.objectStreamSearchQuery = "";
       streamClearBtn.hidden = true;
@@ -16338,6 +16935,7 @@ function buildObjectPage() {
   });
   streamSearchInp.addEventListener("compositionend", () => {
     streamComposing = false;
+    objStreamTransSeq += 1;
     state.objectStreamSearchQuery = streamSearchInp.value;
     const val = String(streamSearchInp.value || "");
     streamClearBtn.hidden = val.length === 0;
@@ -16359,6 +16957,7 @@ function buildObjectPage() {
     const val = String(streamSearchInp.value || "");
     streamClearBtn.hidden = val.length === 0;
     if (streamComposing) return;
+    objStreamTransSeq += 1;
     const beforeRender = objStreamRenderCount;
     const hasVal = Boolean(val.trim());
     if (!hasVal) {
@@ -16378,6 +16977,7 @@ function buildObjectPage() {
       const q = String(streamSearchInp.value || "").trim();
       if (q) {
         ev.preventDefault();
+        objStreamTransSeq += 1;
         state.objectStreamSearchQuery = streamSearchInp.value;
         if (typeof runObjectStreamSearch === "function") {
           const hadPopulated = hasPopulatedStreamContent();
@@ -16389,6 +16989,7 @@ function buildObjectPage() {
       ev.preventDefault();
       ev.stopPropagation();
       if (streamSearchInp.value) {
+        objStreamTransSeq += 1;
         streamSearchInp.value = "";
         state.objectStreamSearchQuery = "";
         streamClearBtn.hidden = true;
@@ -16424,6 +17025,7 @@ function buildObjectPage() {
         streamSearchInp.focus();
       } else {
         const hadQ = Boolean(String(state.objectStreamSearchQuery || "").trim());
+        if (hadQ) objStreamTransSeq += 1;
         streamSearchInp.value = "";
         state.objectStreamSearchQuery = "";
         streamClearBtn.hidden = true;
@@ -16537,7 +17139,19 @@ function buildObjectPage() {
 
     triggerScrollToStream();
 
+    const startSearchSeq = state.objectStreamSearch?.seq || 0;
     const loadRes = await loadObjectEntries(targetRef, true, { clearOnFailure: true });
+    const settleObjectSearchIfIdle = () => {
+      const osNow = state.objectStreamSearch;
+      const searchInFlight =
+        Boolean(osNow && osNow.status === "loading") ||
+        Boolean(osNow && osNow.debounceTimer) ||
+        (typeof objectStreamSearchDebounceTimer !== "undefined" && Boolean(objectStreamSearchDebounceTimer)) ||
+        Boolean(osNow && (osNow.seq || 0) !== startSearchSeq);
+      if (!searchInFlight && (streamSlot.hasStale() || streamWrap.getAttribute("aria-busy") === "true")) {
+        renderObjectStreamList(false, { animate: false });
+      }
+    };
     if (
       !isPageMounted() ||
       myTransSeq !== objStreamTransSeq ||
@@ -16556,28 +17170,34 @@ function buildObjectPage() {
         if (state.objectEntriesError || state.objectLoadError) {
           state.objectEntriesLoading = false;
           state.objectRevalidating = false;
-          releaseStreamWrapHeight();
           if (!String(state.objectStreamSearchQuery || "").trim()) {
             renderObjectStreamList(false, { animate: false });
+          } else {
+            settleObjectSearchIfIdle();
           }
         } else if (!state.objectEntriesLoading && !state.objectRevalidating) {
-          releaseStreamWrapHeight();
+          if (!String(state.objectStreamSearchQuery || "").trim()) {
+            streamSlot.clearImmediate();
+          } else {
+            settleObjectSearchIfIdle();
+          }
         }
       }
       return;
     }
     syncObjectStreamToolbar({ preserveExistingExtra: false });
     if (String(state.objectStreamSearchQuery || "").trim()) {
+      settleObjectSearchIfIdle();
       return;
     }
-    releaseStreamWrapHeight();
     renderObjectStreamList(false, { animate: !state.objectEntriesError });
   };
 
   function renderObjectStreamList(restoreFocus = false, opts = {}) {
     objStreamRenderCount += 1;
-    const prevScrollTop = scroll.scrollTop;
-    clearEl(streamWrap);
+    const prevScrollTop = opts.prevScrollTop !== undefined && opts.prevScrollTop !== null
+      ? opts.prevScrollTop
+      : scroll.scrollTop;
     const activeQuery = String(state.objectStreamSearchQuery || "").trim();
     const os = state.objectStreamSearch || { status: "idle", items: [], highlights: {} };
     const isStale =
@@ -16594,9 +17214,9 @@ function buildObjectPage() {
         state.objectRevalidating ||
         ((serverStale || isStale) && os.status !== "error" && Boolean(os.executedQuery));
 
+      let errBox = null;
       if (os.error) {
-        releaseStreamWrapHeight();
-        const errBox = document.createElement("div");
+        errBox = document.createElement("div");
         errBox.className = "search-inline-error";
         errBox.dataset.ui = "object-search-error";
         errBox.setAttribute("role", "alert");
@@ -16608,19 +17228,18 @@ function buildObjectPage() {
         retryBtn.dataset.ui = "object-search-retry";
         retryBtn.textContent = st("actorActivityRetry");
         retryBtn.addEventListener("click", () => {
+          objStreamTransSeq += 1;
           runObjectStreamSearch(card.ref, { immediate: true, allowSingleChar: true, fromRetry: true });
         });
         errBox.appendChild(errMsg);
         errBox.appendChild(retryBtn);
-        streamWrap.appendChild(errBox);
       }
 
       if (!meetsAutoSearchMinQuery(activeQuery) && os.status === "idle") {
-        releaseStreamWrapHeight();
         const shortHint = document.createElement("div");
         shortHint.className = "search-short-hint";
         shortHint.textContent = st("searchShortQueryHint");
-        streamWrap.appendChild(shortHint);
+        streamSlot.commit([shortHint], { mode: "silent" });
         return;
       }
 
@@ -16632,48 +17251,60 @@ function buildObjectPage() {
           loadingEl.className = "empty-state" + (opts.delayedLoading ? " meru-loading-delayed" : "");
           loadingEl.dataset.ui = "object-search-loading";
           loadingEl.textContent = st("searchLoading");
-          streamWrap.appendChild(loadingEl);
+          if (opts.delayedLoading && streamSlot.hasStale()) {
+            streamSlot.showLoading(loadingEl);
+          } else {
+            if (!opts.delayedLoading) streamSlot.clearImmediate();
+            clearEl(streamWrap);
+            streamWrap.setAttribute("aria-busy", "true");
+            streamWrap.appendChild(loadingEl);
+          }
           return;
         }
-        releaseStreamWrapHeight();
-        if (!os.error) {
-          const empty = document.createElement("div");
-          empty.className = "empty-state empty-filter-row";
-          empty.dataset.ui = "object-empty-stream";
-          const msg = document.createElement("span");
-          msg.textContent = st("searchNoResults", activeQuery);
-          empty.appendChild(msg);
-          const clr = document.createElement("button");
-          clr.type = "button";
-          clr.className = "object-proposals-link-btn";
-          clr.textContent = st("clearFilter");
-          clr.addEventListener("click", () => {
-            streamSearchInp.value = "";
-            state.objectStreamSearchQuery = "";
-            streamClearBtn.hidden = true;
-            const beforeRender = objStreamRenderCount;
-            if (typeof resetObjectStreamSearch === "function") {
-              resetObjectStreamSearch({ animate: true });
-            }
-            if (objStreamRenderCount === beforeRender) {
-              renderObjectStreamList(false, { animate: true });
-            }
-          });
-          empty.appendChild(clr);
-          if (opts.animate) markStreamPanelEnter(empty);
-          streamWrap.appendChild(empty);
+        if (errBox) {
+          streamSlot.commit([errBox], { mode: "silent" });
+          return;
         }
+        const empty = document.createElement("div");
+        empty.className = "empty-state empty-filter-row";
+        empty.dataset.ui = "object-empty-stream";
+        const msg = document.createElement("span");
+        msg.textContent = st("searchNoResults", activeQuery);
+        empty.appendChild(msg);
+        const clr = document.createElement("button");
+        clr.type = "button";
+        clr.className = "object-proposals-link-btn";
+        clr.textContent = st("clearFilter");
+        clr.addEventListener("click", () => {
+          objStreamTransSeq += 1;
+          streamSearchInp.value = "";
+          state.objectStreamSearchQuery = "";
+          streamClearBtn.hidden = true;
+          const beforeRender = objStreamRenderCount;
+          if (typeof resetObjectStreamSearch === "function") {
+            resetObjectStreamSearch({ animate: true });
+          }
+          if (objStreamRenderCount === beforeRender) {
+            renderObjectStreamList(false, { animate: true });
+          }
+        });
+        empty.appendChild(clr);
+        streamSlot.commit([empty], {
+          mode: (restoreFocus || opts.preserveScroll) ? "append" : (opts.animate ? "replace" : "silent"),
+          scrollEl: scroll,
+          enterTarget: empty,
+          prevScrollTop,
+        });
         return;
       }
 
-      if (!isLoading) {
-        releaseStreamWrapHeight();
-      }
+      const nodes = [];
+      if (errBox) nodes.push(errBox);
       const statusLine = document.createElement("div");
       statusLine.className = "scoped-search-status";
       statusLine.dataset.ui = "object-search-status";
       statusLine.textContent = st("searchResultsCount", items.length, os.hasMore);
-      streamWrap.appendChild(statusLine);
+      nodes.push(statusLine);
 
       const list = document.createElement("div");
       list.className = "entry-list" + (showLoadingVisual ? " is-stale-loading" : "");
@@ -16690,10 +17321,7 @@ function buildObjectPage() {
           }),
         );
       }
-      if (opts.animate && !isLoading && !isStale && !os.error && os.status === "done") {
-        markStreamPanelEnter(list);
-      }
-      streamWrap.appendChild(list);
+      nodes.push(list);
 
       if (os.hasMore) {
         const foot = document.createElement("div");
@@ -16710,11 +17338,12 @@ function buildObjectPage() {
           void loadMoreObjectStreamSearch(card.ref);
         });
         foot.appendChild(btn);
-        streamWrap.appendChild(foot);
+        nodes.push(foot);
       }
-      if (restoreFocus || opts.preserveScroll) {
-        scroll.scrollTop = prevScrollTop;
-      }
+      const searchMode = (restoreFocus || opts.preserveScroll)
+        ? "append"
+        : (opts.animate && !isLoading && !isStale && !os.error && os.status === "done" ? "replace" : "silent");
+      streamSlot.commit(nodes, { mode: searchMode, scrollEl: scroll, enterTarget: list, prevScrollTop });
       return;
     }
 
@@ -16726,11 +17355,16 @@ function buildObjectPage() {
       loadingEl.textContent = state.objectEntriesLoading
         ? st("loadingEntries")
         : st("actorActivityLoading");
-      streamWrap.appendChild(loadingEl);
+      if (opts.delayedLoading && streamSlot.hasStale()) {
+        streamSlot.showLoading(loadingEl);
+      } else {
+        if (!opts.delayedLoading) streamSlot.clearImmediate();
+        clearEl(streamWrap);
+        streamWrap.setAttribute("aria-busy", "true");
+        streamWrap.appendChild(loadingEl);
+      }
       return;
     }
-
-    releaseStreamWrapHeight();
 
     if (state.objectEntriesError || (state.objectLoadError && (state.objectEntries || []).length === 0)) {
       const isStreamOnlyError = Boolean(state.objectEntriesError) && !state.objectLoadError;
@@ -16753,15 +17387,27 @@ function buildObjectPage() {
           const targetHistory = Boolean(state.objectShowHistory);
           const startNavEpoch = state.navEpoch;
           const startServerGen = state.serverChangeGen;
+          const startSearchSeq = state.objectStreamSearch?.seq || 0;
           state.objectEntries = [];
           state.objectEntriesLoading = true;
           state.objectEntriesError = null;
           state.objectEntriesLoadingMore = false;
           state.objectEntriesLoadMoreSeq = (state.objectEntriesLoadMoreSeq || 0) + 1;
-          releaseStreamWrapHeight();
+          streamSlot.clearImmediate();
           streamWrap.setAttribute("aria-busy", "true");
           renderObjectStreamList(false, { delayedLoading: false });
           void loadObjectEntries(targetRef, true, { clearOnFailure: true }).then((loadRes) => {
+            const settleObjectSearchIfIdle = () => {
+              const osNow = state.objectStreamSearch;
+              const searchInFlight =
+                Boolean(osNow && osNow.status === "loading") ||
+                Boolean(osNow && osNow.debounceTimer) ||
+                (typeof objectStreamSearchDebounceTimer !== "undefined" && Boolean(objectStreamSearchDebounceTimer)) ||
+                Boolean(osNow && (osNow.seq || 0) !== startSearchSeq);
+              if (!searchInFlight && (streamSlot.hasStale() || streamWrap.getAttribute("aria-busy") === "true")) {
+                renderObjectStreamList(false, { animate: false });
+              }
+            };
             if (
               !isPageMounted() ||
               myTransSeq !== objStreamTransSeq ||
@@ -16780,19 +17426,26 @@ function buildObjectPage() {
                 if (state.objectEntriesError || state.objectLoadError) {
                   state.objectEntriesLoading = false;
                   state.objectRevalidating = false;
-                  releaseStreamWrapHeight();
                   if (!String(state.objectStreamSearchQuery || "").trim()) {
                     renderObjectStreamList(false, { animate: false });
+                  } else {
+                    settleObjectSearchIfIdle();
                   }
                 } else if (!state.objectEntriesLoading && !state.objectRevalidating) {
-                  releaseStreamWrapHeight();
+                  if (!String(state.objectStreamSearchQuery || "").trim()) {
+                    streamSlot.clearImmediate();
+                  } else {
+                    settleObjectSearchIfIdle();
+                  }
                 }
               }
               return;
             }
             syncObjectStreamToolbar({ preserveExistingExtra: false });
-            if (String(state.objectStreamSearchQuery || "").trim()) return;
-            releaseStreamWrapHeight();
+            if (String(state.objectStreamSearchQuery || "").trim()) {
+              settleObjectSearchIfIdle();
+              return;
+            }
             renderObjectStreamList(false, { animate: false });
           });
         } else {
@@ -16810,7 +17463,7 @@ function buildObjectPage() {
       });
       errBox.appendChild(errMsg);
       errBox.appendChild(retryBtn);
-      streamWrap.appendChild(errBox);
+      streamSlot.commit([errBox], { mode: "silent" });
       return;
     }
 
@@ -16838,8 +17491,12 @@ function buildObjectPage() {
       } else {
         empty.textContent = st("objEmptyStream");
       }
-      if (opts.animate) markStreamPanelEnter(empty);
-      streamWrap.appendChild(empty);
+      streamSlot.commit([empty], {
+        mode: (restoreFocus || opts.preserveScroll) ? "append" : (opts.animate ? "replace" : "silent"),
+        scrollEl: scroll,
+        enterTarget: empty,
+        prevScrollTop,
+      });
       return;
     }
 
@@ -16848,13 +17505,13 @@ function buildObjectPage() {
     for (const item of items) {
       list.appendChild(buildStudioEntryRow(item, { fromObject: true, currentObjectRef: card.ref }));
     }
-    if (opts.animate) markStreamPanelEnter(list);
-    streamWrap.appendChild(list);
+    const nodes = [list];
 
     const effectiveTotal = typeof state.objectEntriesTotal === "number"
       ? Math.max(items.length, state.objectEntriesTotal)
       : null;
 
+    let focusTargetAfterCommit = null;
     if (state.objectEntriesHasMore) {
       const foot = document.createElement("div");
       foot.className = "entries-pagination-footer";
@@ -16883,19 +17540,15 @@ function buildObjectPage() {
         if (!loadRes || loadRes.stale || !isPageMounted() || startTransSeq !== objStreamTransSeq) return;
         if (!loadRes.ok) {
           state.objectEntriesHasMore = true;
-          renderObjectStreamList(false, { preserveScroll: true });
-          scroll.scrollTop = lockedScrollTop;
+          renderObjectStreamList(false, { preserveScroll: true, prevScrollTop: lockedScrollTop });
           showToast(loadRes.error?.message || st("loadMoreFailed"));
           return;
         }
-        renderObjectStreamList(true, { preserveScroll: true });
-        scroll.scrollTop = lockedScrollTop;
+        renderObjectStreamList(true, { preserveScroll: true, prevScrollTop: lockedScrollTop });
       });
       foot.appendChild(btn);
-      streamWrap.appendChild(foot);
-      if (restoreFocus && typeof btn.focus === "function") {
-        btn.focus({ preventScroll: true });
-      }
+      nodes.push(foot);
+      if (restoreFocus) focusTargetAfterCommit = btn;
     } else if (items.length > 25) {
       const foot = document.createElement("div");
       foot.className = "entries-pagination-footer";
@@ -16905,13 +17558,18 @@ function buildObjectPage() {
       endEl.tabIndex = -1;
       endEl.textContent = st("allEntriesShown", fmtNum(items.length));
       foot.appendChild(endEl);
-      streamWrap.appendChild(foot);
-      if (restoreFocus && typeof endEl.focus === "function") {
-        endEl.focus({ preventScroll: true });
-      }
+      nodes.push(foot);
+      if (restoreFocus) focusTargetAfterCommit = endEl;
     }
-    if (restoreFocus || opts.preserveScroll) {
-      scroll.scrollTop = prevScrollTop;
+
+    streamSlot.commit(nodes, {
+      mode: (restoreFocus || opts.preserveScroll) ? "append" : (opts.animate ? "replace" : "silent"),
+      scrollEl: scroll,
+      enterTarget: list,
+      prevScrollTop,
+    });
+    if (focusTargetAfterCommit && typeof focusTargetAfterCommit.focus === "function") {
+      focusTargetAfterCommit.focus({ preventScroll: true });
     }
   }
 
@@ -18327,6 +18985,9 @@ function populateActorHistorySection(histSec, aa) {
         }
         if (hadPriorContent) {
           histBody.dataset.transitionPending = "1";
+          if (typeof createSmoothSlotController === "function") {
+            createSmoothSlotController(histBody).freeze();
+          }
         }
         histBody.setAttribute("aria-busy", "true");
         cur.kindFilter = opt.key;
@@ -18338,6 +18999,7 @@ function populateActorHistorySection(histSec, aa) {
         cur.revalidating = false;
         cur.error = null;
         cur.syncedChangeGen = -1;
+        cur.pendingAppendScroll = null;
         cur.pendingFilterAnimate = true;
         cur.pendingDelayedLoading = hadPriorContent;
         if (!hydrateActorActivityPageInPlace()) render();
@@ -18370,6 +19032,37 @@ function populateActorHistorySection(histSec, aa) {
     }
   };
 
+  const actorSlot = typeof createSmoothSlotController === "function"
+    ? createSmoothSlotController(histBody, {
+      onRelease: releaseActorHistoryHold,
+    })
+    : {
+      hasStale: () => false,
+      readStaleOpacity: () => 1,
+      freeze: () => null,
+      showLoading: (el) => { clearEl(histBody); histBody.appendChild(el); },
+      clearImmediate: () => releaseActorHistoryHold(),
+      commit: (nodes, cOpts = {}) => {
+        clearEl(histBody);
+        for (const n of nodes || []) { if (n) histBody.appendChild(n); }
+        releaseActorHistoryHold();
+        if (histBody.classList) {
+          histBody.classList.remove("meru-panel-enter");
+          histBody.classList.remove("meru-slot-enter");
+          if (cOpts.mode === "replace") {
+            void histBody.offsetWidth;
+            histBody.classList.add("meru-panel-enter");
+          }
+        }
+      },
+    };
+
+  const resolveActorScroll = () =>
+    (typeof histBody.closest === "function" ? histBody.closest(".workspace-scroll") : null) ||
+    (typeof document !== "undefined" && typeof document.querySelector === "function"
+      ? document.querySelector(".workspace-scroll")
+      : null);
+
   // Sync active/aria-pressed on the persistent filter buttons in place (zero DOM detach!)
   const activeFilter = aa.kindFilter || "all";
   for (const fBtn of histHead.querySelectorAll('[data-ui="actor-kind-filter"]')) {
@@ -18379,26 +19072,33 @@ function populateActorHistorySection(histSec, aa) {
   }
 
   const focusSnap = captureActorHistoryFocus(histBody);
-  clearEl(histBody);
 
   if (aa.revalidating || (aa.status === "loading" && aa.items.length === 0)) {
-    if (histBody.classList) histBody.classList.remove("meru-panel-enter");
+    if (histBody.classList) {
+      histBody.classList.remove("meru-panel-enter");
+      histBody.classList.remove("meru-slot-enter");
+    }
     histBody.setAttribute("aria-busy", "true");
     const loadingEl = document.createElement("div");
     loadingEl.className = "actor-empty-hint" + (aa.pendingDelayedLoading ? " meru-loading-delayed" : "");
     loadingEl.dataset.ui = "actor-history-loading";
     loadingEl.textContent = st("actorActivityLoading");
-    histBody.appendChild(loadingEl);
+    if (aa.pendingDelayedLoading && actorSlot.hasStale()) {
+      actorSlot.showLoading(loadingEl);
+    } else {
+      if (!aa.pendingDelayedLoading) actorSlot.clearImmediate();
+      clearEl(histBody);
+      histBody.setAttribute("aria-busy", "true");
+      histBody.appendChild(loadingEl);
+    }
     restoreActorHistoryFocus(histBody, focusSnap);
     return;
   }
 
-  releaseActorHistoryHold();
-
   if (aa.status === "error" && aa.items.length === 0) {
     aa.pendingFilterAnimate = false;
     aa.pendingDelayedLoading = false;
-    if (histBody.classList) histBody.classList.remove("meru-panel-enter");
+    aa.pendingAppendScroll = null;
     const errBox = document.createElement("div");
     errBox.className = "actor-error-box";
     errBox.dataset.ui = "actor-history-error";
@@ -18415,6 +19115,7 @@ function populateActorHistorySection(histSec, aa) {
       cur.error = null;
       cur.pendingFilterAnimate = false;
       cur.pendingDelayedLoading = false;
+      cur.pendingAppendScroll = null;
       if (!hydrateActorActivityPageInPlace()) render();
       const progTok = startWorkspaceNavProgress();
       void requestActorActivitySync(cur, { immediate: true, forceFullWindow: true }).finally(() => {
@@ -18423,7 +19124,7 @@ function populateActorHistorySection(histSec, aa) {
     });
     errBox.appendChild(errMsg);
     errBox.appendChild(retryBtn);
-    histBody.appendChild(errBox);
+    actorSlot.commit([errBox], { mode: "silent", enterTarget: histBody });
     restoreActorHistoryFocus(histBody, focusSnap);
     return;
   }
@@ -18433,21 +19134,19 @@ function populateActorHistorySection(histSec, aa) {
   );
   aa.pendingFilterAnimate = false;
   aa.pendingDelayedLoading = false;
-  if (histBody.classList) {
-    histBody.classList.remove("meru-panel-enter");
-    if (shouldAnimateFilterCommit) {
-      void histBody.offsetWidth;
-      histBody.classList.add("meru-panel-enter");
-    }
-  }
 
   const filtered = getFilteredActorActivityItems();
   if (filtered.length === 0) {
+    aa.pendingAppendScroll = null;
     const empty = document.createElement("div");
     empty.className = "actor-empty-hint";
     empty.dataset.ui = "actor-history-empty";
     empty.textContent = (aa.kindFilter && aa.kindFilter !== "all") ? st("noFilteredEntries") : st("actorActivityNoHistory");
-    histBody.appendChild(empty);
+    actorSlot.commit([empty], {
+      mode: shouldAnimateFilterCommit ? "replace" : "silent",
+      scrollEl: resolveActorScroll(),
+      enterTarget: histBody,
+    });
     restoreActorHistoryFocus(histBody, focusSnap);
     return;
   }
@@ -18463,6 +19162,7 @@ function populateActorHistorySection(histSec, aa) {
     curBucket.items.push(item);
   }
 
+  const histNodes = [];
   for (const grp of dayGroups) {
     const grpEl = document.createElement("div");
     grpEl.className = "actor-day-group";
@@ -18577,6 +19277,7 @@ function populateActorHistorySection(histSec, aa) {
       row.appendChild(tmEl);
 
       row.addEventListener("click", () => {
+        if (typeof row.closest === "function" && row.closest('[data-meru-stale="1"]')) return;
         void openEntryInCenter(item.id, { fromActor: true });
       });
       row.addEventListener("keydown", (ev) => {
@@ -18597,7 +19298,7 @@ function populateActorHistorySection(histSec, aa) {
     }
 
     grpEl.appendChild(listEl);
-    histBody.appendChild(grpEl);
+    histNodes.push(grpEl);
   }
 
   if (aa.hasMore) {
@@ -18615,6 +19316,9 @@ function populateActorHistorySection(histSec, aa) {
       if (!cur || cur !== aa || cur.status === "loading-more") return;
       cur.pendingFilterAnimate = false;
       cur.pendingDelayedLoading = false;
+      const curScroll = resolveActorScroll();
+      const nextAppendSeq = (cur.appendSeq = (cur.appendSeq || 0) + 1);
+      cur.pendingAppendScroll = curScroll ? { seq: nextAppendSeq, scrollTop: curScroll.scrollTop } : null;
       cur.desiredCount = Math.max(cur.desiredCount || ACTOR_ACTIVITY_PAGE_SIZE, cur.items.length) + ACTOR_ACTIVITY_PAGE_SIZE;
       cur.status = "loading-more";
       moreBtn.setAttribute("aria-disabled", "true");
@@ -18623,8 +19327,25 @@ function populateActorHistorySection(histSec, aa) {
       void requestActorActivitySync(cur, { immediate: true });
     });
     foot.appendChild(moreBtn);
-    histBody.appendChild(foot);
+    histNodes.push(foot);
   }
+  const isLoadingMore = aa.status === "loading-more";
+  const pendingAppend = aa.pendingAppendScroll;
+  const useAppendMode = Boolean(
+    !isLoadingMore && !shouldAnimateFilterCommit && pendingAppend && pendingAppend.seq === aa.appendSeq,
+  );
+  if (!isLoadingMore) {
+    aa.pendingAppendScroll = null;
+  }
+  const actorCommitMode = isLoadingMore
+    ? "silent"
+    : (useAppendMode ? "append" : (shouldAnimateFilterCommit ? "replace" : "silent"));
+  actorSlot.commit(histNodes, {
+    mode: actorCommitMode,
+    scrollEl: resolveActorScroll(),
+    enterTarget: histBody,
+    ...(useAppendMode ? { prevScrollTop: pendingAppend.scrollTop } : {}),
+  });
   restoreActorHistoryFocus(histBody, focusSnap);
 }
 
@@ -20532,6 +21253,9 @@ function renderPopover() {
     t.textContent = st("signOut");
     signOut.appendChild(t);
     signOut.addEventListener("click", async () => {
+      if (typeof SmoothSlots !== "undefined" && SmoothSlots) {
+        SmoothSlots.failClosedAll();
+      }
       closePopover();
       if (typeof invalidateAttachmentPreview === "function") invalidateAttachmentPreview();
       teardownStudioReader();
@@ -22073,6 +22797,21 @@ function renderModal() {
       });
       addSettingRow(st("themeTitle"), st("themeDesc"), themeControl);
 
+      const currentSurface = getCurrentSurface();
+      const surfaceControl = createChoiceGroup({
+        uiId: "settings-surface-choice",
+        ariaLabel: st("surfaceTitle"),
+        activeKey: currentSurface,
+        options: [
+          { key: "liquid-glass", label: st("surfaceLiquidGlass") },
+          { key: "standard", label: st("surfaceStandard") },
+        ],
+        onChange: (val) => {
+          applySurface(val);
+        },
+      });
+      addSettingRow(st("surfaceTitle"), st("surfaceDesc"), surfaceControl);
+
       const langControl = createChoiceGroup({
         uiId: "settings-lang-choice",
         ariaLabel: st("language"),
@@ -22624,6 +23363,9 @@ function render() {
     : null;
 
   clearEl(app);
+  if (typeof SmoothSlots !== "undefined" && SmoothSlots && typeof SmoothSlots.pruneDisconnected === "function") {
+    SmoothSlots.pruneDisconnected();
+  }
 
   const shell = document.createElement("div");
   shell.className =
@@ -22702,6 +23444,7 @@ function render() {
   }
 
   syncTabInkBar(shell, nav, interruptedTabInk);
+  if (typeof syncRealmActiveFade === "function") syncRealmActiveFade(shell);
   applyWorkspaceNavTransition(shell, nav);
   renderPopoverLayer(false);
   renderModalLayer(false);
@@ -23162,6 +23905,9 @@ client.pump.subscribe((snap) => {
   if (hasFrames || isReset) {
     const prevServerChangeGen = state.serverChangeGen;
     state.serverChangeGen += 1;
+    if (typeof SmoothSlots !== "undefined" && SmoothSlots) {
+      SmoothSlots.failClosedAll();
+    }
     if (typeof invalidateObjectMetadataCaches === "function") {
       invalidateObjectMetadataCaches();
     } else {
@@ -23452,6 +24198,707 @@ async function boot() {
     state.whoami = null;
     render();
   }
+}
+
+/* ==================== Liquid Glass WebGL2 Runtime (A/B Theme Engine) ==================== */
+
+const LG_VERT_SRC = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+const LG_FRAG_SRC = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uBack;
+uniform vec2 uRes;
+uniform vec2 uBackRes;
+uniform vec2 uRectPos;
+uniform vec2 uRectSize;
+uniform float uRadius;
+uniform float uBezel;
+uniform float uRefract;
+uniform float uDispersion;
+uniform float uFrost;
+uniform float uDark;
+uniform vec2 uPointer;
+uniform float uPointerOn;
+uniform vec4 uTint;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+float bezelHeight(float d) {
+  float x = clamp(-d / max(uBezel, 1.0), 0.0, 1.0);
+  return sqrt(max(0.0, 1.0 - (1.0 - x) * (1.0 - x)));
+}
+
+vec3 sampleBack(vec2 worldPx) {
+  vec2 uv = clamp(worldPx / max(uBackRes, vec2(1.0)), vec2(0.001), vec2(0.999));
+  return texture(uBack, uv).rgb;
+}
+
+vec3 sampleFrosted(vec2 worldPx, float blurPx) {
+  if (blurPx < 0.4) return sampleBack(worldPx);
+  vec3 acc = vec3(0.0);
+  float total = 0.0;
+  const float GOLDEN = 2.39996323;
+  for (int i = 0; i < 16; i++) {
+    float fi = float(i) + 0.5;
+    float r = sqrt(fi / 16.0) * blurPx;
+    float a = fi * GOLDEN;
+    float s = max(blurPx * 0.55, 0.5);
+    float w = exp(-0.5 * (r / s) * (r / s));
+    acc += sampleBack(worldPx + vec2(cos(a), sin(a)) * r) * w;
+    total += w;
+  }
+  return acc / max(total, 0.0001);
+}
+
+void main() {
+  vec2 localPx = vec2(vUv.x * uRes.x, (1.0 - vUv.y) * uRes.y);
+  vec2 halfSize = uRectSize * 0.5;
+  float r = min(uRadius, min(halfSize.x, halfSize.y));
+  float d = sdRoundBox(localPx - uRes * 0.5, halfSize, r);
+
+  if (d > 0.5) {
+    float sd = sdRoundBox(localPx - vec2(0.0, 8.0) - uRes * 0.5, halfSize, r);
+    float sh = exp(-max(sd, 0.0) * 0.11) * mix(0.18, 0.36, uDark);
+    float edgeAA = 1.0 - smoothstep(0.0, 1.6, d);
+    fragColor = vec4(0.0, 0.0, 0.0, sh * (1.0 - edgeAA));
+    return;
+  }
+
+  float cov = 1.0 - smoothstep(-1.1, 0.6, d);
+  float eps = 1.25;
+  float hX = bezelHeight(sdRoundBox(localPx + vec2(eps, 0.0) - uRes * 0.5, halfSize, r))
+           - bezelHeight(sdRoundBox(localPx - vec2(eps, 0.0) - uRes * 0.5, halfSize, r));
+  float hY = bezelHeight(sdRoundBox(localPx + vec2(0.0, eps) - uRes * 0.5, halfSize, r))
+           - bezelHeight(sdRoundBox(localPx - vec2(0.0, eps) - uRes * 0.5, halfSize, r));
+  vec3 N = normalize(vec3(-hX * 1.45, -hY * 1.45, 0.74));
+
+  float x = clamp(-d / max(uBezel, 1.0), 0.0, 1.0);
+  float rimFactor = 1.0 - sqrt(max(0.0, (2.0 - x) * x));
+
+  vec2 margin = (uRes - uRectSize) * 0.5;
+  vec2 worldPx = uRectPos + (localPx - margin);
+  vec2 refractVec = N.xy * uRefract * (0.32 + 1.35 * rimFactor);
+  float blurPx = uFrost * mix(11.0, 2.0, rimFactor);
+  vec2 dispVec = refractVec * (0.06 + uDispersion * 0.22 * rimFactor);
+
+  vec3 col;
+  if (uDispersion > 0.01 && rimFactor > 0.04) {
+    float rCh = sampleFrosted(worldPx + refractVec + dispVec, blurPx).r;
+    float gCh = sampleFrosted(worldPx + refractVec, blurPx).g;
+    float bCh = sampleFrosted(worldPx + refractVec - dispVec, blurPx).b;
+    col = vec3(rCh, gCh, bCh);
+  } else {
+    col = sampleFrosted(worldPx + refractVec, blurPx);
+  }
+
+  float luma = dot(col, vec3(0.299, 0.587, 0.114));
+  col = mix(vec3(luma), col, mix(1.26, 1.18, uDark));
+  col = mix(col, uTint.rgb, uTint.a);
+
+  float fresnel = pow(clamp(1.0 - N.z, 0.0, 1.0), 4.0);
+  vec3 lightTop = normalize(vec3(-0.55, -0.78, 0.36));
+  vec3 lightBot = normalize(vec3(0.55, 0.78, 0.36));
+  float specTop = pow(max(dot(N, lightTop), 0.0), 28.0);
+  float specBot = pow(max(dot(N, lightBot), 0.0), 32.0);
+
+  // Sculpted light-vs-dark bevel shadow (deep obsidian on shadow side, crisp glint on lit edge)
+  float shadowSide = clamp(dot(N.xy, normalize(vec2(0.55, 0.78))), 0.0, 1.0);
+  col *= 1.0 - shadowSide * mix(0.08, 0.42, uDark) * rimFactor;
+
+  vec2 toPtr = uPointer - localPx;
+  float ptrDist = length(toPtr);
+  float ptrGlow = exp(-ptrDist * 0.014) * uPointerOn;
+  vec3 ptrDir = normalize(vec3(toPtr / max(ptrDist, 1.0), 0.58));
+  float ptrSpec = pow(max(dot(N, ptrDir), 0.0), 18.0) * ptrGlow;
+
+  float hairline = exp(-abs(d + 1.05) * 2.1);
+  float rimDir = clamp(
+    0.16 + 0.84 * max(dot(N.xy, normalize(vec2(-0.55, -0.78))), 0.0)
+         + 0.38 * max(dot(N.xy, normalize(vec2(0.55, 0.78))), 0.0),
+    0.0,
+    1.0
+  );
+  vec3 rimColor = vec3(1.0);
+  col += rimColor * (fresnel * mix(0.28, 0.11, uDark));
+  col += rimColor * (specTop * mix(0.62, 0.32, uDark) + specBot * mix(0.26, 0.14, uDark));
+  col += rimColor * (ptrSpec * mix(0.36, 0.24, uDark) + ptrGlow * mix(0.03, 0.02, uDark));
+  col += rimColor * hairline * rimDir * mix(0.46, 0.26, uDark);
+
+  fragColor = vec4(col, cov);
+}`;
+
+const LG_SURFACE_SPECS = [
+  { selector: ".search-trigger", radius: 999, bezel: 14, refract: 18, dispersion: 0.48, frost: 0.20, pad: 0, tintLight: [1, 1, 1, 0.42], tintDark: [0.024, 0.027, 0.034, 0.72] },
+  { selector: ".modal-panel", radius: 20, bezel: 18, refract: 18, dispersion: 0.42, frost: 0.55, pad: 0, tintLight: [0.99, 0.995, 1.0, 0.76], tintDark: [0.028, 0.031, 0.039, 0.82] },
+  { selector: "#meru-popover-layer > .floating-popover", fixedBackdrop: true, radius: 16, bezel: 16, refract: 18, dispersion: 0.48, frost: 0.42, pad: 0, tintLight: [0.99, 0.995, 1.0, 0.68], tintDark: [0.026, 0.029, 0.037, 0.78] },
+  { selector: ".presence-pane", radius: 14, bezel: 18, refract: 20, dispersion: 0.36, frost: 0.26, pad: 0, tintLight: [1, 1, 1, 0.46], tintDark: [0.022, 0.025, 0.032, 0.78] },
+];
+
+class MeruLiquidGlassRuntime {
+  constructor() {
+    this.active = false;
+    this.supported = null;
+    this.initRetryCount = 0;
+    this.contextLost = false;
+    this.gl = null;
+    this.offscreen = null;
+    this.backCanvas = null;
+    this.backCtx = null;
+    this.backTexture = null;
+    this.buffer = null;
+    this.vShader = null;
+    this.fShader = null;
+    this.program = null;
+    this.u = {};
+    this.dirtyBack = true;
+    this.dirtyGlass = true;
+    this.rafId = 0;
+    this.observer = null;
+    this.ptrX = 0;
+    this.ptrY = 0;
+    this.hosts = new Map();
+    this._onScroll = () => this.markDirty(true);
+    this._onResize = () => this.markDirty(true);
+    this._onAnimEnd = () => this.markDirty(true);
+    this._onVisibility = () => {
+      if (!document.hidden && this.active && !this.contextLost) {
+        this.markDirty(true);
+      }
+    };
+    this._onPointer = (e) => {
+      if (document.hidden || this.contextLost) return;
+      if (typeof prefersReducedMotion === "function" && prefersReducedMotion()) return;
+      this.ptrX = e.clientX;
+      this.ptrY = e.clientY;
+      this.markDirty(false);
+    };
+    this._onContextLost = (e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      this.contextLost = true;
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      for (const [el, rec] of this.hosts.entries()) {
+        this._clearHostCanvas(el, rec);
+      }
+    };
+    this._onContextRestored = () => {
+      this._releaseGLResources();
+      this.initRetryCount = 0;
+      if (!this.active) return;
+      const initialized = this._initGL();
+      if (initialized || this.supported === null) {
+        this.markDirty(true);
+      }
+    };
+  }
+
+  _clearHostCanvas(el, rec) {
+    if (el && typeof el.removeAttribute === "function") {
+      el.removeAttribute("data-lg-ready");
+    }
+    const canvas = rec && rec.canvas;
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+      if (canvas.style) canvas.style.visibility = "hidden";
+    }
+  }
+
+  _drainGLErrors(gl) {
+    if (!gl || typeof gl.getError !== "function") return 0;
+    const noErr = typeof gl.NO_ERROR === "number" ? gl.NO_ERROR : 0;
+    let firstErr = noErr;
+    for (let i = 0; i < 8; i += 1) {
+      const err = gl.getError();
+      if (err === noErr || err === undefined || err === null) break;
+      if (firstErr === noErr) firstErr = err;
+    }
+    return firstErr;
+  }
+
+  _releaseGLResources() {
+    if (this.offscreen) {
+      this.offscreen.removeEventListener("webglcontextlost", this._onContextLost);
+      this.offscreen.removeEventListener("webglcontextrestored", this._onContextRestored);
+    }
+    const gl = this.gl;
+    if (gl) {
+      try {
+        if (this.backTexture) gl.deleteTexture(this.backTexture);
+        if (this.buffer) gl.deleteBuffer(this.buffer);
+        if (this.program) gl.deleteProgram(this.program);
+        if (this.vShader) gl.deleteShader(this.vShader);
+        if (this.fShader) gl.deleteShader(this.fShader);
+      } catch {
+        // ignore lost-context deletion errors
+      }
+    }
+    if (this.offscreen) {
+      this.offscreen.width = 0;
+      this.offscreen.height = 0;
+    }
+    if (this.backCanvas) {
+      this.backCanvas.width = 0;
+      this.backCanvas.height = 0;
+    }
+    this.gl = null;
+    this.program = null;
+    this.vShader = null;
+    this.fShader = null;
+    this.buffer = null;
+    this.backTexture = null;
+    this.backCtx = null;
+    this.backCanvas = null;
+    this.offscreen = null;
+    this.u = {};
+    this.supported = null;
+    this.contextLost = false;
+  }
+
+  _initGL() {
+    if (this.supported !== null) return this.supported;
+    try {
+      this.offscreen = document.createElement("canvas");
+      const gl = this.offscreen.getContext("webgl2", {
+        alpha: true,
+        premultipliedAlpha: false,
+        antialias: true,
+        preserveDrawingBuffer: true,
+      });
+      if (!gl) {
+        this._releaseGLResources();
+        this.supported = false;
+        return false;
+      }
+      const backCanvas = document.createElement("canvas");
+      const backCtx = backCanvas.getContext("2d");
+      if (!backCtx) {
+        this._releaseGLResources();
+        this.supported = false;
+        return false;
+      }
+      const compile = (type, src) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          throw new Error(gl.getShaderInfoLog(s) || "shader compile failed");
+        }
+        return s;
+      };
+      const vShader = compile(gl.VERTEX_SHADER, LG_VERT_SRC);
+      const fShader = compile(gl.FRAGMENT_SHADER, LG_FRAG_SRC);
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vShader);
+      gl.attachShader(prog, fShader);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(prog) || "program link failed");
+      }
+      gl.useProgram(prog);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, "aPos");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+      for (const n of [
+        "uBack", "uRes", "uBackRes", "uRectPos", "uRectSize",
+        "uRadius", "uBezel", "uRefract", "uDispersion", "uFrost",
+        "uDark", "uPointer", "uPointerOn", "uTint",
+      ]) {
+        this.u[n] = gl.getUniformLocation(prog, n);
+      }
+      this.backTexture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.backTexture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      this.offscreen.addEventListener("webglcontextlost", this._onContextLost);
+      this.offscreen.addEventListener("webglcontextrestored", this._onContextRestored);
+
+      this.vShader = vShader;
+      this.fShader = fShader;
+      this.buffer = buf;
+      this.backCanvas = backCanvas;
+      this.backCtx = backCtx;
+      this.gl = gl;
+      this.program = prog;
+      const noErr = typeof gl.NO_ERROR === "number" ? gl.NO_ERROR : 0;
+      if (this._drainGLErrors(gl) !== noErr) {
+        throw new Error("webgl init error");
+      }
+      this.initRetryCount = 0;
+      this.supported = true;
+      this.contextLost = false;
+      return true;
+    } catch {
+      this._releaseGLResources();
+      this.initRetryCount += 1;
+      this.supported = this.initRetryCount <= 2 ? null : false;
+      return false;
+    }
+  }
+
+  enable() {
+    if (this.active) {
+      this.markDirty(true);
+      return;
+    }
+    this.active = true;
+    this.initRetryCount = 0;
+    const initialized = this._initGL();
+    if (!initialized && this.supported === false) return;
+    window.addEventListener("scroll", this._onScroll, { passive: true, capture: true });
+    window.addEventListener("resize", this._onResize, { passive: true });
+    window.addEventListener("pointermove", this._onPointer, { passive: true });
+    document.addEventListener("animationend", this._onAnimEnd, { passive: true, capture: true });
+    document.addEventListener("visibilitychange", this._onVisibility);
+    this.observer = new MutationObserver((records) => {
+      const hasExternalChange = records.some((m) => {
+        const tgt = m.target;
+        if (tgt && tgt.classList && tgt.classList.contains("lg-canvas-layer")) return false;
+        if (m.type === "attributes" && (m.attributeName === "data-lg-host" || m.attributeName === "data-lg-ready")) return false;
+        if (m.type === "childList") {
+          const allOwn = [...m.addedNodes, ...m.removedNodes].every(
+            (n) => n && n.classList && n.classList.contains("lg-canvas-layer"),
+          );
+          if (allOwn) return false;
+        }
+        return true;
+      });
+      if (hasExternalChange) this.markDirty(true);
+    });
+    this.observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+    this.markDirty(true);
+  }
+
+  disable() {
+    this.active = false;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.observer) {
+      this.observer.disconnect();
+      this.observer = null;
+    }
+    window.removeEventListener("scroll", this._onScroll, { capture: true });
+    window.removeEventListener("resize", this._onResize);
+    window.removeEventListener("pointermove", this._onPointer);
+    document.removeEventListener("animationend", this._onAnimEnd, { capture: true });
+    document.removeEventListener("visibilitychange", this._onVisibility);
+    for (const [el, rec] of this.hosts.entries()) {
+      if (rec.canvas) {
+        rec.canvas.width = 0;
+        rec.canvas.height = 0;
+        if (rec.canvas.parentNode) rec.canvas.parentNode.removeChild(rec.canvas);
+      }
+      el.removeAttribute("data-lg-host");
+      el.removeAttribute("data-lg-ready");
+    }
+    this.hosts.clear();
+    this.initRetryCount = 0;
+    this._releaseGLResources();
+  }
+
+  markDirty(backdropChanged = false) {
+    if (!this.active || this.supported === false || this.contextLost || document.hidden) return;
+    if (backdropChanged) this.dirtyBack = true;
+    this.dirtyGlass = true;
+    if (!this.rafId) {
+      this.rafId = requestAnimationFrame(() => this._frame());
+    }
+  }
+
+  _syncHosts() {
+    const seen = new Set();
+    for (const spec of LG_SURFACE_SPECS) {
+      const nodes = document.querySelectorAll(spec.selector);
+      for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 12 || rect.height < 12) continue;
+        seen.add(el);
+        if (!this.hosts.has(el)) {
+          const canvas = document.createElement("canvas");
+          const enterCls = spec.fixedBackdrop && el.classList && el.classList.contains("meru-popover-enter")
+            ? " meru-popover-enter"
+            : "";
+          canvas.className = (spec.fixedBackdrop ? "lg-canvas-layer lg-canvas-fixed" : "lg-canvas-layer") + enterCls;
+          canvas.setAttribute("aria-hidden", "true");
+          if (canvas.style) canvas.style.visibility = "hidden";
+          el.setAttribute("data-lg-host", "1");
+          if (spec.fixedBackdrop && el.parentNode) {
+            el.parentNode.insertBefore(canvas, el);
+          } else {
+            el.insertBefore(canvas, el.firstChild);
+          }
+          this.hosts.set(el, { canvas, spec });
+        }
+      }
+    }
+    for (const [el, rec] of this.hosts.entries()) {
+      if (!seen.has(el) || !el.isConnected) {
+        if (rec.canvas && rec.canvas.parentNode) rec.canvas.parentNode.removeChild(rec.canvas);
+        el.removeAttribute("data-lg-host");
+        el.removeAttribute("data-lg-ready");
+        this.hosts.delete(el);
+      }
+    }
+  }
+
+  _captureBackdrop(vw, vh, dark) {
+    const scale = 0.5;
+    const bw = Math.max(2, Math.round(vw * scale));
+    const bh = Math.max(2, Math.round(vh * scale));
+    if (this.backCanvas.width !== bw || this.backCanvas.height !== bh) {
+      this.backCanvas.width = bw;
+      this.backCanvas.height = bh;
+    }
+    const ctx = this.backCtx;
+    const gl = this.gl;
+    if (!ctx || !gl || (typeof gl.isContextLost === "function" && gl.isContextLost())) {
+      for (const [el, rec] of this.hosts.entries()) this._clearHostCanvas(el, rec);
+      return false;
+    }
+    const drawRoundedPath = (x, y, w, h, r) => {
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") {
+        ctx.roundRect(x, y, w, h, r);
+      } else {
+        ctx.rect(x, y, w, h);
+      }
+    };
+    ctx.save();
+    ctx.scale(scale, scale);
+
+    ctx.fillStyle = dark ? "#0B0D12" : "#F3F5F8";
+    ctx.fillRect(0, 0, vw, vh);
+
+    // Paint real visible Studio DOM blocks beneath glass surfaces (bounded total scan; zero text painting / zero stale leaks)
+    const paintSelectors = [
+      ".studio-sidebar",
+      ".studio-sheet",
+      ".workspace-header",
+      ".studio-entry-row",
+      ".rules-whisper-item",
+      ".realm-row",
+      ".obj-forest-row",
+      ".studio-entry-status",
+      ".freshness-badge",
+      ".tab-btn",
+      ".reader-toolbar",
+    ].join(",");
+    const nodes = document.querySelectorAll(paintSelectors);
+    let scanned = 0;
+    let visited = 0;
+    let painted = 0;
+    for (const el of nodes) {
+      if (++scanned > 1200 || visited >= 240 || painted >= 160) break;
+      if (el.closest('[data-lg-host="1"], [data-meru-stale="1"], .meru-slot-stale, [aria-hidden="true"]')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
+      visited++;
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.01) continue;
+      const bg = cs.backgroundColor;
+      const br = parseFloat(cs.borderTopLeftRadius) || 0;
+      if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") {
+        drawRoundedPath(r.left, r.top, r.width, r.height, br);
+        ctx.fillStyle = bg;
+        ctx.fill();
+        painted++;
+      }
+      const borderW = parseFloat(cs.borderTopWidth) || 0;
+      const borderC = cs.borderTopColor;
+      if (borderW > 0 && borderC && borderC !== "rgba(0, 0, 0, 0)") {
+        drawRoundedPath(r.left, r.top, r.width, r.height, br);
+        ctx.strokeStyle = borderC;
+        ctx.lineWidth = borderW;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    if (typeof gl.isContextLost === "function" && gl.isContextLost()) {
+      for (const [el, rec] of this.hosts.entries()) this._clearHostCanvas(el, rec);
+      return false;
+    }
+    try {
+      const noErr = typeof gl.NO_ERROR === "number" ? gl.NO_ERROR : 0;
+      this._drainGLErrors(gl);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.backTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.backCanvas);
+      if (this._drainGLErrors(gl) !== noErr || (typeof gl.isContextLost === "function" && gl.isContextLost())) {
+        for (const [el, rec] of this.hosts.entries()) this._clearHostCanvas(el, rec);
+        return false;
+      }
+      this.backCssW = vw;
+      this.backCssH = vh;
+      return true;
+    } catch {
+      for (const [el, rec] of this.hosts.entries()) this._clearHostCanvas(el, rec);
+      return false;
+    }
+  }
+
+  _renderOne(el, rec, dark) {
+    const gl = this.gl;
+    if (!gl || (typeof gl.isContextLost === "function" && gl.isContextLost())) {
+      this._clearHostCanvas(el, rec);
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const { canvas, spec } = rec;
+    let left = rect.left;
+    let top = rect.top;
+    let width = rect.width;
+    let height = rect.height;
+    if (spec.fixedBackdrop) {
+      const styleLeft = parseFloat(el.style && el.style.left);
+      const styleTop = parseFloat(el.style && el.style.top);
+      const rawW = el.offsetWidth;
+      const rawH = el.offsetHeight;
+      if (Number.isFinite(styleLeft)) left = styleLeft;
+      if (Number.isFinite(styleTop)) top = styleTop;
+      if (Number.isFinite(rawW) && rawW >= 12) width = rawW;
+      if (Number.isFinite(rawH) && rawH >= 12) height = rawH;
+    }
+    if (width < 12 || height < 12) return;
+    const pad = spec.pad;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = width + pad * 2;
+    const cssH = height + pad * 2;
+    const pxW = Math.max(2, Math.round(cssW * dpr));
+    const pxH = Math.max(2, Math.round(cssH * dpr));
+
+    const cs = getComputedStyle(el);
+    const computedRadius = parseFloat(cs.borderTopLeftRadius) || spec.radius;
+
+    if (this.offscreen.width !== pxW || this.offscreen.height !== pxH) {
+      this.offscreen.width = pxW;
+      this.offscreen.height = pxH;
+    }
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    if (spec.fixedBackdrop) {
+      canvas.style.left = `${left - pad}px`;
+      canvas.style.top = `${top - pad}px`;
+      canvas.style.width = `${Math.floor(cssW)}px`;
+      canvas.style.height = `${Math.floor(cssH)}px`;
+      canvas.style.borderRadius = `${computedRadius}px`;
+    } else {
+      canvas.style.left = pad === 0 ? "0" : `${-pad}px`;
+      canvas.style.top = pad === 0 ? "0" : `${-pad}px`;
+      canvas.style.width = pad === 0 ? "100%" : `${cssW}px`;
+      canvas.style.height = pad === 0 ? "100%" : `${cssH}px`;
+    }
+
+    try {
+      const noErr = typeof gl.NO_ERROR === "number" ? gl.NO_ERROR : 0;
+      this._drainGLErrors(gl);
+      gl.viewport(0, 0, pxW, pxH);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(this.program);
+
+      const inHost = this.ptrX >= left && this.ptrX <= left + width && this.ptrY >= top && this.ptrY <= top + height;
+      const tint = dark ? spec.tintDark : spec.tintLight;
+
+      gl.uniform1i(this.u.uBack, 0);
+      gl.uniform2f(this.u.uRes, cssW, cssH);
+      gl.uniform2f(this.u.uBackRes, this.backCssW || window.innerWidth, this.backCssH || window.innerHeight);
+      gl.uniform2f(this.u.uRectPos, left, top);
+      gl.uniform2f(this.u.uRectSize, width, height);
+      gl.uniform1f(this.u.uRadius, computedRadius);
+      gl.uniform1f(this.u.uBezel, spec.bezel);
+      gl.uniform1f(this.u.uRefract, spec.refract);
+      gl.uniform1f(this.u.uDispersion, spec.dispersion);
+      gl.uniform1f(this.u.uFrost, spec.frost);
+      gl.uniform1f(this.u.uDark, dark ? 1.0 : 0.0);
+      gl.uniform2f(this.u.uPointer, this.ptrX - left + pad, this.ptrY - top + pad);
+      gl.uniform1f(this.u.uPointerOn, inHost ? 1.0 : 0.2);
+      gl.uniform4f(this.u.uTint, tint[0], tint[1], tint[2], tint[3]);
+
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      if (this._drainGLErrors(gl) !== noErr || (typeof gl.isContextLost === "function" && gl.isContextLost())) {
+        this._clearHostCanvas(el, rec);
+        return;
+      }
+
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) {
+        this._clearHostCanvas(el, rec);
+        return;
+      }
+      ctx2d.clearRect(0, 0, pxW, pxH);
+      ctx2d.drawImage(this.offscreen, 0, 0);
+      if (canvas.style) canvas.style.visibility = "";
+      if (el.getAttribute("data-lg-ready") !== "1") {
+        el.setAttribute("data-lg-ready", "1");
+      }
+    } catch {
+      this._clearHostCanvas(el, rec);
+    }
+  }
+
+  _frame() {
+    this.rafId = 0;
+    if (!this.active || this.supported === false || this.contextLost || document.hidden) return;
+    if (this.supported === null && !this._initGL()) {
+      if (this.supported === null) this.markDirty(true);
+      return;
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const dark = document.documentElement.dataset.theme === "dark";
+
+    this._syncHosts();
+    if (this.hosts.size === 0) return;
+
+    if (this.dirtyBack) {
+      const ok = this._captureBackdrop(vw, vh, dark);
+      if (!ok) return;
+      this.dirtyBack = false;
+    }
+    if (this.dirtyGlass) {
+      for (const [el, rec] of this.hosts.entries()) {
+        this._renderOne(el, rec, dark);
+      }
+      this.dirtyGlass = false;
+    }
+  }
+}
+
+const liquidGlassRuntime = typeof window !== "undefined" && typeof document !== "undefined" ? new MeruLiquidGlassRuntime() : null;
+if (liquidGlassRuntime && savedSurface === "liquid-glass") {
+  setTimeout(() => {
+    if (typeof document !== "undefined" && getCurrentSurface() === "liquid-glass") {
+      liquidGlassRuntime.enable();
+    }
+  }, 80);
 }
 
 void boot();
