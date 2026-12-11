@@ -4,11 +4,14 @@ import path from "node:path";
 import { resolveAccessScope } from "../policy.js";
 import type { DbPort, DrivePort } from "../ports.js";
 import {
+  isBindingRule,
+  isMethodologyRule,
   MindError,
   type Actor,
   type BriefBudget,
   type BriefOutput,
   type EntryAttachmentRecord,
+  type LedgerRecord,
   type Sensitivity,
   type SliceExportResult,
   type SliceVerificationResult,
@@ -17,6 +20,10 @@ import { toAttachmentCard } from "./attachments.js";
 import type { LedgerEngine } from "./ledger.js";
 import { RECENT_PROPOSAL_WINDOW_DAYS } from "./proposals.js";
 import type { SeaEngine } from "./sea.js";
+import {
+  collectRecordRefsForPreload,
+  createVisibilityHelpers,
+} from "./visibility.js";
 
 const SQLITE_HEADER = "SQLite format 3";
 
@@ -302,33 +309,10 @@ export class SliceExporter {
     // Validate target outDir before touching filesystem
     const outDir = this.assertSafeOutDir(params.outDir);
 
-    const realms = this.db.listRealms();
-    const mounts = this.db.listMounts();
-    const realmsById = new Map(realms.map((r) => [r.id, r]));
-    const viewerRealm = realmsById.get(params.viewerRealmId);
-    const orgPolicy = viewerRealm
-      ? (this.db.getOrg(viewerRealm.orgId)?.policy ?? "tree")
-      : "tree";
-
-    const scope = resolveAccessScope({
-      realms,
-      mounts,
-      viewerRealmId: params.viewerRealmId,
-      orgPolicy,
-      includeDescendantSeabed: false,
-    });
-
     const exportExcludedSensitivities: Sensitivity[] = [
       "secret",
       "confidential",
     ];
-
-    const brief = this.sea.brief({
-      actor: params.actor,
-      viewerRealmId: params.viewerRealmId,
-      budget: params.budget,
-      excludeSensitivities: exportExcludedSensitivities,
-    });
 
     const files: Record<string, string> = {};
     const put = (relPath: string, content: string) => {
@@ -341,170 +325,185 @@ export class SliceExporter {
       files[relPath] = content;
     };
 
-    put("BRIEF.md", renderBriefMarkdown(brief));
-    put("brief.json", JSON.stringify(brief, null, 2));
+    const driveExports: Array<{ prefix: string; realmId: string }> = [];
 
-    const visibleLedgerSet = new Set(scope.readableLedgerIds);
-    const visibleSeabedSet = new Set(scope.readableSeabedIds);
-    const visibleDriveSet = new Set(scope.readableDriveIds);
-    const isExportableRef = (ref: string): boolean => {
-      if (ref.startsWith("drive://")) {
-        const rest = ref.slice("drive://".length);
-        const slash = rest.indexOf("/");
-        if (slash > 0) {
-          return visibleDriveSet.has(rest.slice(0, slash));
-        }
-      }
-      const r = this.db.getRecord(ref);
-      if (r) {
-        return (
-          visibleLedgerSet.has(r.realmId) &&
-          r.sensitivity !== "secret" &&
-          r.sensitivity !== "confidential"
-        );
-      }
-      const s = this.db.getSeabedEntry(ref);
-      if (s) {
-        return (
-          visibleSeabedSet.has(s.realmId) &&
-          s.sensitivity !== "secret" &&
-          s.sensitivity !== "confidential"
-        );
-      }
-      const d = this.db.getDistillation(ref);
-      if (d) return visibleLedgerSet.has(d.realmId);
-      return true;
-    };
+    // Execute all SQLite reads inside a single read-only snapshot transaction so brief,
+    // rules, methodologies, decisions, things, and ref sanitization are mutually consistent
+    // with zero OFFSET pagination drift or duplicate/missed IDs under concurrent writes.
+    this.db.readTransaction(() => {
+      const realms = this.db.listRealms();
+      const mounts = this.db.listMounts();
+      const realmsById = new Map(realms.map((r) => [r.id, r]));
+      const viewerRealm = realmsById.get(params.viewerRealmId);
+      const orgPolicy = viewerRealm
+        ? (this.db.getOrg(viewerRealm.orgId)?.policy ?? "tree")
+        : "tree";
 
-    // Export self ledger & drive (strictly excluding secret & confidential)
-    const exportRealmData = async (prefix: string, realmId: string, includeDrive: boolean) => {
-      const sanitizeList = (items: ReturnType<DbPort["listRecords"]>["items"]) => {
-        const entryIds = items.map((r) => r.id);
-        const attMap =
-          entryIds.length > 0
-            ? this.db.listEntryBlobsByEntryIds(entryIds)
-            : new Map<string, EntryAttachmentRecord[]>();
-        return items.map((r) => {
-          const visibleSupIds = (
-            r.supersedesIds && r.supersedesIds.length > 0
-              ? r.supersedesIds
-              : r.supersedesId
-                ? [r.supersedesId]
-                : []
-          ).filter(isExportableRef);
-          const attachments = (attMap.get(r.id) ?? []).map((b) =>
-            toAttachmentCard(b, false),
-          );
-          return {
-            ...r,
-            refs: r.refs.filter(isExportableRef),
-            supersedesId: visibleSupIds[0] ?? null,
-            supersedesIds: visibleSupIds,
-            supersededById:
-              r.supersededById && isExportableRef(r.supersededById)
-                ? r.supersededById
-                : null,
-            ...(attachments.length > 0 ? { attachments } : {}),
-          };
-        });
-      };
+      const scope = resolveAccessScope({
+        realms,
+        mounts,
+        viewerRealmId: params.viewerRealmId,
+        orgPolicy,
+        includeDescendantSeabed: false,
+      });
 
-      const rules = sanitizeList(
-        this.db.listRecords({
+      const brief = this.sea.brief({
+        actor: params.actor,
+        viewerRealmId: params.viewerRealmId,
+        budget: params.budget,
+        excludeSensitivities: exportExcludedSensitivities,
+      });
+
+      put("BRIEF.md", renderBriefMarkdown(brief));
+      put("brief.json", JSON.stringify(brief, null, 2));
+
+      const sliceVis = createVisibilityHelpers({
+        db: this.db,
+        realms,
+        mounts,
+        actor: params.actor,
+        viewerRealmId: params.viewerRealmId,
+        scope,
+        ledgerRealmIds: scope.readableLedgerIds,
+        seabedRealmIds: scope.readableSeabedIds,
+        includeDescendantSeabed: false,
+        excludeSensitivities: exportExcludedSensitivities,
+      });
+
+      // Export self ledger (strictly excluding secret & confidential) & schedule drive export
+      const exportRealmData = (
+        prefix: string,
+        realmId: string,
+        includeDrive: boolean,
+      ) => {
+        const sanitizeList = (items: LedgerRecord[]) => {
+          const visibleItems = items.filter((r) => sliceVis.canSeeRecord(r));
+          const entryIds = visibleItems.map((r) => r.id);
+          const attMap =
+            entryIds.length > 0
+              ? this.db.listEntryBlobsByEntryIds(entryIds)
+              : new Map<string, EntryAttachmentRecord[]>();
+          sliceVis.preloadRefs(collectRecordRefsForPreload(visibleItems));
+          return visibleItems.map((r) => {
+            const clean = sliceVis.sanitizeRecord(r);
+            const attachments = (attMap.get(clean.id) ?? []).map((b) =>
+              toAttachmentCard(b, false),
+            );
+            return {
+              ...clean,
+              ...(attachments.length > 0 ? { attachments } : {}),
+            };
+          });
+        };
+
+        const rawRuleRecords = this.db.listRecords({
           realmIds: [realmId],
           kinds: ["rule"],
           includeSuperseded: false,
           excludeSensitivities: exportExcludedSensitivities,
-          limit: 200,
-        }).items,
-      );
-      const decisions = sanitizeList(
-        this.db.listRecords({
-          realmIds: [realmId],
-          kinds: ["decision"],
-          includeSuperseded: false,
-          excludeSensitivities: exportExcludedSensitivities,
-          limit: 200,
-        }).items,
-      );
-      const things = sanitizeList(
-        this.db.listRecords({
-          realmIds: [realmId],
-          kinds: ["thing"],
-          includeSuperseded: false,
-          excludeSensitivities: exportExcludedSensitivities,
-          limit: 200,
-        }).items,
-      );
-
-      put(`${prefix}/rules.json`, JSON.stringify(rules, null, 2));
-      put(`${prefix}/decisions.json`, JSON.stringify(decisions, null, 2));
-      put(`${prefix}/things.json`, JSON.stringify(things, null, 2));
-
-      if (includeDrive) {
-        const driveMetas = await this.drive.listFiles(realmId);
-        for (const meta of driveMetas) {
-          const loaded = await this.drive.readFile(realmId, meta.relPath);
-          if (loaded) {
-            put(`${prefix}/drive/${meta.relPath}`, loaded.content);
-          }
-        }
-      }
-    };
-
-    await exportRealmData("self", params.viewerRealmId, true);
-
-    for (const aid of scope.ancestorIds) {
-      const aRealm = realmsById.get(aid)!;
-      await exportRealmData(`ancestors/${aRealm.slug}_${aid}`, aid, true);
-    }
-
-    const mountedAll = Array.from(
-      new Set([...scope.mountedLedgerIds, ...scope.mountedDriveIds]),
-    );
-    for (const mid of mountedAll) {
-      const mRealm = realmsById.get(mid)!;
-      const includeDrive = scope.mountedDriveIds.includes(mid);
-      const includeLedger = scope.mountedLedgerIds.includes(mid);
-      if (includeLedger) {
-        await exportRealmData(`@mounted/${mRealm.slug}_${mid}`, mid, includeDrive);
-      } else if (includeDrive) {
-        const driveMetas = await this.drive.listFiles(mid);
-        for (const meta of driveMetas) {
-          const loaded = await this.drive.readFile(mid, meta.relPath);
-          if (loaded) {
-            put(`@mounted/${mRealm.slug}_${mid}/drive/${meta.relPath}`, loaded.content);
-          }
-        }
-      }
-    }
-
-    // Descendants: export ledger summaries only (no descendant raw seabed)
-    for (const childSummary of brief.middleMind.childSummaries.items) {
-      const cRealm = realmsById.get(childSummary.realmId)!;
-      put(
-        `children/${cRealm.slug}_${cRealm.id}/summary.json`,
-        JSON.stringify(childSummary, null, 2),
-      );
-    }
-
-    // Open policy: also export same-org peer realms (never cross-org, never secret/confidential)
-    if (scope.policy === "open") {
-      const alreadyExported = new Set<string>([
-        params.viewerRealmId,
-        ...scope.ancestorIds,
-        ...scope.descendantIds,
-        ...mountedAll,
-      ]);
-      for (const peerId of scope.readableLedgerIds) {
-        if (alreadyExported.has(peerId)) continue;
-        const pRealm = realmsById.get(peerId);
-        if (!pRealm) continue;
-        await exportRealmData(
-          `org/${pRealm.slug}_${pRealm.id}`,
-          pRealm.id,
-          scope.readableDriveIds.includes(pRealm.id),
+          limit: null,
+        }).items;
+        const rules = sanitizeList(
+          rawRuleRecords.filter((r) => isBindingRule(r)),
         );
+        const methodologies = sanitizeList(
+          rawRuleRecords.filter((r) => isMethodologyRule(r)),
+        );
+        const decisions = sanitizeList(
+          this.db.listRecords({
+            realmIds: [realmId],
+            kinds: ["decision"],
+            includeSuperseded: false,
+            excludeSensitivities: exportExcludedSensitivities,
+            limit: 200,
+          }).items,
+        );
+        const things = sanitizeList(
+          this.db.listRecords({
+            realmIds: [realmId],
+            kinds: ["thing"],
+            includeSuperseded: false,
+            excludeSensitivities: exportExcludedSensitivities,
+            limit: 200,
+          }).items,
+        );
+
+        put(`${prefix}/rules.json`, JSON.stringify(rules, null, 2));
+        if (methodologies.length > 0) {
+          put(
+            `${prefix}/methodologies.json`,
+            JSON.stringify(methodologies, null, 2),
+          );
+        }
+        put(`${prefix}/decisions.json`, JSON.stringify(decisions, null, 2));
+        put(`${prefix}/things.json`, JSON.stringify(things, null, 2));
+
+        if (includeDrive) {
+          driveExports.push({ prefix, realmId });
+        }
+      };
+
+      exportRealmData("self", params.viewerRealmId, true);
+
+      for (const aid of scope.ancestorIds) {
+        const aRealm = realmsById.get(aid)!;
+        exportRealmData(`ancestors/${aRealm.slug}_${aid}`, aid, true);
+      }
+
+      const mountedAll = Array.from(
+        new Set([...scope.mountedLedgerIds, ...scope.mountedDriveIds]),
+      );
+      for (const mid of mountedAll) {
+        const mRealm = realmsById.get(mid)!;
+        const includeDrive = scope.mountedDriveIds.includes(mid);
+        const includeLedger = scope.mountedLedgerIds.includes(mid);
+        if (includeLedger) {
+          exportRealmData(`@mounted/${mRealm.slug}_${mid}`, mid, includeDrive);
+        } else if (includeDrive) {
+          driveExports.push({
+            prefix: `@mounted/${mRealm.slug}_${mid}`,
+            realmId: mid,
+          });
+        }
+      }
+
+      // Descendants: export ledger summaries only (no descendant raw seabed)
+      for (const childSummary of brief.middleMind.childSummaries.items) {
+        const cRealm = realmsById.get(childSummary.realmId)!;
+        put(
+          `children/${cRealm.slug}_${cRealm.id}/summary.json`,
+          JSON.stringify(childSummary, null, 2),
+        );
+      }
+
+      // Open policy: also export same-org peer realms (never cross-org, never secret/confidential)
+      if (scope.policy === "open") {
+        const alreadyExported = new Set<string>([
+          params.viewerRealmId,
+          ...scope.ancestorIds,
+          ...scope.descendantIds,
+          ...mountedAll,
+        ]);
+        for (const peerId of scope.readableLedgerIds) {
+          if (alreadyExported.has(peerId)) continue;
+          const pRealm = realmsById.get(peerId);
+          if (!pRealm) continue;
+          exportRealmData(
+            `org/${pRealm.slug}_${pRealm.id}`,
+            pRealm.id,
+            scope.readableDriveIds.includes(pRealm.id),
+          );
+        }
+      }
+    });
+
+    for (const { prefix, realmId } of driveExports) {
+      const driveMetas = await this.drive.listFiles(realmId);
+      for (const meta of driveMetas) {
+        const loaded = await this.drive.readFile(realmId, meta.relPath);
+        if (loaded) {
+          put(`${prefix}/drive/${meta.relPath}`, loaded.content);
+        }
       }
     }
 

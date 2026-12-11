@@ -210,6 +210,34 @@ export type RecordStatus = "active" | "superseded" | "retracted";
 
 export type BehaviorClass = "rule" | "conclusion" | "raw";
 
+import type { RuleGuidanceKind, RuleSubtype } from "./rule-semantics.js";
+export {
+  RULE_SUBTYPE_METHODOLOGY,
+  BINDING_RULE_TITLE_ADVISORY_CHARS,
+  BINDING_RULE_TITLE_MAX_CHARS,
+  BINDING_RULE_BODY_ADVISORY_CHARS,
+  BINDING_RULE_BODY_MAX_CHARS,
+  METHODOLOGY_TITLE_ADVISORY_CHARS,
+  METHODOLOGY_TITLE_MAX_CHARS,
+  METHODOLOGY_BODY_ADVISORY_CHARS,
+  METHODOLOGY_BODY_MAX_CHARS,
+  ROOT_UNBOUND_RULE_ADVISORY_LIMIT,
+  RULE_REALM_OWN_LIMIT,
+  RULE_EFFECTIVE_BUDGET_LIMIT,
+  RULE_TITLE_CODE_POINTS_LIMIT,
+  MAX_GUIDANCE_BINDING_RULES,
+  isRuleAsset,
+  isBindingRule,
+  isMethodologyRule,
+  isRuleGuidanceKindMethodology,
+  isMethodologyTitleTriggerable,
+  getRuleGuidanceKind,
+  type RuleSubtype,
+  type RuleGuidanceKind,
+  type RuleKindCarrier,
+  type RuleSubtypeCarrier,
+} from "./rule-semantics.js";
+
 export type ObjectState = "active" | "inactive";
 
 /**
@@ -395,6 +423,8 @@ export interface LedgerRecordSummary {
   supersedesId: string | null;
   supersedesIds: string[];
   supersededById: string | null;
+  /** Server-authoritative rule subtype classification when `kind` is a rule asset; omitted otherwise. */
+  guidanceKind?: RuleGuidanceKind;
   /** Direct non-redacted attachment count visible to the current viewer; omitted when 0. */
   attachmentCount?: number;
 }
@@ -546,6 +576,8 @@ export interface BriefOutput {
       title: string;
       objectRefs: string[];
     }>;
+    /** Active visible methodology trigger lines in this realm & visible ancestors (never body). */
+    methodologies?: ApplicableGuidanceMethodology[];
     ancestorSummaries: Array<{
       realmId: string;
       realmPath: string;
@@ -553,6 +585,10 @@ export interface BriefOutput {
     }>;
     childSummaries: BriefSection<ChildRealmSummary>;
   };
+  /** Unified stateless applicable guidance for this realm (wall binding rules + unbound methodologies + stable digest); omitted when complete & empty. */
+  applicableGuidance?: ApplicableGuidance;
+  /** Shared server-authoritative governance inventory summary for this realm (consumed by doctor, brief, and Studio). */
+  governanceStats?: GovernanceInventorySummary;
   drilldownHint: string;
 }
 
@@ -603,6 +639,8 @@ export interface RecallItem {
   sourceType: "record" | "seabed" | "distillation";
   kind: string;
   extKind?: string | null;
+  /** Server-authoritative rule classification when this hit is a rule asset; omitted for non-rules. */
+  guidanceKind?: RuleGuidanceKind;
   realmId: string;
   realmPath?: string;
   status: RecallItemStatus;
@@ -987,6 +1025,8 @@ export interface LsEntry {
   sourceType: "record" | "seabed";
   kind: string;
   extKind: string | null;
+  /** Server-authoritative rule classification when this entry is a rule asset; omitted for non-rules. */
+  guidanceKind?: RuleGuidanceKind;
   realmId: string;
   realmPath: string;
   status: string;
@@ -1055,6 +1095,8 @@ export interface LsResult {
   /** Set when positional `/path` ref fell back to a visible object path alias (V8). */
   resolvedFrom?: string;
   resolvedAs?: string;
+  /** Unified stateless applicable guidance for the target scope + visible objects on the current page; omitted when complete & empty. */
+  applicableGuidance?: ApplicableGuidance;
 }
 
 export type WriteRouteSource =
@@ -1128,6 +1170,66 @@ export interface ObjectBriefRule {
   sourceRef: string;
   occurredAt: string | null;
   createdAt: string;
+}
+
+export interface ApplicableGuidanceRule {
+  id: string;
+  realmPath: string;
+  title: string;
+  source: ScopedRuleSource;
+  sourceRef: string;
+  body?: string;
+}
+
+export interface ApplicableGuidanceMethodology {
+  id: string;
+  realmPath: string;
+  title: string;
+  source: ScopedRuleSource;
+  sourceRef: string;
+}
+
+export interface ApplicableGuidanceOmittedScope {
+  realm: string;
+  bindingCount: number;
+  ruleIds?: string[];
+  try: string;
+}
+
+export type ApplicableGuidanceStatus =
+  | "complete"
+  | "partial"
+  | "unavailable"
+  | "withheld";
+
+export interface ApplicableGuidance {
+  version: 1;
+  status: ApplicableGuidanceStatus;
+  digest: string | null;
+  scopeLabel: string;
+  binding: ApplicableGuidanceRule[];
+  bindingCount: number;
+  methodologies: ApplicableGuidanceMethodology[];
+  methodologyCount: number;
+  omittedScopes?: ApplicableGuidanceOmittedScope[];
+  retryRef?: string;
+}
+
+export interface GovernanceInventorySummary {
+  bindingCount: number;
+  ownBindingCount: number;
+  inheritedBindingCount: number;
+  objectScopedBindingCount: number;
+  ownLimit: number;
+  effectiveLimit: number;
+  titleCodePoints: number;
+  titleLimit: number;
+  rootUnboundOwn?: number;
+  methodologyCount: number;
+  pendingProposalsCount: number;
+  staleProposalsCount: number;
+  overBudget: boolean;
+  warnings: string[];
 }
 
 export interface ObjectBriefEntrySummary {
@@ -1239,6 +1341,12 @@ export interface ObjectCard {
     viaThing: number;
   };
   rules: ObjectBriefRule[];
+  /** Applicable methodology trigger lines (NEVER body!) for this object & its governing realms / --with objects. */
+  methodologies?: ApplicableGuidanceMethodology[];
+  /** Unified stateless applicable guidance for this object (+ --with); omitted when complete & empty. */
+  applicableGuidance?: ApplicableGuidance;
+  /** Shared server-authoritative governance inventory summary for this object. */
+  governanceStats?: GovernanceInventorySummary;
   /** Recent unresolved proposals within `windowDays` (30d); canonical field (v0.8.5+). */
   recentProposals: ObjectBriefProposalsSection<ObjectBriefEntrySummary>;
   /** Backward-compatible mirror of `recentProposals` (includes `olderCount` and `windowDays`). */
@@ -1363,6 +1471,7 @@ export type ShowResult =
       ref: string;
       brief: BriefOutput;
       activePeers?: ActivePeerSummary[];
+      applicableGuidance?: ApplicableGuidance;
     }
   | {
       refType: "object";
@@ -1372,6 +1481,7 @@ export type ShowResult =
       /** Set when positional `/path` ref fell back to a visible object path alias (V8). */
       resolvedFrom?: string;
       resolvedAs?: string;
+      applicableGuidance?: ApplicableGuidance;
     }
   | {
       refType: "entry";
@@ -1383,6 +1493,7 @@ export type ShowResult =
       history?: ShowSupersedeChainResult;
       context?: ShowContextResult;
       inactive?: string[];
+      applicableGuidance?: ApplicableGuidance;
     }
   | {
       refType: "file";
@@ -1406,12 +1517,16 @@ export interface SearchResult extends RecallResult {
   about?: string;
   scopeSummary?: SearchScopeSummary;
   nextCursor: string | null;
+  /** Unified stateless applicable guidance across query scope + current page hits; omitted when complete & empty. */
+  applicableGuidance?: ApplicableGuidance;
 }
 
 export type CatResult =
   | {
       kind: "record";
       behaviorClass: "rule" | "conclusion";
+      /** Server-authoritative rule classification when `record` is a rule asset; omitted otherwise. */
+      guidanceKind?: RuleGuidanceKind;
       record: LedgerRecord;
       realmPath: string;
       objectIds: string[];
@@ -1958,4 +2073,84 @@ export interface ShowAttachmentView {
   content: string;
   window: ShowWindow;
   downloadHint: string;
+}
+
+export interface RuleBudgetSummary {
+  own: number;
+  ownLimit: number;
+  effective: number;
+  rootUnboundOwn?: number;
+}
+
+export type AddRuleResult = LedgerRecord & {
+  budgetWarnings?: string[];
+  ruleBudget?: RuleBudgetSummary;
+};
+
+export interface RuleApprovalReviewedAttachment {
+  id: string;
+  sha256: string;
+  filename: string;
+  bytes: number;
+}
+
+export interface RuleApprovalSupersedeSummary {
+  id: string;
+  title: string;
+  subtype: RuleGuidanceKind;
+}
+
+export interface RuleApprovalBindingsSummary {
+  objectIds: string[];
+  objectRefs: string[];
+  resourceTags: string[];
+  thingId: string | null;
+}
+
+export interface ApproveRulePreviewResult {
+  preview: true;
+  reviewSha: string;
+  proposalId: string;
+  proposalRealmId: string;
+  proposalRealmPath: string;
+  targetRealmId: string;
+  targetRealmPath: string;
+  subtype: RuleGuidanceKind;
+  title: string;
+  body: string;
+  verdictBody: string;
+  sensitivity: Sensitivity;
+  bindings: RuleApprovalBindingsSummary;
+  isRealmWall: boolean;
+  supersedes: RuleApprovalSupersedeSummary[];
+  reclassify: boolean;
+  reviewedAttachments: RuleApprovalReviewedAttachment[];
+  budgetWarnings?: string[];
+  ruleBudget?: RuleBudgetSummary;
+  confirmCommand: string;
+  authHint?: string;
+}
+
+export interface ApproveRuleCommitResult {
+  preview: false;
+  proposalId: string;
+  ruleId: string;
+  closureId: string;
+  reviewSha: string;
+  replayed: boolean;
+  rule: LedgerRecord;
+  closure: LedgerRecord;
+  budgetWarnings?: string[];
+  ruleBudget?: RuleBudgetSummary;
+}
+
+export type ApproveRuleResult =
+  | ApproveRulePreviewResult
+  | ApproveRuleCommitResult;
+
+export interface RejectRuleResult {
+  proposalId: string;
+  closureId: string;
+  replayed: boolean;
+  closure: LedgerRecord;
 }

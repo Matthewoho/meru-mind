@@ -39,7 +39,9 @@ import {
   type WorkBindingRecord,
 } from "../work/provider.js";
 import {
+  isRuleAsset,
   MindError,
+  RULE_SUBTYPE_METHODOLOGY,
   type ActorRecord,
   type ActorRole,
   type AttachmentChannel,
@@ -115,6 +117,23 @@ const OCCURRED_TS_SQL = strictIsoUnixEpochSql("p.occurred_at");
 const CREATED_TS_SQL = strictIsoUnixEpochSql("p.created_at");
 /** Monotonic proposal window timestamp matching `resolveProposalTimestampMs`: min(occurred_at, created_at). */
 const PROPOSAL_TS_SQL = `MIN(COALESCE(${OCCURRED_TS_SQL}, ${CREATED_TS_SQL}), ${CREATED_TS_SQL})`;
+/**
+ * Unified legacy-settlement SQL predicate matching `isLegacyHumanSettlingVerdictForProposal`:
+ * ONLY an active, non-redacted, non-secret same-realm HUMAN verdict with `payload.proposalId = p.id`
+ * settles a legacy proposal without `superseded_by_id`. Agent verdicts and `refs`-only citations
+ * NEVER settle a proposal.
+ */
+const LEGACY_HUMAN_VERDICT_WHERE_CLAUSE = `v.kind = 'verdict'
+        AND v.author_kind = 'human'
+        AND v.status = 'active'
+        AND v.redacted_at IS NULL
+        AND v.sensitivity != 'secret'`;
+const LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL = `EXISTS (
+      SELECT 1 FROM records v
+      WHERE v.realm_id = p.realm_id
+        AND ${LEGACY_HUMAN_VERDICT_WHERE_CLAUSE}
+        AND json_extract(v.payload_json, '$.proposalId') = p.id
+    )`;
 
 function appendSensitivityExclusion(
   where: string[],
@@ -181,6 +200,7 @@ export class SqliteDb implements DbPort {
   readonly vecEnabled: boolean;
   readonly vectorDimensions: number;
   private inTransaction = false;
+  private inReadTransaction = false;
   private queryCount = 0;
   private ftsQueryCount = 0;
   private ftsProbeDb: DatabaseSync | null = null;
@@ -1850,6 +1870,11 @@ export class SqliteDb implements DbPort {
   private recordCommittedEvent(ev: ChangeCommittedEvent): void {
     if (this.inTransaction) {
       this.pendingCommitEvents.push(ev);
+    } else if (this.inReadTransaction) {
+      throw new MindError(
+        "CONFLICT",
+        "Cannot record a committed change event inside a read-only transaction",
+      );
     } else {
       this.emitCommittedEvents([ev]);
     }
@@ -1858,6 +1883,12 @@ export class SqliteDb implements DbPort {
   transaction<T>(fn: () => T): T {
     if (this.inTransaction) {
       return fn();
+    }
+    if (this.inReadTransaction) {
+      throw new MindError(
+        "CONFLICT",
+        "Cannot start a write transaction inside a readTransaction",
+      );
     }
     this.db.exec("BEGIN IMMEDIATE;");
     this.inTransaction = true;
@@ -1883,6 +1914,47 @@ export class SqliteDb implements DbPort {
       this.inTransaction = false;
       if (committed && flushedEvents.length > 0) {
         this.emitCommittedEvents(flushedEvents);
+      }
+    }
+  }
+
+  readTransaction<T>(fn: () => T): T {
+    if (this.inTransaction || this.inReadTransaction) {
+      return fn();
+    }
+    const prevQueryOnlyRow = this.rawDb
+      .prepare("PRAGMA query_only;")
+      .get() as { query_only?: number } | undefined;
+    const prevQueryOnly = Number(prevQueryOnlyRow?.query_only ?? 0) !== 0;
+    let txStarted = false;
+    try {
+      if (!prevQueryOnly) {
+        this.db.exec("PRAGMA query_only = ON;");
+      }
+      this.db.exec("BEGIN DEFERRED;");
+      txStarted = true;
+      this.inReadTransaction = true;
+      const result = fn();
+      this.db.exec("COMMIT;");
+      txStarted = false;
+      return result;
+    } catch (err) {
+      if (txStarted) {
+        try {
+          this.db.exec("ROLLBACK;");
+        } catch {
+          // ignore rollback error
+        }
+      }
+      throw err;
+    } finally {
+      this.inReadTransaction = false;
+      if (!prevQueryOnly) {
+        try {
+          this.db.exec("PRAGMA query_only = OFF;");
+        } catch {
+          // ignore restore error if connection was closed
+        }
       }
     }
   }
@@ -1917,6 +1989,12 @@ export class SqliteDb implements DbPort {
           throw rollbackErr;
         }
       }
+    }
+    if (this.inReadTransaction) {
+      throw new MindError(
+        "CONFLICT",
+        "Cannot start a dryRunTransaction inside a readTransaction",
+      );
     }
     this.db.exec("BEGIN IMMEDIATE;");
     this.inTransaction = true;
@@ -2266,7 +2344,7 @@ export class SqliteDb implements DbPort {
     since?: string;
     until?: string;
     excludeSensitivities?: Sensitivity[];
-    limit?: number;
+    limit?: number | null;
     offset?: number;
   }): { items: SeabedEntry[]; total: number } {
     if (filter.realmIds.length === 0) {
@@ -2303,11 +2381,24 @@ export class SqliteDb implements DbPort {
     }
 
     const whereSql = where.join(" AND ");
+    if (filter.limit === null && !filter.offset) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM seabed_entries WHERE ${whereSql} ORDER BY (occurred_at IS NULL) ASC, occurred_at DESC, created_at DESC, id DESC`,
+        )
+        .all(...params) as Array<Record<string, unknown>>;
+      const items = rows.map((r) => this.mapSeabed(r));
+      return {
+        items,
+        total: items.length,
+      };
+    }
+
     const totalRow = this.db
       .prepare(`SELECT COUNT(*) as c FROM seabed_entries WHERE ${whereSql}`)
       .get(...params) as { c: number };
 
-    const limit = filter.limit ?? 50;
+    const limit = filter.limit === null ? -1 : (filter.limit ?? 50);
     const offset = filter.offset ?? 0;
     const rows = this.db
       .prepare(
@@ -2763,7 +2854,7 @@ export class SqliteDb implements DbPort {
     since?: string;
     until?: string;
     excludeSensitivities?: Sensitivity[];
-    limit?: number;
+    limit?: number | null;
     offset?: number;
   }): { items: LedgerRecord[]; total: number } {
     if (filter.realmIds.length === 0) {
@@ -2807,11 +2898,24 @@ export class SqliteDb implements DbPort {
     }
 
     const whereSql = where.join(" AND ");
+    if (filter.limit === null && !filter.offset) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM records WHERE ${whereSql} ORDER BY (occurred_at IS NULL) ASC, occurred_at DESC, created_at DESC, id DESC`,
+        )
+        .all(...params) as Array<Record<string, unknown>>;
+      const items = rows.map((r) => this.mapRecord(r));
+      return {
+        items,
+        total: items.length,
+      };
+    }
+
     const totalRow = this.db
       .prepare(`SELECT COUNT(*) as c FROM records WHERE ${whereSql}`)
       .get(...params) as { c: number };
 
-    const limit = filter.limit ?? 50;
+    const limit = filter.limit === null ? -1 : (filter.limit ?? 50);
     const offset = filter.offset ?? 0;
     const rows = this.db
       .prepare(
@@ -3044,18 +3148,7 @@ export class SqliteDb implements DbPort {
     ];
     const params: SQLInputValue[] = [...filter.realmIds];
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
-    where.push(`NOT EXISTS (
-      SELECT 1 FROM records v
-      WHERE v.realm_id = p.realm_id
-        AND v.kind = 'verdict'
-        AND v.status = 'active'
-        AND v.redacted_at IS NULL
-        AND v.sensitivity != 'secret'
-        AND (
-          json_extract(v.payload_json, '$.proposalId') = p.id
-          OR EXISTS (SELECT 1 FROM json_each(v.refs_json) WHERE json_each.value = p.id)
-        )
-    )`);
+    where.push(`NOT ${LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL}`);
 
     const whereSql = where.join(" AND ");
     const countsRow = this.db
@@ -3085,6 +3178,107 @@ export class SqliteDb implements DbPort {
       olderCount: Number(countsRow.older_c),
       windowDays,
     };
+  }
+
+  listStalePendingHumanQuestions(filter: {
+    realmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+    limit?: number;
+    nowMs?: number;
+    windowDays?: number;
+  }): {
+    items: LedgerRecord[];
+    total: number;
+    windowDays: number;
+  } {
+    const windowDays = filter.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
+    if (filter.realmIds.length === 0) {
+      return { items: [], total: 0, windowDays };
+    }
+    const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    const nowMs = filter.nowMs ?? Date.now();
+    const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
+    const where: string[] = [
+      `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
+      `p.kind = 'proposal'`,
+      `p.status = 'active'`,
+      `p.superseded_by_id IS NULL`,
+      `p.redacted_at IS NULL`,
+    ];
+    const params: SQLInputValue[] = [...filter.realmIds];
+    appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
+    where.push(`NOT ${LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL}`);
+    where.push(`(${PROPOSAL_TS_SQL} IS NULL OR ${PROPOSAL_TS_SQL} < ?)`);
+    params.push(cutoffSec);
+
+    const whereSql = where.join(" AND ");
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM records p WHERE ${whereSql}`)
+      .get(...params) as { c: number };
+    const limit = filter.limit ?? 50;
+    const rows = this.db
+      .prepare(
+        `SELECT p.* FROM records p
+         WHERE ${whereSql}
+         ORDER BY (${PROPOSAL_TS_SQL} IS NULL) ASC, ${PROPOSAL_TS_SQL} ASC, p.created_at ASC, p.id ASC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    return {
+      items: rows.map((r) => this.mapRecord(r)),
+      total: Number(countRow.c),
+      windowDays,
+    };
+  }
+
+  findLegacySettlingHumanVerdictForProposal(
+    realmId: string,
+    proposalId: string,
+  ): LedgerRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT v.* FROM records v
+         WHERE v.realm_id = ?
+           AND ${LEGACY_HUMAN_VERDICT_WHERE_CLAUSE}
+           AND json_extract(v.payload_json, '$.proposalId') = ?
+         ORDER BY v.created_at DESC, v.id DESC
+         LIMIT 1`,
+      )
+      .get(realmId, proposalId) as Record<string, unknown> | undefined;
+    return row ? this.mapRecord(row) : null;
+  }
+
+  findLegacySettlingHumanVerdictsByRealm(
+    realmId: string,
+    proposalIds: string[],
+  ): Map<string, LedgerRecord> {
+    const out = new Map<string, LedgerRecord>();
+    const unique = Array.from(new Set(proposalIds));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const rows = this.db
+        .prepare(
+          `SELECT v.* FROM records v
+           WHERE v.realm_id = ?
+             AND ${LEGACY_HUMAN_VERDICT_WHERE_CLAUSE}
+             AND json_extract(v.payload_json, '$.proposalId') IN (${placeholders(chunk.length)})
+           ORDER BY v.created_at DESC, v.id DESC`,
+        )
+        .all(realmId, ...chunk) as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const rec = this.mapRecord(row);
+        const pid =
+          typeof rec.payload.proposalId === "string"
+            ? rec.payload.proposalId
+            : null;
+        if (pid && !out.has(pid)) {
+          out.set(pid, rec);
+        }
+      }
+    }
+    return out;
   }
 
   countRecordsByKind(filter: {
@@ -3134,23 +3328,54 @@ export class SqliteDb implements DbPort {
         `SELECT realm_id, kind, COUNT(*) AS c FROM records WHERE ${where.join(" AND ")} GROUP BY realm_id, kind`,
       )
       .all(...params) as Array<{ realm_id: string; kind: string; c: number }>;
+    const ruleRealmIds: string[] = [];
     for (const r of rows) {
       const rid = String(r.realm_id);
       const bucket = out.get(rid) ?? {
         rules: 0,
+        methodologies: 0,
         conclusions: 0,
         things: 0,
         decisions: 0,
       };
       const count = Number(r.c);
-      if (r.kind === "rule") {
+      if (isRuleAsset(r)) {
         bucket.rules += count;
+        if (count > 0) ruleRealmIds.push(rid);
       } else {
         bucket.conclusions += count;
         if (r.kind === "thing") bucket.things += count;
         if (r.kind === "decision") bucket.decisions += count;
       }
       out.set(rid, bucket);
+    }
+    if (ruleRealmIds.length > 0) {
+      const methWhere: string[] = [
+        `realm_id IN (${placeholders(ruleRealmIds.length)})`,
+        `kind = 'rule'`,
+        `status = 'active'`,
+        `redacted_at IS NULL`,
+        `ext_kind = ?`,
+      ];
+      const methParams: SQLInputValue[] = [
+        ...ruleRealmIds,
+        RULE_SUBTYPE_METHODOLOGY,
+      ];
+      appendSensitivityExclusion(methWhere, methParams, "sensitivity", excludeSens);
+      const methRows = this.db
+        .prepare(
+          `SELECT realm_id, COUNT(*) AS c FROM records WHERE ${methWhere.join(" AND ")} GROUP BY realm_id`,
+        )
+        .all(...methParams) as Array<{ realm_id: string; c: number }>;
+      for (const mr of methRows) {
+        const rid = String(mr.realm_id);
+        const methCount = Number(mr.c);
+        const bucket = out.get(rid);
+        if (bucket) {
+          bucket.methodologies = methCount;
+          bucket.rules = Math.max(0, bucket.rules - methCount);
+        }
+      }
     }
     return out;
   }
@@ -3201,18 +3426,7 @@ export class SqliteDb implements DbPort {
     ];
     const params: SQLInputValue[] = [...filter.realmIds, cutoffSec];
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
-    where.push(`NOT EXISTS (
-      SELECT 1 FROM records v
-      WHERE v.realm_id = p.realm_id
-        AND v.kind = 'verdict'
-        AND v.status = 'active'
-        AND v.redacted_at IS NULL
-        AND v.sensitivity != 'secret'
-        AND (
-          json_extract(v.payload_json, '$.proposalId') = p.id
-          OR EXISTS (SELECT 1 FROM json_each(v.refs_json) WHERE json_each.value = p.id)
-        )
-    )`);
+    where.push(`NOT ${LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL}`);
     const rows = this.db
       .prepare(
         `SELECT p.realm_id, COUNT(*) AS c FROM records p WHERE ${where.join(" AND ")} GROUP BY p.realm_id`,
@@ -4990,11 +5204,15 @@ export class SqliteDb implements DbPort {
     realmId: string,
     layer: DistillationLayer,
     periodKey: string,
+    options?: { includeRetracted?: boolean },
   ): Distillation | null {
+    const statusClause = options?.includeRetracted
+      ? `status IN ('active', 'retracted')`
+      : `status = 'active'`;
     const row = this.db
       .prepare(
         `SELECT * FROM distillations
-         WHERE realm_id = ? AND layer = ? AND period_key = ? AND status = 'active'
+         WHERE realm_id = ? AND layer = ? AND period_key = ? AND ${statusClause}
          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
       .get(realmId, layer, periodKey) as Record<string, unknown> | undefined;
@@ -5580,14 +5798,14 @@ export class SqliteDb implements DbPort {
       const recRow = this.db
         .prepare(`SELECT kind FROM records WHERE id = ?`)
         .get(entryId) as { kind: string } | undefined;
-      if (recRow?.kind === "rule") return "rule";
+      if (isRuleAsset(recRow)) return "rule";
       return "ledger";
     }
     if (entry.entityType === "record") {
       const row = this.db
         .prepare(`SELECT kind FROM records WHERE id = ?`)
         .get(entry.entityId) as { kind: string } | undefined;
-      if (row?.kind === "rule") return "rule";
+      if (isRuleAsset(row)) return "rule";
     }
     return "ledger";
   }

@@ -19,9 +19,15 @@ import type {
   EmbedderPort,
 } from "../ports.js";
 import {
+  getRuleGuidanceKind,
+  isBindingRule,
+  isRuleAsset,
   MindError,
   type AccessScope,
   type Actor,
+  type ApproveRuleCommitResult,
+  type ApproveRulePreviewResult,
+  type ApproveRuleResult,
   type AttachmentInput,
   type AttachmentSweepSummary,
   type DriveFileContent,
@@ -41,12 +47,22 @@ import {
   type RecordKind,
   type RedactInput,
   type RedactResult,
+  type RejectRuleResult,
+  type RuleBudgetSummary,
+  type RuleSubtype,
   type SeabedEntry,
   type SeabedKind,
   type Sensitivity,
   type SupersedeChainResult,
   type TokenWriteScope,
 } from "../types.js";
+import {
+  extKindToRuleSubtype,
+  isRuleSubtypeMethodology,
+  normalizeRuleText,
+  ruleSubtypeToExtKind,
+  ruleSubtypeToGuidanceKind,
+} from "../rule-semantics.js";
 import {
   appendAttachmentText,
   attachmentBlocklistKey,
@@ -56,19 +72,38 @@ import {
   validateAttachmentInputs,
 } from "./attachments.js";
 import {
+  computeDuplicateObjectKeys,
+  formatCanonicalObjectRef,
   formatLocalRetryFlagParts,
   formatLosslessShellArg,
   formatShellSafeArg,
   type LocalActorRetryFlags,
 } from "./refs.js";
+import {
+  computeRuleBudgetForRealm,
+  extractRuleBodyText,
+} from "./object-rules.js";
+import {
+  assertNoNulByte,
+  assertValidRuleWriteContent,
+  computeRuleApprovalReviewSha,
+  computeRuleApprovalReviewShaV1,
+  computeRuleApprovalReviewShaV1WithVerdictBody,
+  normalizeReviewShaPrefix,
+  parseOptionalRuleSubtype,
+} from "./rule-validation.js";
+import { assertNoAccidentalSecret } from "./secret-guard.js";
 import { normalizeScopeText } from "./scope-text.js";
 import { UNFILED_RECORD_KINDS_SET } from "./unfiled.js";
 import {
   createVisibilityHelpers,
+  normalizeRefValue,
   parseDriveSourceRef,
+  RECORD_PAYLOAD_REF_KEYS,
   sanitizeRealmsForScope,
 } from "./visibility.js";
 import {
+  buildWriteRecordPayload,
   computeFileContentSha256,
   computePayloadHash,
   computeRecordContentSha256,
@@ -260,6 +295,7 @@ export interface PrepareAndPromoteAttachmentsParams {
 }
 
 const VERIFIED_PROMOTION_PROOF = Symbol("meru.verifiedPromotionProof");
+const VERDICT_PROPOSAL_CLOSURE_PROOF = Symbol("meru.verdictProposalClosureProof");
 
 type VerifiedPromotionProofMap = Map<
   string,
@@ -267,8 +303,9 @@ type VerifiedPromotionProofMap = Map<
 >;
 
 interface AttachmentTxInternalContext {
-  readonly fromAsync: true;
+  readonly fromAsync?: true;
   readonly [VERIFIED_PROMOTION_PROOF]?: VerifiedPromotionProofMap;
+  readonly [VERDICT_PROPOSAL_CLOSURE_PROOF]?: true;
   idempotentHit: boolean;
   semanticRetryPendingRows: PendingUploadRecord[];
 }
@@ -1943,9 +1980,10 @@ export class LedgerEngine {
       typeof params.occurredAt === "string"
         ? params.occurredAt.trim() || null
         : null;
-    const sourceRef = params.sourceRef?.trim()
-      ? params.sourceRef.trim().normalize("NFC")
-      : null;
+    const sourceRef =
+      typeof params.sourceRef === "string"
+        ? normalizeRefValue(params.sourceRef) || null
+        : null;
 
     const payloadHash = idempotencyKey
       ? computePayloadHash({
@@ -2036,7 +2074,7 @@ export class LedgerEngine {
                     actor,
                     viewerRealmId: params.viewerRealmId,
                     targetRealmId: existingKey.realmId,
-                    assetKind: rec?.kind === "rule" ? "rule" : "ledger",
+                    assetKind: isRuleAsset(rec) ? "rule" : "ledger",
                     orgPolicy,
                   });
                 })();
@@ -2405,6 +2443,8 @@ export class LedgerEngine {
     retryLocalActor?: LocalActorRetryFlags;
     supersedesId?: string | null;
     supersedesIds?: string[];
+    /** Explicit human opt-in to supersede a rule with a different subtype (binding <-> methodology). */
+    reclassify?: boolean;
     initialStatus?: "active" | "superseded";
     occurredAt?: string | null;
     originSessionId?: string | null;
@@ -2441,6 +2481,7 @@ export class LedgerEngine {
       retryLocalActor?: LocalActorRetryFlags;
       supersedesId?: string | null;
       supersedesIds?: string[];
+      reclassify?: boolean;
       initialStatus?: "active" | "superseded";
       occurredAt?: string | null;
       originSessionId?: string | null;
@@ -2491,7 +2532,22 @@ export class LedgerEngine {
     }
 
     const extKind = params.extKind?.trim() || null;
-    const payload = params.payload ?? {};
+    const rawPayload = params.payload ?? {};
+    let payload = rawPayload;
+    let payloadNormalized = false;
+    for (const key of RECORD_PAYLOAD_REF_KEYS) {
+      const val = rawPayload[key];
+      if (typeof val === "string") {
+        const norm = normalizeRefValue(val);
+        if (norm.length > 0 && norm !== val) {
+          if (!payloadNormalized) {
+            payload = { ...rawPayload };
+            payloadNormalized = true;
+          }
+          payload[key] = norm;
+        }
+      }
+    }
     const refs = Array.from(new Set(params.refs ?? []));
     const objectIds = Array.from(
       new Set((params.objectIds ?? []).map((s) => s.trim()).filter(Boolean)),
@@ -2504,12 +2560,16 @@ export class LedgerEngine {
       (typeof payload.externalRef === "string" && payload.externalRef.trim()
         ? payload.externalRef.trim()
         : null);
-    const rawSourceRef =
-      params.sourceRef?.trim() ||
-      (typeof payload.sourceRef === "string" && payload.sourceRef.trim()
-        ? payload.sourceRef.trim()
-        : null);
-    const sourceRef = rawSourceRef ? rawSourceRef.normalize("NFC") : null;
+    const normalizedParamSourceRef =
+      typeof params.sourceRef === "string"
+        ? normalizeRefValue(params.sourceRef)
+        : "";
+    const normalizedPayloadSourceRef =
+      typeof payload.sourceRef === "string"
+        ? normalizeRefValue(payload.sourceRef)
+        : "";
+    const sourceRef =
+      normalizedParamSourceRef || normalizedPayloadSourceRef || null;
     const supersedesList = Array.from(
       new Set(
         [
@@ -2557,6 +2617,7 @@ export class LedgerEngine {
             : {}),
           supersedesId: supersedesList[0] ?? null,
           ...(supersedesList.length > 1 ? { supersedesIds: supersedesList } : {}),
+          ...(params.reclassify ? { reclassify: true } : {}),
           ...(initialStatus !== "active" ? { initialStatus } : {}),
           occurredAt: explicitOccurredAt,
           originSessionId: params.originSessionId ?? null,
@@ -2579,10 +2640,10 @@ export class LedgerEngine {
           actor,
           viewerRealmId: params.viewerRealmId,
           targetRealmId,
-          assetKind: params.kind === "rule" ? "rule" : "ledger",
+          assetKind: isRuleAsset(params) ? "rule" : "ledger",
           orgPolicy,
           writeScope: params.writeScope ?? "self",
-          category: params.kind === "rule" ? "admin" : "content",
+          category: isRuleAsset(params) ? "admin" : "content",
         });
         assertValidIdempotencyKeyChars(idempotencyKey);
       }
@@ -2627,7 +2688,7 @@ export class LedgerEngine {
                     actor,
                     viewerRealmId: params.viewerRealmId,
                     targetRealmId: existingKey.realmId,
-                    assetKind: rec?.kind === "rule" ? "rule" : "ledger",
+                    assetKind: isRuleAsset(rec) ? "rule" : "ledger",
                     orgPolicy,
                   });
                 })();
@@ -2668,10 +2729,10 @@ export class LedgerEngine {
                 actor,
                 viewerRealmId: params.viewerRealmId,
                 targetRealmId: existingKey.realmId,
-                assetKind: existingRecord.kind === "rule" ? "rule" : "ledger",
+                assetKind: isRuleAsset(existingRecord) ? "rule" : "ledger",
                 orgPolicy,
                 writeScope: params.writeScope ?? "self",
-                category: existingRecord.kind === "rule" ? "admin" : "content",
+                category: isRuleAsset(existingRecord) ? "admin" : "content",
               }) === "write";
             if (canWriteExistingRecord) {
               const existingObjIds = this.db
@@ -2753,13 +2814,32 @@ export class LedgerEngine {
         actor,
         viewerRealmId: params.viewerRealmId,
         targetRealmId,
-        assetKind: params.kind === "rule" ? "rule" : "ledger",
+        assetKind: isRuleAsset(params) ? "rule" : "ledger",
         orgPolicy,
         writeScope: params.writeScope ?? "self",
-        category: params.kind === "rule" ? "admin" : "content",
+        category: isRuleAsset(params) ? "admin" : "content",
       });
 
       const targetRealm = realms.find((r) => r.id === targetRealmId)!;
+
+      // Enforce rule content, subtype structure, and non-secret invariants centrally in the ledger
+      // so direct SDK calls and batch/file importers can never bypass rule governance constraints.
+      if (isRuleAsset({ kind: params.kind })) {
+        const rawRuleBody =
+          typeof payload.body === "string"
+            ? payload.body
+            : typeof payload.summary === "string"
+              ? payload.summary
+              : Object.keys(payload).length > 0
+                ? JSON.stringify(payload)
+                : "";
+        assertValidRuleWriteContent({
+          title,
+          body: rawRuleBody,
+          subtype: extKindToRuleSubtype(extKind),
+          sensitivity,
+        });
+      }
 
       // Global content-hash redaction blocklist check across org regardless of source_ref
       const allowRedacted =
@@ -2815,7 +2895,7 @@ export class LedgerEngine {
           actor,
           viewerRealmId: params.viewerRealmId,
           targetRealmId: rec.realmId,
-          assetKind: rec.kind === "rule" ? "rule" : "ledger",
+          assetKind: isRuleAsset(rec) ? "rule" : "ledger",
           orgPolicy,
         });
         return access === "none" ? null : rec;
@@ -2886,9 +2966,16 @@ export class LedgerEngine {
         }
       }
 
-      const incompatible = oldRecords.find(
-        (r) => !isAllowedSupersedeKind(params.kind, r.kind),
-      );
+      const allowVerdictProposalClosure =
+        internalCtx?.[VERDICT_PROPOSAL_CLOSURE_PROOF] === true &&
+        params.kind === "verdict" &&
+        oldRecords.length === 1 &&
+        oldRecords[0]!.kind === "proposal";
+      const incompatible = allowVerdictProposalClosure
+        ? undefined
+        : oldRecords.find(
+            (r) => !isAllowedSupersedeKind(params.kind, r.kind),
+          );
       if (incompatible) {
         const realmSafe = formatShellSafeArg(targetRealm.path);
         const allSupFlags = oldRecords
@@ -2963,8 +3050,8 @@ export class LedgerEngine {
           EVERYDAY_SUPERSEDE_ORDER.find((candidateKind) =>
             oldRecords.every((r) => isAllowedSupersedeKind(candidateKind, r.kind)),
           ) ?? null;
-        const allRules = oldRecords.every((r) => r.kind === "rule");
-        const hasRule = oldRecords.some((r) => r.kind === "rule");
+        const allRules = oldRecords.every((r) => isRuleAsset(r));
+        const hasRule = oldRecords.some((r) => isRuleAsset(r));
         const hasThing = oldRecords.some((r) => r.kind === "thing");
         const entryWord = oldRecords.length === 1 ? "entry" : "entries";
 
@@ -2974,7 +3061,7 @@ export class LedgerEngine {
         } else if (hasRule) {
           tryHint =
             "Rules can only be superseded by rules and cannot be combined with non-rule predecessors; supersede rules separately with 'meru-mind rule add --as-human'";
-        } else if (params.kind === "rule") {
+        } else if (isRuleAsset(params)) {
           tryHint = sharedEverydayKind
             ? `Rules can only supersede other rules; drop --supersedes to add a new rule, or supersede the existing ${entryWord} with: meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind} ${allSupFlags}${extraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`
             : "Rules can only supersede other rules; drop --supersedes to add a new rule";
@@ -2995,6 +3082,77 @@ export class LedgerEngine {
           `Superseding record kind "${params.kind}" cannot supersede record kind "${incompatible.kind}" (allowed: same kind; decision -> proposal/claim/finding; finding -> claim/proposal; rule <-> rule only)`,
           { try: tryHint },
         );
+      }
+
+      if (isRuleAsset(params) && oldRecords.length > 0) {
+        const nextIsBinding = isBindingRule({ kind: params.kind, extKind });
+        const mismatched = oldRecords.find(
+          (oldRec) => isBindingRule(oldRec) !== nextIsBinding,
+        );
+        if (mismatched && params.reclassify !== true) {
+          const fromLabel = isBindingRule(mismatched)
+            ? "binding rule"
+            : "methodology";
+          const toLabel = nextIsBinding ? "binding rule" : "methodology";
+          const realmSafe = formatShellSafeArg(targetRealm.path);
+          const allSupFlags = oldRecords
+            .map((r) => `--supersedes ${formatShellSafeArg(r.id)}`)
+            .join(" ");
+          const methFlag = nextIsBinding ? "" : " --methodology";
+          const extraParts: string[] = [];
+          if (sensitivity !== "internal") {
+            extraParts.push(`--sensitivity ${sensitivity}`);
+          }
+          for (const refId of refs) {
+            extraParts.push(`--because ${formatShellSafeArg(refId)}`);
+          }
+          if (hasExplicitNullOccurredAt) {
+            extraParts.push("--occurred-at none");
+          } else if (explicitOccurredAt) {
+            extraParts.push(
+              `--occurred-at ${formatShellSafeArg(explicitOccurredAt)}`,
+            );
+          }
+          const retryIdemKey = params.retryIdempotencyKey?.trim();
+          if (retryIdemKey) {
+            extraParts.push(
+              `--idempotency-key ${formatLosslessShellArg(retryIdemKey)}`,
+            );
+          }
+          const extraSuffix =
+            extraParts.length > 0 ? ` ${extraParts.join(" ")}` : "";
+          const rawAboutArgs =
+            params.retryAboutRefs && params.retryAboutRefs.length > 0
+              ? params.retryAboutRefs
+              : [...objectIds, ...resourceTags];
+          const ruleAboutArgs = rawAboutArgs.filter(
+            (a) => a.trim().toLowerCase() !== "none",
+          );
+          const ruleAboutSuffix =
+            ruleAboutArgs.length > 0
+              ? ` ${ruleAboutArgs.map((a) => `--about ${formatLosslessShellArg(a)}`).join(" ")}`
+              : "";
+          const strictSuffix =
+            params.retryStrictAbout === true
+              ? " --strict-about"
+              : params.retryStrictAbout === false
+                ? " --strict-about=false"
+                : "";
+          const ruleLocalParts = formatLocalRetryFlagParts(
+            params.retryLocalActor,
+            "rule",
+          );
+          const ruleLocalSuffix =
+            ruleLocalParts.length > 0 ? ` ${ruleLocalParts.join(" ")}` : "";
+          throw new MindError(
+            "INVALID_INPUT",
+            `Cannot supersede ${fromLabel} "${mismatched.id}" with a ${toLabel} without explicit --reclassify`,
+            {
+              reason: "rule_subtype_mismatch",
+              try: `meru-mind rule add --in ${realmSafe}${methFlag} --reclassify ${allSupFlags}${extraSuffix}${ruleAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${ruleLocalSuffix}`,
+            },
+          );
+        }
       }
 
       const pendingAttachments =
@@ -3167,6 +3325,8 @@ export class LedgerEngine {
     retryLocalActor?: LocalActorRetryFlags;
     supersedesId?: string | null;
     supersedesIds?: string[];
+    /** Explicit human opt-in to supersede a rule with a different subtype (binding <-> methodology). */
+    reclassify?: boolean;
     initialStatus?: "active" | "superseded";
     occurredAt?: string | null;
     originSessionId?: string | null;
@@ -3199,7 +3359,7 @@ export class LedgerEngine {
           actor: params.actor,
           viewerRealmId: params.viewerRealmId,
           targetRealmId,
-          assetKind: params.kind === "rule" ? "rule" : "ledger",
+          assetKind: isRuleAsset(params) ? "rule" : "ledger",
           sensitivity: validateSensitivity(params.sensitivity),
           attachments: params.attachments,
           idempotencyKey: params.idempotencyKey,
@@ -3231,6 +3391,1072 @@ export class LedgerEngine {
       }
     }
     return record;
+  }
+
+  private resolveVisibleProposalBindingsForGovernance(params: {
+    proposal: LedgerRecord;
+    readableLedgerSet: Set<string>;
+    vis: ReturnType<typeof createVisibilityHelpers>;
+    action: "approve" | "reject";
+  }): {
+    proposalObjectIds: string[];
+    proposalResourceTags: string[];
+    proposalThingId: string | null;
+  } {
+    const { proposal, readableLedgerSet, vis, action } = params;
+    const proposalObjectIds = Array.from(
+      new Set(this.db.listObjectIdsForEntry(proposal.id, proposal.orgId)),
+    ).sort();
+    const proposalResourceTags = Array.from(
+      new Set(this.db.listResourceTagsForEntry(proposal.id, proposal.orgId)),
+    ).sort();
+    const proposalThingId = proposal.thingId ?? null;
+    const verb = action === "approve" ? "approve" : "reject";
+    const Verb = action === "approve" ? "Approve" : "Reject";
+
+    for (const objId of proposalObjectIds) {
+      const obj = this.db.getObject(objId);
+      if (
+        !obj ||
+        obj.orgId !== proposal.orgId ||
+        !readableLedgerSet.has(obj.realmId)
+      ) {
+        throw new MindError(
+          "ACCESS_DENIED",
+          `Cannot ${verb} proposal "${proposal.id}": one or more bound objects are outside your visible scope`,
+          {
+            reason: "invisible_proposal_binding",
+            try: `${Verb} this proposal using a human identity that can see all bound objects`,
+          },
+        );
+      }
+    }
+    if (proposalThingId) {
+      const thingRec = this.db.getRecord(proposalThingId);
+      if (
+        !thingRec ||
+        thingRec.orgId !== proposal.orgId ||
+        !vis.canSeeRecord(thingRec)
+      ) {
+        throw new MindError(
+          "ACCESS_DENIED",
+          `Cannot ${verb} proposal "${proposal.id}": bound thing "${proposalThingId}" is outside your visible scope`,
+          {
+            reason: "invisible_proposal_binding",
+            try: `${Verb} this proposal using a human identity that can see all bound objects`,
+          },
+        );
+      }
+    }
+    return { proposalObjectIds, proposalResourceTags, proposalThingId };
+  }
+
+  approveRuleProposal(params: {
+    actor: Actor;
+    viewerRealmId: string;
+    mode: "preview" | "commit";
+    proposalId: string;
+    targetRealmId?: string;
+    explicitTargetRealmRef?: string;
+    subtype?: RuleSubtype;
+    title?: string;
+    body?: string;
+    sensitivity?: Sensitivity;
+    supersedesIds?: string[];
+    reclassify?: boolean;
+    reviewSha?: string;
+    expectedHead?: string | null;
+    verdictBody?: string;
+    writeScope?: TokenWriteScope;
+    scopeCeiling?: AccessScope;
+    allowRedactedReingest?: boolean;
+    includeAsHumanHint?: boolean;
+    retryLocalActor?: LocalActorRetryFlags;
+  }): ApproveRuleResult {
+    const actor = validateActor(params.actor);
+    if (actor.kind !== "human") {
+      throw new MindError(
+        "RULE_REQUIRES_HUMAN",
+        `Only human actors can approve rule proposals (actor "${actor.id}" is "${actor.kind}").`,
+        {
+          actorId: actor.id,
+          actorKind: actor.kind,
+        },
+      );
+    }
+    if (params.mode !== "preview" && params.mode !== "commit") {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid approval mode "${String(params.mode)}"; expected "preview" or "commit"`,
+      );
+    }
+    const proposalId =
+      typeof params.proposalId === "string" ? params.proposalId.trim() : "";
+    if (!proposalId) {
+      throw new MindError("INVALID_INPUT", "proposalId must be a non-empty string");
+    }
+    if (typeof params.verdictBody === "string") {
+      assertNoNulByte(params.verdictBody, "verdictBody");
+    }
+    const subtype = parseOptionalRuleSubtype(params.subtype);
+    const extKind = ruleSubtypeToExtKind(subtype);
+    const guidanceSubtype = ruleSubtypeToGuidanceKind(subtype);
+    const nextIsMethodology = isRuleSubtypeMethodology(subtype);
+    const reclassify = Boolean(params.reclassify);
+
+    const supersedesIds = Array.from(
+      new Set(
+        (params.supersedesIds ?? [])
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ).sort();
+
+    if (params.expectedHead !== undefined) {
+      if (params.expectedHead === null) {
+        if (supersedesIds.length > 0) {
+          throw new MindError(
+            "CONFLICT",
+            `expectedHead is null (create new rule) but supersedesIds were provided: ${supersedesIds.join(", ")}`,
+            { reason: "expected_head_mismatch" },
+          );
+        }
+      } else {
+        const exp = params.expectedHead.trim();
+        if (!exp) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "expectedHead must be null or a non-empty record ID",
+          );
+        }
+        if (supersedesIds.length !== 1 || supersedesIds[0] !== exp) {
+          throw new MindError(
+            "CONFLICT",
+            `expectedHead "${exp}" requires supersedesIds to match ["${exp}"]`,
+            { reason: "expected_head_mismatch" },
+          );
+        }
+      }
+    }
+
+    return this.db.transaction<ApproveRuleResult>(() => {
+      const realms = this.db.listRealms();
+      const mounts = this.db.listMounts();
+      const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
+      if (!viewerRealm) {
+        throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+      }
+      const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+      const baseScope = resolveAccessScope({
+        realms,
+        mounts,
+        viewerRealmId: params.viewerRealmId,
+        orgPolicy,
+        includeDescendantSeabed: false,
+      });
+      const scope = params.scopeCeiling
+        ? intersectAccessScopes(baseScope, params.scopeCeiling)
+        : baseScope;
+      const vis = createVisibilityHelpers({
+        db: this.db,
+        realms,
+        mounts,
+        actor,
+        viewerRealmId: params.viewerRealmId,
+        scope,
+      });
+      const readableLedgerSet = new Set(scope.readableLedgerIds);
+
+      const proposal = this.db.getRecord(proposalId);
+      if (
+        !proposal ||
+        proposal.orgId !== viewerRealm.orgId ||
+        !vis.canSeeRecord(proposal)
+      ) {
+        throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+      }
+
+      const proposalRealm = realms.find(
+        (r) => r.id === proposal.realmId && r.orgId === viewerRealm.orgId,
+      );
+      if (!proposalRealm) {
+        throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+      }
+
+      const targetRealmId = params.targetRealmId ?? proposal.realmId;
+      const targetRealm = realms.find(
+        (r) =>
+          r.id === targetRealmId &&
+          r.orgId === viewerRealm.orgId &&
+          readableLedgerSet.has(r.id),
+      );
+      if (!targetRealm) {
+        throw new MindError("NOT_FOUND", "Realm not found in visible scope");
+      }
+
+      // 1. Assert human rule-write ACL on targetRealm AND ledger-write ACL on proposalRealm
+      assertWriteAccess({
+        realms,
+        mounts,
+        actor,
+        viewerRealmId: params.viewerRealmId,
+        targetRealmId: targetRealm.id,
+        assetKind: "rule",
+        orgPolicy,
+        writeScope: params.writeScope ?? "self",
+        category: "admin",
+        scope,
+      });
+      assertWriteAccess({
+        realms,
+        mounts,
+        actor,
+        viewerRealmId: params.viewerRealmId,
+        targetRealmId: proposalRealm.id,
+        assetKind: "ledger",
+        orgPolicy,
+        writeScope: params.writeScope ?? "self",
+        category: "content",
+        scope,
+      });
+
+      if (proposal.kind !== "proposal") {
+        throw new MindError(
+          "CONFLICT",
+          `Record "${proposal.id}" has kind "${proposal.kind}", expected "proposal"`,
+        );
+      }
+      if (proposal.redactedAt !== null || proposal.status === "retracted") {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" has been redacted and cannot be approved`,
+        );
+      }
+      if (proposal.sensitivity === "secret") {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" has sensitivity "secret" and cannot be approved into a rule`,
+        );
+      }
+
+      // Invisible-binding guard: inspect ALL persisted links on the proposal so a reviewer can
+      // NEVER accidentally turn a partially-visible object proposal into a realm wall.
+      const { proposalObjectIds, proposalResourceTags, proposalThingId } =
+        this.resolveVisibleProposalBindingsForGovernance({
+          proposal,
+          readableLedgerSet,
+          vis,
+          action: "approve",
+        });
+
+      const reviewedAttachments = this.db
+        .listEntryBlobsByEntryId(proposal.id, false)
+        .filter((a) => a.orgId === proposal.orgId && a.redactedAt === null)
+        .map((a) => ({
+          id: a.id,
+          sha256: a.sha256,
+          filename: a.filename,
+          bytes: a.bytes,
+        }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+
+      const rawTitle = params.title !== undefined ? params.title : proposal.title;
+      const rawBody =
+        params.body !== undefined
+          ? params.body
+          : typeof proposal.payload.body === "string"
+            ? proposal.payload.body
+            : extractRuleBodyText(proposal);
+      const sensitivity = validateSensitivity(
+        params.sensitivity ?? proposal.sensitivity,
+      );
+      const validated = assertValidRuleWriteContent({
+        title: rawTitle,
+        body: rawBody,
+        subtype,
+        sensitivity,
+      });
+      const proposalRealmPath = vis.getSanitizedRealmPath(proposalRealm.id);
+      const targetRealmPath = vis.getSanitizedRealmPath(targetRealm.id);
+      const defaultVerdictBody = `Approved proposal ${proposal.id} as ${nextIsMethodology ? "methodology" : "binding rule"} in ${targetRealmPath}.`;
+      const rawVerdictBody =
+        typeof params.verdictBody === "string"
+          ? normalizeRuleText(params.verdictBody)
+          : "";
+      const normalizedVerdictBody = rawVerdictBody || defaultVerdictBody;
+      const verdictSensitivity: Sensitivity =
+        proposal.sensitivity === "confidential" ? "confidential" : sensitivity;
+
+      assertNoAccidentalSecret({
+        texts: [validated.title, validated.body],
+        sensitivity,
+        surfaceHint: "Remove plaintext credentials before approving a rule.",
+      });
+      assertNoAccidentalSecret({
+        texts: [normalizedVerdictBody],
+        sensitivity: verdictSensitivity,
+        surfaceHint: "Remove plaintext credentials from approval verdict note.",
+      });
+
+      // Resolve oldHeads (load immutably first so exact idempotent replay works even after oldHeads were superseded)
+      const oldHeads: LedgerRecord[] = [];
+      for (const supId of supersedesIds) {
+        const oldRec = this.db.getRecord(supId);
+        if (
+          !oldRec ||
+          oldRec.orgId !== targetRealm.orgId ||
+          !vis.canSeeRecord(oldRec)
+        ) {
+          throw new MindError(
+            "NOT_FOUND",
+            `Entry not found in visible scope: ${supId}`,
+          );
+        }
+        if (oldRec.realmId !== targetRealm.id) {
+          throw new MindError(
+            "CONFLICT",
+            `Superseded rule "${oldRec.id}" belongs to realm "${vis.getSanitizedRealmPath(oldRec.realmId)}", which does not match target realm "${vis.getSanitizedRealmPath(targetRealm.id)}"`,
+          );
+        }
+        if (!isRuleAsset(oldRec)) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Superseded entry "${oldRec.id}" has kind "${oldRec.kind}", expected a rule`,
+          );
+        }
+        oldHeads.push(oldRec);
+      }
+
+      const proposalContentHash = computeRecordContentSha256(
+        proposal.title,
+        proposal.payload,
+      );
+      const reviewShaBaseInput = {
+        orgId: proposal.orgId,
+        proposalId: proposal.id,
+        proposalRealmId: proposal.realmId,
+        proposalContentHash,
+        proposalTitle: proposal.title,
+        proposalObjectIds,
+        proposalResourceTags,
+        proposalThingId,
+        targetRealmId: targetRealm.id,
+        subtype: guidanceSubtype,
+        title: validated.title,
+        body: validated.body,
+        sensitivity,
+        supersedesIds,
+        oldHeadHashes: oldHeads.map((r) => ({
+          id: r.id,
+          contentHash: computeRecordContentSha256(r.title, r.payload),
+        })),
+        reclassify,
+        reviewedAttachments: reviewedAttachments.map((a) => ({
+          id: a.id,
+          sha256: a.sha256,
+        })),
+      };
+      const computedReviewSha = computeRuleApprovalReviewSha({
+        ...reviewShaBaseInput,
+        verdictBody: normalizedVerdictBody,
+      });
+      const computedReviewShaV1WithVerdictBody =
+        computeRuleApprovalReviewShaV1WithVerdictBody({
+          ...reviewShaBaseInput,
+          verdictBody: normalizedVerdictBody,
+        });
+      const computedReviewShaV1 =
+        computeRuleApprovalReviewShaV1(reviewShaBaseInput);
+
+      const buildCliCommand = (withSha: string | null): string => {
+        const parts: string[] = [
+          "meru-mind",
+          "rule",
+          "approve",
+          formatShellSafeArg(proposal.id),
+        ];
+        if (nextIsMethodology) {
+          parts.push("--methodology");
+        }
+        if (
+          params.explicitTargetRealmRef !== undefined ||
+          targetRealm.id !== proposalRealm.id
+        ) {
+          parts.push("--in", formatShellSafeArg(targetRealmPath));
+        }
+        for (const sid of supersedesIds) {
+          parts.push("--supersedes", formatShellSafeArg(sid));
+        }
+        if (params.title !== undefined) {
+          parts.push("--title", formatLosslessShellArg(validated.title));
+        }
+        if (params.body !== undefined) {
+          parts.push("--body", formatLosslessShellArg(validated.body));
+        }
+        if (rawVerdictBody.length > 0) {
+          parts.push("--verdict-body", formatLosslessShellArg(rawVerdictBody));
+        }
+        if (params.sensitivity !== undefined) {
+          parts.push("--sensitivity", sensitivity);
+        }
+        if (reclassify) {
+          parts.push("--reclassify");
+        }
+        if (params.expectedHead !== undefined) {
+          parts.push(
+            "--expect-head",
+            params.expectedHead === null
+              ? "none"
+              : formatShellSafeArg(params.expectedHead.trim()),
+          );
+        }
+        if (withSha) {
+          parts.push("--sha", withSha);
+        } else {
+          parts.push("--preview");
+        }
+        if (params.includeAsHumanHint) {
+          const localParts = formatLocalRetryFlagParts(
+            params.retryLocalActor ?? { asHuman: true },
+            "rule",
+          );
+          if (localParts.length > 0) {
+            parts.push(...localParts);
+          } else {
+            parts.push("--as-human");
+          }
+        }
+        return parts.join(" ");
+      };
+
+      const sanitizedVisibleObjects = vis.sanitizeObjects(
+        this.db.listObjects({
+          orgId: proposal.orgId,
+          realmIds: scope.readableLedgerIds,
+        }),
+      );
+
+      // 2. Check idempotent replay BEFORE failing on already-settled!
+      //    Look up the original closure directly via `proposal.supersededById`; a later ordinary
+      //    verdict superseding the closure (`status === "superseded"`) MUST NOT break replay,
+      //    while redaction or invisibility strictly blocks replay.
+      //    Supports both current v2 reviewSha (signing verdictBody) and legacy v1 reviewSha
+      //    for pre-v2 committed approvals.
+      if (params.mode === "commit" && proposal.supersededById !== null) {
+        const callerSha = normalizeReviewShaPrefix(params.reviewSha);
+        const existingVerdict = this.db.getRecord(proposal.supersededById);
+        if (
+          callerSha &&
+          existingVerdict &&
+          existingVerdict.orgId === proposal.orgId &&
+          existingVerdict.realmId === proposal.realmId &&
+          vis.canSeeRecord(existingVerdict) &&
+          existingVerdict.kind === "verdict" &&
+          existingVerdict.redactedAt === null &&
+          existingVerdict.status !== "retracted" &&
+          existingVerdict.authorId === actor.id &&
+          existingVerdict.authorKind === "human" &&
+          existingVerdict.payload.outcome === "approved" &&
+          existingVerdict.payload.proposalId === proposal.id &&
+          typeof existingVerdict.payload.ruleId === "string"
+        ) {
+          const existingRule = this.db.getRecord(existingVerdict.payload.ruleId);
+          if (
+            existingRule &&
+            existingRule.orgId === targetRealm.orgId &&
+            existingRule.realmId === targetRealm.id &&
+            vis.canSeeRecord(existingRule) &&
+            existingRule.redactedAt === null &&
+            existingRule.status !== "retracted" &&
+            isRuleAsset(existingRule) &&
+            existingRule.refs.includes(proposal.id)
+          ) {
+            const existingSupSorted = [...existingRule.supersedesIds].sort();
+            const supMatches =
+              existingSupSorted.length === supersedesIds.length &&
+              existingSupSorted.every((id, idx) => id === supersedesIds[idx]);
+            const storedReviewSha =
+              typeof existingVerdict.payload.reviewSha === "string"
+                ? existingVerdict.payload.reviewSha
+                : null;
+            const existingBodyNorm =
+              typeof existingVerdict.payload.body === "string"
+                ? normalizeRuleText(existingVerdict.payload.body)
+                : "";
+            const legacyDefaultVerdictBody = `Approved proposal ${proposal.id} as ${nextIsMethodology ? "methodology" : "binding rule"} ${existingRule.id} in ${targetRealmPath}.`;
+            const matchesV2 =
+              storedReviewSha === computedReviewSha &&
+              computedReviewSha.startsWith(callerSha) &&
+              existingBodyNorm === normalizedVerdictBody;
+            const matchesV1WithVerdictBody =
+              storedReviewSha === computedReviewShaV1WithVerdictBody &&
+              computedReviewShaV1WithVerdictBody.startsWith(callerSha) &&
+              existingBodyNorm === normalizedVerdictBody;
+            const matchesLegacyV1 =
+              storedReviewSha === computedReviewShaV1 &&
+              computedReviewShaV1.startsWith(callerSha) &&
+              (rawVerdictBody.length > 0
+                ? existingBodyNorm === rawVerdictBody
+                : existingBodyNorm === legacyDefaultVerdictBody ||
+                  existingBodyNorm === defaultVerdictBody);
+
+            const matchedReplaySha = matchesV2
+              ? computedReviewSha
+              : matchesV1WithVerdictBody
+                ? computedReviewShaV1WithVerdictBody
+                : matchesLegacyV1
+                  ? computedReviewShaV1
+                  : null;
+
+            if (supMatches && matchedReplaySha !== null) {
+              const budgetInfo = !nextIsMethodology
+                ? computeRuleBudgetForRealm({
+                    db: this.db,
+                    realms,
+                    orgId: proposal.orgId,
+                    targetRealmId: targetRealm.id,
+                    scope,
+                    vis,
+                    sanitizedVisibleObjects,
+                  })
+                : null;
+              const budgetWarnings = [
+                ...validated.warnings,
+                ...(budgetInfo?.warnings ?? []),
+              ];
+              return {
+                preview: false,
+                proposalId: proposal.id,
+                ruleId: existingRule.id,
+                closureId: existingVerdict.id,
+                reviewSha: matchedReplaySha,
+                replayed: true,
+                rule: existingRule,
+                closure: existingVerdict,
+                ...(budgetWarnings.length > 0 ? { budgetWarnings } : {}),
+                ...(budgetInfo ? { ruleBudget: budgetInfo.ruleBudget } : {}),
+              };
+            }
+          }
+        }
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById})`,
+          { reason: "proposal_already_settled" },
+        );
+      }
+
+      // 3. Verify proposal is active, unsuperseded, and not settled by a legacy human verdict
+      //    (unified single settlement truth shared with pending queues)
+      if (proposal.status !== "active" || proposal.supersededById !== null) {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById ?? "none"})`,
+          { reason: "proposal_already_settled" },
+        );
+      }
+      const legacySettlingVerdict =
+        this.db.findLegacySettlingHumanVerdictForProposal(
+          proposal.realmId,
+          proposal.id,
+        );
+      if (legacySettlingVerdict) {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" is already settled by legacy human verdict "${legacySettlingVerdict.id}"`,
+          { reason: "proposal_already_settled" },
+        );
+      }
+
+      // 4. Verify every superseded head is active, unredacted, and subtype-compatible (unless --reclassify)
+      const nextIsBinding = !nextIsMethodology;
+      for (const oldRec of oldHeads) {
+        if (
+          oldRec.status !== "active" ||
+          oldRec.supersededById !== null ||
+          oldRec.redactedAt !== null
+        ) {
+          throw new MindError(
+            "CONFLICT",
+            `Superseded rule "${oldRec.id}" is already ${oldRec.status} (supersededBy=${oldRec.supersededById ?? "none"})`,
+          );
+        }
+        if (isBindingRule(oldRec) !== nextIsBinding && !reclassify) {
+          const fromLabel = isBindingRule(oldRec)
+            ? "binding rule"
+            : "methodology";
+          const toLabel = nextIsBinding ? "binding rule" : "methodology";
+          throw new MindError(
+            "INVALID_INPUT",
+            `Cannot supersede ${fromLabel} "${oldRec.id}" with a ${toLabel} without explicit --reclassify`,
+            {
+              reason: "rule_subtype_mismatch",
+              try: `${buildCliCommand(null)} --reclassify`,
+            },
+          );
+        }
+      }
+
+      if (params.mode === "preview") {
+        const visibleObjectsById = new Map(
+          sanitizedVisibleObjects.map((o) => [o.id, o]),
+        );
+        const dupKeys = computeDuplicateObjectKeys(sanitizedVisibleObjects);
+        const objectRefs = proposalObjectIds
+          .map((oid) => {
+            const obj = visibleObjectsById.get(oid);
+            if (!obj) return oid;
+            return formatCanonicalObjectRef(
+              obj,
+              vis.getSanitizedRealmPath(obj.realmId),
+              dupKeys,
+            );
+          })
+          .sort();
+
+        const isUnbound =
+          proposalObjectIds.length === 0 &&
+          proposalResourceTags.length === 0 &&
+          !proposalThingId;
+
+        let budgetInfo: {
+          ruleBudget: RuleBudgetSummary;
+          warnings: string[];
+        } | null = null;
+        if (!nextIsMethodology) {
+          const replacedBindingCount = oldHeads.filter((r) =>
+            isBindingRule(r),
+          ).length;
+          let replacedRootUnboundCount = 0;
+          if (targetRealm.parentId === null && oldHeads.length > 0) {
+            const bindingOldHeads = oldHeads.filter((r) => isBindingRule(r));
+            const bindingOldIds = bindingOldHeads.map((r) => r.id);
+            if (bindingOldIds.length > 0) {
+              const oldObjMap = this.db.listObjectIdsByEntryIds(
+                proposal.orgId,
+                bindingOldIds,
+              );
+              const oldTagMap = this.db.listResourceTagsByEntryIds(
+                proposal.orgId,
+                bindingOldIds,
+              );
+              for (const oldRec of bindingOldHeads) {
+                if (
+                  (oldObjMap.get(oldRec.id)?.length ?? 0) === 0 &&
+                  (oldTagMap.get(oldRec.id)?.length ?? 0) === 0 &&
+                  !oldRec.thingId
+                ) {
+                  replacedRootUnboundCount += 1;
+                }
+              }
+            }
+          }
+          budgetInfo = computeRuleBudgetForRealm({
+            db: this.db,
+            realms,
+            orgId: proposal.orgId,
+            targetRealmId: targetRealm.id,
+            scope,
+            vis,
+            sanitizedVisibleObjects,
+            projectedDelta: {
+              ownDelta: 1 - replacedBindingCount,
+              rootUnboundOwnDelta:
+                (isUnbound ? 1 : 0) - replacedRootUnboundCount,
+            },
+          });
+        }
+        const budgetWarnings = [
+          ...validated.warnings,
+          ...(budgetInfo?.warnings ?? []),
+        ];
+
+        const previewResult: ApproveRulePreviewResult = {
+          preview: true,
+          reviewSha: computedReviewSha,
+          proposalId: proposal.id,
+          proposalRealmId: proposal.realmId,
+          proposalRealmPath,
+          targetRealmId: targetRealm.id,
+          targetRealmPath,
+          subtype: guidanceSubtype,
+          title: validated.title,
+          body: validated.body,
+          verdictBody: normalizedVerdictBody,
+          sensitivity,
+          bindings: {
+            objectIds: proposalObjectIds,
+            objectRefs,
+            resourceTags: proposalResourceTags,
+            thingId: proposalThingId,
+          },
+          isRealmWall: isUnbound && !nextIsMethodology,
+          supersedes: oldHeads.map((r) => ({
+            id: r.id,
+            title: r.title,
+            subtype: getRuleGuidanceKind(r) ?? "binding",
+          })),
+          reclassify,
+          reviewedAttachments,
+          ...(budgetWarnings.length > 0 ? { budgetWarnings } : {}),
+          ...(budgetInfo ? { ruleBudget: budgetInfo.ruleBudget } : {}),
+          confirmCommand: buildCliCommand(computedReviewSha.slice(0, 16)),
+        };
+        return previewResult;
+      }
+
+      // 5. Commit mode: require valid reviewSha (>= 12 hex) matching computed 64-hex reviewSha
+      const callerSha = normalizeReviewShaPrefix(params.reviewSha);
+      if (!callerSha) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Approval commit requires a valid "reviewSha" (12..64 hex characters from preview)',
+          { try: buildCliCommand(null) },
+        );
+      }
+      if (!computedReviewSha.startsWith(callerSha)) {
+        throw new MindError(
+          "CONFLICT",
+          `Approval reviewSha "${callerSha}" is stale (proposal content, bindings, attachments, target, or old head changed since preview)`,
+          {
+            reason: "review_stale",
+            try: buildCliCommand(null),
+          },
+        );
+      }
+
+      // 6. Write new rule in targetRealm (refs: [proposalId], copied bindings, NO attachment copy)
+      const newRule = this.appendRecordSyncInternal(
+        {
+          actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId: targetRealm.id,
+          thingId: proposalThingId,
+          kind: "rule",
+          extKind,
+          title: validated.title,
+          payload: buildWriteRecordPayload(validated.body),
+          refs: [proposal.id],
+          objectIds: proposalObjectIds,
+          resourceTags: proposalResourceTags,
+          supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
+          reclassify,
+          sensitivity,
+          writeScope: params.writeScope,
+          allowRedactedReingest: params.allowRedactedReingest,
+          attachments: [],
+        },
+        undefined,
+      );
+
+      // 7. Write closing verdict IN proposalRealm with internal controlled verdict-closure proof
+      const verdictHasNoBindings =
+        proposalObjectIds.length === 0 &&
+        proposalResourceTags.length === 0 &&
+        !proposalThingId;
+
+      const verdictClosureCtx: AttachmentTxInternalContext = {
+        [VERDICT_PROPOSAL_CLOSURE_PROOF]: true,
+        idempotentHit: false,
+        semanticRetryPendingRows: [],
+      };
+      const closure = this.appendRecordSyncInternal(
+        {
+          actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId: proposal.realmId,
+          thingId: proposalThingId,
+          kind: "verdict",
+          title: `Approved rule ${newRule.id}`,
+          payload: {
+            body: normalizedVerdictBody,
+            proposalId: proposal.id,
+            outcome: "approved",
+            ruleId: newRule.id,
+            reviewSha: computedReviewSha,
+          },
+          refs: [proposal.id, newRule.id],
+          objectIds: proposalObjectIds,
+          resourceTags: proposalResourceTags,
+          aboutExplicitNone: verdictHasNoBindings,
+          supersedesIds: [proposal.id],
+          sensitivity: verdictSensitivity,
+          writeScope: params.writeScope,
+          allowRedactedReingest: params.allowRedactedReingest,
+        },
+        verdictClosureCtx,
+      );
+
+      const budgetInfo = !nextIsMethodology
+        ? computeRuleBudgetForRealm({
+            db: this.db,
+            realms,
+            orgId: proposal.orgId,
+            targetRealmId: targetRealm.id,
+            scope,
+            vis,
+            sanitizedVisibleObjects,
+          })
+        : null;
+      const budgetWarnings = [
+        ...validated.warnings,
+        ...(budgetInfo?.warnings ?? []),
+      ];
+
+      const commitResult: ApproveRuleCommitResult = {
+        preview: false,
+        proposalId: proposal.id,
+        ruleId: newRule.id,
+        closureId: closure.id,
+        reviewSha: computedReviewSha,
+        replayed: false,
+        rule: newRule,
+        closure,
+        ...(budgetWarnings.length > 0 ? { budgetWarnings } : {}),
+        ...(budgetInfo ? { ruleBudget: budgetInfo.ruleBudget } : {}),
+      };
+      return commitResult;
+    });
+  }
+
+  rejectRuleProposal(params: {
+    actor: Actor;
+    viewerRealmId: string;
+    proposalId: string;
+    reason: string;
+    writeScope?: TokenWriteScope;
+    scopeCeiling?: AccessScope;
+    allowRedactedReingest?: boolean;
+  }): RejectRuleResult {
+    const actor = validateActor(params.actor);
+    if (actor.kind !== "human") {
+      throw new MindError(
+        "RULE_REQUIRES_HUMAN",
+        `Only human actors can reject rule proposals (actor "${actor.id}" is "${actor.kind}").`,
+        {
+          actorId: actor.id,
+          actorKind: actor.kind,
+        },
+      );
+    }
+    const proposalId =
+      typeof params.proposalId === "string" ? params.proposalId.trim() : "";
+    if (!proposalId) {
+      throw new MindError("INVALID_INPUT", "proposalId must be a non-empty string");
+    }
+    if (typeof params.reason === "string") {
+      assertNoNulByte(params.reason, "reason");
+    }
+    const reason =
+      typeof params.reason === "string" ? normalizeRuleText(params.reason) : "";
+    if (!reason) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Rejection reason must be a non-empty string",
+        { try: `meru-mind rule reject ${formatShellSafeArg(proposalId)} --reason "<reason>"` },
+      );
+    }
+
+    return this.db.transaction<RejectRuleResult>(() => {
+      const realms = this.db.listRealms();
+      const mounts = this.db.listMounts();
+      const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
+      if (!viewerRealm) {
+        throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+      }
+      const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+      const baseScope = resolveAccessScope({
+        realms,
+        mounts,
+        viewerRealmId: params.viewerRealmId,
+        orgPolicy,
+        includeDescendantSeabed: false,
+      });
+      const scope = params.scopeCeiling
+        ? intersectAccessScopes(baseScope, params.scopeCeiling)
+        : baseScope;
+      const vis = createVisibilityHelpers({
+        db: this.db,
+        realms,
+        mounts,
+        actor,
+        viewerRealmId: params.viewerRealmId,
+        scope,
+      });
+      const readableLedgerSet = new Set(scope.readableLedgerIds);
+
+      const proposal = this.db.getRecord(proposalId);
+      if (
+        !proposal ||
+        proposal.orgId !== viewerRealm.orgId ||
+        !vis.canSeeRecord(proposal)
+      ) {
+        throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+      }
+
+      // 1. Assert human rule-governance AND ledger-write permissions on proposalRealm
+      assertWriteAccess({
+        realms,
+        mounts,
+        actor,
+        viewerRealmId: params.viewerRealmId,
+        targetRealmId: proposal.realmId,
+        assetKind: "rule",
+        orgPolicy,
+        writeScope: params.writeScope ?? "self",
+        category: "admin",
+        scope,
+      });
+      assertWriteAccess({
+        realms,
+        mounts,
+        actor,
+        viewerRealmId: params.viewerRealmId,
+        targetRealmId: proposal.realmId,
+        assetKind: "ledger",
+        orgPolicy,
+        writeScope: params.writeScope ?? "self",
+        category: "content",
+        scope,
+      });
+
+      if (proposal.kind !== "proposal") {
+        throw new MindError(
+          "CONFLICT",
+          `Record "${proposal.id}" has kind "${proposal.kind}", expected "proposal"`,
+        );
+      }
+      if (proposal.redactedAt !== null || proposal.status === "retracted") {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" has been redacted and cannot be rejected`,
+        );
+      }
+      if (proposal.sensitivity === "secret") {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" has sensitivity "secret" and cannot be closed via rule reject`,
+        );
+      }
+
+      // Invisible-binding guard: inspect ALL persisted links on the proposal so a rejector
+      // can NEVER silently drop invisible bindings and fabricate `aboutExplicitNone: true`.
+      const { proposalObjectIds, proposalResourceTags, proposalThingId } =
+        this.resolveVisibleProposalBindingsForGovernance({
+          proposal,
+          readableLedgerSet,
+          vis,
+          action: "reject",
+        });
+
+      assertNoAccidentalSecret({
+        texts: [reason],
+        sensitivity: proposal.sensitivity,
+        surfaceHint: "Remove plaintext credentials from rejection reason.",
+      });
+
+      // 2. Check idempotent replay BEFORE failing on already-settled
+      //    Look up the original closure directly via `proposal.supersededById`; a later ordinary
+      //    verdict superseding the closure (`status === "superseded"`) MUST NOT break replay,
+      //    while redaction or invisibility strictly blocks replay.
+      if (proposal.supersededById !== null) {
+        const existingVerdict = this.db.getRecord(proposal.supersededById);
+        if (
+          existingVerdict &&
+          existingVerdict.orgId === proposal.orgId &&
+          existingVerdict.realmId === proposal.realmId &&
+          vis.canSeeRecord(existingVerdict) &&
+          existingVerdict.kind === "verdict" &&
+          existingVerdict.redactedAt === null &&
+          existingVerdict.status !== "retracted" &&
+          existingVerdict.authorId === actor.id &&
+          existingVerdict.authorKind === "human" &&
+          existingVerdict.payload.outcome === "rejected" &&
+          existingVerdict.payload.proposalId === proposal.id &&
+          typeof existingVerdict.payload.reason === "string" &&
+          typeof existingVerdict.payload.body === "string" &&
+          normalizeRuleText(existingVerdict.payload.reason) === reason &&
+          normalizeRuleText(existingVerdict.payload.body) === reason
+        ) {
+          return {
+            proposalId: proposal.id,
+            closureId: existingVerdict.id,
+            replayed: true,
+            closure: existingVerdict,
+          };
+        }
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById})`,
+          { reason: "proposal_already_settled" },
+        );
+      }
+
+      // 3. Verify proposal is active, unsuperseded, and not settled by a legacy human verdict
+      if (proposal.status !== "active" || proposal.supersededById !== null) {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById ?? "none"})`,
+          { reason: "proposal_already_settled" },
+        );
+      }
+      const legacySettlingVerdict =
+        this.db.findLegacySettlingHumanVerdictForProposal(
+          proposal.realmId,
+          proposal.id,
+        );
+      if (legacySettlingVerdict) {
+        throw new MindError(
+          "CONFLICT",
+          `Proposal "${proposal.id}" is already settled by legacy human verdict "${legacySettlingVerdict.id}"`,
+          { reason: "proposal_already_settled" },
+        );
+      }
+
+      // 4. Preserve ALL persisted bindings (or set aboutExplicitNone: true only when proposal truly has none)
+      const verdictHasNoBindings =
+        proposalObjectIds.length === 0 &&
+        proposalResourceTags.length === 0 &&
+        !proposalThingId;
+
+      const verdictClosureCtx: AttachmentTxInternalContext = {
+        [VERDICT_PROPOSAL_CLOSURE_PROOF]: true,
+        idempotentHit: false,
+        semanticRetryPendingRows: [],
+      };
+      const closure = this.appendRecordSyncInternal(
+        {
+          actor,
+          viewerRealmId: params.viewerRealmId,
+          targetRealmId: proposal.realmId,
+          thingId: proposalThingId,
+          kind: "verdict",
+          title: `Rejected proposal ${proposal.id}`,
+          payload: {
+            body: reason,
+            proposalId: proposal.id,
+            outcome: "rejected",
+            reason,
+          },
+          refs: [proposal.id],
+          objectIds: proposalObjectIds,
+          resourceTags: proposalResourceTags,
+          aboutExplicitNone: verdictHasNoBindings,
+          supersedesIds: [proposal.id],
+          sensitivity: proposal.sensitivity,
+          writeScope: params.writeScope,
+          allowRedactedReingest: params.allowRedactedReingest,
+        },
+        verdictClosureCtx,
+      );
+
+      return {
+        proposalId: proposal.id,
+        closureId: closure.id,
+        replayed: false,
+        closure,
+      };
+    });
   }
 
   // ---- Identity Anchors (Reusing records.kind = 'thing' + external_ref, no separate things table) ----
@@ -3514,11 +4740,11 @@ export class LedgerEngine {
 
       if (rec) {
         sourceRef =
-          rec.sourceRef?.trim() ||
-          (typeof rec.payload.sourceRef === "string" &&
-          rec.payload.sourceRef.trim()
-            ? rec.payload.sourceRef.trim()
-            : `record://${rec.id}`);
+          (rec.sourceRef ? normalizeRefValue(rec.sourceRef) : "") ||
+          (typeof rec.payload.sourceRef === "string"
+            ? normalizeRefValue(rec.payload.sourceRef)
+            : "") ||
+          `record://${rec.id}`;
         contentHashes.add(computeRecordContentSha256(rec.title, rec.payload));
         if (
           typeof rec.payload.contentSha256 === "string" &&
@@ -3535,7 +4761,9 @@ export class LedgerEngine {
       } else {
         const s = sea!;
         blobSha256 = s.blobSha256;
-        sourceRef = s.sourceRef?.trim() || `seabed://${s.id}`;
+        sourceRef =
+          (s.sourceRef ? normalizeRefValue(s.sourceRef) : "") ||
+          `seabed://${s.id}`;
         if (s.blobSha256) {
           contentHashes.add(s.blobSha256);
         }

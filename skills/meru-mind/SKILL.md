@@ -11,7 +11,7 @@ Shared long-term memory, partitioned into realms (`/`, `/ops`, `/ops/cicd`). The
 1. Run `whoami`, then the `tree` call it names under Next. Tree prints each realm's scope; pick the realm your task belongs to.
 2. Run `show <that realm>` for its rules (inherited ones included), active decisions, recent entries, and `activePeers` (other humans/agents recently active here — coordinate before colliding). Even when bound to `/`, still pick a sub-realm: the root brief covers only root's own entries.
 3. When working on a specific entity, run `show <kind>:<name> [--with <other>]` for its scope, object-scoped rules, active decisions, and summary (`show`/`ls` also resolve read-only `/old-path` object aliases).
-4. Run `search "<words>"` before asking the user or re-deriving something. Snippets are truncated; `show rec_…` gives the full entry and direct attachments.
+4. Run `search "<words>"` before asking the user or re-deriving something. Snippets are truncated; `show rec_…` gives the full entry and direct attachments. Reads end with a 规矩 block: obey its [rule] lines; when a methodology trigger matches your task, show its ID before acting and follow it; if digest changed, re-run show <realm>.
 
 ## When you learn something durable
 Write once a conclusion is settled or verified: one fact per entry, readable without this conversation (absolute dates, real names).
@@ -22,4 +22,4 @@ Write once a conclusion is settled or verified: one fact per entry, readable wit
 - **Attachments**: when a finalized, realm-appropriate artifact or scrubbed exhibit backs a conclusion, bind it in the same CLI `write` via `--attach <file> --attach-caption "<searchable description>"` (skip drafts and `secret` material). MCP `mind_write` cannot upload files: report any unbound artifact explicitly and inspect existing attachments via `mind_show`.
 - **Triage**: find unlinked records with `ls <realm> --unfiled` or object mentions with `ls <kind>:<name> --mentions` (90d window); link via `object link`.
 ## Limits
-Creating realms, writing rules, `object set --scope`, path aliases, and moving or redacting entries are human-only. On `forbidden`, `not_found` or `realm_archived`, stop and tell the human; do not probe other paths or retry.
+Creating realms, writing rules (propose via --kind proposal; a human runs rule approve), `object set --scope`, path aliases, and moving or redacting entries are human-only. On `forbidden`, `not_found` or `realm_archived`, stop and tell the human; do not probe other paths or retry.

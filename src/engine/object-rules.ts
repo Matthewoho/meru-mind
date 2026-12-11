@@ -1,21 +1,45 @@
 import { getAncestorIds, getDescendantIds } from "../policy.js";
 import type { DbPort } from "../ports.js";
-import type {
-  AccessScope,
+import {
+  countUnicodeCodePoints,
+  isBindingRule,
+  isMethodologyRule,
+  MAX_GUIDANCE_BINDING_RULES,
+  normalizeRuleText,
+  ROOT_UNBOUND_RULE_ADVISORY_LIMIT,
+  RULE_EFFECTIVE_BUDGET_LIMIT,
+  RULE_REALM_OWN_LIMIT,
+  RULE_TITLE_CODE_POINTS_LIMIT,
+} from "../rule-semantics.js";
+import {
+  type AccessScope,
+  type ApplicableGuidance,
+  type ApplicableGuidanceMethodology,
+  type ApplicableGuidanceOmittedScope,
+  type ApplicableGuidanceRule,
   CardStaleReason,
   Distillation,
+  type GovernanceInventorySummary,
   LedgerRecord,
   MindObject,
   ObjectBriefRule,
   ObjectCardFreshness,
   Realm,
+  RuleBudgetSummary,
   ScopedRuleSource,
+  type Sensitivity,
 } from "../types.js";
 import { buildSnippet } from "../format/snippet.js";
+import { computePayloadHash, sha256Bytes } from "./content-hash.js";
 import { getDescendantObjectIds, normalizeResourceTag } from "./objects.js";
+import { RECENT_PROPOSAL_WINDOW_DAYS } from "./proposals.js";
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatRealmQualifiedObjectRef,
+  formatShellSafeArg,
+  isRoundTrippableObjectRef,
+  parseRefSyntax,
 } from "./refs.js";
 import type { VisibilityHelpers } from "./visibility.js";
 
@@ -29,6 +53,60 @@ export function tryNormalizeResourceTag(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolves a visible `thing` record ID for a rule's `thingId` binding.
+ * Returns `null` if the thing is missing, secret, redacted, retracted, or outside viewer scope
+ * so hidden things never leak while preserving the rule's non-wall thing scope boundary.
+ */
+function resolveVisibleThingRef(params: {
+  db: DbPort;
+  orgId: string;
+  thingId: string | null | undefined;
+  vis: VisibilityHelpers;
+  cache?: Map<string, string | null>;
+  excludeSensitivities?: Sensitivity[];
+}): string | null {
+  const { db, orgId, thingId, vis, cache } = params;
+  if (!thingId) return null;
+  if (cache?.has(thingId)) return cache.get(thingId) ?? null;
+  const excluded = new Set(params.excludeSensitivities ?? ["secret"]);
+  const thingRec = db.getRecord(thingId);
+  const resolved =
+    thingRec &&
+    thingRec.orgId === orgId &&
+    !excluded.has(thingRec.sensitivity) &&
+    thingRec.redactedAt === null &&
+    thingRec.status !== "retracted" &&
+    vis.canSeeRecord(thingRec)
+      ? thingRec.id
+      : null;
+  cache?.set(thingId, resolved);
+  return resolved;
+}
+
+/**
+ * Formats an expandable ref for a tag-sourced rule (`<kind>:<name>`) qualified by the rule's
+ * owning realm path (`/<realm>/<kind>:<name>`, `/<kind>:<name>`, or `@mounted/<alias>/<kind>:<name>`)
+ * so `meru-mind show <ref>` never hits `AMBIGUOUS_REF` when multiple realms share `<kind>:<name>`
+ * and never resolves to an unrelated realm's object of the same name.
+ */
+function formatTagRuleSourceRef(params: {
+  tag: string;
+  ruleRealmId: string;
+  vis: VisibilityHelpers;
+}): string {
+  const colonIdx = params.tag.indexOf(":");
+  if (colonIdx > 0 && colonIdx < params.tag.length - 1) {
+    const kind = params.tag.slice(0, colonIdx).toLowerCase();
+    const name = params.tag.slice(colonIdx + 1);
+    if (isRoundTrippableObjectRef(kind, name)) {
+      const ruleRealmPath = params.vis.getSanitizedRealmPath(params.ruleRealmId);
+      return formatRealmQualifiedObjectRef(ruleRealmPath, kind, name);
+    }
+  }
+  return params.tag;
 }
 
 /**
@@ -125,21 +203,28 @@ export function classifyRulesForViewer(params: {
   visibleObjectsById: Map<string, MindObject>;
   duplicateObjectKeys: Set<string>;
   vis: VisibilityHelpers;
+  excludeSensitivities?: Sensitivity[];
 }): {
   wallRules: LedgerRecord[];
   scopedRules: Array<{ rule: LedgerRecord; objectRefs: string[] }>;
 } {
-  if (params.rules.length === 0) {
+  const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
+  const excluded = new Set(excludeSensitivities);
+  const bindingRules = params.rules.filter(
+    (r) => isBindingRule(r) && !excluded.has(r.sensitivity),
+  );
+  if (bindingRules.length === 0) {
     return { wallRules: [], scopedRules: [] };
   }
-  const ruleIds = params.rules.map((r) => r.id);
+  const ruleIds = bindingRules.map((r) => r.id);
   const objIdsByEntry = params.db.listObjectIdsByEntryIds(params.orgId, ruleIds);
   const tagsByEntry = params.db.listResourceTagsByEntryIds(params.orgId, ruleIds);
 
   const wallRules: LedgerRecord[] = [];
   const scopedRules: Array<{ rule: LedgerRecord; objectRefs: string[] }> = [];
+  const thingRefCache = new Map<string, string | null>();
 
-  for (const rule of params.rules) {
+  for (const rule of bindingRules) {
     const rawObjIds = objIdsByEntry.get(rule.id) ?? [];
     const rawTags = tagsByEntry.get(rule.id) ?? [];
 
@@ -156,18 +241,68 @@ export function classifyRulesForViewer(params: {
     for (const tag of rawTags) {
       visibleRefs.push(tag);
     }
+    if (rule.thingId) {
+      const thingRef = resolveVisibleThingRef({
+        db: params.db,
+        orgId: params.orgId,
+        thingId: rule.thingId,
+        vis: params.vis,
+        cache: thingRefCache,
+        excludeSensitivities,
+      });
+      if (thingRef) {
+        visibleRefs.push(thingRef);
+      }
+    }
     const dedupRefs = Array.from(new Set(visibleRefs)).sort();
 
-    // If rule has NO bound objects/tags, OR had bound objects that are ALL invisible to this reader,
-    // surface it under wallRules so an active rule NEVER silently vanishes!
-    if (dedupRefs.length === 0) {
-      wallRules.push(rule);
-    } else {
+    if (dedupRefs.length > 0) {
       scopedRules.push({ rule, objectRefs: dedupRefs });
+    } else if (!rule.thingId) {
+      // Truly unbound rules (and object-bound rules whose bound objects are all invisible)
+      // surface under wallRules so active rules never silently vanish.
+      // Rules bound via `thingId` are NEVER promoted to the realm wall; when their thing is
+      // unresolvable/invisible they preserve their original thing scope boundary.
+      wallRules.push(rule);
     }
   }
 
   return { wallRules, scopedRules };
+}
+
+/**
+ * Single centralized fetch for active, non-redacted, non-secret, viewer-visible rule assets
+ * (both binding rules and methodologies) across a list of governing realm IDs.
+ * Callers MUST immediately partition via `isBindingRule` / `isMethodologyRule`.
+ */
+export function fetchActiveRuleAssetsInRealms(params: {
+  db: DbPort;
+  orgId: string;
+  realmIds: string[];
+  vis: VisibilityHelpers;
+  excludeSensitivities?: Sensitivity[];
+}): LedgerRecord[] {
+  const uniqueRealmIds = Array.from(new Set(params.realmIds));
+  if (uniqueRealmIds.length === 0) return [];
+  const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
+  const excluded = new Set(excludeSensitivities);
+  const allowed = new Set(uniqueRealmIds);
+  const rawRules = params.db.listRecords({
+    realmIds: uniqueRealmIds,
+    kinds: ["rule"],
+    includeSuperseded: false,
+    excludeSensitivities,
+    limit: null,
+  }).items;
+  return rawRules.filter(
+    (r) =>
+      r.orgId === params.orgId &&
+      r.status === "active" &&
+      r.redactedAt === null &&
+      !excluded.has(r.sensitivity) &&
+      allowed.has(r.realmId) &&
+      params.vis.canSeeRecord(r),
+  );
 }
 
 /**
@@ -182,7 +317,9 @@ export function collectWallRules(params: {
   vis: VisibilityHelpers;
   sanitizedVisibleObjects: MindObject[];
   allowedRealmIds?: Set<string>;
+  excludeSensitivities?: Sensitivity[];
 }): ObjectBriefRule[] {
+  const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
   const governing = computeGoverningRealmIds({
     realms: params.realms,
     orgId: params.orgId,
@@ -192,36 +329,13 @@ export function collectWallRules(params: {
   });
   if (governing.size === 0) return [];
 
-  const governingList = Array.from(governing);
-  const rawRules: LedgerRecord[] = [];
-  const pageSize = 500;
-  let offset = 0;
-  while (true) {
-    const page = params.db.listRecords({
-      realmIds: governingList,
-      kinds: ["rule"],
-      includeSuperseded: false,
-      excludeSensitivities: ["secret"],
-      limit: pageSize,
-      offset,
-    });
-    rawRules.push(...page.items);
-    if (page.items.length < pageSize || rawRules.length >= page.total) {
-      break;
-    }
-    offset += page.items.length;
-  }
-
-  const allRules = rawRules.filter(
-    (r) =>
-      r.orgId === params.orgId &&
-      r.kind === "rule" &&
-      r.status === "active" &&
-      r.redactedAt === null &&
-      r.sensitivity !== "secret" &&
-      governing.has(r.realmId) &&
-      params.vis.canSeeRecord(r),
-  );
+  const allRules = fetchActiveRuleAssetsInRealms({
+    db: params.db,
+    orgId: params.orgId,
+    realmIds: Array.from(governing),
+    vis: params.vis,
+    excludeSensitivities,
+  }).filter((r) => isBindingRule(r));
 
   const visibleObjectsById = new Map(
     params.sanitizedVisibleObjects.map((o) => [o.id, o]),
@@ -234,6 +348,7 @@ export function collectWallRules(params: {
     visibleObjectsById,
     duplicateObjectKeys: dupKeys,
     vis: params.vis,
+    excludeSensitivities,
   });
 
   wallRules.sort(compareRuleOrder);
@@ -281,8 +396,10 @@ export function collectObjectScopedRules(params: {
   allowedRealmIds?: Set<string>;
   /** Optional explicit governing realm set override (e.g. target record's realm + ancestors for I3 write echo) */
   governingRealmOverride?: Set<string>;
+  excludeSensitivities?: Sensitivity[];
 }): ObjectBriefRule[] {
   const { db, realms, orgId, scope, vis, sanitizedVisibleObjects } = params;
+  const excluded = new Set(params.excludeSensitivities ?? ["secret"]);
   const scopeSource: ScopedRuleSource = params.scopeSource ?? "object";
   const dupKeys = computeDuplicateObjectKeys(sanitizedVisibleObjects);
   const effectiveReadableSet =
@@ -293,7 +410,7 @@ export function collectObjectScopedRules(params: {
   const considerCandidateIds = (
     candidateIds: string[],
     governing: Set<string>,
-    sourceRef: string,
+    resolveSourceRef: string | ((rec: LedgerRecord) => string),
   ): void => {
     const unique = Array.from(new Set(candidateIds));
     if (unique.length === 0 || governing.size === 0) return;
@@ -301,17 +418,21 @@ export function collectObjectScopedRules(params: {
     for (const r of recs) {
       if (
         r.orgId !== orgId ||
-        r.kind !== "rule" ||
+        !isBindingRule(r) ||
         r.status !== "active" ||
         r.redactedAt !== null ||
-        r.sensitivity === "secret" ||
+        excluded.has(r.sensitivity) ||
         !governing.has(r.realmId) ||
         !vis.canSeeRecord(r)
       ) {
         continue;
       }
       if (!ruleMap.has(r.id)) {
-        ruleMap.set(r.id, { rec: r, sourceRef });
+        const sRef =
+          typeof resolveSourceRef === "function"
+            ? resolveSourceRef(r)
+            : resolveSourceRef;
+        ruleMap.set(r.id, { rec: r, sourceRef: sRef });
       }
     }
   };
@@ -373,7 +494,9 @@ export function collectObjectScopedRules(params: {
             })
           : effectiveReadableSet);
       const viaTagIds = db.listEntryIdsByResourceTag(orgId, normTag);
-      considerCandidateIds(viaTagIds, governing, normTag);
+      considerCandidateIds(viaTagIds, governing, (rec) =>
+        formatTagRuleSourceRef({ tag: normTag, ruleRealmId: rec.realmId, vis }),
+      );
     }
   }
 
@@ -543,7 +666,7 @@ export function hasActiveRulesOnObjectHierarchy(params: {
   return recs.some(
     (r) =>
       r.orgId === params.orgId &&
-      r.kind === "rule" &&
+      isBindingRule(r) &&
       r.status === "active" &&
       r.redactedAt === null &&
       r.sensitivity !== "secret" &&
@@ -888,18 +1011,38 @@ export function evaluateCardObjectFreshness(params: {
         (x): x is string => typeof x === "string",
       )
     : [];
-  const baseRuleIds = Array.isArray(dist.hardFacts?.activeRuleIds)
+  const rawBaseRuleIds = Array.isArray(dist.hardFacts?.activeRuleIds)
     ? dist.hardFacts.activeRuleIds.filter(
         (x): x is string => typeof x === "string",
       )
     : [];
 
-  const baseDecisionSet = new Set(baseDecisionIds);
-  const baseRuleSet = new Set(baseRuleIds);
   const curDecisionIds = currentDecisions.map((d) => d.id);
   const curRuleIds = currentRules.map((r) => r.id);
   const curDecisionSet = new Set(curDecisionIds);
   const curRuleSet = new Set(curRuleIds);
+
+  // Legacy pre-v0.9.5 card_object snapshots could store methodology IDs in activeRuleIds.
+  // Exclude known visible methodologies from the expected-binding snapshot set so upgrades
+  // never falsely flip cards to hard_stale / rule_removed while real binding rule removals
+  // still trigger hard_stale immediately.
+  const baseRuleIds = rawBaseRuleIds.filter((id) => {
+    if (curRuleSet.has(id)) return true;
+    const rec = db.getRecord(id);
+    if (
+      rec &&
+      rec.orgId === orgId &&
+      rec.sensitivity !== "secret" &&
+      vis.canSeeRecord(rec) &&
+      isMethodologyRule(rec)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const baseDecisionSet = new Set(baseDecisionIds);
+  const baseRuleSet = new Set(baseRuleIds);
 
   const removedDecisionIds = baseDecisionIds.filter(
     (id) => !curDecisionSet.has(id),
@@ -1013,5 +1156,2037 @@ export function evaluateCardObjectFreshness(params: {
     removedDecisionIds: [],
     addedRuleIds: [],
     removedRuleIds: [],
+  };
+}
+
+/**
+ * Projects a strictly body-free `hard_stale / rule_removed` freshness status when an object's
+ * latest `card_object` was cascade-retracted due to a visible binding rule being redacted.
+ *
+ * Security / L5 non-oracle invariants:
+ * - Only runs when `dist.status === "retracted"` and NO newer active `card_object` exists.
+ * - Never exposes `dist.narrativeMd` (already wiped to `[REDACTED]` in SQLite).
+ * - Enforces fail-closed L5 source closure across ALL `dist.sourceIds`.
+ * - Only reports redacted binding rules (`isBindingRule(rec)`) inside
+ *   `readerVisibleLedgerRealms ∩ dist.hardFacts.basisRealmIds`.
+ */
+export function evaluateRetractedCardObjectRuleFreshness(params: {
+  db: DbPort;
+  orgId: string;
+  dist: Distillation;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+}): ObjectCardFreshness | undefined {
+  const { db, orgId, dist, scope, vis } = params;
+  if (dist.layer !== "card_object" || (dist.status as string) !== "retracted") {
+    return undefined;
+  }
+  const readerLedgerSet = new Set(scope.readableLedgerIds);
+  if (!readerLedgerSet.has(dist.realmId)) {
+    return undefined;
+  }
+  const rawBasis = dist.hardFacts?.basisRealmIds;
+  if (
+    !Array.isArray(rawBasis) ||
+    !rawBasis.every((x) => typeof x === "string")
+  ) {
+    return undefined;
+  }
+  const effectiveRealms = new Set(
+    rawBasis.filter((rid) => readerLedgerSet.has(rid)),
+  );
+  if (dist.sourceIds.length === 0) {
+    return undefined;
+  }
+
+  const uniqueSources = Array.from(new Set(dist.sourceIds));
+  const recs = db.getRecordsByIds(uniqueSources);
+  const recById = new Map(recs.map((r) => [r.id, r]));
+  const remaining = uniqueSources.filter((id) => !recById.has(id));
+  const seas = remaining.length > 0 ? db.getSeabedEntriesByIds(remaining) : [];
+  const seaById = new Map(seas.map((s) => [s.id, s]));
+
+  const redactedBindingRuleIds: string[] = [];
+  for (const sid of uniqueSources) {
+    const rec = recById.get(sid);
+    if (rec) {
+      if (
+        rec.orgId !== orgId ||
+        rec.sensitivity === "secret" ||
+        !vis.canSeeRecord(rec)
+      ) {
+        return undefined;
+      }
+      if (
+        isBindingRule(rec) &&
+        (rec.redactedAt !== null || rec.status === "retracted") &&
+        effectiveRealms.has(rec.realmId)
+      ) {
+        redactedBindingRuleIds.push(rec.id);
+      }
+      continue;
+    }
+    const sea = seaById.get(sid);
+    if (sea) {
+      if (
+        sea.orgId !== orgId ||
+        sea.sensitivity === "secret" ||
+        !vis.canSeeSeabed(sea)
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+    // Fail closed on missing/dangling sources (L5)
+    return undefined;
+  }
+
+  if (redactedBindingRuleIds.length === 0) {
+    return undefined;
+  }
+
+  const reasons: CardStaleReason[] = redactedBindingRuleIds.map((id) => ({
+    kind: "rule_removed",
+    entryId: id,
+    replacedById: null,
+    message: `规矩 ${id} 已失效`,
+  }));
+  const preview = reasons
+    .slice(0, 2)
+    .map((r) => r.message)
+    .join("；");
+  const extra = reasons.length > 2 ? ` 等 ${reasons.length} 项变更` : "";
+  return {
+    status: "hard_stale",
+    reasons,
+    summaryLine: `已过时：${preview}${extra}（需重新 settle）`,
+    addedDecisionIds: [],
+    removedDecisionIds: [],
+    addedRuleIds: [],
+    removedRuleIds: redactedBindingRuleIds,
+  };
+}
+
+/**
+ * Computes warn-only binding-rule budget metrics for `targetRealmId` (never hard-blocks).
+ * Methodologies are excluded via `isBindingRule` and `countActiveRecordsByRealm().rules`.
+ * Supports optional `projectedDelta` for read-only approval preview.
+ */
+export function computeRuleBudgetForRealm(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  targetRealmId: string;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+  sanitizedVisibleObjects: MindObject[];
+  projectedDelta?: {
+    ownDelta: number;
+    rootUnboundOwnDelta: number;
+  };
+}): {
+  ruleBudget: RuleBudgetSummary;
+  warnings: string[];
+} {
+  const targetRealm = params.realms.find(
+    (r) => r.id === params.targetRealmId && r.orgId === params.orgId,
+  );
+  const isRoot = targetRealm?.parentId === null;
+  const countsMap = params.db.countActiveRecordsByRealm({
+    realmIds: [params.targetRealmId],
+    excludeSensitivities: ["secret"],
+  });
+  const ownDelta = params.projectedDelta?.ownDelta ?? 0;
+  const rootUnboundDelta = params.projectedDelta?.rootUnboundOwnDelta ?? 0;
+  const own = Math.max(
+    0,
+    (countsMap.get(params.targetRealmId)?.rules ?? 0) + ownDelta,
+  );
+
+  const wallRules = collectWallRules({
+    db: params.db,
+    realms: params.realms,
+    orgId: params.orgId,
+    targetRealmId: params.targetRealmId,
+    scope: params.scope,
+    vis: params.vis,
+    sanitizedVisibleObjects: params.sanitizedVisibleObjects,
+  });
+
+  const ancestorWallCount = wallRules.filter(
+    (r) => r.realmId !== params.targetRealmId,
+  ).length;
+  const effective = ancestorWallCount + own;
+
+  let rootUnboundOwn: number | undefined;
+  if (isRoot) {
+    const rootWallIds = wallRules
+      .filter((r) => r.realmId === params.targetRealmId)
+      .map((r) => r.id);
+    let unboundCount = 0;
+    if (rootWallIds.length > 0) {
+      const objMap = params.db.listObjectIdsByEntryIds(
+        params.orgId,
+        rootWallIds,
+      );
+      const tagMap = params.db.listResourceTagsByEntryIds(
+        params.orgId,
+        rootWallIds,
+      );
+      for (const rid of rootWallIds) {
+        const hasObjs = (objMap.get(rid)?.length ?? 0) > 0;
+        const hasTags = (tagMap.get(rid)?.length ?? 0) > 0;
+        if (!hasObjs && !hasTags) {
+          unboundCount += 1;
+        }
+      }
+    }
+    rootUnboundOwn = Math.max(0, unboundCount + rootUnboundDelta);
+  }
+
+  const ruleBudget: RuleBudgetSummary = {
+    own,
+    ownLimit: RULE_REALM_OWN_LIMIT,
+    effective,
+    ...(rootUnboundOwn !== undefined ? { rootUnboundOwn } : {}),
+  };
+
+  const warnings: string[] = [];
+  const realmPath = targetRealm
+    ? params.vis.getSanitizedRealmPath(targetRealm.id)
+    : params.targetRealmId;
+
+  if (rootUnboundOwn !== undefined) {
+    if (rootUnboundOwn > RULE_REALM_OWN_LIMIT) {
+      warnings.push(
+        `Root realm "/" has ${rootUnboundOwn} unbound active binding rules (over budget > ${RULE_REALM_OWN_LIMIT}); consider scoping with --about or demoting procedural guidance to --methodology.`,
+      );
+    } else if (rootUnboundOwn > ROOT_UNBOUND_RULE_ADVISORY_LIMIT) {
+      warnings.push(
+        `Root realm "/" has ${rootUnboundOwn} unbound active binding rules (advisory > ${ROOT_UNBOUND_RULE_ADVISORY_LIMIT}); consider scoping with --about or using --methodology for procedures.`,
+      );
+    }
+  }
+  if (
+    own > RULE_REALM_OWN_LIMIT &&
+    (rootUnboundOwn === undefined || rootUnboundOwn <= RULE_REALM_OWN_LIMIT)
+  ) {
+    warnings.push(
+      `Realm "${realmPath}" has ${own} own active binding rules (over budget > ${RULE_REALM_OWN_LIMIT}); consider scoping with --about or moving procedures to --methodology.`,
+    );
+  }
+
+  return { ruleBudget, warnings };
+}
+
+function compareByteOrder(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export interface GuidanceDigestRuleInput {
+  id: string;
+  realmId: string;
+  title: string;
+  visibleBody: string;
+  visibleObjectIds: string[];
+  resourceTags: string[];
+}
+
+/**
+ * Formats a full `"g1:<64hex>"` guidance digest into the compact `"g1:<12hex>"`
+ * form used in Markdown headings and footers.
+ */
+export function formatShortGuidanceDigest(
+  digest: string | null | undefined,
+): string | null {
+  if (!digest) return null;
+  return digest.slice(0, 15);
+}
+
+/**
+ * JSON attachment gate across all 6 entry points (`show <realm>`, `show <object>`,
+ * `show <rec>`, `ls`, `search`, `write`). Always attaches any non-null `ApplicableGuidance`
+ * — including empty complete sets (`bindingCount === 0`, `methodologyCount === 0`) — so
+ * digest-pinning hosts receive a stable non-null empty-set `digest` when the last rule is
+ * retracted or an org has zero rules.
+ */
+export function shouldAttachApplicableGuidance(
+  guidance: ApplicableGuidance | null | undefined,
+): boolean {
+  return Boolean(guidance);
+}
+
+/**
+ * Markdown presentation gate: omits empty complete guidance blocks so empty-rule Markdown
+ * output remains clean while JSON responses still carry `applicableGuidance.digest`.
+ */
+export function shouldRenderApplicableGuidanceFooter(
+  guidance: ApplicableGuidance | null | undefined,
+): boolean {
+  if (!guidance) return false;
+  if (
+    guidance.status === "complete" &&
+    guidance.bindingCount === 0 &&
+    guidance.methodologyCount === 0 &&
+    (!guidance.omittedScopes || guidance.omittedScopes.length === 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint (`"g1:<64hex>"`) over the viewer-visible
+ * binding rule set.
+ *
+ * - Byte-order sorted by rule `id` (independent of search ranking, timestamps, query text, or hit order).
+ * - Excludes methodologies completely.
+ * - Includes ONLY viewer-visible object IDs so changes to hidden bindings never create an oracle.
+ * - Changes whenever content changes (new head id), a rule is superseded/redacted, visible bindings change,
+ *   or a rule moves realms.
+ */
+export function computeGuidanceDigest(
+  visibleBindingInputs: ReadonlyArray<GuidanceDigestRuleInput>,
+): string {
+  const byId = new Map<string, GuidanceDigestRuleInput>();
+  for (const item of visibleBindingInputs) {
+    if (!byId.has(item.id)) {
+      byId.set(item.id, item);
+    }
+  }
+  const sortedTuples = Array.from(byId.values())
+    .sort((a, b) => compareByteOrder(a.id, b.id))
+    .map((item) => {
+      const normalizedTitle = normalizeRuleText(item.title);
+      const normalizedBody = normalizeRuleText(item.visibleBody);
+      const bodyHash = sha256Bytes(Buffer.from(normalizedBody, "utf8"));
+      const objectIds = Array.from(new Set(item.visibleObjectIds)).sort(
+        compareByteOrder,
+      );
+      const resourceTags = Array.from(new Set(item.resourceTags)).sort(
+        compareByteOrder,
+      );
+      return {
+        id: item.id,
+        realmId: item.realmId,
+        title: normalizedTitle,
+        bodyHash,
+        objectIds,
+        resourceTags,
+      };
+    });
+  return `g1:${computePayloadHash({ v: 1, binding: sortedTuples })}`;
+}
+
+export interface GuidanceObjectRefTarget {
+  object: MindObject | null;
+  objectKind: string;
+  objectName: string;
+  scopedRealmId?: string | null;
+}
+
+export interface GuidanceTargetScope {
+  realmId: string;
+  realmPath?: string;
+  objectIds?: string[];
+  resourceTags?: string[];
+  thingId?: string | null;
+  aboutRefs?: string[];
+  primaryObject?: GuidanceObjectRefTarget;
+  withObjects?: GuidanceObjectRefTarget[];
+}
+
+export interface PreloadedRuleAssetContext {
+  sanitizedVisibleObjects: MindObject[];
+  visibleObjectsById: Map<string, MindObject>;
+  duplicateObjectKeys: Set<string>;
+  orgRealmsById: Map<string, Realm>;
+  bindingByRealmId: Map<string, LedgerRecord[]>;
+  methodologyByRealmId: Map<string, LedgerRecord[]>;
+  rawObjIdsByEntry: Map<string, string[]>;
+  rawTagsByEntry: Map<string, string[]>;
+}
+
+function resolveGoverningSetMemo(
+  memo: Map<string, Set<string>>,
+  orgRealmsById: Map<string, Realm>,
+  readableSet: Set<string>,
+  targetRealmId: string,
+): Set<string> {
+  const cached = memo.get(targetRealmId);
+  if (cached) return cached;
+  const out = new Set<string>();
+  if (readableSet.has(targetRealmId)) {
+    out.add(targetRealmId);
+  }
+  for (const aid of getAncestorIds(orgRealmsById, targetRealmId)) {
+    if (readableSet.has(aid)) {
+      out.add(aid);
+    }
+  }
+  memo.set(targetRealmId, out);
+  return out;
+}
+
+interface ExpandedScopeTargets {
+  targetRealmId: string;
+  primaryObjects: MindObject[];
+  primaryTagOnly: Array<{ tag: string; scopedRealmId: string | null }>;
+  primaryThingIds: Array<{
+    thingId: string;
+    scopedRealmId: string;
+    sourceRef: string;
+  }>;
+  withObjects: MindObject[];
+  withTagOnly: Array<{ tag: string; scopedRealmId: string | null }>;
+}
+
+export interface RecordGovernanceScopeInput {
+  sourceType: "record" | "seabed" | "distillation" | "drive";
+  id: string;
+  realmId?: string;
+  realmPath?: string;
+  record?: LedgerRecord;
+  distillation?: Distillation;
+  objectIds?: string[];
+  resourceTags?: string[];
+  thingId?: string | null;
+}
+
+/**
+ * Canonical persistent record/entry scope resolver shared identically by `write`,
+ * `show <rec>`, `ls`, and `search`. Resolves persisted realm, visible bound objects
+ * (including cross-realm visible objects), resource tags, `thingId`, and `card_object`
+ * distillation target objects in one batched pass.
+ */
+export function resolveRecordGovernanceScopes(params: {
+  db: DbPort;
+  orgId: string;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+  entries: ReadonlyArray<RecordGovernanceScopeInput>;
+  preloadedObjIdsByEntry?: ReadonlyMap<string, string[]>;
+  preloadedTagsByEntry?: ReadonlyMap<string, string[]>;
+}): {
+  scopes: GuidanceTargetScope[];
+  preloadedObjIdsByEntry: Map<string, string[]>;
+  preloadedTagsByEntry: Map<string, string[]>;
+} {
+  const { db, orgId, scope, vis, entries } = params;
+  const readableLedgerSet = new Set(scope.readableLedgerIds);
+
+  const preloadedObjIdsByEntry = new Map<string, string[]>(
+    params.preloadedObjIdsByEntry ? Array.from(params.preloadedObjIdsByEntry.entries()) : [],
+  );
+  const preloadedTagsByEntry = new Map<string, string[]>(
+    params.preloadedTagsByEntry ? Array.from(params.preloadedTagsByEntry.entries()) : [],
+  );
+
+  const missingRecIds: string[] = [];
+  const missingObjEntryIds: string[] = [];
+  const missingTagEntryIds: string[] = [];
+
+  for (const entry of entries) {
+    if (
+      entry.sourceType === "record" &&
+      !entry.record &&
+      (entry.thingId === undefined || !entry.realmId)
+    ) {
+      missingRecIds.push(entry.id);
+    }
+    if (entry.sourceType === "record" || entry.sourceType === "seabed") {
+      if (entry.objectIds === undefined && !preloadedObjIdsByEntry.has(entry.id)) {
+        missingObjEntryIds.push(entry.id);
+      }
+      if (entry.resourceTags === undefined && !preloadedTagsByEntry.has(entry.id)) {
+        missingTagEntryIds.push(entry.id);
+      }
+    }
+  }
+
+  const fetchedRecsById = new Map<string, LedgerRecord>();
+  if (missingRecIds.length > 0) {
+    for (const rec of db.getRecordsByIds(Array.from(new Set(missingRecIds)))) {
+      if (rec.orgId === orgId && rec.sensitivity !== "secret" && vis.canSeeRecord(rec)) {
+        fetchedRecsById.set(rec.id, rec);
+      }
+    }
+  }
+
+  if (missingObjEntryIds.length > 0) {
+    const uniq = Array.from(new Set(missingObjEntryIds));
+    if (uniq.length === 1) {
+      preloadedObjIdsByEntry.set(
+        uniq[0]!,
+        db.listObjectIdsForEntry(uniq[0]!, orgId),
+      );
+    } else {
+      const fetched = db.listObjectIdsByEntryIds(orgId, uniq);
+      for (const eid of uniq) {
+        preloadedObjIdsByEntry.set(eid, fetched.get(eid) ?? []);
+      }
+    }
+  }
+  if (missingTagEntryIds.length > 0) {
+    const uniq = Array.from(new Set(missingTagEntryIds));
+    if (uniq.length === 1) {
+      preloadedTagsByEntry.set(
+        uniq[0]!,
+        db.listResourceTagsForEntry(uniq[0]!, orgId),
+      );
+    } else {
+      const fetched = db.listResourceTagsByEntryIds(orgId, uniq);
+      for (const eid of uniq) {
+        preloadedTagsByEntry.set(eid, fetched.get(eid) ?? []);
+      }
+    }
+  }
+
+  const scopes: GuidanceTargetScope[] = [];
+  for (const entry of entries) {
+    if (entry.sourceType === "record") {
+      const rec = entry.record ?? fetchedRecsById.get(entry.id);
+      const realmId = entry.realmId ?? rec?.realmId;
+      if (!realmId) continue;
+      const objectIds =
+        entry.objectIds ?? preloadedObjIdsByEntry.get(entry.id) ?? [];
+      const resourceTags =
+        entry.resourceTags ?? preloadedTagsByEntry.get(entry.id) ?? [];
+      const thingId =
+        entry.thingId !== undefined && entry.thingId !== null
+          ? entry.thingId
+          : rec
+            ? (rec.thingId ?? (rec.kind === "thing" ? rec.id : null))
+            : null;
+      scopes.push({
+        realmId,
+        realmPath: entry.realmPath ?? vis.getSanitizedRealmPath(realmId),
+        objectIds,
+        resourceTags,
+        thingId,
+      });
+    } else if (entry.sourceType === "seabed") {
+      if (!entry.realmId) continue;
+      const objectIds =
+        entry.objectIds ?? preloadedObjIdsByEntry.get(entry.id) ?? [];
+      const resourceTags =
+        entry.resourceTags ?? preloadedTagsByEntry.get(entry.id) ?? [];
+      scopes.push({
+        realmId: entry.realmId,
+        realmPath: entry.realmPath ?? vis.getSanitizedRealmPath(entry.realmId),
+        objectIds,
+        resourceTags,
+      });
+    } else if (entry.sourceType === "distillation") {
+      const dist = entry.distillation ?? db.getDistillation(entry.id);
+      const realmId = entry.realmId ?? dist?.realmId;
+      if (!realmId) continue;
+      const cardTargetObj =
+        dist && dist.layer === "card_object"
+          ? db.getObject(dist.periodKey)
+          : null;
+      const visibleCardTargetObj =
+        cardTargetObj &&
+        cardTargetObj.orgId === orgId &&
+        readableLedgerSet.has(cardTargetObj.realmId)
+          ? cardTargetObj
+          : null;
+      scopes.push({
+        realmId,
+        realmPath: entry.realmPath ?? vis.getSanitizedRealmPath(realmId),
+        ...(visibleCardTargetObj
+          ? {
+              primaryObject: {
+                object: visibleCardTargetObj,
+                objectKind: visibleCardTargetObj.kind,
+                objectName: visibleCardTargetObj.name,
+                scopedRealmId: visibleCardTargetObj.realmId,
+              },
+            }
+          : {}),
+      });
+    } else {
+      if (!entry.realmId) continue;
+      scopes.push({
+        realmId: entry.realmId,
+        realmPath: entry.realmPath ?? vis.getSanitizedRealmPath(entry.realmId),
+      });
+    }
+  }
+
+  return {
+    scopes,
+    preloadedObjIdsByEntry,
+    preloadedTagsByEntry,
+  };
+}
+
+function expandTargetScopeObjects(params: {
+  db: DbPort;
+  orgId: string;
+  vis: VisibilityHelpers;
+  target: GuidanceTargetScope;
+  targetGov: Set<string>;
+  orgRealmsById: Map<string, Realm>;
+  readableSet: Set<string>;
+  govMemo: Map<string, Set<string>>;
+  sanitizedVisibleObjects: MindObject[];
+  visibleObjectsById: Map<string, MindObject>;
+  excludeSensitivities?: Sensitivity[];
+}): ExpandedScopeTargets {
+  const {
+    db,
+    orgId,
+    vis,
+    target,
+    targetGov,
+    orgRealmsById,
+    readableSet,
+    govMemo,
+    sanitizedVisibleObjects,
+    visibleObjectsById,
+  } = params;
+  const excluded = new Set(params.excludeSensitivities ?? ["secret"]);
+
+  const primaryObjMap = new Map<string, MindObject>();
+  const primaryTagMap = new Map<string, { tag: string; scopedRealmId: string | null }>();
+  const primaryThingMap = new Map<
+    string,
+    { thingId: string; scopedRealmId: string; sourceRef: string }
+  >();
+  const withObjMap = new Map<string, MindObject>();
+  const withTagMap = new Map<string, { tag: string; scopedRealmId: string | null }>();
+
+  const addPrimaryTagEntry = (norm: string, scopedRealmId: string | null) => {
+    const key = `${norm}\0${scopedRealmId ?? "*"}`;
+    if (!primaryTagMap.has(key)) {
+      primaryTagMap.set(key, { tag: norm, scopedRealmId });
+    }
+  };
+
+  const addKindNameToPrimary = (
+    kind: string,
+    name: string,
+    scopedRealmId: string | null,
+  ) => {
+    const kLower = kind.toLowerCase();
+    const nLower = name.toLowerCase();
+    const norm = tryNormalizeResourceTag(`${kLower}:${nLower}`);
+    if (norm) {
+      addPrimaryTagEntry(norm, scopedRealmId);
+    }
+    const matchingGov = scopedRealmId
+      ? resolveGoverningSetMemo(govMemo, orgRealmsById, readableSet, scopedRealmId)
+      : targetGov;
+    for (const o of sanitizedVisibleObjects) {
+      if (
+        (targetGov.has(o.realmId) || matchingGov.has(o.realmId)) &&
+        o.kind.toLowerCase() === kLower &&
+        o.name.toLowerCase() === nLower
+      ) {
+        primaryObjMap.set(o.id, o);
+      }
+    }
+  };
+
+  const addRawTagToPrimary = (rawTag: string, scopedRealmId: string | null) => {
+    const colonIdx = rawTag.indexOf(":");
+    if (colonIdx > 0 && colonIdx < rawTag.length - 1) {
+      addKindNameToPrimary(
+        rawTag.slice(0, colonIdx),
+        rawTag.slice(colonIdx + 1),
+        scopedRealmId,
+      );
+    } else {
+      const norm = tryNormalizeResourceTag(rawTag);
+      if (norm) {
+        addPrimaryTagEntry(norm, scopedRealmId);
+      }
+    }
+  };
+
+  if (target.primaryObject) {
+    if (target.primaryObject.object) {
+      primaryObjMap.set(
+        target.primaryObject.object.id,
+        target.primaryObject.object,
+      );
+    } else {
+      const norm = tryNormalizeResourceTag(
+        `${target.primaryObject.objectKind}:${target.primaryObject.objectName}`,
+      );
+      if (norm) {
+        addPrimaryTagEntry(
+          norm,
+          target.primaryObject.scopedRealmId ?? target.realmId,
+        );
+      }
+    }
+  }
+
+  for (const oid of target.objectIds ?? []) {
+    const obj = visibleObjectsById.get(oid);
+    if (obj) {
+      primaryObjMap.set(obj.id, obj);
+    }
+  }
+
+  for (const rawTag of target.resourceTags ?? []) {
+    addRawTagToPrimary(rawTag, target.realmId);
+  }
+
+  if (target.thingId) {
+    const thingRec = db.getRecord(target.thingId);
+    if (
+      thingRec &&
+      thingRec.orgId === orgId &&
+      !excluded.has(thingRec.sensitivity) &&
+      thingRec.redactedAt === null &&
+      thingRec.status !== "retracted" &&
+      vis.canSeeRecord(thingRec)
+    ) {
+      primaryThingMap.set(thingRec.id, {
+        thingId: thingRec.id,
+        scopedRealmId: thingRec.realmId,
+        sourceRef: thingRec.id,
+      });
+      if (thingRec.thingId && thingRec.thingId !== thingRec.id) {
+        const anchorRec = db.getRecord(thingRec.thingId);
+        if (
+          anchorRec &&
+          anchorRec.orgId === orgId &&
+          !excluded.has(anchorRec.sensitivity) &&
+          anchorRec.redactedAt === null &&
+          anchorRec.status !== "retracted" &&
+          vis.canSeeRecord(anchorRec)
+        ) {
+          primaryThingMap.set(anchorRec.id, {
+            thingId: anchorRec.id,
+            scopedRealmId: anchorRec.realmId,
+            sourceRef: anchorRec.id,
+          });
+        }
+      }
+      for (const oid of db.listObjectIdsForEntry(thingRec.id, orgId)) {
+        const obj = visibleObjectsById.get(oid);
+        if (obj) {
+          primaryObjMap.set(obj.id, obj);
+        }
+      }
+      for (const rawTag of db.listResourceTagsForEntry(thingRec.id, orgId)) {
+        addRawTagToPrimary(rawTag, target.realmId);
+        if (thingRec.realmId !== target.realmId) {
+          addRawTagToPrimary(rawTag, thingRec.realmId);
+        }
+      }
+      if (thingRec.externalRef) {
+        const ext = thingRec.externalRef.trim();
+        const colonIdx = ext.indexOf(":");
+        if (colonIdx > 0 && colonIdx < ext.length - 1) {
+          addKindNameToPrimary(
+            ext.slice(0, colonIdx),
+            ext.slice(colonIdx + 1),
+            target.realmId,
+          );
+          if (thingRec.realmId !== target.realmId) {
+            addKindNameToPrimary(
+              ext.slice(0, colonIdx),
+              ext.slice(colonIdx + 1),
+              thingRec.realmId,
+            );
+          }
+        } else if (ext) {
+          addKindNameToPrimary("thing", ext, target.realmId);
+          if (thingRec.realmId !== target.realmId) {
+            addKindNameToPrimary("thing", ext, thingRec.realmId);
+          }
+        }
+      }
+    }
+  }
+
+  for (const rawAbout of target.aboutRefs ?? []) {
+    const trimmed = rawAbout.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = parseRefSyntax(trimmed);
+      if (parsed.kind !== "object") continue;
+      if (parsed.objectId) {
+        const obj = visibleObjectsById.get(parsed.objectId);
+        if (obj) {
+          primaryObjMap.set(obj.id, obj);
+          addKindNameToPrimary(obj.kind, obj.name, target.realmId);
+        }
+      } else if (parsed.objectKind && parsed.objectName) {
+        addKindNameToPrimary(
+          parsed.objectKind,
+          parsed.objectName,
+          target.realmId,
+        );
+      }
+    } catch {
+      // Ignore unparseable hints
+    }
+  }
+
+  for (const w of target.withObjects ?? []) {
+    if (w.object) {
+      if (!primaryObjMap.has(w.object.id)) {
+        withObjMap.set(w.object.id, w.object);
+      }
+    } else {
+      const norm = tryNormalizeResourceTag(`${w.objectKind}:${w.objectName}`);
+      const scopedRealmId = w.scopedRealmId ?? target.realmId;
+      const key = norm ? `${norm}\0${scopedRealmId ?? "*"}` : "";
+      if (norm && !primaryTagMap.has(key) && !withTagMap.has(key)) {
+        withTagMap.set(key, { tag: norm, scopedRealmId });
+      }
+    }
+  }
+
+  return {
+    targetRealmId: target.realmId,
+    primaryObjects: Array.from(primaryObjMap.values()),
+    primaryTagOnly: Array.from(primaryTagMap.values()),
+    primaryThingIds: Array.from(primaryThingMap.values()),
+    withObjects: Array.from(withObjMap.values()),
+    withTagOnly: Array.from(withTagMap.values()),
+  };
+}
+
+function buildPreloadedRuleAssetContext(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  vis: VisibilityHelpers;
+  sanitizedVisibleObjects: MindObject[];
+  governingRealmIds: string[];
+  preloadedObjIdsByEntry?: ReadonlyMap<string, string[]>;
+  preloadedTagsByEntry?: ReadonlyMap<string, string[]>;
+  excludeSensitivities?: Sensitivity[];
+}): PreloadedRuleAssetContext {
+  const orgRealmsById = new Map(
+    params.realms
+      .filter((r) => r.orgId === params.orgId)
+      .map((r) => [r.id, r]),
+  );
+  const visibleObjectsById = new Map(
+    params.sanitizedVisibleObjects.map((o) => [o.id, o]),
+  );
+  const duplicateObjectKeys = computeDuplicateObjectKeys(
+    params.sanitizedVisibleObjects,
+  );
+  const assets = fetchActiveRuleAssetsInRealms({
+    db: params.db,
+    orgId: params.orgId,
+    realmIds: params.governingRealmIds,
+    vis: params.vis,
+    excludeSensitivities: params.excludeSensitivities,
+  });
+  const assetIds = assets.map((r) => r.id);
+  const rawObjIdsByEntry = new Map<string, string[]>();
+  const missingObjEntryIds: string[] = [];
+  for (const id of assetIds) {
+    if (params.preloadedObjIdsByEntry?.has(id)) {
+      rawObjIdsByEntry.set(id, params.preloadedObjIdsByEntry.get(id)!);
+    } else {
+      missingObjEntryIds.push(id);
+    }
+  }
+  if (missingObjEntryIds.length > 0) {
+    const fetched = params.db.listObjectIdsByEntryIds(
+      params.orgId,
+      missingObjEntryIds,
+    );
+    for (const [k, v] of fetched.entries()) {
+      rawObjIdsByEntry.set(k, v);
+    }
+  }
+
+  const rawTagsByEntry = new Map<string, string[]>();
+  const missingTagEntryIds: string[] = [];
+  for (const id of assetIds) {
+    if (params.preloadedTagsByEntry?.has(id)) {
+      rawTagsByEntry.set(id, params.preloadedTagsByEntry.get(id)!);
+    } else {
+      missingTagEntryIds.push(id);
+    }
+  }
+  if (missingTagEntryIds.length > 0) {
+    const fetched = params.db.listResourceTagsByEntryIds(
+      params.orgId,
+      missingTagEntryIds,
+    );
+    for (const [k, v] of fetched.entries()) {
+      rawTagsByEntry.set(k, v);
+    }
+  }
+
+  const bindingByRealmId = new Map<string, LedgerRecord[]>();
+  const methodologyByRealmId = new Map<string, LedgerRecord[]>();
+  for (const r of assets) {
+    if (isBindingRule(r)) {
+      let bucket = bindingByRealmId.get(r.realmId);
+      if (!bucket) {
+        bucket = [];
+        bindingByRealmId.set(r.realmId, bucket);
+      }
+      bucket.push(r);
+    } else if (isMethodologyRule(r)) {
+      let bucket = methodologyByRealmId.get(r.realmId);
+      if (!bucket) {
+        bucket = [];
+        methodologyByRealmId.set(r.realmId, bucket);
+      }
+      bucket.push(r);
+    }
+  }
+
+  return {
+    sanitizedVisibleObjects: params.sanitizedVisibleObjects,
+    visibleObjectsById,
+    duplicateObjectKeys,
+    orgRealmsById,
+    bindingByRealmId,
+    methodologyByRealmId,
+    rawObjIdsByEntry,
+    rawTagsByEntry,
+  };
+}
+
+interface ResolvedScopeGuidanceItem {
+  rec: LedgerRecord;
+  source: ScopedRuleSource;
+  sourceRef: string;
+  /** Visible MindObject that matched this rule (when matched via an entity object). */
+  matchedObject?: MindObject;
+  /** Exact normalized resource tag that matched this rule (when matched via a tag). */
+  matchedTag?: string;
+}
+
+interface ResolvedScopeGuidance {
+  binding: ResolvedScopeGuidanceItem[];
+  methodologies: ResolvedScopeGuidanceItem[];
+}
+
+function resolveGuidanceForExpandedScope(params: {
+  expanded: ExpandedScopeTargets;
+  ctx: PreloadedRuleAssetContext;
+  govMemo: Map<string, Set<string>>;
+  readableSet: Set<string>;
+  vis: VisibilityHelpers;
+  restrictObjectRulesToTargetGoverning: boolean;
+  excludeRecordId?: string;
+}): ResolvedScopeGuidance {
+  const {
+    expanded,
+    ctx,
+    govMemo,
+    readableSet,
+    vis,
+    restrictObjectRulesToTargetGoverning,
+    excludeRecordId,
+  } = params;
+
+  const targetGov = resolveGoverningSetMemo(
+    govMemo,
+    ctx.orgRealmsById,
+    readableSet,
+    expanded.targetRealmId,
+  );
+
+  const bindingSeen = new Set<string>();
+  const bindingOut: ResolvedScopeGuidance["binding"] = [];
+  const methSeen = new Set<string>();
+  const methOut: ResolvedScopeGuidance["methodologies"] = [];
+
+  // 1. Realm wall binding rules + unbound realm methodologies in `targetGov`
+  const wallBindingCandidates: LedgerRecord[] = [];
+  const wallMethCandidates: LedgerRecord[] = [];
+  for (const rid of targetGov) {
+    const bList = ctx.bindingByRealmId.get(rid);
+    if (bList) {
+      for (const r of bList) {
+        if (r.id === excludeRecordId) continue;
+        const rawObjIds = ctx.rawObjIdsByEntry.get(r.id) ?? [];
+        const rawTags = ctx.rawTagsByEntry.get(r.id) ?? [];
+        const hasVisibleObj = rawObjIds.some((oid) =>
+          ctx.visibleObjectsById.has(oid),
+        );
+        // Binding rules with 0 visible objects, 0 tags, and no thingId surface on wall.
+        // thingId-bound rules are NEVER promoted to realm wall (preserve thing scope boundary).
+        if (!hasVisibleObj && rawTags.length === 0 && !r.thingId) {
+          wallBindingCandidates.push(r);
+        }
+      }
+    }
+    const mList = ctx.methodologyByRealmId.get(rid);
+    if (mList) {
+      for (const r of mList) {
+        if (r.id === excludeRecordId) continue;
+        const rawObjIds = ctx.rawObjIdsByEntry.get(r.id) ?? [];
+        const rawTags = ctx.rawTagsByEntry.get(r.id) ?? [];
+        // STRICT ANTI-PROMOTION: methodologies with ANY object/tag/thingId binding (even invisible!)
+        // MUST NEVER be promoted to the realm wall!
+        if (rawObjIds.length === 0 && rawTags.length === 0 && !r.thingId) {
+          wallMethCandidates.push(r);
+        }
+      }
+    }
+  }
+  wallBindingCandidates.sort(compareRuleOrder);
+  for (const r of wallBindingCandidates) {
+    if (bindingSeen.has(r.id)) continue;
+    bindingSeen.add(r.id);
+    bindingOut.push({
+      rec: r,
+      source: "realm",
+      sourceRef: vis.getSanitizedRealmPath(r.realmId),
+    });
+  }
+  wallMethCandidates.sort(compareRuleOrder);
+  for (const r of wallMethCandidates) {
+    if (methSeen.has(r.id)) continue;
+    methSeen.add(r.id);
+    methOut.push({
+      rec: r,
+      source: "realm",
+      sourceRef: vis.getSanitizedRealmPath(r.realmId),
+    });
+  }
+
+  // Helper to collect object/tag/thing-scoped binding rules & methodologies in memory
+  const collectForObjectsAndTags = (
+    objects: MindObject[],
+    tagOnly: Array<{ tag: string; scopedRealmId: string | null }>,
+    thingOnly: Array<{
+      thingId: string;
+      scopedRealmId: string;
+      sourceRef: string;
+    }>,
+    source: "object" | "with",
+  ) => {
+    const matchedBinding = new Map<
+      string,
+      {
+        rec: LedgerRecord;
+        sourceRef: string;
+        matchedObject?: MindObject;
+        matchedTag?: string;
+      }
+    >();
+    const matchedMeth = new Map<
+      string,
+      {
+        rec: LedgerRecord;
+        sourceRef: string;
+        matchedObject?: MindObject;
+        matchedTag?: string;
+      }
+    >();
+
+    const scanInRealms = (
+      gov: Set<string>,
+      matchObjIds: Set<string>,
+      normTag: string | null,
+      matchThingId: string | null,
+      resolveSourceRef: string | ((rec: LedgerRecord) => string),
+      matchedObject?: MindObject,
+      matchedTag?: string,
+    ) => {
+      for (const rid of gov) {
+        const bList = ctx.bindingByRealmId.get(rid);
+        if (bList) {
+          for (const r of bList) {
+            if (r.id === excludeRecordId || matchedBinding.has(r.id)) continue;
+            const rawObjIds = ctx.rawObjIdsByEntry.get(r.id) ?? [];
+            const rawTags = ctx.rawTagsByEntry.get(r.id) ?? [];
+            const hitObj =
+              matchObjIds.size > 0 &&
+              rawObjIds.some((oid) => matchObjIds.has(oid));
+            const hitTag = normTag !== null && rawTags.includes(normTag);
+            const hitThing =
+              matchThingId !== null && r.thingId === matchThingId;
+            if (hitObj || hitTag || hitThing) {
+              const sRef =
+                typeof resolveSourceRef === "function"
+                  ? resolveSourceRef(r)
+                  : resolveSourceRef;
+              matchedBinding.set(r.id, {
+                rec: r,
+                sourceRef: sRef,
+                ...(matchedObject ? { matchedObject } : {}),
+                ...(matchedTag ? { matchedTag } : {}),
+              });
+            }
+          }
+        }
+        const mList = ctx.methodologyByRealmId.get(rid);
+        if (mList) {
+          for (const r of mList) {
+            if (r.id === excludeRecordId || matchedMeth.has(r.id)) continue;
+            const rawObjIds = ctx.rawObjIdsByEntry.get(r.id) ?? [];
+            const rawTags = ctx.rawTagsByEntry.get(r.id) ?? [];
+            const hitObj =
+              matchObjIds.size > 0 &&
+              rawObjIds.some((oid) => matchObjIds.has(oid));
+            const hitTag = normTag !== null && rawTags.includes(normTag);
+            const hitThing =
+              matchThingId !== null && r.thingId === matchThingId;
+            if (hitObj || hitTag || hitThing) {
+              const sRef =
+                typeof resolveSourceRef === "function"
+                  ? resolveSourceRef(r)
+                  : resolveSourceRef;
+              matchedMeth.set(r.id, {
+                rec: r,
+                sourceRef: sRef,
+                ...(matchedObject ? { matchedObject } : {}),
+                ...(matchedTag ? { matchedTag } : {}),
+              });
+            }
+          }
+        }
+      }
+    };
+
+    for (const obj of objects) {
+      const chain = walkVisibleWithinAncestors(
+        ctx.sanitizedVisibleObjects,
+        obj,
+      );
+      for (const node of chain) {
+        const gov = restrictObjectRulesToTargetGoverning
+          ? targetGov
+          : resolveGoverningSetMemo(
+              govMemo,
+              ctx.orgRealmsById,
+              readableSet,
+              node.realmId,
+            );
+        if (gov.size === 0) continue;
+        const nodeRealmPath = vis.getSanitizedRealmPath(node.realmId);
+        const sourceRef = formatCanonicalObjectRef(
+          node,
+          nodeRealmPath,
+          ctx.duplicateObjectKeys,
+        );
+        const normTag = tryNormalizeResourceTag(`${node.kind}:${node.name}`);
+        const sameNameObjIds = new Set<string>();
+        const kLower = node.kind.toLowerCase();
+        const nLower = node.name.toLowerCase();
+        for (const o of ctx.sanitizedVisibleObjects) {
+          if (
+            o.id === node.id ||
+            (gov.has(o.realmId) &&
+              o.kind.toLowerCase() === kLower &&
+              o.name.toLowerCase() === nLower)
+          ) {
+            sameNameObjIds.add(o.id);
+          }
+        }
+        scanInRealms(gov, sameNameObjIds, normTag, null, sourceRef, node);
+      }
+    }
+
+    for (const item of tagOnly) {
+      const gov = restrictObjectRulesToTargetGoverning
+        ? targetGov
+        : item.scopedRealmId
+          ? resolveGoverningSetMemo(
+              govMemo,
+              ctx.orgRealmsById,
+              readableSet,
+              item.scopedRealmId,
+            )
+          : readableSet;
+      if (gov.size === 0) continue;
+      scanInRealms(
+        gov,
+        new Set(),
+        item.tag,
+        null,
+        (rec) =>
+          formatTagRuleSourceRef({ tag: item.tag, ruleRealmId: rec.realmId, vis }),
+        undefined,
+        item.tag,
+      );
+    }
+
+    for (const item of thingOnly) {
+      const gov = new Set<string>(targetGov);
+      if (!restrictObjectRulesToTargetGoverning) {
+        for (const rid of resolveGoverningSetMemo(
+          govMemo,
+          ctx.orgRealmsById,
+          readableSet,
+          item.scopedRealmId,
+        )) {
+          gov.add(rid);
+        }
+      }
+      if (gov.size === 0) continue;
+      scanInRealms(gov, new Set(), null, item.thingId, item.sourceRef);
+    }
+
+    for (const entry of Array.from(matchedBinding.values()).sort((a, b) =>
+      compareRuleOrder(a.rec, b.rec),
+    )) {
+      if (bindingSeen.has(entry.rec.id)) continue;
+      bindingSeen.add(entry.rec.id);
+      bindingOut.push({
+        rec: entry.rec,
+        source,
+        sourceRef: entry.sourceRef,
+        ...(entry.matchedObject ? { matchedObject: entry.matchedObject } : {}),
+        ...(entry.matchedTag ? { matchedTag: entry.matchedTag } : {}),
+      });
+    }
+    for (const entry of Array.from(matchedMeth.values()).sort((a, b) =>
+      compareRuleOrder(a.rec, b.rec),
+    )) {
+      if (methSeen.has(entry.rec.id)) continue;
+      methSeen.add(entry.rec.id);
+      methOut.push({
+        rec: entry.rec,
+        source,
+        sourceRef: entry.sourceRef,
+        ...(entry.matchedObject ? { matchedObject: entry.matchedObject } : {}),
+        ...(entry.matchedTag ? { matchedTag: entry.matchedTag } : {}),
+      });
+    }
+  };
+
+  collectForObjectsAndTags(
+    expanded.primaryObjects,
+    expanded.primaryTagOnly,
+    expanded.primaryThingIds,
+    "object",
+  );
+  collectForObjectsAndTags(
+    expanded.withObjects,
+    expanded.withTagOnly,
+    [],
+    "with",
+  );
+
+  return { binding: bindingOut, methodologies: methOut };
+}
+
+/**
+ * Collects active, visible, non-redacted, non-secret methodologies applicable to a target
+ * realm/object/tags: unbound governing realm methodologies + methodologies explicitly bound
+ * to visible target objects/tags.
+ *
+ * NEVER promotes methodologies with invisible object bindings to the realm wall!
+ * NEVER returns methodology body text — trigger titles & source pointers only.
+ */
+export function collectApplicableMethodologies(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  targetRealmId: string;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+  sanitizedVisibleObjects?: MindObject[];
+  objectIds?: string[];
+  resourceTags?: string[];
+  thingId?: string | null;
+  primaryObject?: GuidanceObjectRefTarget;
+  withObjects?: GuidanceObjectRefTarget[];
+  allowedRealmIds?: Set<string>;
+  restrictObjectRulesToTargetGoverning?: boolean;
+  excludeSensitivities?: Sensitivity[];
+}): ApplicableGuidanceMethodology[] {
+  const guidance = collectApplicableGuidance({
+    db: params.db,
+    realms: params.realms,
+    orgId: params.orgId,
+    scope: params.scope,
+    vis: params.vis,
+    sanitizedVisibleObjects: params.sanitizedVisibleObjects,
+    allowedRealmIds: params.allowedRealmIds,
+    primaryScope: {
+      realmId: params.targetRealmId,
+      objectIds: params.objectIds,
+      resourceTags: params.resourceTags,
+      thingId: params.thingId,
+      primaryObject: params.primaryObject,
+      withObjects: params.withObjects,
+    },
+    scopeLabel: params.vis.getSanitizedRealmPath(params.targetRealmId),
+    restrictObjectRulesToTargetGoverning:
+      params.restrictObjectRulesToTargetGoverning,
+    excludeSensitivities: params.excludeSensitivities,
+  });
+  return guidance.methodologies;
+}
+
+/**
+ * Collects the Realm Brief directory view of visible active methodologies for `targetRealmId`
+ * (unbound methodologies in `targetRealmId` + visible ancestors AND methodologies in
+ * `targetRealmId` + visible ancestors bound to at least one visible object or resource tag).
+ *
+ * STRICT ANTI-PROMOTION: Any methodology with object bindings where ALL bound objects are
+ * invisible (and no resource tags) is EXCLUDED completely!
+ */
+export function collectBriefMethodologiesForRealm(params: {
+  db: DbPort;
+  orgId: string;
+  targetRealmId: string;
+  methodologies: LedgerRecord[];
+  visibleObjectsById: Map<string, MindObject>;
+  duplicateObjectKeys: Set<string>;
+  vis: VisibilityHelpers;
+  rawObjIdsByEntry?: Map<string, string[]>;
+  rawTagsByEntry?: Map<string, string[]>;
+  excludeSensitivities?: Sensitivity[];
+}): ApplicableGuidanceMethodology[] {
+  const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
+  const excluded = new Set(excludeSensitivities);
+  const activeMeths = params.methodologies.filter(
+    (r) => isMethodologyRule(r) && !excluded.has(r.sensitivity),
+  );
+  if (activeMeths.length === 0) return [];
+
+  const ids = activeMeths.map((r) => r.id);
+  const rawObjIdsByEntry =
+    params.rawObjIdsByEntry ??
+    params.db.listObjectIdsByEntryIds(params.orgId, ids);
+  const rawTagsByEntry =
+    params.rawTagsByEntry ??
+    params.db.listResourceTagsByEntryIds(params.orgId, ids);
+
+  const realmItems: Array<{ rec: LedgerRecord; sourceRef: string }> = [];
+  const scopedItems: Array<{ rec: LedgerRecord; sourceRef: string }> = [];
+  const thingRefCache = new Map<string, string | null>();
+
+  for (const r of activeMeths) {
+    const rawObjIds = rawObjIdsByEntry.get(r.id) ?? [];
+    const rawTags = rawTagsByEntry.get(r.id) ?? [];
+    if (rawObjIds.length === 0 && rawTags.length === 0 && !r.thingId) {
+      realmItems.push({
+        rec: r,
+        sourceRef: params.vis.getSanitizedRealmPath(r.realmId),
+      });
+      continue;
+    }
+
+    const visibleRefs: string[] = [];
+    for (const oid of rawObjIds) {
+      const obj = params.visibleObjectsById.get(oid);
+      if (obj) {
+        const rPath = params.vis.getSanitizedRealmPath(obj.realmId);
+        visibleRefs.push(
+          formatCanonicalObjectRef(obj, rPath, params.duplicateObjectKeys),
+        );
+      }
+    }
+    for (const tag of rawTags) {
+      visibleRefs.push(tag);
+    }
+    if (r.thingId) {
+      const thingRef = resolveVisibleThingRef({
+        db: params.db,
+        orgId: params.orgId,
+        thingId: r.thingId,
+        vis: params.vis,
+        cache: thingRefCache,
+        excludeSensitivities,
+      });
+      if (thingRef) {
+        visibleRefs.push(thingRef);
+      }
+    }
+    const dedupRefs = Array.from(new Set(visibleRefs)).sort(compareByteOrder);
+    // If ALL bindings are invisible (rawObjIds/thingId present && dedupRefs.length === 0),
+    // EXCLUDE completely — NEVER promote to realm wall!
+    if (dedupRefs.length === 0) continue;
+
+    scopedItems.push({
+      rec: r,
+      sourceRef: dedupRefs.join(", "),
+    });
+  }
+
+  realmItems.sort((a, b) => compareRuleOrder(a.rec, b.rec));
+  scopedItems.sort((a, b) => compareRuleOrder(a.rec, b.rec));
+
+  const out: ApplicableGuidanceMethodology[] = [];
+  for (const item of realmItems) {
+    out.push({
+      id: item.rec.id,
+      realmPath: params.vis.getSanitizedRealmPath(item.rec.realmId),
+      title: item.rec.title,
+      source: "realm",
+      sourceRef: item.sourceRef,
+    });
+  }
+  for (const item of scopedItems) {
+    out.push({
+      id: item.rec.id,
+      realmPath: params.vis.getSanitizedRealmPath(item.rec.realmId),
+      title: item.rec.title,
+      source: "object",
+      sourceRef: item.sourceRef,
+    });
+  }
+  return out;
+}
+
+/**
+ * Unified six-entry stateless collector for `ApplicableGuidance` + stable `digest`.
+ *
+ * Shared by `show <realm>`, `show <object>`, `show <rec>`, `ls`, `search`, and `write`.
+ * - Single batched DB preload across all target scopes (zero per-hit DB scans in cross-realm `search`).
+ * - Primary scope binding rules are ALWAYS delivered in full first.
+ * - Cross-scope expansion caps unique binding rules at `maxBindingRules` (default 20 when
+ *   `additionalScopes` is non-empty); any undelivered unique rules mark `status: "partial"`
+ *   and populate `omittedScopes` (NEVER claiming `status: "complete"` when rules were omitted).
+ */
+export function collectApplicableGuidance(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+  sanitizedVisibleObjects?: MindObject[];
+  allowedRealmIds?: Set<string>;
+  primaryScope: GuidanceTargetScope;
+  additionalScopes?: GuidanceTargetScope[];
+  scopeLabel: string;
+  maxBindingRules?: number;
+  includeBody?: boolean;
+  excludeRecordId?: string;
+  restrictObjectRulesToTargetGoverning?: boolean;
+  preloadedObjIdsByEntry?: ReadonlyMap<string, string[]>;
+  preloadedTagsByEntry?: ReadonlyMap<string, string[]>;
+  excludeSensitivities?: Sensitivity[];
+}): ApplicableGuidance {
+  const {
+    db,
+    realms,
+    orgId,
+    scope,
+    vis,
+    primaryScope,
+    additionalScopes,
+    scopeLabel,
+    includeBody = false,
+    excludeRecordId,
+    restrictObjectRulesToTargetGoverning = false,
+  } = params;
+  const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
+
+  const sanitizedVisibleObjects =
+    params.sanitizedVisibleObjects ??
+    vis.sanitizeObjects(
+      db.listObjects({
+        orgId,
+        realmIds: scope.readableLedgerIds,
+      }),
+    );
+  const visibleObjectsById = new Map(
+    sanitizedVisibleObjects.map((o) => [o.id, o]),
+  );
+  const readableSet =
+    params.allowedRealmIds ?? new Set(scope.readableLedgerIds);
+  const orgRealmsById = new Map(
+    realms.filter((r) => r.orgId === orgId).map((r) => [r.id, r]),
+  );
+  const govMemo = new Map<string, Set<string>>();
+
+  const allTargets: GuidanceTargetScope[] = [
+    primaryScope,
+    ...(additionalScopes ?? []),
+  ];
+  const expandedList: ExpandedScopeTargets[] = allTargets.map((target) =>
+    expandTargetScopeObjects({
+      db,
+      orgId,
+      vis,
+      target,
+      targetGov: resolveGoverningSetMemo(
+        govMemo,
+        orgRealmsById,
+        readableSet,
+        target.realmId,
+      ),
+      orgRealmsById,
+      readableSet,
+      govMemo,
+      sanitizedVisibleObjects,
+      visibleObjectsById,
+      excludeSensitivities,
+    }),
+  );
+
+  // Union of ALL governing realm IDs across every scope & targeted object ancestor chain
+  const unionGovRealmIds = new Set<string>();
+  const addGov = (rid: string) => {
+    for (const id of resolveGoverningSetMemo(
+      govMemo,
+      orgRealmsById,
+      readableSet,
+      rid,
+    )) {
+      unionGovRealmIds.add(id);
+    }
+  };
+  for (const exp of expandedList) {
+    addGov(exp.targetRealmId);
+    if (!restrictObjectRulesToTargetGoverning) {
+      for (const obj of [...exp.primaryObjects, ...exp.withObjects]) {
+        for (const node of walkVisibleWithinAncestors(
+          sanitizedVisibleObjects,
+          obj,
+        )) {
+          addGov(node.realmId);
+        }
+      }
+      for (const tagItem of [...exp.primaryTagOnly, ...exp.withTagOnly]) {
+        if (tagItem.scopedRealmId) {
+          addGov(tagItem.scopedRealmId);
+        } else {
+          for (const rid of readableSet) unionGovRealmIds.add(rid);
+        }
+      }
+      for (const thingItem of exp.primaryThingIds) {
+        addGov(thingItem.scopedRealmId);
+      }
+    }
+  }
+
+  const preloadCtx = buildPreloadedRuleAssetContext({
+    db,
+    realms,
+    orgId,
+    vis,
+    sanitizedVisibleObjects,
+    governingRealmIds: Array.from(unionGovRealmIds),
+    preloadedObjIdsByEntry: params.preloadedObjIdsByEntry,
+    preloadedTagsByEntry: params.preloadedTagsByEntry,
+    excludeSensitivities,
+  });
+
+  const hasAdditional = Boolean(additionalScopes && additionalScopes.length > 0);
+  const effectiveCap =
+    params.maxBindingRules !== undefined
+      ? params.maxBindingRules
+      : hasAdditional
+        ? MAX_GUIDANCE_BINDING_RULES
+        : Number.POSITIVE_INFINITY;
+
+  const allDedupedBinding: ResolvedScopeGuidanceItem[] = [];
+  const seenBindingIds = new Set<string>();
+  const deliveredMethodologies: ApplicableGuidanceMethodology[] = [];
+  const deliveredMethIds = new Set<string>();
+
+  const toGuidanceRule = (item: {
+    rec: LedgerRecord;
+    source: ScopedRuleSource;
+    sourceRef: string;
+  }): ApplicableGuidanceRule => ({
+    id: item.rec.id,
+    realmPath: vis.getSanitizedRealmPath(item.rec.realmId),
+    title: item.rec.title,
+    source: item.source,
+    sourceRef: item.sourceRef,
+    ...(includeBody ? { body: extractRuleBodyText(item.rec) } : {}),
+  });
+
+  const toGuidanceMethodology = (item: {
+    rec: LedgerRecord;
+    source: ScopedRuleSource;
+    sourceRef: string;
+  }): ApplicableGuidanceMethodology => ({
+    id: item.rec.id,
+    realmPath: vis.getSanitizedRealmPath(item.rec.realmId),
+    title: item.rec.title,
+    source: item.source,
+    sourceRef: item.sourceRef,
+  });
+
+  // 1. Collect & deduplicate ALL visible binding rules and methodologies across primary + additional
+  //    scopes, strictly preserving primary-scope-first ordering.
+  for (let i = 0; i < expandedList.length; i += 1) {
+    const resolved = resolveGuidanceForExpandedScope({
+      expanded: expandedList[i]!,
+      ctx: preloadCtx,
+      govMemo,
+      readableSet,
+      vis,
+      restrictObjectRulesToTargetGoverning,
+      excludeRecordId,
+    });
+    for (const item of resolved.binding) {
+      if (seenBindingIds.has(item.rec.id)) continue;
+      seenBindingIds.add(item.rec.id);
+      allDedupedBinding.push(item);
+    }
+    for (const item of resolved.methodologies) {
+      if (deliveredMethIds.has(item.rec.id)) continue;
+      deliveredMethIds.add(item.rec.id);
+      deliveredMethodologies.push(toGuidanceMethodology(item));
+    }
+  }
+
+  // 2. Compute deterministic digest over the FULL deduplicated visible binding set (never a truncated slice).
+  const digestInputs: GuidanceDigestRuleInput[] = allDedupedBinding.map(
+    ({ rec }) => {
+      const rawObjIds = preloadCtx.rawObjIdsByEntry.get(rec.id) ?? [];
+      const visibleObjectIds = rawObjIds.filter((oid) =>
+        preloadCtx.visibleObjectsById.has(oid),
+      );
+      const resourceTags = preloadCtx.rawTagsByEntry.get(rec.id) ?? [];
+      return {
+        id: rec.id,
+        realmId: rec.realmId,
+        title: rec.title,
+        visibleBody: extractRuleBodyText(rec),
+        visibleObjectIds,
+        resourceTags,
+      };
+    },
+  );
+  const digest = computeGuidanceDigest(digestInputs);
+
+  // 3. Apply `effectiveCap` across the ENTIRE deduplicated binding set (primary + additional together).
+  //    Every emitted `omittedScopes[i].try` MUST be structurally guaranteed to return EVERY rule
+  //    in `omittedScopes[i].ruleIds` when executed via `show <ref>`:
+  //    - Case 1 (realm wall): `show <ruleRealmPath>` via `brief()`
+  //    - Case 2 (visible MindObject whose governing realms include `rec.realmId`): `show <canonicalObjRef>`
+  //    - Case 2b (slash-free round-trippable tag in `rec.realmId` with no case conflict): `show /<realmPath>/<kind>:<name>`
+  //    - Case 3 (everything else — tags containing `/` or `//`, cross-realm `thingId`, child-realm rules on parent objects, etc.):
+  //      `show <rec.id>` (exact immutable rule ID, 100% guaranteed to return the rule).
+  const isPartial =
+    Number.isFinite(effectiveCap) && allDedupedBinding.length > effectiveCap;
+  const deliveredItems = isPartial
+    ? allDedupedBinding.slice(0, effectiveCap)
+    : allDedupedBinding;
+  const omittedItems = isPartial ? allDedupedBinding.slice(effectiveCap) : [];
+  const deliveredBinding = deliveredItems.map(toGuidanceRule);
+
+  const resolveGuaranteedExpandableOmittedTarget = (
+    item: ResolvedScopeGuidanceItem,
+  ): string => {
+    if (item.source === "realm") {
+      const realmPath = vis.getSanitizedRealmPath(item.rec.realmId);
+      try {
+        if (parseRefSyntax(realmPath).kind === "realm") {
+          return realmPath;
+        }
+      } catch {
+        // Fall through to exact rule ID
+      }
+      return item.rec.id;
+    }
+
+    if (
+      item.matchedObject &&
+      preloadCtx.visibleObjectsById.has(item.matchedObject.id)
+    ) {
+      const objGov = resolveGoverningSetMemo(
+        govMemo,
+        preloadCtx.orgRealmsById,
+        readableSet,
+        item.matchedObject.realmId,
+      );
+      if (objGov.has(item.rec.realmId)) {
+        const objRealmPath = vis.getSanitizedRealmPath(
+          item.matchedObject.realmId,
+        );
+        const canonicalObjRef = formatCanonicalObjectRef(
+          item.matchedObject,
+          objRealmPath,
+          preloadCtx.duplicateObjectKeys,
+        );
+        try {
+          if (parseRefSyntax(canonicalObjRef).kind === "object") {
+            return canonicalObjRef;
+          }
+        } catch {
+          // Fall through to exact rule ID
+        }
+      }
+    }
+
+    if (item.matchedTag) {
+      const colonIdx = item.matchedTag.indexOf(":");
+      if (colonIdx > 0 && colonIdx < item.matchedTag.length - 1) {
+        const kind = item.matchedTag.slice(0, colonIdx).toLowerCase();
+        const name = item.matchedTag.slice(colonIdx + 1);
+        if (!name.includes("/") && isRoundTrippableObjectRef(kind, name)) {
+          const ruleRealmPath = vis.getSanitizedRealmPath(item.rec.realmId);
+          const qualified = formatRealmQualifiedObjectRef(
+            ruleRealmPath,
+            kind,
+            name,
+          );
+          const hasCaseConflictInRealm =
+            preloadCtx.sanitizedVisibleObjects.some(
+              (o) =>
+                o.realmId === item.rec.realmId &&
+                o.kind.toLowerCase() === kind &&
+                o.name.toLowerCase() === name.toLowerCase() &&
+                o.name !== name,
+            );
+          if (!hasCaseConflictInRealm) {
+            try {
+              const parsed = parseRefSyntax(qualified);
+              if (
+                parsed.kind === "object" &&
+                parsed.realmRef === ruleRealmPath &&
+                parsed.objectKind === kind &&
+                parsed.objectName === name &&
+                tryNormalizeResourceTag(
+                  `${parsed.objectKind}:${parsed.objectName}`,
+                ) === item.matchedTag
+              ) {
+                return qualified;
+              }
+            } catch {
+              // Fall through to exact rule ID
+            }
+          }
+        }
+      }
+    }
+
+    return item.rec.id;
+  };
+
+  const omittedByTarget = new Map<string, Set<string>>();
+  for (const item of omittedItems) {
+    const targetRef = resolveGuaranteedExpandableOmittedTarget(item);
+    let bucket = omittedByTarget.get(targetRef);
+    if (!bucket) {
+      bucket = new Set<string>();
+      omittedByTarget.set(targetRef, bucket);
+    }
+    bucket.add(item.rec.id);
+  }
+
+  const omittedScopes: ApplicableGuidanceOmittedScope[] | undefined = isPartial
+    ? Array.from(omittedByTarget.entries())
+        .sort(([a], [b]) => compareByteOrder(a, b))
+        .map(([targetRef, ids]) => {
+          const ruleIds = Array.from(ids).sort(compareByteOrder);
+          return {
+            realm: targetRef,
+            bindingCount: ruleIds.length,
+            ruleIds,
+            try: `meru-mind show ${formatShellSafeArg(targetRef)}`,
+          };
+        })
+    : undefined;
+
+  return {
+    version: 1,
+    status: isPartial ? "partial" : "complete",
+    digest,
+    scopeLabel,
+    binding: deliveredBinding,
+    bindingCount: deliveredBinding.length,
+    methodologies: deliveredMethodologies,
+    methodologyCount: deliveredMethodologies.length,
+    ...(omittedScopes && omittedScopes.length > 0 ? { omittedScopes } : {}),
+  };
+}
+
+/**
+ * Shared server-authoritative governance inventory calculator for a realm, consumed identically
+ * by `show <realm>`, `admin doctor`, and Studio's top inventory bar.
+ */
+export function computeGovernanceInventoryForRealm(params: {
+  db: DbPort;
+  realms: Realm[];
+  orgId: string;
+  targetRealmId: string;
+  scope: AccessScope;
+  vis: VisibilityHelpers;
+  sanitizedVisibleObjects?: MindObject[];
+  nowMs?: number;
+  excludeSensitivities?: Sensitivity[];
+  preloaded?: {
+    bindingAssetsInGoverning: LedgerRecord[];
+    methodologyAssetsInGoverning: LedgerRecord[];
+    rawObjIdsByEntry: Map<string, string[]>;
+    rawTagsByEntry: Map<string, string[]>;
+    recentProposalsCount: number;
+    staleProposalsCount: number;
+  };
+}): GovernanceInventorySummary {
+  const { db, realms, orgId, targetRealmId, scope, vis } = params;
+  const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
+  const excluded = new Set(excludeSensitivities);
+  const nowMs = params.nowMs ?? Date.now();
+  const targetRealm = realms.find(
+    (r) => r.id === targetRealmId && r.orgId === orgId,
+  );
+  const isRoot = targetRealm?.parentId === null;
+  const realmPath = targetRealm
+    ? vis.getSanitizedRealmPath(targetRealm.id)
+    : targetRealmId;
+
+  const sanitizedVisibleObjects =
+    params.sanitizedVisibleObjects ??
+    vis.sanitizeObjects(
+      db.listObjects({
+        orgId,
+        realmIds: scope.readableLedgerIds,
+      }),
+    );
+  const visibleObjectsById = new Map(
+    sanitizedVisibleObjects.map((o) => [o.id, o]),
+  );
+  const dupKeys = computeDuplicateObjectKeys(sanitizedVisibleObjects);
+
+  let bindingAssets: LedgerRecord[];
+  let methodologyAssets: LedgerRecord[];
+  let rawObjIdsByEntry: Map<string, string[]>;
+  let rawTagsByEntry: Map<string, string[]>;
+  let recentProposalsCount: number;
+  let staleProposalsCount: number;
+
+  if (params.preloaded) {
+    bindingAssets = params.preloaded.bindingAssetsInGoverning.filter(
+      (r) => !excluded.has(r.sensitivity),
+    );
+    methodologyAssets = params.preloaded.methodologyAssetsInGoverning.filter(
+      (r) => !excluded.has(r.sensitivity),
+    );
+    rawObjIdsByEntry = params.preloaded.rawObjIdsByEntry;
+    rawTagsByEntry = params.preloaded.rawTagsByEntry;
+    recentProposalsCount = params.preloaded.recentProposalsCount;
+    staleProposalsCount = params.preloaded.staleProposalsCount;
+  } else {
+    const governing = computeGoverningRealmIds({
+      realms,
+      orgId,
+      targetRealmId,
+      scope,
+    });
+    const allAssets = fetchActiveRuleAssetsInRealms({
+      db,
+      orgId,
+      realmIds: Array.from(governing),
+      vis,
+      excludeSensitivities,
+    });
+    bindingAssets = allAssets.filter((r) => isBindingRule(r));
+    methodologyAssets = allAssets.filter((r) => isMethodologyRule(r));
+    const assetIds = allAssets.map((r) => r.id);
+    rawObjIdsByEntry =
+      assetIds.length > 0
+        ? db.listObjectIdsByEntryIds(orgId, assetIds)
+        : new Map();
+    rawTagsByEntry =
+      assetIds.length > 0
+        ? db.listResourceTagsByEntryIds(orgId, assetIds)
+        : new Map();
+    const pendingRes = scope.readableLedgerIds.includes(targetRealmId)
+      ? db.listPendingHumanQuestions({
+          realmIds: [targetRealmId],
+          excludeSensitivities,
+          limit: 1,
+          nowMs,
+          windowDays: RECENT_PROPOSAL_WINDOW_DAYS,
+        })
+      : { items: [], total: 0, olderCount: 0, windowDays: RECENT_PROPOSAL_WINDOW_DAYS };
+    recentProposalsCount = pendingRes.total;
+    staleProposalsCount = pendingRes.olderCount;
+  }
+
+  const wallRules: LedgerRecord[] = [];
+  let objectScopedBindingCount = 0;
+  const thingRefCache = new Map<string, string | null>();
+  for (const r of bindingAssets) {
+    const rawObjIds = rawObjIdsByEntry.get(r.id) ?? [];
+    const rawTags = rawTagsByEntry.get(r.id) ?? [];
+    const hasVisibleObj = rawObjIds.some((oid) => visibleObjectsById.has(oid));
+    if (!hasVisibleObj && rawTags.length === 0 && !r.thingId) {
+      wallRules.push(r);
+    } else if (hasVisibleObj || rawTags.length > 0) {
+      objectScopedBindingCount += 1;
+    } else if (r.thingId) {
+      const thingRef = resolveVisibleThingRef({
+        db,
+        orgId,
+        thingId: r.thingId,
+        vis,
+        cache: thingRefCache,
+        excludeSensitivities,
+      });
+      if (thingRef) {
+        objectScopedBindingCount += 1;
+      }
+    }
+  }
+
+  const ownBindingCount = wallRules.filter(
+    (r) => r.realmId === targetRealmId,
+  ).length;
+  const inheritedBindingCount = wallRules.length - ownBindingCount;
+  const bindingCount = wallRules.length;
+  const titleCodePoints = wallRules.reduce(
+    (sum, r) => sum + countUnicodeCodePoints(normalizeRuleText(r.title)),
+    0,
+  );
+
+  let rootUnboundOwn: number | undefined;
+  if (isRoot) {
+    let unbound = 0;
+    for (const r of wallRules) {
+      if (r.realmId !== targetRealmId) continue;
+      const rawObjIds = rawObjIdsByEntry.get(r.id) ?? [];
+      const rawTags = rawTagsByEntry.get(r.id) ?? [];
+      if (rawObjIds.length === 0 && rawTags.length === 0 && !r.thingId) {
+        unbound += 1;
+      }
+    }
+    rootUnboundOwn = unbound;
+  }
+
+  const visibleMethodologies = collectBriefMethodologiesForRealm({
+    db,
+    orgId,
+    targetRealmId,
+    methodologies: methodologyAssets,
+    visibleObjectsById,
+    duplicateObjectKeys: dupKeys,
+    vis,
+    rawObjIdsByEntry,
+    rawTagsByEntry,
+    excludeSensitivities,
+  });
+
+  const warnings: string[] = [];
+  if (rootUnboundOwn !== undefined) {
+    if (rootUnboundOwn > RULE_REALM_OWN_LIMIT) {
+      warnings.push(
+        `Root "/" has ${rootUnboundOwn} unbound active binding rules (over budget > ${RULE_REALM_OWN_LIMIT}); consider scoping with --about or demoting procedures to --methodology.`,
+      );
+    } else if (rootUnboundOwn > ROOT_UNBOUND_RULE_ADVISORY_LIMIT) {
+      warnings.push(
+        `Root "/" has ${rootUnboundOwn} unbound active binding rules (advisory > ${ROOT_UNBOUND_RULE_ADVISORY_LIMIT}).`,
+      );
+    }
+  }
+  if (
+    ownBindingCount > RULE_REALM_OWN_LIMIT &&
+    (rootUnboundOwn === undefined || rootUnboundOwn <= RULE_REALM_OWN_LIMIT)
+  ) {
+    warnings.push(
+      `Realm "${realmPath}" has ${ownBindingCount} own wall binding rules (over budget > ${RULE_REALM_OWN_LIMIT}).`,
+    );
+  }
+  if (bindingCount >= RULE_EFFECTIVE_BUDGET_LIMIT) {
+    warnings.push(
+      `Realm "${realmPath}" has ${bindingCount} effective binding rules (budget alert >= ${RULE_EFFECTIVE_BUDGET_LIMIT}).`,
+    );
+  }
+  if (titleCodePoints > RULE_TITLE_CODE_POINTS_LIMIT) {
+    warnings.push(
+      `Realm "${realmPath}" binding rule titles total ${titleCodePoints} chars (budget limit ${RULE_TITLE_CODE_POINTS_LIMIT}).`,
+    );
+  }
+
+  const overBudget =
+    ownBindingCount > RULE_REALM_OWN_LIMIT ||
+    bindingCount >= RULE_EFFECTIVE_BUDGET_LIMIT ||
+    titleCodePoints > RULE_TITLE_CODE_POINTS_LIMIT ||
+    (rootUnboundOwn !== undefined && rootUnboundOwn > RULE_REALM_OWN_LIMIT);
+
+  return {
+    bindingCount,
+    ownBindingCount,
+    inheritedBindingCount,
+    objectScopedBindingCount,
+    ownLimit: RULE_REALM_OWN_LIMIT,
+    effectiveLimit: RULE_EFFECTIVE_BUDGET_LIMIT,
+    titleCodePoints,
+    titleLimit: RULE_TITLE_CODE_POINTS_LIMIT,
+    ...(rootUnboundOwn !== undefined ? { rootUnboundOwn } : {}),
+    methodologyCount: visibleMethodologies.length,
+    pendingProposalsCount: recentProposalsCount + staleProposalsCount,
+    staleProposalsCount,
+    overBudget,
+    warnings,
+  };
+}
+
+/**
+ * Shared server-authoritative governance inventory calculator for an object brief (`show <object>`).
+ */
+export function computeGovernanceInventoryForObject(params: {
+  objectRef: string;
+  objectRealmId: string;
+  mergedBindingRules: ReadonlyArray<ObjectBriefRule>;
+  methodologies: ReadonlyArray<ApplicableGuidanceMethodology>;
+  recentProposalsCount: number;
+  staleProposalsCount: number;
+  excludeSensitivities?: Sensitivity[];
+}): GovernanceInventorySummary {
+  const {
+    objectRef,
+    objectRealmId,
+    mergedBindingRules,
+    methodologies,
+    recentProposalsCount,
+    staleProposalsCount,
+  } = params;
+
+  const ownBindingCount = mergedBindingRules.filter(
+    (r) => r.scopeSource === "realm" && r.realmId === objectRealmId,
+  ).length;
+  const inheritedBindingCount = mergedBindingRules.filter(
+    (r) => r.scopeSource === "realm" && r.realmId !== objectRealmId,
+  ).length;
+  const objectScopedBindingCount = mergedBindingRules.filter(
+    (r) => r.scopeSource !== "realm",
+  ).length;
+  const bindingCount = mergedBindingRules.length;
+  const titleCodePoints = mergedBindingRules.reduce(
+    (sum, r) => sum + countUnicodeCodePoints(normalizeRuleText(r.title)),
+    0,
+  );
+
+  const warnings: string[] = [];
+  if (ownBindingCount > RULE_REALM_OWN_LIMIT) {
+    warnings.push(
+      `Object "${objectRef}" inherits ${ownBindingCount} own-realm wall rules (over budget > ${RULE_REALM_OWN_LIMIT}).`,
+    );
+  }
+  if (bindingCount >= RULE_EFFECTIVE_BUDGET_LIMIT) {
+    warnings.push(
+      `Object "${objectRef}" has ${bindingCount} effective binding rules (budget alert >= ${RULE_EFFECTIVE_BUDGET_LIMIT}).`,
+    );
+  }
+  if (titleCodePoints > RULE_TITLE_CODE_POINTS_LIMIT) {
+    warnings.push(
+      `Object "${objectRef}" binding rule titles total ${titleCodePoints} chars (budget limit ${RULE_TITLE_CODE_POINTS_LIMIT}).`,
+    );
+  }
+
+  const overBudget =
+    ownBindingCount > RULE_REALM_OWN_LIMIT ||
+    bindingCount >= RULE_EFFECTIVE_BUDGET_LIMIT ||
+    titleCodePoints > RULE_TITLE_CODE_POINTS_LIMIT;
+
+  return {
+    bindingCount,
+    ownBindingCount,
+    inheritedBindingCount,
+    objectScopedBindingCount,
+    ownLimit: RULE_REALM_OWN_LIMIT,
+    effectiveLimit: RULE_EFFECTIVE_BUDGET_LIMIT,
+    titleCodePoints,
+    titleLimit: RULE_TITLE_CODE_POINTS_LIMIT,
+    methodologyCount: methodologies.length,
+    pendingProposalsCount: recentProposalsCount + staleProposalsCount,
+    staleProposalsCount,
+    overBudget,
+    warnings,
   };
 }

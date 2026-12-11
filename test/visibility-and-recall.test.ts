@@ -136,6 +136,7 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
       viewerRealmId: A.id,
       kind: "rule",
       title: `Global policy ${ancestorCanary}`,
+      payload: { body: `Ancestor policy ${ancestorCanary}.` },
     });
     const c1Dec = await engine.ledger.appendRecord({
       actor: humanAlice,

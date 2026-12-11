@@ -248,6 +248,12 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
           ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
+          ...(res.applicableGuidance
+            ? { applicableGuidance: res.applicableGuidance }
+            : {}),
+          ...(res.guidanceDigest !== undefined
+            ? { guidanceDigest: res.guidanceDigest }
+            : {}),
           ...(res.resolvedViaAlias
             ? { resolvedViaAlias: res.resolvedViaAlias }
             : {}),

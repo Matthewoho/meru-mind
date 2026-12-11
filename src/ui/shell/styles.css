@@ -535,6 +535,8 @@ button, input, textarea {
   .attachment-preview-img,
   .rules-whisper-chev,
   .rules-whisper-chev > svg,
+  .governance-digest-chip,
+  .governance-tab-btn,
   .studio-shell,
   .studio-sidebar,
   .sidebar-resize-handle::after,
@@ -1903,13 +1905,17 @@ html[data-theme="dark"] .status-dot.turn-ended {
   color: var(--meru-fg-muted);
 }
 
-/* Whisper-Quiet Collapsible Rules Banner above Entries */
+/* Whisper-Quiet Collapsible Rules & Methodologies Governance Banner above Entries */
 .rules-whisper-banner {
   margin-bottom: 16px;
   border: 1px solid var(--meru-rule);
   border-radius: var(--meru-radius-sm);
   background: var(--meru-surface-subtle);
   overflow: hidden;
+}
+.rules-whisper-banner.is-over-budget {
+  border-color: color-mix(in srgb, var(--meru-status-warn) 36%, var(--meru-border));
+  background: var(--meru-warn-tint);
 }
 
 .rules-whisper-toggle {
@@ -1920,7 +1926,7 @@ html[data-theme="dark"] .status-dot.turn-ended {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-size: var(--meru-fs-xs);
   font-weight: 500;
   color: var(--meru-fg-secondary);
@@ -1932,6 +1938,9 @@ html[data-theme="dark"] .status-dot.turn-ended {
   background: var(--meru-surface-control);
   color: var(--meru-fg);
 }
+.rules-whisper-toggle:active {
+  background: var(--meru-surface-active);
+}
 .rules-whisper-toggle:focus-visible {
   outline: 2px solid var(--meru-data-hue);
   outline-offset: -2px;
@@ -1941,6 +1950,55 @@ html[data-theme="dark"] .status-dot.turn-ended {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+.rules-whisper-banner.is-over-budget .rules-whisper-left > svg,
+.governance-section-bar.is-over-budget .rules-whisper-left > svg,
+.signal-pill.is-over-budget > svg:first-child {
+  color: var(--meru-status-warn);
+  flex-shrink: 0;
+}
+.rules-whisper-banner.is-over-budget .governance-inventory-summary,
+.governance-section-bar.is-over-budget .governance-inventory-summary {
+  color: var(--meru-fg);
+}
+
+.governance-inventory-summary {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rules-whisper-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.governance-digest-chip {
+  font-family: var(--meru-mono);
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  color: var(--meru-fg-muted);
+  background: var(--meru-surface-control);
+  border: 1px solid var(--meru-rule);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
+.rules-whisper-banner:not(.expanded) .governance-digest-chip {
+  opacity: 0;
+}
+.rules-whisper-toggle:hover .governance-digest-chip,
+.rules-whisper-toggle:focus-visible .governance-digest-chip,
+.rules-whisper-banner.expanded .governance-digest-chip,
+.governance-digest-chip.is-visible {
+  opacity: 0.9;
 }
 
 .rules-whisper-chev {
@@ -1958,6 +2016,101 @@ html[data-theme="dark"] .status-dot.turn-ended {
 .rules-whisper-list {
   border-top: 1px solid var(--meru-rule);
   background: var(--meru-surface);
+}
+
+/* Segmented Governance Dual Tabs ([硬规矩 | 方法论]) */
+.governance-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--meru-rule);
+  border-radius: var(--meru-radius-sm);
+  background: var(--meru-surface-subtle);
+  font-size: var(--meru-fs-xs);
+  font-weight: 500;
+  color: var(--meru-fg-secondary);
+}
+.governance-section-bar.is-over-budget {
+  border-color: color-mix(in srgb, var(--meru-status-warn) 36%, var(--meru-border));
+  background: var(--meru-warn-tint);
+}
+
+.governance-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--meru-rule);
+  background: var(--meru-surface-subtle);
+}
+.governance-tabs-bar.is-section {
+  padding: 0 0 10px 0;
+  border-bottom: none;
+  background: transparent;
+}
+
+.governance-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--meru-radius-sm);
+  background: var(--meru-surface-control);
+  border: 1px solid var(--meru-rule);
+}
+
+.governance-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 25px;
+  padding: 0 10px;
+  border: none;
+  border-radius: calc(var(--meru-radius-sm) - 2px);
+  background: transparent;
+  color: var(--meru-fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease, box-shadow 110ms ease;
+}
+.governance-tab-btn:hover {
+  color: var(--meru-fg);
+}
+.governance-tab-btn.active {
+  background: var(--meru-surface);
+  color: var(--meru-fg);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.governance-tab-btn:not(:disabled):active {
+  background: var(--meru-surface-active);
+}
+.governance-tab-btn:focus-visible {
+  outline: 2px solid var(--meru-data-hue);
+  outline-offset: 1px;
+}
+
+.governance-empty-hint {
+  padding: 12px 14px;
+  font-size: var(--meru-fs-xs);
+  color: var(--meru-fg-muted);
+}
+
+.governance-rule-group + .governance-rule-group {
+  margin-top: 12px;
+}
+
+.methodology-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--meru-fg-secondary);
 }
 
 /* Lightweight Entries Filter Toolbar (Only when list has entries) */
@@ -2131,6 +2284,7 @@ html[data-theme="dark"] .status-dot.turn-ended {
 .studio-entry-icon.kind-rule {
   color: var(--meru-fg);
 }
+.studio-entry-icon.kind-methodology,
 .studio-entry-icon.kind-finding {
   color: var(--meru-fg-secondary);
 }
@@ -2549,6 +2703,15 @@ html[data-theme="dark"] .status-dot.turn-ended {
 .signal-pill.signal-live {
   color: var(--meru-fg);
 }
+.signal-pill.is-over-budget {
+  border-color: color-mix(in srgb, var(--meru-status-warn) 42%, var(--meru-border));
+  background: var(--meru-warn-tint);
+  color: var(--meru-fg);
+}
+.signal-pill.is-over-budget:hover,
+.signal-pill.is-over-budget.active {
+  border-color: color-mix(in srgb, var(--meru-status-warn) 58%, var(--meru-border));
+}
 .signal-pill-count {
   font-family: var(--meru-mono);
   font-size: 11px;
@@ -2572,6 +2735,9 @@ html[data-theme="dark"] .status-dot.turn-ended {
   background: var(--meru-surface-subtle);
   overflow: hidden;
   margin-top: -8px;
+}
+.object-rules-panel.is-over-budget {
+  border-color: color-mix(in srgb, var(--meru-status-warn) 36%, var(--meru-border));
 }
 
 .object-rules-group + .object-rules-group {
@@ -7913,6 +8079,27 @@ html[data-surface="liquid-glass"] .rules-whisper-banner {
   border: 1px solid var(--meru-border);
   background: var(--meru-surface-subtle);
   box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+html[data-surface="liquid-glass"] .rules-whisper-banner.is-over-budget,
+html[data-surface="liquid-glass"] .governance-section-bar.is-over-budget,
+html[data-surface="liquid-glass"] .signal-pill.is-over-budget {
+  border-color: color-mix(in srgb, var(--meru-status-warn) 42%, var(--meru-border));
+  background: var(--meru-warn-tint);
+}
+html[data-surface="liquid-glass"] .governance-section-bar {
+  border-radius: 12px;
+  border: 1px solid var(--meru-border);
+  box-shadow: inset 0 1px 0 var(--meru-lg-spec-top);
+}
+html[data-surface="liquid-glass"] .governance-tabs {
+  border-radius: 999px;
+}
+html[data-surface="liquid-glass"] .governance-tab-btn {
+  border-radius: 999px;
+}
+html[data-surface="liquid-glass"] .governance-tab-btn.active {
+  background: var(--meru-lg-glass-pill);
+  box-shadow: var(--meru-lg-glass-pill-shadow);
 }
 
 html[data-surface="liquid-glass"] .rules-whisper-toggle {

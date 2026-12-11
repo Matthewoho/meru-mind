@@ -437,6 +437,7 @@ describe("v0.8.5 C4 & C5 — Studio Recent Proposals, Resolve… Closure, Polish
       extractBlock(DEFAULT_SHELL_JS, "function looksLikeHtmlDoc("),
       extractBlock(DEFAULT_SHELL_JS, "function isRealmArchivedInTree("),
       extractBlock(DEFAULT_SHELL_JS, "function isPulseRealmWritable("),
+      extractBlock(DEFAULT_SHELL_JS, "function isRuleAsset("),
       extractBlock(DEFAULT_SHELL_JS, "function buildCreateObjectCliCommand("),
       extractBlock(DEFAULT_SHELL_JS, "function canResolveProposalEntry("),
       extractBlock(DEFAULT_SHELL_JS, "function extractProposalAboutRefs("),

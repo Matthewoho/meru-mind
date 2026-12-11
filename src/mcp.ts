@@ -676,7 +676,14 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             ? { ignoredDefaultAbout: aboutRes.ignoredDefaultAbout }
             : {}),
           ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
+          ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
           ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+          ...(echo.applicableGuidance
+            ? { applicableGuidance: echo.applicableGuidance }
+            : {}),
+          ...(echo.guidanceDigest !== undefined
+            ? { guidanceDigest: echo.guidanceDigest }
+            : {}),
           ...(echo.unfiled ? { unfiled: true } : {}),
           ...(echo.suggestedObjects
             ? { suggestedObjects: echo.suggestedObjects }

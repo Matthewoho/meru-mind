@@ -32,6 +32,7 @@ import {
 } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
+  isRuleAsset,
   MindError,
   type AccessScope,
   type Actor,
@@ -1498,7 +1499,7 @@ export class ObjectEngine {
       }
       const entryOrgId = rec ? rec.orgId : sea!.orgId;
       const entryRealmId = rec ? rec.realmId : sea!.realmId;
-      const assetKind = rec ? (rec.kind === "rule" ? "rule" : "ledger") : "seabed";
+      const assetKind = rec ? (isRuleAsset(rec) ? "rule" : "ledger") : "seabed";
 
       if (entryOrgId !== viewerRealm.orgId) {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
@@ -1675,7 +1676,7 @@ export class ObjectEngine {
       }
       const entryOrgId = rec ? rec.orgId : sea!.orgId;
       const entryRealmId = rec ? rec.realmId : sea!.realmId;
-      const assetKind = rec ? (rec.kind === "rule" ? "rule" : "ledger") : "seabed";
+      const assetKind = rec ? (isRuleAsset(rec) ? "rule" : "ledger") : "seabed";
 
       if (entryOrgId !== viewerRealm.orgId) {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
@@ -1777,7 +1778,7 @@ export class ObjectEngine {
       }
       const entryOrgId = rec ? rec.orgId : sea!.orgId;
       const entryRealmId = rec ? rec.realmId : sea!.realmId;
-      const assetKind = rec ? (rec.kind === "rule" ? "rule" : "ledger") : "seabed";
+      const assetKind = rec ? (isRuleAsset(rec) ? "rule" : "ledger") : "seabed";
 
       if (entryOrgId !== viewerRealm.orgId) {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);

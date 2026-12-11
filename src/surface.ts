@@ -14,6 +14,9 @@ import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
   ActorRole,
+  AddRuleResult,
+  ApplicableGuidance,
+  ApproveRuleResult,
   AttachmentDownloadTicket,
   AttachmentInput,
   AuthTokenPublic,
@@ -44,6 +47,8 @@ import type {
   RealmMount,
   RealmUnarchiveResult,
   RedactResult,
+  RejectRuleResult,
+  RuleSubtype,
   SeabedEntry,
   SeabedKind,
   SearchResult,
@@ -153,6 +158,8 @@ export interface SurfaceWriteResult {
   relatedActive?: RelatedActiveEcho[];
   proposalHint?: string;
   boundRules?: BoundRuleEcho[];
+  applicableGuidance?: ApplicableGuidance;
+  guidanceDigest?: string | null;
   resolvedViaAlias?: AboutAliasResolutionItem[];
   /** Recent same-realm changes by other actors since the session's lastReadSeq (advisory, never blocks writes) */
   collisionHints?: ChangeLogEntry[];
@@ -205,6 +212,8 @@ export interface SurfaceAddRuleInput {
   in: string;
   title: string;
   body: string;
+  subtype?: RuleSubtype;
+  reclassify?: boolean;
   about?: string[];
   supersedes?: string[];
   because?: string[];
@@ -215,6 +224,30 @@ export interface SurfaceAddRuleInput {
   retryStrictAbout?: boolean;
   /** Local CLI explicit actor/scope flags (`--home`, `--org`, `--as-human`, `--actor`, `--family`); never set on remote HTTP/MCP. */
   retryLocalActor?: LocalActorRetryFlags;
+}
+
+export type SurfaceAddRuleResult = AddRuleResult;
+
+export interface SurfaceApproveRuleInput {
+  mode: "preview" | "commit";
+  proposalId: string;
+  in?: string;
+  subtype?: RuleSubtype;
+  title?: string;
+  body?: string;
+  sensitivity?: Sensitivity;
+  supersedes?: string[];
+  reclassify?: boolean;
+  reviewSha?: string;
+  expectedHead?: string | null;
+  verdictBody?: string;
+  /** Local CLI explicit actor/scope flags for preview confirmCommand; never set on remote HTTP/MCP. */
+  retryLocalActor?: LocalActorRetryFlags;
+}
+
+export interface SurfaceRejectRuleInput {
+  proposalId: string;
+  reason: string;
 }
 
 export interface SurfaceRedactInput {
@@ -334,7 +367,9 @@ export interface MindSurface {
   getEntryChain(entryId: string): Promise<ShowSupersedeChainResult>;
 
   // Human governance operations (Cookie sessions receive 403 + CLI command for irreversible/scope-widening verbs)
-  addRule(params: SurfaceAddRuleInput): Promise<LedgerRecord>;
+  addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult>;
+  approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult>;
+  rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult>;
   redact(params: SurfaceRedactInput): Promise<RedactResult>;
   createRealm(params: SurfaceCreateRealmInput): Promise<Realm>;
   updateRealm(params: SurfaceUpdateRealmInput): Promise<Realm>;

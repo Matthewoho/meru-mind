@@ -7,8 +7,9 @@ import {
 } from "../format/inactive-badges.js";
 import { extractReadableText } from "../format/snippet.js";
 import type { DbPort } from "../ports.js";
-import type {
-  LedgerRecord,
+import {
+  isRuleAsset,
+  type LedgerRecord,
   MindObject,
   RecallItem,
   RecordKind,
@@ -124,7 +125,7 @@ export function isRecordUnfiledRelativeToVisibleObjects(params: {
     record.status !== "active" ||
     record.redactedAt !== null ||
     record.sensitivity === "secret" ||
-    record.kind === "rule" ||
+    isRuleAsset(record) ||
     record.kind === "thing" ||
     record.thingId !== null
   ) {
@@ -169,7 +170,7 @@ export function isUnfiledSearchHit(
   if (item.sourceType === "distillation") return false;
   if (item.sourceType === "record") {
     if (item.status && item.status !== "active") return false;
-    if (item.kind === "rule" || item.kind === "thing") return false;
+    if (isRuleAsset(item) || item.kind === "thing") return false;
     if (item.aboutExplicitNone === true) return false;
     return true;
   }

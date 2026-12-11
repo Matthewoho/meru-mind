@@ -5,6 +5,8 @@ import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js"
 import type {
   MindSurface,
   SurfaceAddRuleInput,
+  SurfaceAddRuleResult,
+  SurfaceApproveRuleInput,
   SurfaceChangesParams,
   SurfaceCreateObjectInput,
   SurfaceCreateRealmInput,
@@ -20,6 +22,7 @@ import type {
   SurfaceMoveObjectInput,
   SurfaceRawAddInput,
   SurfaceRedactInput,
+  SurfaceRejectRuleInput,
   SurfaceSearchParams,
   SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
@@ -34,6 +37,7 @@ import type {
 } from "./surface.js";
 import {
   MindError,
+  type ApproveRuleResult,
   type AttachmentDownloadTicket,
   type AuthTokenPublic,
   type ChangesResult,
@@ -57,6 +61,7 @@ import {
   type RealmMount,
   type RealmUnarchiveResult,
   type RedactResult,
+  type RejectRuleResult,
   type SeabedEntry,
   type SearchResult,
   type ShowResult,
@@ -462,8 +467,20 @@ export class RemoteMindSurface implements MindSurface {
     );
   }
 
-  async addRule(params: SurfaceAddRuleInput): Promise<LedgerRecord> {
-    return this.request<LedgerRecord>("POST", "/v1/rules", { body: params });
+  async addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult> {
+    return this.request<SurfaceAddRuleResult>("POST", "/v1/rules", { body: params });
+  }
+
+  async approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult> {
+    return this.request<ApproveRuleResult>("POST", "/v1/rules/approve", {
+      body: params,
+    });
+  }
+
+  async rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult> {
+    return this.request<RejectRuleResult>("POST", "/v1/rules/reject", {
+      body: params,
+    });
   }
 
   async redact(params: SurfaceRedactInput): Promise<RedactResult> {

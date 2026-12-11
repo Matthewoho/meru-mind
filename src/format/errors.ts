@@ -668,6 +668,15 @@ export function toSurfaceError(
     } else if (err.details?.reason === "empty_realm_ref") {
       safeDetails.reason = "empty_realm_ref";
     } else if (
+      err.details?.reason === "review_stale" ||
+      err.details?.reason === "proposal_already_settled" ||
+      err.details?.reason === "expected_head_mismatch" ||
+      err.details?.reason === "invisible_proposal_binding" ||
+      err.details?.reason === "rule_subtype_mismatch" ||
+      err.details?.reason === "cookie_session_restricted"
+    ) {
+      safeDetails.reason = err.details.reason;
+    } else if (
       err.code === "NOT_FOUND" &&
       surface !== "mcp" &&
       typeof err.details?.createObjectHint === "string" &&
@@ -725,6 +734,14 @@ export function formatSurfaceErrorText(payload: SurfaceErrorPayload): string {
     lines.push("reason: empty_realm_ref");
   } else if (payload.details?.reason === "object_exists_in_other_realm") {
     lines.push("reason: object_exists_in_other_realm");
+  } else if (
+    payload.details?.reason === "review_stale" ||
+    payload.details?.reason === "proposal_already_settled" ||
+    payload.details?.reason === "expected_head_mismatch" ||
+    payload.details?.reason === "invisible_proposal_binding" ||
+    payload.details?.reason === "rule_subtype_mismatch"
+  ) {
+    lines.push(`reason: ${payload.details.reason}`);
   }
   if (
     payload.details?.reason === "ABOUT_REQUIRED" &&

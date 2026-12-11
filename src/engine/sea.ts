@@ -32,11 +32,17 @@ import type {
   EmbedderPort,
   UnifiedEntryRef,
 } from "../ports.js";
+import { MAX_GUIDANCE_BINDING_RULES } from "../rule-semantics.js";
 import {
+  getRuleGuidanceKind,
+  isBindingRule,
+  isMethodologyRule,
   isObjectInactive,
+  isRuleAsset,
   MindError,
   type AccessScope,
   type Actor,
+  type ApplicableGuidance,
   type AttachmentPreviewMode,
   type BehaviorClass,
   type BriefBudget,
@@ -128,15 +134,25 @@ import {
 import {
   classifyRulesForViewer,
   collectActiveDecisionHeads,
+  collectApplicableGuidance,
+  collectBriefMethodologiesForRealm,
   collectObjectCardEntryIds,
   collectObjectScopedRules,
   collectWallRules,
   compareEntriesDesc,
+  computeGovernanceInventoryForObject,
+  computeGovernanceInventoryForRealm,
   evaluateCardObjectFreshness,
+  evaluateRetractedCardObjectRuleFreshness,
+  resolveRecordGovernanceScopes,
   sanitizeNarrativeForAgent,
+  shouldAttachApplicableGuidance,
+  type GuidanceObjectRefTarget,
+  type GuidanceTargetScope,
 } from "./object-rules.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
 import {
+  findLegacyHumanSettlingVerdicts,
   isProposalWithinRecentWindow,
   RECENT_PROPOSAL_WINDOW_DAYS,
   resolveProposalTimestampMs,
@@ -151,6 +167,8 @@ import {
   UNFILED_RECORD_KINDS_SET,
 } from "./unfiled.js";
 import {
+  collectDistillationRefsForPreload,
+  collectRecordRefsForPreload,
   createVisibilityHelpers,
   filterVisibleChangeFrames,
   parseDriveSourceRef,
@@ -448,6 +466,7 @@ export class SeaEngine {
     ledgerRealmIds: string[];
     seabedRealmIds: string[];
     includeDescendantSeabed: boolean;
+    excludeSensitivities?: readonly Sensitivity[];
   }): VisibilityHelpers {
     return createVisibilityHelpers({
       db: this.db,
@@ -462,10 +481,7 @@ export class SeaEngine {
     const blocked = new Set<string>();
     if (dists.length === 0 || excludeSensitivities.length === 0) return blocked;
     const excluded = new Set(excludeSensitivities);
-    const allSourceIds: string[] = [];
-    for (const d of dists) {
-      allSourceIds.push(...d.sourceIds);
-    }
+    const allSourceIds = collectDistillationRefsForPreload(dists);
     const uniqueIds = Array.from(new Set(allSourceIds));
     if (uniqueIds.length === 0) return blocked;
 
@@ -484,7 +500,7 @@ export class SeaEngine {
       }
     }
     for (const d of dists) {
-      if (d.sourceIds.some((sid) => secretIds.has(sid))) {
+      if (collectDistillationRefsForPreload([d]).some((sid) => secretIds.has(sid))) {
         blocked.add(d.id);
       }
     }
@@ -548,7 +564,10 @@ export class SeaEngine {
             scope,
           );
 
-    const excludeSensitivities = params.excludeSensitivities ?? ["secret"];
+    const excludeSensitivities: Sensitivity[] = Array.from(
+      new Set<Sensitivity>(["secret", ...(params.excludeSensitivities ?? [])]),
+    );
+    const excludedSensitivities = new Set(excludeSensitivities);
     const vis = this.buildVisibilityHelpers({
       realms,
       mounts,
@@ -558,6 +577,7 @@ export class SeaEngine {
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
       includeDescendantSeabed: false,
+      excludeSensitivities,
     });
 
     const sanitizedCenterRealm = vis.sanitizeRealm(targetRealm);
@@ -665,13 +685,27 @@ export class SeaEngine {
         })
       : { items: [], total: 0 };
 
-    const rulesRes = this.db.listRecords({
+    const rawRuleRecords = this.db.listRecords({
       realmIds: selfAndAncestors,
       kinds: ["rule"],
       includeSuperseded: false,
       excludeSensitivities,
-      limit: maxRules,
-    });
+      limit: null,
+    }).items;
+    const visibleBriefRuleAssets = rawRuleRecords.filter(
+      (r) =>
+        r.orgId === targetRealm.orgId &&
+        r.status === "active" &&
+        r.redactedAt === null &&
+        !excludedSensitivities.has(r.sensitivity) &&
+        vis.canSeeRecord(r),
+    );
+    const allBindingRules = visibleBriefRuleAssets.filter((r) => isBindingRule(r));
+    const allBriefMethodologies = visibleBriefRuleAssets.filter((r) =>
+      isMethodologyRule(r),
+    );
+    const totalBindingRules = allBindingRules.length;
+    const bindingRulesPage = allBindingRules.slice(0, maxRules);
     const allVisibleBriefObjects = vis.sanitizeObjects(
       this.db.listObjects({
         orgId: targetRealm.orgId,
@@ -682,19 +716,74 @@ export class SeaEngine {
       allVisibleBriefObjects.map((o) => [o.id, o]),
     );
     const briefDupKeys = computeDuplicateObjectKeys(allVisibleBriefObjects);
+    const briefAssetIds = visibleBriefRuleAssets.map((r) => r.id);
+    const briefRawObjIdsByEntry =
+      briefAssetIds.length > 0
+        ? this.db.listObjectIdsByEntryIds(targetRealm.orgId, briefAssetIds)
+        : new Map<string, string[]>();
+    const briefRawTagsByEntry =
+      briefAssetIds.length > 0
+        ? this.db.listResourceTagsByEntryIds(targetRealm.orgId, briefAssetIds)
+        : new Map<string, string[]>();
     const classifiedBriefRules = classifyRulesForViewer({
       db: this.db,
       orgId: targetRealm.orgId,
-      rules: rulesRes.items,
+      rules: bindingRulesPage,
       visibleObjectsById: visibleBriefObjectsById,
       duplicateObjectKeys: briefDupKeys,
       vis,
+      excludeSensitivities,
+    });
+    const briefMethodologies = collectBriefMethodologiesForRealm({
+      db: this.db,
+      orgId: targetRealm.orgId,
+      targetRealmId: targetRealm.id,
+      methodologies: allBriefMethodologies,
+      visibleObjectsById: visibleBriefObjectsById,
+      duplicateObjectKeys: briefDupKeys,
+      vis,
+      rawObjIdsByEntry: briefRawObjIdsByEntry,
+      rawTagsByEntry: briefRawTagsByEntry,
+      excludeSensitivities,
+    });
+    const briefApplicableGuidance = collectApplicableGuidance({
+      db: this.db,
+      realms,
+      orgId: targetRealm.orgId,
+      scope,
+      vis,
+      sanitizedVisibleObjects: allVisibleBriefObjects,
+      primaryScope: {
+        realmId: targetRealm.id,
+        realmPath: sanitizedCenterRealm.path,
+      },
+      scopeLabel: sanitizedCenterRealm.path,
+      excludeSensitivities,
+    });
+    const briefGovernanceStats = computeGovernanceInventoryForRealm({
+      db: this.db,
+      realms,
+      orgId: targetRealm.orgId,
+      targetRealmId: targetRealm.id,
+      scope,
+      vis,
+      sanitizedVisibleObjects: allVisibleBriefObjects,
+      nowMs,
+      excludeSensitivities,
+      preloaded: {
+        bindingAssetsInGoverning: allBindingRules,
+        methodologyAssetsInGoverning: allBriefMethodologies,
+        rawObjIdsByEntry: briefRawObjIdsByEntry,
+        rawTagsByEntry: briefRawTagsByEntry,
+        recentProposalsCount: pendingQuestionsRes.total,
+        staleProposalsCount: pendingQuestionsRes.olderCount,
+      },
     });
     const scopedRefsByRuleId = new Map<string, string[]>();
     for (const s of classifiedBriefRules.scopedRules) {
       scopedRefsByRuleId.set(s.rule.id, s.objectRefs);
     }
-    const ruleSummaries = rulesRes.items.map((r) => {
+    const ruleSummaries = bindingRulesPage.map((r) => {
       const refs = scopedRefsByRuleId.get(r.id);
       return {
         id: r.id,
@@ -759,23 +848,18 @@ export class SeaEngine {
     const rawRealmCard = canSeeSelfLedger ? getSafeCard(targetRealm.id) : null;
 
     // Preload all refs across brief items in 1 batched pass (O(1) queries)
-    const refsToPreload: string[] = [];
-    for (const r of [
+    const refsToPreload = collectRecordRefsForPreload([
       ...pendingQuestionsRes.items,
       ...thingsRes.items,
       ...decisionsRes.items,
+      ...recentFindingsRes.items,
       ...recentConclusionsRes.items,
-    ]) {
-      refsToPreload.push(...r.refs);
-      if (r.supersedesId) refsToPreload.push(r.supersedesId);
-      if (r.supersedesIds) refsToPreload.push(...r.supersedesIds);
-      if (r.supersededById) refsToPreload.push(r.supersededById);
-    }
+    ]);
     for (const m of msgRes.items) {
       if (m.sourceRef) refsToPreload.push(m.sourceRef);
     }
     if (rawRealmCard) {
-      refsToPreload.push(...rawRealmCard.sourceIds);
+      collectDistillationRefsForPreload([rawRealmCard], refsToPreload);
     }
     vis.preloadRefs(refsToPreload);
 
@@ -854,7 +938,7 @@ export class SeaEngine {
       : {};
     let conclusionsCount = 0;
     for (const [k, c] of Object.entries(kindHistogram)) {
-      if (k !== "rule") conclusionsCount += c;
+      if (!isRuleAsset({ kind: k })) conclusionsCount += c;
     }
     const rawTotal = canSeeSelfSeabed
       ? (this.db
@@ -1003,7 +1087,7 @@ export class SeaEngine {
       generatedAt: new Date(nowMs).toISOString(),
       kindHistogram,
       buckets: {
-        rules: rulesRes.total,
+        rules: totalBindingRules,
         conclusions: conclusionsCount,
         raw: rawTotal,
       },
@@ -1071,11 +1155,12 @@ export class SeaEngine {
         },
         rules: {
           items: ruleSummaries,
-          totalCount: rulesRes.total,
-          omittedCount: Math.max(0, rulesRes.total - ruleSummaries.length),
+          totalCount: totalBindingRules,
+          omittedCount: Math.max(0, totalBindingRules - ruleSummaries.length),
         },
         realmRules,
         scopedObjectRules,
+        methodologies: briefMethodologies,
         ancestorSummaries,
         childSummaries: {
           items: childSlice,
@@ -1083,6 +1168,10 @@ export class SeaEngine {
           omittedCount: omittedChildRealmsCount,
         },
       },
+      ...(shouldAttachApplicableGuidance(briefApplicableGuidance)
+        ? { applicableGuidance: briefApplicableGuidance }
+        : {}),
+      governanceStats: briefGovernanceStats,
       drilldownHint:
         "Use recall / cat for exact inspection, ls/tree for browsing, replay <id> for timeline context, or recall <query> for FTS5+vector search.",
     };
@@ -1096,7 +1185,12 @@ export class SeaEngine {
 
   private async recallInternal(
     query: RecallQuery,
-  ): Promise<{ result: RecallResult; hasMore: boolean }> {
+  ): Promise<{
+    result: RecallResult;
+    hasMore: boolean;
+    preloadedObjIdsByEntry?: Map<string, string[]>;
+    preloadedSanitizedVisibleObjects?: MindObject[];
+  }> {
     const realms = this.db.listRealms();
     const mounts = this.db.listMounts();
     const includeSuperseded = Boolean(
@@ -1212,20 +1306,29 @@ export class SeaEngine {
       });
       const contentChars =
         canonical.length > 0 ? canonical.length : clean.title.length;
+      const guidanceKind = getRuleGuidanceKind(clean);
+      const isMeth = isMethodologyRule(clean);
+      // Anti-leak: NEVER expose methodology body text via search snippets — caller sees trigger title + `show <id>`.
+      const finalSnippet = isMeth ? "" : snippet;
+      const finalShownChars = isMeth ? 0 : finalSnippet.length;
+      const finalTruncated = isMeth
+        ? false
+        : snippetMeta.truncated || Boolean(passage);
       return {
         id: clean.id,
-        behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
+        behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
         sourceType: "record",
         kind: clean.kind,
         ...(clean.extKind ? { extKind: clean.extKind } : {}),
+        ...(guidanceKind ? { guidanceKind } : {}),
         realmId: clean.realmId,
         realmPath: vis.getSanitizedRealmPath(clean.realmId),
         status: clean.status,
         title: clean.title,
-        snippet,
+        snippet: finalSnippet,
         contentChars,
-        shownChars: snippet.length,
-        truncated: snippetMeta.truncated || Boolean(passage),
+        shownChars: finalShownChars,
+        truncated: finalTruncated,
         authorId: clean.authorId,
         createdAt: clean.createdAt,
         occurredAt: clean.occurredAt,
@@ -1365,6 +1468,9 @@ export class SeaEngine {
       return b.id.localeCompare(a.id);
     };
 
+    let annotatedObjIdsByEntry: Map<string, string[]> | undefined;
+    let annotatedVisibleObjects: MindObject[] | undefined;
+
     const annotateRecallPage = (
       items: RecallItem[],
       preloaded?: {
@@ -1390,6 +1496,12 @@ export class SeaEngine {
           viewerRealm.orgId,
           entryItemIds,
         );
+      }
+      if (entryItemIds.length > 0 && objIdsByEntry) {
+        annotatedObjIdsByEntry = new Map<string, string[]>();
+        for (const eid of entryItemIds) {
+          annotatedObjIdsByEntry.set(eid, objIdsByEntry.get(eid) ?? []);
+        }
       }
       if (entryItemIds.length > 0 && objIdsByEntry && !visibleObjById) {
         const linkedIds = Array.from(
@@ -1431,6 +1543,9 @@ export class SeaEngine {
           readableLedgerIds: scope.readableLedgerIds,
           vis,
         });
+      if (rawScopeObjects) {
+        annotatedVisibleObjects = vis.sanitizeObjects(rawScopeObjects);
+      }
 
       if (objIdsByEntry && refById.size > 0) {
         for (const it of items) {
@@ -1466,7 +1581,7 @@ export class SeaEngine {
             rec.status === "active" &&
             rec.redactedAt === null &&
             rec.sensitivity !== "secret" &&
-            rec.kind !== "rule" &&
+            !isRuleAsset(rec) &&
             rec.kind !== "thing" &&
             rec.thingId === null &&
             rec.aboutExplicitNone !== true &&
@@ -1679,12 +1794,7 @@ export class SeaEngine {
       const items: RecallItem[] = [];
       const rec = this.db.getRecord(query.id);
       if (rec && vis.canSeeRecord(rec)) {
-        vis.preloadRefs([
-          ...rec.refs,
-          ...(rec.supersedesId ? [rec.supersedesId] : []),
-          ...(rec.supersedesIds ?? []),
-          ...(rec.supersededById ? [rec.supersededById] : []),
-        ]);
+        vis.preloadRefs(collectRecordRefsForPreload([rec]));
         items.push(toRecordItem(rec, ["id"], 1));
       }
       const sea = this.db.getSeabedEntry(query.id);
@@ -1771,13 +1881,7 @@ export class SeaEngine {
       const visible = res.items.filter(
         (r) => r.sensitivity !== "secret" && vis.canSeeRecord(r),
       );
-      const refsToPreload: string[] = [];
-      for (const r of visible) {
-        refsToPreload.push(...r.refs);
-        if (r.supersedesId) refsToPreload.push(r.supersedesId);
-        if (r.supersedesIds) refsToPreload.push(...r.supersedesIds);
-        if (r.supersededById) refsToPreload.push(r.supersededById);
-      }
+      const refsToPreload = collectRecordRefsForPreload(visible);
       vis.preloadRefs(refsToPreload);
       const items = annotateRecallPage(
         visible.map((r) => toRecordItem(r, ["id", "filter"], 1)),
@@ -1850,13 +1954,7 @@ export class SeaEngine {
         }
       }
 
-      const refsToPreload: string[] = [];
-      for (const r of rawRecs) {
-        refsToPreload.push(...r.refs);
-        if (r.supersedesId) refsToPreload.push(r.supersedesId);
-        if (r.supersedesIds) refsToPreload.push(...r.supersedesIds);
-        if (r.supersededById) refsToPreload.push(r.supersededById);
-      }
+      const refsToPreload = collectRecordRefsForPreload(rawRecs);
       for (const s of rawSeas) {
         if (s.sourceRef) refsToPreload.push(s.sourceRef);
       }
@@ -2132,8 +2230,19 @@ export class SeaEngine {
             allowedEntryIds: query.allowedEntryIds,
             perBucketLimit: candidateLimit,
           });
+          const candidateNewIds = authRes.rows
+            .filter((m) => !authTargetMap.has(m.itemId))
+            .map((m) => m.itemId);
+          const candidateRecById =
+            candidateNewIds.length > 0
+              ? new Map(
+                  this.db.getRecordsByIds(candidateNewIds).map((r) => [r.id, r]),
+                )
+              : new Map<string, LedgerRecord>();
           for (const m of authRes.rows) {
             if (!authTargetMap.has(m.itemId)) {
+              const rec = candidateRecById.get(m.itemId);
+              if (rec && isMethodologyRule(rec)) continue;
               authTargetMap.set(m.itemId, {
                 sourceType: m.sourceType,
                 rank: m.rank,
@@ -2838,10 +2947,11 @@ export class SeaEngine {
 
       const dated = params.occurredAt !== null;
       const recKind = params.record?.kind;
+      const recIsBindingRule = isBindingRule(params.record);
       const authorityBand =
         coverageTier === 4
           ? 0
-          : recKind === "rule"
+          : recIsBindingRule
             ? 3
             : recKind === "decision" && dated
               ? 2
@@ -2851,7 +2961,7 @@ export class SeaEngine {
       const authorityTier =
         coverageTier === 4
           ? 0
-          : recKind === "rule"
+          : recIsBindingRule
             ? 5
             : recKind === "decision"
               ? 4
@@ -3226,10 +3336,7 @@ export class SeaEngine {
     const pageRefs: string[] = [];
     for (const c of pageCandidates) {
       if (c.record) {
-        pageRefs.push(...c.record.refs);
-        if (c.record.supersedesId) pageRefs.push(c.record.supersedesId);
-        if (c.record.supersedesIds) pageRefs.push(...c.record.supersedesIds);
-        if (c.record.supersededById) pageRefs.push(c.record.supersededById);
+        collectRecordRefsForPreload([c.record], pageRefs);
       } else if (c.seabed) {
         if (c.seabed.sourceRef) pageRefs.push(c.seabed.sourceRef);
       } else if (c.distillation) {
@@ -3303,6 +3410,12 @@ export class SeaEngine {
             : "No matching entries found within your visible realm scope.",
       },
       hasMore: page.length > 0 && offset + page.length < candidates.length,
+      ...(annotatedObjIdsByEntry
+        ? { preloadedObjIdsByEntry: annotatedObjIdsByEntry }
+        : {}),
+      ...(annotatedVisibleObjects
+        ? { preloadedSanitizedVisibleObjects: annotatedVisibleObjects }
+        : {}),
     };
   }
 
@@ -3378,14 +3491,20 @@ export class SeaEngine {
     attachmentCount?: number;
   }): LsEntry {
     const clean = params.vis.sanitizeRecord(params.rec);
-    const bodySnippet = buildSnippet({
-      payload: clean.payload,
-      maxLen: 400,
-    });
-    const snippet = buildSnippet({
-      title: clean.title,
-      text: bodySnippet ? `${clean.title} — ${bodySnippet}` : clean.title,
-    });
+    const guidanceKind = getRuleGuidanceKind(clean);
+    const isMeth = isMethodologyRule(clean);
+    const bodySnippet = isMeth
+      ? ""
+      : buildSnippet({
+          payload: clean.payload,
+          maxLen: 400,
+        });
+    const snippet = isMeth
+      ? ""
+      : buildSnippet({
+          title: clean.title,
+          text: bodySnippet ? `${clean.title} — ${bodySnippet}` : clean.title,
+        });
     const inactive = params.inactiveResolver
       ? params.inactiveResolver.resolveForItem({
           itemId: clean.id,
@@ -3396,10 +3515,11 @@ export class SeaEngine {
     const attCount = params.attachmentCount;
     return {
       id: clean.id,
-      behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
+      behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
       sourceType: "record",
       kind: clean.kind,
       extKind: clean.extKind,
+      ...(guidanceKind ? { guidanceKind } : {}),
       realmId: clean.realmId,
       realmPath: params.vis.getSanitizedRealmPath(clean.realmId),
       status: clean.status,
@@ -3512,10 +3632,7 @@ export class SeaEngine {
 
     const refsToPreload: string[] = [];
     if (params.anchorRec) {
-      refsToPreload.push(...params.anchorRec.refs);
-      if (params.anchorRec.supersedesId) refsToPreload.push(params.anchorRec.supersedesId);
-      if (params.anchorRec.supersedesIds) refsToPreload.push(...params.anchorRec.supersedesIds);
-      if (params.anchorRec.supersededById) refsToPreload.push(params.anchorRec.supersededById);
+      collectRecordRefsForPreload([params.anchorRec], refsToPreload);
     } else if (params.anchorSea?.sourceRef) {
       refsToPreload.push(params.anchorSea.sourceRef);
     }
@@ -3631,13 +3748,7 @@ export class SeaEngine {
       vis: params.vis,
     });
 
-    const refsToPreload: string[] = [];
-    for (const r of recsMap.values()) {
-      refsToPreload.push(...r.refs);
-      if (r.supersedesId) refsToPreload.push(r.supersedesId);
-      if (r.supersedesIds) refsToPreload.push(...r.supersedesIds);
-      if (r.supersededById) refsToPreload.push(r.supersededById);
-    }
+    const refsToPreload = collectRecordRefsForPreload(recsMap.values());
     for (const s of seasMap.values()) {
       if (s.sourceRef) refsToPreload.push(s.sourceRef);
     }
@@ -4251,6 +4362,7 @@ export class SeaEngine {
 
     // Optional --about unified object filter when listing a realm
     let aboutEntryIdsFilter: string[] | undefined;
+    let aboutGuidanceTarget: GuidanceObjectRefTarget | undefined;
     if (params.about?.trim()) {
       const aboutParsed = parseRefSyntax(params.about.trim());
       if (aboutParsed.kind !== "object") {
@@ -4271,6 +4383,12 @@ export class SeaEngine {
         allowEmpty: true,
       });
       aboutEntryIdsFilter = aboutResolved.entryIds;
+      aboutGuidanceTarget = {
+        object: aboutResolved.object,
+        objectKind: aboutResolved.objectKind,
+        objectName: aboutResolved.objectName,
+        scopedRealmId: aboutResolved.scopedRealmId,
+      };
     }
 
     let resolvedId = normalizedRef;
@@ -4284,6 +4402,11 @@ export class SeaEngine {
     let importedUnfiledCount = 0;
     let resolvedFrom: string | undefined;
     let resolvedAs: string | undefined;
+    let lsPrimaryGuidanceScope: GuidanceTargetScope = {
+      realmId: viewerRealm.id,
+      realmPath: vis.getSanitizedRealmPath(viewerRealm.id),
+      ...(aboutGuidanceTarget ? { primaryObject: aboutGuidanceTarget } : {}),
+    };
     let unifiedRes: { rows: UnifiedEntryRef[]; total: number } = {
       rows: [],
       total: 0,
@@ -4306,6 +4429,11 @@ export class SeaEngine {
       resolvedId = targetRealm.id;
       displayTarget = targetRealm.path;
       targetRealmArchived = isRealmEffectivelyArchived(realms, targetRealm.id);
+      lsPrimaryGuidanceScope = {
+        realmId: targetRealm.id,
+        realmPath: targetRealm.path,
+        ...(aboutGuidanceTarget ? { primaryObject: aboutGuidanceTarget } : {}),
+      };
       if (readableLedgerSet.has(targetRealm.id)) {
         const unfiledKinds =
           kindList.length > 0 ? (kindList as RecordKind[]) : undefined;
@@ -4391,6 +4519,16 @@ export class SeaEngine {
         visibleRealmIds: scope.readableLedgerIds,
         kinds: kindList.length > 0 ? (kindList as RecordKind[]) : undefined,
       });
+      lsPrimaryGuidanceScope = {
+        realmId: targetObj.realmId,
+        realmPath: vis.getSanitizedRealmPath(targetObj.realmId),
+        primaryObject: {
+          object: targetObj,
+          objectKind: targetObj.kind,
+          objectName: targetObj.name,
+          scopedRealmId: targetObj.realmId,
+        },
+      };
       if (mentionsRes.skippedGenericAliases.length > 0) {
         skippedGenericAliases = mentionsRes.skippedGenericAliases;
       }
@@ -4448,6 +4586,18 @@ export class SeaEngine {
           });
           resolvedId = resolved.object?.id ?? resolved.canonicalRef;
           displayTarget = resolved.canonicalRef;
+          const fallbackRealmId =
+            resolved.object?.realmId ?? resolved.scopedRealmId ?? viewerRealm.id;
+          lsPrimaryGuidanceScope = {
+            realmId: fallbackRealmId,
+            realmPath: resolved.realmPath ?? vis.getSanitizedRealmPath(fallbackRealmId),
+            primaryObject: {
+              object: resolved.object,
+              objectKind: resolved.objectKind,
+              objectName: resolved.objectName,
+              scopedRealmId: resolved.scopedRealmId,
+            },
+          };
           let candidateIds = resolved.entryIds;
           if (aboutEntryIdsFilter !== undefined) {
             const allowSet = new Set(aboutEntryIdsFilter);
@@ -4476,6 +4626,11 @@ export class SeaEngine {
         resolvedId = targetRealm.id;
         displayTarget = targetRealm.path;
         targetRealmArchived = isRealmEffectivelyArchived(realms, targetRealm.id);
+        lsPrimaryGuidanceScope = {
+          realmId: targetRealm.id,
+          realmPath: targetRealm.path,
+          ...(aboutGuidanceTarget ? { primaryObject: aboutGuidanceTarget } : {}),
+        };
 
         const wantEntries = !onlyFilter || onlyFilter === "entries";
         const wantRealms = !onlyFilter || onlyFilter === "realms";
@@ -4564,6 +4719,18 @@ export class SeaEngine {
       });
       resolvedId = resolved.object?.id ?? resolved.canonicalRef;
       displayTarget = resolved.canonicalRef;
+      const unifiedRealmId =
+        resolved.object?.realmId ?? resolved.scopedRealmId ?? viewerRealm.id;
+      lsPrimaryGuidanceScope = {
+        realmId: unifiedRealmId,
+        realmPath: resolved.realmPath ?? vis.getSanitizedRealmPath(unifiedRealmId),
+        primaryObject: {
+          object: resolved.object,
+          objectKind: resolved.objectKind,
+          objectName: resolved.objectName,
+          scopedRealmId: resolved.scopedRealmId,
+        },
+      };
       let candidateIds = resolved.entryIds;
       if (aboutEntryIdsFilter !== undefined) {
         const allowSet = new Set(aboutEntryIdsFilter);
@@ -4602,6 +4769,16 @@ export class SeaEngine {
         throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
       }
       resolvedId = obj.id;
+      lsPrimaryGuidanceScope = {
+        realmId: obj.realmId,
+        realmPath: vis.getSanitizedRealmPath(obj.realmId),
+        primaryObject: {
+          object: obj,
+          objectKind: obj.kind,
+          objectName: obj.name,
+          scopedRealmId: obj.realmId,
+        },
+      };
       const objectIds = [
         obj.id,
         ...getDescendantObjectIds(visibleObjects, obj.id),
@@ -4644,6 +4821,11 @@ export class SeaEngine {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
       }
       resolvedId = thingRec.thingId ?? thingRec.id;
+      lsPrimaryGuidanceScope = {
+        realmId: thingRec.realmId,
+        realmPath: vis.getSanitizedRealmPath(thingRec.realmId),
+        thingId: resolvedId,
+      };
       const recs = this.db.listRecords({
         realmIds: scope.readableLedgerIds,
         thingId: resolvedId,
@@ -4672,6 +4854,11 @@ export class SeaEngine {
     } else {
       const tag = normalizeResourceTag(normalizedRef);
       resolvedId = tag;
+      lsPrimaryGuidanceScope = {
+        realmId: viewerRealm.id,
+        realmPath: vis.getSanitizedRealmPath(viewerRealm.id),
+        resourceTags: [tag],
+      };
       const taggedIds = this.db.listEntryIdsByResourceTag(
         viewerRealm.orgId,
         tag,
@@ -4700,6 +4887,37 @@ export class SeaEngine {
     });
     const omittedCount = Math.max(0, unifiedRes.total - offset - page.length);
 
+    const {
+      scopes: lsAdditionalScopes,
+      preloadedObjIdsByEntry: lsPreloadedObjIds,
+      preloadedTagsByEntry: lsPreloadedTags,
+    } = resolveRecordGovernanceScopes({
+      db: this.db,
+      orgId: viewerRealm.orgId,
+      scope,
+      vis,
+      entries: page.map((item) => ({
+        sourceType: item.sourceType,
+        id: item.id,
+        realmId: item.realmId,
+        realmPath: item.realmPath,
+        objectIds: item.objectIds,
+        resourceTags: item.resourceTags,
+      })),
+    });
+    const lsApplicableGuidance = collectApplicableGuidance({
+      db: this.db,
+      realms,
+      orgId: viewerRealm.orgId,
+      scope,
+      vis,
+      primaryScope: lsPrimaryGuidanceScope,
+      additionalScopes: lsAdditionalScopes,
+      scopeLabel: displayTarget,
+      preloadedObjIdsByEntry: lsPreloadedObjIds,
+      preloadedTagsByEntry: lsPreloadedTags,
+    });
+
     return {
       targetType: targetType === "unified_object" ? "object" : targetType,
       target: displayTarget,
@@ -4721,6 +4939,9 @@ export class SeaEngine {
       ...(mentionsApproximate ? { approximate: true } : {}),
       ...(importedUnfiledCount > 0 ? { importedUnfiledCount } : {}),
       ...(resolvedFrom ? { resolvedFrom, resolvedAs } : {}),
+      ...(shouldAttachApplicableGuidance(lsApplicableGuidance)
+        ? { applicableGuidance: lsApplicableGuidance }
+        : {}),
     };
   }
 
@@ -4733,6 +4954,7 @@ export class SeaEngine {
     scopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
     markdownPreviewAllowed?: boolean;
+    excludeSensitivities?: Sensitivity[];
   }): Promise<CatResult> {
     const target = params.target.trim();
     if (!target) {
@@ -4774,6 +4996,7 @@ export class SeaEngine {
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
       includeDescendantSeabed: Boolean(params.includeDescendantSeabed),
+      excludeSensitivities: params.excludeSensitivities,
     });
 
     const resolveVisibleLinkedObjects = (
@@ -4837,12 +5060,7 @@ export class SeaEngine {
       if (rec.orgId !== viewerRealm.orgId || !vis.canSeeRecord(rec)) {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
       }
-      vis.preloadRefs([
-        ...rec.refs,
-        ...(rec.supersedesId ? [rec.supersedesId] : []),
-        ...(rec.supersedesIds ?? []),
-        ...(rec.supersededById ? [rec.supersededById] : []),
-      ]);
+      vis.preloadRefs(collectRecordRefsForPreload([rec]));
       const clean = vis.sanitizeRecord(rec);
       const linked = resolveVisibleLinkedObjects(clean.id, clean.orgId);
       const recordAttachments = isRecordEligibleForAttachments(
@@ -4863,9 +5081,11 @@ export class SeaEngine {
               ),
             )
         : [];
+      const guidanceKind = getRuleGuidanceKind(clean);
       return {
         kind: "record",
-        behaviorClass: clean.kind === "rule" ? "rule" : "conclusion",
+        behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
+        ...(guidanceKind ? { guidanceKind } : {}),
         record: clean,
         realmPath: vis.getSanitizedRealmPath(clean.realmId),
         objectIds: linked.objectIds,
@@ -4891,6 +5111,7 @@ export class SeaEngine {
           !params.includeDescendantSeabed &&
           sea.orgId === viewerRealm.orgId &&
           sea.sensitivity !== "secret" &&
+          !(params.excludeSensitivities?.includes(sea.sensitivity) ?? false) &&
           sea.redactedAt === null &&
           readableLedgerSet.has(sea.realmId)
         ) {
@@ -4979,7 +5200,7 @@ export class SeaEngine {
       ) {
         throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
       }
-      vis.preloadRefs(dist.sourceIds);
+      vis.preloadRefs(collectDistillationRefsForPreload([dist]));
       const clean = vis.sanitizeDistillation(dist);
       if (dist.layer === "card_object") {
         const targetObj = this.db.getObject(dist.periodKey);
@@ -5074,6 +5295,7 @@ export class SeaEngine {
     window?: number;
     includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
+    excludeSensitivities?: Sensitivity[];
   }): ReplayResult {
     const entryId = params.entryId.trim();
     if (!entryId) {
@@ -5103,6 +5325,9 @@ export class SeaEngine {
 
     const readableLedgerSet = new Set(scope.readableLedgerIds);
     const readableSeabedSet = new Set(scope.readableSeabedIds);
+    const neighborExcludeSensitivities: Sensitivity[] = Array.from(
+      new Set<Sensitivity>(["secret", ...(params.excludeSensitivities ?? [])]),
+    );
 
     const vis = this.buildVisibilityHelpers({
       realms,
@@ -5113,6 +5338,7 @@ export class SeaEngine {
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
       includeDescendantSeabed: Boolean(params.includeDescendantSeabed),
+      excludeSensitivities: params.excludeSensitivities,
     });
 
     const anchorRec = this.db.getRecord(entryId);
@@ -5138,7 +5364,7 @@ export class SeaEngine {
       anchorRealmId = anchorRec.realmId;
       anchorOccurredAt = anchorRec.occurredAt;
       anchorCreatedAt = anchorRec.createdAt;
-      anchorBehaviorClass = anchorRec.kind === "rule" ? "rule" : "conclusion";
+      anchorBehaviorClass = isRuleAsset(anchorRec) ? "rule" : "conclusion";
       anchorRef = {
         id: anchorRec.id,
         sourceType: "record",
@@ -5185,7 +5411,7 @@ export class SeaEngine {
                 direction,
                 timeBasis,
                 limit: windowSize,
-                excludeSensitivities: ["secret"],
+                excludeSensitivities: neighborExcludeSensitivities,
               })
               .filter((r) => r.sensitivity !== "secret" && vis.canSeeRecord(r))
               .map<UnifiedEntryRef>((r) => ({
@@ -5205,7 +5431,7 @@ export class SeaEngine {
                 direction,
                 timeBasis,
                 limit: windowSize,
-                excludeSensitivities: ["secret"],
+                excludeSensitivities: neighborExcludeSensitivities,
               })
               .filter((s) => s.sensitivity !== "secret" && vis.canSeeSeabed(s))
               .map<UnifiedEntryRef>((s) => ({
@@ -5533,6 +5759,7 @@ export class SeaEngine {
             const rc = recCounts.get(inboxRealm.id);
             const activeEntries =
               (rc?.rules ?? 0) +
+              (rc?.methodologies ?? 0) +
               (rc?.conclusions ?? 0) +
               (seaCounts.get(inboxRealm.id) ?? 0);
             return {
@@ -5623,6 +5850,7 @@ export class SeaEngine {
     scopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
     markdownPreviewAllowed?: boolean;
+    excludeSensitivities?: Sensitivity[];
   }): ResolveVisibleAttachmentResult {
     const attId = params.attachmentId.trim();
     const realms = this.db.listRealms();
@@ -5654,6 +5882,7 @@ export class SeaEngine {
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
       includeDescendantSeabed,
+      excludeSensitivities: params.excludeSensitivities,
     });
 
     const blob = this.db.getEntryBlobById(attId);
@@ -5737,7 +5966,13 @@ export class SeaEngine {
     scopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
     markdownPreviewAllowed?: boolean;
+    excludeSensitivities?: Sensitivity[];
   }): Promise<ShowResult> {
+    const explicitExcludeSensitivities = params.excludeSensitivities;
+    const excludeSensitivities: Sensitivity[] = Array.from(
+      new Set<Sensitivity>(["secret", ...(params.excludeSensitivities ?? [])]),
+    );
+    const excludedSensitivities = new Set(excludeSensitivities);
     const rawWith = params.with ?? [];
     if (rawWith.length > 10) {
       throw new MindError(
@@ -5840,6 +6075,7 @@ export class SeaEngine {
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
       includeDescendantSeabed,
+      excludeSensitivities: explicitExcludeSensitivities,
     });
 
     let resolvedFrom: string | undefined;
@@ -5853,11 +6089,15 @@ export class SeaEngine {
           viewerRealmId: viewerRealm.id,
           target: parsed.realmRef,
           scopeCeiling: scope,
+          excludeSensitivities,
         });
         return {
           refType: "realm",
           ref: brief.realm.path,
           brief,
+          ...(brief.applicableGuidance
+            ? { applicableGuidance: brief.applicableGuidance }
+            : {}),
         };
       } catch (err) {
         const fallback = resolveReadOnlyPathAliasFallback({
@@ -5937,6 +6177,7 @@ export class SeaEngine {
         scope,
         vis,
         sanitizedVisibleObjects: allVisibleObjects,
+        excludeSensitivities,
       });
       const primaryObjRules = collectObjectScopedRules({
         db: this.db,
@@ -5950,6 +6191,7 @@ export class SeaEngine {
         vis,
         sanitizedVisibleObjects: allVisibleObjects,
         scopeSource: "object",
+        excludeSensitivities,
       });
       const withObjRules = resolvedWithList.flatMap((wRes) =>
         collectObjectScopedRules({
@@ -5964,6 +6206,7 @@ export class SeaEngine {
           vis,
           sanitizedVisibleObjects: allVisibleObjects,
           scopeSource: "with",
+          excludeSensitivities,
         }),
       );
 
@@ -5985,70 +6228,52 @@ export class SeaEngine {
                   r.orgId === viewerRealm.orgId &&
                   r.status === "active" &&
                   r.redactedAt === null &&
-                  r.sensitivity !== "secret" &&
+                  !excludedSensitivities.has(r.sensitivity) &&
                   readableLedgerSet.has(r.realmId) &&
                   vis.canSeeRecord(r),
               )
           : [];
 
+      vis.preloadRefs(collectRecordRefsForPreload(primaryRecords));
+
       const toSummary = (
         r: LedgerRecord,
         attachmentCounts?: ReadonlyMap<string, number>,
       ): ObjectBriefEntrySummary => {
-        const cnt = attachmentCounts?.get(r.id);
+        const clean = vis.sanitizeRecord(r);
+        const cnt = attachmentCounts?.get(clean.id);
         return {
-          id: r.id,
-          kind: r.kind,
-          title: r.title,
+          id: clean.id,
+          kind: clean.kind,
+          title: clean.title,
           snippet: buildSnippet({
-            payload: r.payload,
-            title: r.title,
+            payload: clean.payload,
+            title: clean.title,
             maxLen: 180,
           }),
-          realmId: r.realmId,
-          realmPath: vis.getSanitizedRealmPath(r.realmId),
-          authorId: r.authorId,
-          occurredAt: r.occurredAt,
-          createdAt: r.createdAt,
-          status: r.status,
+          realmId: clean.realmId,
+          realmPath: vis.getSanitizedRealmPath(clean.realmId),
+          authorId: clean.authorId,
+          occurredAt: clean.occurredAt,
+          createdAt: clean.createdAt,
+          status: clean.status,
           ...(cnt && cnt > 0 ? { attachmentCount: cnt } : {}),
         };
       };
 
-      // Pending Decisions: active unresolved proposals (exclude proposals settled by an active verdict)
+      // Pending Decisions: active unresolved proposals (exclude proposals settled by supersededById
+      // or by a legacy active same-realm human verdict with payload.proposalId)
       const activeProposals = primaryRecords
         .filter((r) => r.kind === "proposal" && r.supersededById === null)
         .sort(compareEntriesDesc);
       let unresolvedProposals = activeProposals;
       if (activeProposals.length > 0) {
-        const proposalRealmIds = Array.from(
-          new Set(activeProposals.map((p) => p.realmId)),
+        const legacySettled = findLegacyHumanSettlingVerdicts(
+          this.db,
+          activeProposals,
         );
-        const verdictsInRealms = this.db
-          .listRecords({
-            realmIds: proposalRealmIds,
-            kinds: ["verdict"],
-            includeSuperseded: false,
-            excludeSensitivities: ["secret"],
-            limit: 2000,
-          })
-          .items.filter(
-            (v) =>
-              v.status === "active" &&
-              v.redactedAt === null &&
-              v.sensitivity !== "secret",
-          );
-        const settledProposalIds = new Set<string>();
-        for (const v of verdictsInRealms) {
-          if (typeof v.payload.proposalId === "string") {
-            settledProposalIds.add(v.payload.proposalId);
-          }
-          for (const refId of v.refs) {
-            settledProposalIds.add(refId);
-          }
-        }
         unresolvedProposals = activeProposals.filter(
-          (p) => !settledProposalIds.has(p.id),
+          (p) => !legacySettled.has(p.id),
         );
       }
 
@@ -6204,6 +6429,7 @@ export class SeaEngine {
             vis,
             sanitizedVisibleObjects: allVisibleObjects,
             scopeSource: "with",
+            excludeSensitivities,
           });
           return {
             id: obj.id,
@@ -6224,7 +6450,7 @@ export class SeaEngine {
         ledgerRealmIds: resolved.ledgerRealmIds,
         seabedRealmIds: resolved.seabedRealmIds,
         includeSuperseded: Boolean(params.history),
-        excludeSensitivities: ["secret"],
+        excludeSensitivities,
         limit: 5,
         offset: 0,
       });
@@ -6290,6 +6516,22 @@ export class SeaEngine {
               ? { historicNarrativeMd: rawObjCard.narrativeMd }
               : {}),
           };
+        } else if (!rawObjCard) {
+          const retractedObjCard = this.db.getLatestDistillationByPeriodKey(
+            resolved.object.realmId,
+            "card_object",
+            resolved.object.id,
+            { includeRetracted: true },
+          );
+          if (retractedObjCard) {
+            cardFreshness = evaluateRetractedCardObjectRuleFreshness({
+              db: this.db,
+              orgId: viewerRealm.orgId,
+              dist: retractedObjCard,
+              scope,
+              vis,
+            });
+          }
         }
       }
 
@@ -6326,6 +6568,49 @@ export class SeaEngine {
           })
         : null;
 
+      const objApplicableGuidance = collectApplicableGuidance({
+        db: this.db,
+        realms,
+        orgId: viewerRealm.orgId,
+        scope,
+        vis,
+        sanitizedVisibleObjects: allVisibleObjects,
+        primaryScope: {
+          realmId: wallTargetRealmId,
+          realmPath:
+            resolved.realmPath ?? vis.getSanitizedRealmPath(wallTargetRealmId),
+          primaryObject: {
+            object: resolved.object,
+            objectKind: resolved.objectKind,
+            objectName: resolved.objectName,
+            scopedRealmId: resolved.scopedRealmId,
+          },
+          withObjects: resolvedWithList.map((wRes) => ({
+            object: wRes.object,
+            objectKind: wRes.objectKind,
+            objectName: wRes.objectName,
+            scopedRealmId: wRes.scopedRealmId,
+          })),
+        },
+        scopeLabel: resolved.canonicalRef,
+        excludeSensitivities,
+      });
+      const objectMethodologies = objApplicableGuidance.methodologies;
+      const objectGovernanceStats = computeGovernanceInventoryForObject({
+        objectRef: resolved.canonicalRef,
+        objectRealmId: wallTargetRealmId,
+        mergedBindingRules: mergedRules,
+        methodologies: objectMethodologies,
+        recentProposalsCount: recentUnresolvedProposals.length,
+        staleProposalsCount: olderProposalsCount,
+        excludeSensitivities,
+      });
+      const attachedObjGuidance = shouldAttachApplicableGuidance(
+        objApplicableGuidance,
+      )
+        ? objApplicableGuidance
+        : undefined;
+
       const card: ObjectCard = {
         ref: resolved.canonicalRef,
         kind: resolved.objectKind,
@@ -6344,6 +6629,9 @@ export class SeaEngine {
           viaThing: resolved.countsBySource.viaThing,
         },
         rules: mergedRules,
+        methodologies: objectMethodologies,
+        ...(attachedObjGuidance ? { applicableGuidance: attachedObjGuidance } : {}),
+        governanceStats: objectGovernanceStats,
         recentProposals: objectRecentProposals,
         pendingDecisions: {
           ...objectRecentProposals,
@@ -6363,7 +6651,8 @@ export class SeaEngine {
         },
         children,
         coOccurring,
-        ...(narrativeCard ? { narrativeCard, cardFreshness } : {}),
+        ...(narrativeCard ? { narrativeCard } : {}),
+        ...(cardFreshness ? { cardFreshness } : {}),
         ...(unfiledMentions && unfiledMentions.matchedRecordIds.length > 0
           ? { unfiledMentionsCount: unfiledMentions.matchedRecordIds.length }
           : {}),
@@ -6382,6 +6671,7 @@ export class SeaEngine {
         ref: resolved.canonicalRef,
         card,
         ...(resolvedFrom ? { resolvedFrom, resolvedAs } : {}),
+        ...(attachedObjGuidance ? { applicableGuidance: attachedObjGuidance } : {}),
       };
     }
 
@@ -6488,6 +6778,7 @@ export class SeaEngine {
         scopeCeiling: params.scopeCeiling,
         sandboxAllowed: params.sandboxAllowed,
         markdownPreviewAllowed: params.markdownPreviewAllowed,
+        excludeSensitivities: explicitExcludeSensitivities,
       });
       const { blob, parentRealmId, parentRealmPath, previewMode } = resolvedAtt;
 
@@ -6562,6 +6853,7 @@ export class SeaEngine {
       scopeCeiling: params.scopeCeiling,
       sandboxAllowed: params.sandboxAllowed,
       markdownPreviewAllowed: params.markdownPreviewAllowed,
+      excludeSensitivities: explicitExcludeSensitivities,
     });
 
     // Normalize drive:// sourceRef to canonical file:... for verbatim round-trip
@@ -6653,6 +6945,7 @@ export class SeaEngine {
       attachmentCounts?: ReadonlyMap<string, number>,
     ): LedgerRecordSummary => {
       const cnt = attachmentCounts?.get(r.id);
+      const guidanceKind = getRuleGuidanceKind(r);
       return {
         id: r.id,
         realmId: r.realmId,
@@ -6667,6 +6960,7 @@ export class SeaEngine {
         supersedesId: r.supersedesId,
         supersedesIds: r.supersedesIds,
         supersededById: r.supersededById,
+        ...(guidanceKind ? { guidanceKind } : {}),
         ...(cnt && cnt > 0 ? { attachmentCount: cnt } : {}),
       };
     };
@@ -6700,6 +6994,7 @@ export class SeaEngine {
         window: params.context,
         includeDescendantSeabed,
         scopeCeiling: scope,
+        excludeSensitivities: explicitExcludeSensitivities,
       });
     }
 
@@ -6783,6 +7078,97 @@ export class SeaEngine {
         ? boundedEntry.attachments
         : undefined;
 
+    let entryGuidance: ApplicableGuidance;
+    if (
+      (catRes.kind === "record" &&
+        (catRes.record.sensitivity === "secret" ||
+          catRes.record.redactedAt !== null)) ||
+      (catRes.kind === "seabed" &&
+        (catRes.seabed.sensitivity === "secret" ||
+          catRes.seabed.redactedAt !== null))
+    ) {
+      entryGuidance = {
+        version: 1,
+        status: "withheld",
+        digest: null,
+        scopeLabel: catRes.realmPath,
+        binding: [],
+        bindingCount: 0,
+        methodologies: [],
+        methodologyCount: 0,
+      };
+    } else {
+      const scopeLabel =
+        (catRes.kind === "record" || catRes.kind === "seabed") &&
+        catRes.objectRefs &&
+        catRes.objectRefs.length > 0
+          ? `${catRes.realmPath} · ${catRes.objectRefs.map((o) => o.ref).join(", ")}`
+          : catRes.realmPath;
+      const entryScopeInput =
+        catRes.kind === "record"
+          ? {
+              sourceType: "record" as const,
+              id: catRes.record.id,
+              record: catRes.record,
+              realmId: catRes.record.realmId,
+              realmPath: catRes.realmPath,
+              objectIds: catRes.objectIds,
+              resourceTags: catRes.resourceTags,
+              thingId:
+                catRes.record.thingId ??
+                (catRes.record.kind === "thing" ? catRes.record.id : null),
+            }
+          : catRes.kind === "seabed"
+            ? {
+                sourceType: "seabed" as const,
+                id: catRes.seabed.id,
+                realmId: catRes.seabed.realmId,
+                realmPath: catRes.realmPath,
+                objectIds: catRes.objectIds,
+                resourceTags: catRes.resourceTags,
+              }
+            : catRes.kind === "distillation"
+              ? {
+                  sourceType: "distillation" as const,
+                  id: catRes.distillation.id,
+                  distillation: catRes.distillation,
+                  realmId: catRes.distillation.realmId,
+                  realmPath: catRes.realmPath,
+                }
+              : {
+                  sourceType: "drive" as const,
+                  id: catRes.file.relPath,
+                  realmId: catRes.file.realmId,
+                  realmPath: catRes.realmPath,
+                };
+      const {
+        scopes: resolvedEntryScopes,
+        preloadedObjIdsByEntry: entryPreloadedObjs,
+        preloadedTagsByEntry: entryPreloadedTags,
+      } = resolveRecordGovernanceScopes({
+        db: this.db,
+        orgId: viewerRealm.orgId,
+        scope,
+        vis,
+        entries: [entryScopeInput],
+      });
+      entryGuidance = collectApplicableGuidance({
+        db: this.db,
+        realms,
+        orgId: viewerRealm.orgId,
+        scope,
+        vis,
+        primaryScope: resolvedEntryScopes[0] ?? {
+          realmId: entryScopeInput.realmId,
+          realmPath: catRes.realmPath,
+        },
+        scopeLabel,
+        preloadedObjIdsByEntry: entryPreloadedObjs,
+        preloadedTagsByEntry: entryPreloadedTags,
+        excludeSensitivities,
+      });
+    }
+
     return {
       refType: "entry",
       ref: parsed.entryId,
@@ -6795,6 +7181,9 @@ export class SeaEngine {
       ...(historyResult ? { history: historyResult } : {}),
       ...(contextResult ? { context: contextResult } : {}),
       ...(inactiveBadges.length > 0 ? { inactive: inactiveBadges } : {}),
+      ...(shouldAttachApplicableGuidance(entryGuidance)
+        ? { applicableGuidance: entryGuidance }
+        : {}),
     };
   }
 
@@ -6846,6 +7235,7 @@ export class SeaEngine {
     let effectiveScope = boundScope;
     let realmIdsFilter: string[] | undefined;
     let inDisplay: string | undefined;
+    let searchTargetRealm: Realm | undefined;
 
     if (params.in?.trim()) {
       const targetRealm = resolveVisibleRealm({
@@ -6854,6 +7244,7 @@ export class SeaEngine {
         ref: params.in.trim(),
         scope: boundScope,
       });
+      searchTargetRealm = targetRealm;
       inDisplay = targetRealm.path;
       const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
       const subtreeIds = [
@@ -6886,6 +7277,8 @@ export class SeaEngine {
 
     let allowedEntryIds: string[] | undefined;
     let aboutDisplay: string | undefined;
+    let searchAboutPrimaryObj: GuidanceObjectRefTarget | undefined;
+    let searchAboutRealmId: string | undefined;
     if (params.about?.trim()) {
       const parsedAbout = parseRefSyntax(params.about.trim());
       if (parsedAbout.kind !== "object") {
@@ -6907,6 +7300,14 @@ export class SeaEngine {
       });
       allowedEntryIds = resolved.entryIds;
       aboutDisplay = resolved.canonicalRef;
+      searchAboutPrimaryObj = {
+        object: resolved.object,
+        objectKind: resolved.objectKind,
+        objectName: resolved.objectName,
+        scopedRealmId: resolved.scopedRealmId,
+      };
+      searchAboutRealmId =
+        resolved.object?.realmId ?? resolved.scopedRealmId ?? undefined;
     }
 
     const rawKinds = Array.from(
@@ -6940,7 +7341,12 @@ export class SeaEngine {
     const limit = Math.max(1, Math.min(params.limit ?? 10, 200));
     const offset = parseNumericCursor(params.cursor);
 
-    const { result: recallRes, hasMore } = await this.recallInternal({
+    const {
+      result: recallRes,
+      hasMore,
+      preloadedObjIdsByEntry,
+      preloadedSanitizedVisibleObjects,
+    } = await this.recallInternal({
       actor: params.actor,
       viewerRealmId: viewerRealm.id,
       scopeCeiling: effectiveScope,
@@ -6989,6 +7395,50 @@ export class SeaEngine {
       }
     }
 
+    const primarySearchRealmId =
+      searchAboutRealmId ?? searchTargetRealm?.id ?? viewerRealm.id;
+    const primarySearchRealmPath = vis.getSanitizedRealmPath(primarySearchRealmId);
+    const searchPrimaryScope: GuidanceTargetScope = {
+      realmId: primarySearchRealmId,
+      realmPath: primarySearchRealmPath,
+      ...(searchAboutPrimaryObj ? { primaryObject: searchAboutPrimaryObj } : {}),
+    };
+    const {
+      scopes: searchAdditionalScopes,
+      preloadedObjIdsByEntry: searchPreloadedObjIds,
+      preloadedTagsByEntry: searchPreloadedTags,
+    } = resolveRecordGovernanceScopes({
+      db: this.db,
+      orgId: viewerRealm.orgId,
+      scope: effectiveScope,
+      vis,
+      entries: recallRes.items.map((it) => ({
+        sourceType: it.sourceType,
+        id: it.id,
+        realmId: it.realmId,
+        realmPath: it.realmPath ?? vis.getSanitizedRealmPath(it.realmId),
+      })),
+      preloadedObjIdsByEntry,
+    });
+    const searchScopeLabel =
+      aboutDisplay && inDisplay
+        ? `${inDisplay} · ${aboutDisplay}`
+        : aboutDisplay ?? inDisplay ?? primarySearchRealmPath;
+    const searchApplicableGuidance = collectApplicableGuidance({
+      db: this.db,
+      realms,
+      orgId: viewerRealm.orgId,
+      scope: effectiveScope,
+      vis,
+      sanitizedVisibleObjects: preloadedSanitizedVisibleObjects,
+      primaryScope: searchPrimaryScope,
+      additionalScopes: searchAdditionalScopes,
+      scopeLabel: searchScopeLabel,
+      maxBindingRules: MAX_GUIDANCE_BINDING_RULES,
+      preloadedObjIdsByEntry: searchPreloadedObjIds,
+      preloadedTagsByEntry: searchPreloadedTags,
+    });
+
     return {
       ...recallRes,
       query: queryText,
@@ -6998,6 +7448,9 @@ export class SeaEngine {
       nextCursor: hasMore
         ? String(offset + recallRes.items.length)
         : null,
+      ...(shouldAttachApplicableGuidance(searchApplicableGuidance)
+        ? { applicableGuidance: searchApplicableGuidance }
+        : {}),
     };
   }
 
@@ -7321,7 +7774,7 @@ export class SeaEngine {
         .filter((r) => r.kind === "decision")
         .map((r) => r.id);
       const activeRuleIds = activeRecords.items
-        .filter((r) => r.kind === "rule")
+        .filter((r) => isBindingRule(r))
         .map((r) => r.id);
       const activeThingIds = activeRecords.items
         .filter((r) => r.kind === "thing")

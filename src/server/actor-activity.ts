@@ -3,7 +3,10 @@ import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
 } from "../engine/refs.js";
-import { createVisibilityHelpers } from "../engine/visibility.js";
+import {
+  collectRecordRefsForPreload,
+  createVisibilityHelpers,
+} from "../engine/visibility.js";
 import { buildSnippetWithMeta } from "../format/snippet.js";
 import { isRealmEffectivelyArchived, resolveAccessScope } from "../policy.js";
 import type { DbPort } from "../ports.js";
@@ -357,15 +360,7 @@ export function queryActorActivity(params: {
         : [],
     );
 
-    const refPool: string[] = [];
-    for (const r of recordsById.values()) {
-      for (const ref of r.refs) refPool.push(ref);
-      if (r.supersedesId) refPool.push(r.supersedesId);
-      if (r.supersedesIds) {
-        for (const sid of r.supersedesIds) refPool.push(sid);
-      }
-      if (r.supersededById) refPool.push(r.supersededById);
-    }
+    const refPool = collectRecordRefsForPreload(recordsById.values());
     if (refPool.length > 0) {
       vis.preloadRefs(refPool);
     }

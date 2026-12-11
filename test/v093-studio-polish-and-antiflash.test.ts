@@ -642,17 +642,17 @@ afterEach(async () => {
 });
 
 describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & Craft Polish", () => {
-  it("Gate 1: Version 0.9.4 parity, hard budgets (Schema v18, 0-diff policy.ts vs HEAD, MCP 7 tools <= 6000 & stdio/HTTP equality, TOP_LEVEL_HELP <= 30, SKILL.md 25), ui-assets sync & OSS hygiene", async () => {
+  it("Gate 1: Version 0.9.5 parity, hard budgets (Schema v18, 0-diff policy.ts vs HEAD, MCP 7 tools <= 6000 & stdio/HTTP equality, TOP_LEVEL_HELP <= 30, SKILL.md 25), ui-assets sync & OSS hygiene", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     const pkg = JSON.parse(
       fs.readFileSync(path.resolve("package.json"), "utf8"),
     ) as { version: string };
-    expect(pkg.version).toBe("0.9.4");
-    expect(MERU_MIND_VERSION).toBe("0.9.4");
+    expect(pkg.version).toBe("0.9.5");
+    expect(MERU_MIND_VERSION).toBe("0.9.5");
     expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.4"',
+      'return "0.9.5"',
     );
 
     for (const rel of [
@@ -663,12 +663,13 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
     ]) {
       const txt = fs.readFileSync(path.resolve(rel), "utf8");
       expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.4}",
+        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.5}",
       );
       expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.2");
     }
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
+    expect(changelog).toContain("## [0.9.5] - 2026-12-11");
     expect(changelog).toContain("## [0.9.4] - 2026-12-10");
     expect(changelog).toContain("## [0.9.3] - 2026-12-10");
     expect(changelog).toContain("## [0.9.2] - 2026-12-09");
@@ -680,18 +681,20 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
     expect(changelog).toContain("--meru-surface-active");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.4`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.4`)");
+    expect(readme).toContain("Known Limitations (`v0.9.5`)");
+    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.5`)");
     expect(readme).toContain("- **`v0.9.2`**:");
     expect(readme).toContain("- **`v0.9.3`**:");
     expect(readme).toContain("- **`v0.9.4`**:");
+    expect(readme).toContain("- **`v0.9.5`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.4`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.4`）");
+    expect(readmeZh).toContain("已知局限（`v0.9.5`）");
+    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.5`）");
     expect(readmeZh).toContain("- **`v0.9.2`**：");
     expect(readmeZh).toContain("- **`v0.9.3`**：");
     expect(readmeZh).toContain("- **`v0.9.4`**：");
+    expect(readmeZh).toContain("- **`v0.9.5`**：");
 
     const threatModel = fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8");
     expect(threatModel).toContain("(`v0.9.3`)");
@@ -720,7 +723,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
       version: string;
     };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.4");
+    expect(healthJson.version).toBe("0.9.5");
 
     const dbCheck = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
       readOnly: true,
@@ -764,7 +767,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
     // CLI --version, TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.4");
+    expect(cliVer.stdout.trim()).toContain("0.9.5");
 
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
@@ -1123,6 +1126,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
         extractBlock(DEFAULT_SHELL_JS, "function resetRealmSearch("),
         extractBlock(DEFAULT_SHELL_JS, "function scheduleRealmSearch("),
         extractBlock(DEFAULT_SHELL_JS, "function runRealmEntriesSearch("),
+        extractBlock(DEFAULT_SHELL_JS, "function isRuleAsset("),
         extractBlock(DEFAULT_SHELL_JS, "function getFilteredRealmEntries("),
         extractBlock(DEFAULT_SHELL_JS, "function getVisibleListEntries("),
         extractBlock(DEFAULT_SHELL_JS, "async function loadRealmEntries("),
@@ -2940,6 +2944,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
       };
       vm.runInNewContext(
         [
+          extractBlock(DEFAULT_SHELL_JS, "function isRuleAsset("),
           extractBlock(DEFAULT_SHELL_JS, "function getFilteredRealmEntries("),
           extractBlock(DEFAULT_SHELL_JS, "async function loadRealmEntries("),
           extractBlock(DEFAULT_SHELL_JS, "function buildEntriesSection("),
@@ -3400,6 +3405,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
 
       vm.runInNewContext(
         [
+          extractBlock(DEFAULT_SHELL_JS, "function isRuleAsset("),
           extractBlock(DEFAULT_SHELL_JS, "function getFilteredRealmEntries("),
           extractBlock(DEFAULT_SHELL_JS, "function getVisibleListEntries("),
           extractBlock(DEFAULT_SHELL_JS, "async function loadRealmEntries("),
@@ -4459,6 +4465,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
           extractBlock(DEFAULT_SHELL_JS, "function scheduleRealmSearch("),
           extractBlock(DEFAULT_SHELL_JS, "function runRealmEntriesSearch("),
           extractBlock(DEFAULT_SHELL_JS, "async function loadMoreRealmEntriesSearch("),
+          extractBlock(DEFAULT_SHELL_JS, "function isRuleAsset("),
           extractBlock(DEFAULT_SHELL_JS, "function getFilteredRealmEntries("),
           extractBlock(DEFAULT_SHELL_JS, "function buildEntriesSection("),
         ].join("\n\n"),

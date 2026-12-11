@@ -88,6 +88,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
       viewerRealmId: rootRealm.id,
       kind: "rule",
       title: "Never bypass CI",
+      payload: { body: "All commits must pass CI before merge." },
     });
     await expect(
       engine.ledger.appendRecord({
@@ -263,6 +264,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
         viewerRealmId: rootRealm.id,
         kind: "rule",
         title: `Global Rule #${i}`,
+        payload: { body: `Global constraint #${i}.` },
       });
     }
 

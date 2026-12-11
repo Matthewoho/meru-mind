@@ -12,6 +12,7 @@ import {
 } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
+  isRuleAsset,
   MindError,
   type AccessScope,
   type Actor,
@@ -65,6 +66,7 @@ import {
 } from "./secret-guard.js";
 import {
   createVisibilityHelpers,
+  normalizeRefValue,
   type VisibilityHelpers,
 } from "./visibility.js";
 
@@ -169,7 +171,7 @@ function sha256Text(text: string): string {
 }
 
 export function normalizeSourceRef(raw: string): string {
-  return raw.trim().normalize("NFC");
+  return normalizeRefValue(raw);
 }
 
 export function decodeUtf8Strict(buf: Buffer, label: string): string {
@@ -2799,6 +2801,7 @@ export class ImporterEngine {
             : "artifact";
 
           // 1. Policy & write-access check FIRST (before secret/redacted/sourceRef to prevent side-channel oracles)
+          const isRuleImport = isRuleAsset({ kind: recordKind });
           assertWriteAccess({
             realms,
             mounts,
@@ -2808,13 +2811,13 @@ export class ImporterEngine {
             assetKind:
               target === "seabed"
                 ? "seabed"
-                : recordKind === "rule"
+                : isRuleImport
                   ? "rule"
                   : "ledger",
             orgPolicy,
             writeScope,
             category:
-              target === "record" && recordKind === "rule" ? "admin" : "content",
+              target === "record" && isRuleImport ? "admin" : "content",
           });
 
           if (dryRun) {
@@ -3270,9 +3273,9 @@ export class ImporterEngine {
                   throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
                 }
                 const nodeAssetKind: AssetKind =
-                  visibleNode.kind === "rule" ? "rule" : "ledger";
+                  isRuleAsset(visibleNode) ? "rule" : "ledger";
                 const nodeCategory =
-                  visibleNode.kind === "rule" ? "admin" : "content";
+                  isRuleAsset(visibleNode) ? "admin" : "content";
                 assertWriteAccess({
                   realms,
                   mounts,
@@ -3617,7 +3620,7 @@ export class ImporterEngine {
                   actor,
                   viewerRealmId: viewerRealm.id,
                   targetRealmId: oldRec.realmId,
-                  assetKind: oldRec.kind === "rule" ? "rule" : "ledger",
+                  assetKind: isRuleAsset(oldRec) ? "rule" : "ledger",
                   orgPolicy,
                 });
                 if (oldAccess !== "none") {

@@ -919,7 +919,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     expect(showDefault.window.total).toBe(canonicalRec.length);
     expect(showDefault.window.nextCursor).not.toBeNull();
     // Bounded JSON: record.payload cleared when truncated; history.nodes & context.supersedeChain have NO payload!
-    expect(JSON.stringify(showDefault).length).toBeLessThan(8000);
+    expect(JSON.stringify(showDefault).length).toBeLessThan(8500);
     if (showDefault.entry.kind === "record") {
       expect(showDefault.entry.record.payload).toEqual({});
     }

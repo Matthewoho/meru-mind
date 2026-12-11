@@ -1,3 +1,7 @@
+import {
+  formatShortGuidanceDigest,
+  shouldRenderApplicableGuidanceFooter,
+} from "../engine/object-rules.js";
 import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
 import {
   computeDuplicateObjectKeys,
@@ -9,7 +13,12 @@ import { isUnfiledSearchHit } from "../engine/unfiled.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
 import {
+  isMethodologyRule,
   isObjectInactive,
+  isRuleAsset,
+  isRuleGuidanceKindMethodology,
+  type ApplicableGuidance,
+  type ApproveRuleResult,
   type AttachmentCard,
   type AuthTokenPublic,
   type BehaviorClass,
@@ -31,6 +40,7 @@ import {
   type RealmTreeCounts,
   type RealmTreeNode,
   type RecallResult,
+  type RejectRuleResult,
   type ReplayResult,
   type ResourceTagSummary,
   type SearchResult,
@@ -41,12 +51,67 @@ import {
   type WhoamiResult,
 } from "../types.js";
 
+const METHODOLOGY_IMPERATIVE_HINT =
+  '若当前任务匹配以下任一触发条件，行动前先执行 `meru-mind show <id>` 或 `mind_show("<id>")` 读取完整步骤并遵循其完成定义';
+
+/**
+ * Formats the self-contained imperative `规矩` guidance footer appended to `show <rec>`,
+ * `ls`, `search`, and `write` outputs so binding rules and methodology trigger lines
+ * survive context compaction without relying on host skill recall.
+ */
+export function formatApplicableGuidanceFooter(
+  guidance: ApplicableGuidance | null | undefined,
+): string | null {
+  if (!shouldRenderApplicableGuidanceFooter(guidance) || !guidance) return null;
+  if (guidance.status === "unavailable") {
+    const retryTarget = guidance.retryRef ?? guidance.scopeLabel;
+    return `> 规矩暂不可用（status=unavailable），请执行 \`meru-mind show ${formatShellSafeArg(retryTarget)}\` 复核生效硬规矩。`;
+  }
+  if (guidance.status === "withheld") {
+    return "> 规矩已按保密/撤回边界隐藏（status=withheld）。";
+  }
+
+  const lines: string[] = [];
+  const shortDigest = formatShortGuidanceDigest(guidance.digest);
+  const digestPart = shortDigest ? ` · digest ${shortDigest}` : "";
+  const partialPart = guidance.status === "partial" ? " [partial]" : "";
+  lines.push(
+    `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart}${partialPart}`,
+  );
+  for (const r of guidance.binding) {
+    lines.push(`> - [rule] \`${r.id}\` ${r.title} (${r.sourceRef})`);
+  }
+  if (guidance.methodologies.length > 0) {
+    const methList = guidance.methodologies
+      .map((m) => `\`${m.id}\` ${m.title}`)
+      .join(" · ");
+    lines.push(
+      `> 方法论 ${guidance.methodologyCount}（${METHODOLOGY_IMPERATIVE_HINT}）: ${methList}`,
+    );
+  }
+  if (
+    guidance.status === "partial" &&
+    guidance.omittedScopes &&
+    guidance.omittedScopes.length > 0
+  ) {
+    const omittedParts = guidance.omittedScopes
+      .map((s) => `${s.realm} 硬规矩 ${s.bindingCount} → \`${s.try}\``)
+      .join(" · ");
+    lines.push(`> 其他命中识界（未展开）: ${omittedParts}`);
+  }
+  return lines.join("\n");
+}
+
 export function formatBehaviorBadge(
   behaviorClass: BehaviorClass,
   kind?: string,
   extKind?: string | null,
 ): string {
-  if (behaviorClass === "rule") return "[rule]";
+  if (behaviorClass === "rule") {
+    return isMethodologyRule({ kind: kind ?? "rule", extKind: extKind ?? null })
+      ? "[rule/methodology]"
+      : "[rule]";
+  }
   const detail = extKind || kind;
   return detail ? `[${behaviorClass}/${detail}]` : `[${behaviorClass}]`;
 }
@@ -388,6 +453,10 @@ export function formatLsMarkdown(res: LsResult): string {
       lines.push(`- \`${df.ref}\` (v${df.version}, updated ${df.updatedAt})`);
     }
   }
+  const guidanceFooter = formatApplicableGuidanceFooter(res.applicableGuidance);
+  if (guidanceFooter) {
+    lines.push("", guidanceFooter);
+  }
   return lines.join("\n");
 }
 
@@ -523,9 +592,15 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
   ];
 
   // L1 Section 1: Rules (self + ancestors, NEVER silently truncated; grouped into realm wall vs object-scoped)
+  const briefShortDigest = shouldRenderApplicableGuidanceFooter(
+    brief.applicableGuidance,
+  )
+    ? formatShortGuidanceDigest(brief.applicableGuidance?.digest)
+    : null;
+  const briefDigestSuffix = briefShortDigest ? ` · digest ${briefShortDigest}` : "";
   lines.push(
     "",
-    `## Rules (${brief.middleMind.rules.items.length}/${brief.middleMind.rules.totalCount}, omitted: ${brief.middleMind.rules.omittedCount})`,
+    `## Rules (${brief.middleMind.rules.items.length}/${brief.middleMind.rules.totalCount}, omitted: ${brief.middleMind.rules.omittedCount})${briefDigestSuffix}`,
   );
   if (brief.middleMind.rules.items.length === 0) {
     lines.push("- _(none)_");
@@ -556,10 +631,34 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
       );
     }
   }
-  if (brief.middleMind.rules.omittedCount > 0 || brief.middleMind.rules.totalCount > 50) {
+  if (
+    brief.middleMind.rules.omittedCount > 0 ||
+    brief.governanceStats?.overBudget ||
+    brief.middleMind.rules.totalCount > 50
+  ) {
+    const budgetDetail =
+      brief.governanceStats?.overBudget &&
+      brief.governanceStats.warnings.length > 0
+        ? ` ${brief.governanceStats.warnings.join(" ")}`
+        : "";
     lines.push(
-      `> Governance notice: ${brief.middleMind.rules.totalCount} active rules (${brief.middleMind.rules.omittedCount} omitted); review rule sprawl via \`meru-mind ls ${brief.realm.path} --kind rule\`.`,
+      `> Governance notice: ${brief.middleMind.rules.totalCount} active binding rules (${brief.middleMind.rules.omittedCount} omitted);${budgetDetail} review via \`meru-mind ls ${brief.realm.path} --kind rule\` or \`meru-mind admin doctor\`.`,
     );
+  }
+
+  // L1 Section 1b: Methodologies (trigger titles ONLY, NEVER bodies; self-contained imperative instruction)
+  const briefMethodologies = brief.middleMind.methodologies ?? [];
+  if (briefMethodologies.length > 0) {
+    lines.push(
+      "",
+      `## Methodologies (${briefMethodologies.length})`,
+      `> ${METHODOLOGY_IMPERATIVE_HINT}。`,
+    );
+    for (const m of briefMethodologies) {
+      lines.push(
+        `- [rule/methodology] \`${m.id}\` ${m.title} (\`${m.sourceRef}\`) → \`meru-mind show ${m.id}\``,
+      );
+    }
   }
 
   // L1 Section 2: Active Decisions (self listed in full; ancestor decisions folded with count + drill-down)
@@ -832,7 +931,7 @@ export function formatRecallMarkdown(res: RecallResult): string {
         item.behaviorClass ??
         (item.sourceType === "seabed"
           ? "raw"
-          : item.kind === "rule"
+          : isRuleAsset(item)
             ? "rule"
             : "conclusion");
       const badge = formatBehaviorBadge(cls, item.kind, item.extKind);
@@ -844,8 +943,16 @@ export function formatRecallMarkdown(res: RecallResult): string {
       const archivedSuffix = item.realmArchived ? " [archived]" : "";
       const attBadge = formatAttachmentCountBadge(item.attachmentCount);
       const inactiveSuffix = formatInactiveBadgesMarkdown(item.inactive);
+      const isMeth =
+        isRuleGuidanceKindMethodology(item.guidanceKind) ||
+        isMethodologyRule({ kind: item.kind, extKind: item.extKind ?? null });
+      const snippetPart = item.snippet
+        ? ` — ${item.snippet}`
+        : isMeth
+          ? ` → \`meru-mind show ${item.id}\``
+          : "";
       lines.push(
-        `- ${badge} \`${item.id}\` **${item.title}**${archivedSuffix} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${attBadge}${inactiveSuffix}`,
+        `- ${badge} \`${item.id}\` **${item.title}**${archivedSuffix} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)})${snippetPart}${attBadge}${inactiveSuffix}`,
       );
       const matchedAttLine = formatMatchedAttachmentsLine(
         item.matchedAttachments,
@@ -1304,8 +1411,12 @@ export function formatShowMarkdown(res: ShowResult): string {
     ];
 
     // Section 2: Rules (untruncated, grouped: 墙 / 本对象及上级 / --with; omit if 0 — V5)
+    const objShortDigest = formatShortGuidanceDigest(
+      c.applicableGuidance?.digest ?? res.applicableGuidance?.digest,
+    );
+    const objDigestSuffix = objShortDigest ? ` · digest ${objShortDigest}` : "";
     if (c.rules.length > 0) {
-      lines.push("", `## 规矩 (${c.rules.length})`);
+      lines.push("", `## 规矩 (${c.rules.length})${objDigestSuffix}`);
       const wallRules = c.rules.filter((r) => r.scopeSource === "realm");
       const objRules = c.rules.filter((r) => r.scopeSource === "object");
       const withRules = c.rules.filter((r) => r.scopeSource === "with");
@@ -1321,6 +1432,21 @@ export function formatShowMarkdown(res: ShowResult): string {
       emitRuleGroup("墙", wallRules);
       emitRuleGroup("本对象及上级", objRules);
       emitRuleGroup("--with", withRules);
+    }
+
+    // Section 2b: Methodologies (trigger titles ONLY — NEVER methodology body on object cards!)
+    const objMethodologies = c.methodologies ?? [];
+    if (objMethodologies.length > 0) {
+      lines.push(
+        "",
+        `## 方法论 (${objMethodologies.length})`,
+        `> ${METHODOLOGY_IMPERATIVE_HINT}。`,
+      );
+      for (const m of objMethodologies) {
+        lines.push(
+          `- [rule/methodology] \`${m.id}\` **${m.title}** (\`${m.sourceRef}\`) → \`meru-mind show ${m.id}\``,
+        );
+      }
     }
 
     // Section 3: Active Decisions (omit if 0 — V5)
@@ -1424,6 +1550,12 @@ export function formatShowMarkdown(res: ShowResult): string {
           nc.safeNarrativeMd ?? "> _(empty)_",
         );
       }
+    } else if (c.cardFreshness?.status === "hard_stale") {
+      lines.push(
+        "",
+        "## 简介",
+        `- **状态**: \`hard_stale\` — ${c.cardFreshness.summaryLine ?? "已过时（需重新 settle）"}`,
+      );
     }
 
     const peerLines = formatActivePeersBlock(res.activePeers);
@@ -1524,6 +1656,7 @@ export function formatShowMarkdown(res: ShowResult): string {
   const w = res.window;
   const isContinuation = w.start > 0 && w.around === undefined;
   const footer = formatShowWindowFooter(res.ref, w);
+  const guidanceFooter = formatApplicableGuidanceFooter(res.applicableGuidance);
   const inactiveSuffix = formatInactiveBadgesMarkdown(res.inactive);
   if (isContinuation) {
     const lines: string[] = [
@@ -1533,6 +1666,7 @@ export function formatShowMarkdown(res: ShowResult): string {
       lines.push("", res.content);
     }
     if (footer) lines.push("", footer);
+    if (guidanceFooter) lines.push("", guidanceFooter);
     return lines.join("\n");
   }
 
@@ -1586,6 +1720,9 @@ export function formatShowMarkdown(res: ShowResult): string {
   if (footer) {
     sections.push("", footer);
   }
+  if (guidanceFooter) {
+    sections.push("", guidanceFooter);
+  }
   return sections.join("\n");
 }
 
@@ -1626,7 +1763,7 @@ export function formatSearchMarkdown(res: SearchResult): string {
         item.behaviorClass ??
         (item.sourceType === "seabed"
           ? "raw"
-          : item.kind === "rule"
+          : isRuleAsset(item)
             ? "rule"
             : "conclusion");
       const badge = formatBehaviorBadge(cls, item.kind, item.extKind);
@@ -1660,8 +1797,16 @@ export function formatSearchMarkdown(res: SearchResult): string {
       }
       const attBadge = formatAttachmentCountBadge(item.attachmentCount);
       const inactiveSuffix = formatInactiveBadgesMarkdown(item.inactive);
+      const isMeth =
+        isRuleGuidanceKindMethodology(item.guidanceKind) ||
+        isMethodologyRule({ kind: item.kind, extKind: item.extKind ?? null });
+      const snippetPart = item.snippet
+        ? ` — ${item.snippet}`
+        : isMeth
+          ? ` → \`meru-mind show ${item.id}\``
+          : "";
       lines.push(
-        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}) — ${item.snippet}${truncBadge}${attBadge}${inactiveSuffix}`,
+        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)})${snippetPart}${truncBadge}${attBadge}${inactiveSuffix}`,
       );
       const matchedAttLine = formatMatchedAttachmentsLine(
         item.matchedAttachments,
@@ -1680,6 +1825,12 @@ export function formatSearchMarkdown(res: SearchResult): string {
         `Hits marked [shown/total chars] are excerpts. Inspect full entry: meru-mind show <id> --around "<query>"`,
       );
     }
+  }
+  const searchGuidanceFooter = formatApplicableGuidanceFooter(
+    res.applicableGuidance,
+  );
+  if (searchGuidanceFooter) {
+    lines.push("", searchGuidanceFooter);
   }
   return lines.join("\n");
 }
@@ -1768,6 +1919,22 @@ export function formatDoctorMarkdown(report: DoctorReport): string {
     `- **Visible active realms**: ${report.summary.visibleActiveRealms} | **Conclusions**: ${report.summary.totalDirectConclusions} | **Rules**: ${report.summary.totalDirectRules}`,
     `- **Findings**: ${report.summary.warnCount} warn, ${report.summary.infoCount} info`,
   ];
+  if (report.governanceInventory && report.governanceInventory.length > 0) {
+    lines.push(
+      "",
+      "## Governance Inventory",
+      "",
+      "| 范围 | 自有墙 | 继承墙 | 去重生效 | 标题字数 | 方法论 | 过期提案 |",
+      "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    );
+    for (const row of report.governanceInventory) {
+      const inv = row.inventory;
+      const warnTag = inv.overBudget ? " (!)" : "";
+      lines.push(
+        `| \`${row.realmPath}\`${warnTag} | ${inv.ownBindingCount}/${inv.ownLimit} | ${inv.inheritedBindingCount} | ${inv.bindingCount} | ${inv.titleCodePoints}/${inv.titleLimit} | ${inv.methodologyCount} | ${inv.staleProposalsCount} |`,
+      );
+    }
+  }
   if (report.findings.length === 0) {
     lines.push("", "No hygiene issues detected in visible scope.");
     return lines.join("\n");
@@ -1777,6 +1944,122 @@ export function formatDoctorMarkdown(report: DoctorReport): string {
     const tag = f.severity === "warn" ? "[WARN]" : "[INFO]";
     lines.push(`- ${tag} \`${f.code}\` (\`${f.realmPath}\`): ${f.summary}`);
     lines.push(`  - Next: \`${f.try}\``);
+  }
+  return lines.join("\n");
+}
+
+function formatSafeMarkdownCodeFence(text: string, info = "text"): string {
+  let maxRun = 0;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  return `${fence}${info}\n${text}\n${fence}`;
+}
+
+export function formatRuleApproveMarkdown(res: ApproveRuleResult): string {
+  if (res.preview) {
+    const lines: string[] = [
+      `# Rule Approval Preview — \`${res.proposalId}\``,
+      "",
+      `- **Review SHA**: \`${res.reviewSha}\``,
+      `- **Proposal Realm**: \`${res.proposalRealmPath}\` -> **Target Realm**: \`${res.targetRealmPath}\``,
+      `- **Subtype**: \`${res.subtype}\` | **Sensitivity**: \`${res.sensitivity}\`${res.reclassify ? " | **Reclassify**: `true`" : ""}`,
+      `- **Scope**: ${res.isRealmWall ? "Realm Wall (unbound — applies across realm & descendants)" : `Scoped (${[...res.bindings.objectRefs, ...res.bindings.resourceTags, ...(res.bindings.thingId ? [res.bindings.thingId] : [])].join(", ") || "bound"})`}`,
+      `- **Title**: ${res.title}`,
+    ];
+    if (res.supersedes.length > 0) {
+      lines.push(
+        `- **Supersedes**: ${res.supersedes.map((s) => `\`${s.id}\` (${s.subtype}: ${s.title})`).join(", ")}`,
+      );
+    }
+    if (res.reviewedAttachments.length > 0) {
+      lines.push(
+        `- **Reviewed Attachments** (stay on proposal, NOT copied): ${res.reviewedAttachments.map((a) => `\`${a.id}\` (${a.filename})`).join(", ")}`,
+      );
+    }
+    if (res.ruleBudget) {
+      const rootPart =
+        res.ruleBudget.rootUnboundOwn !== undefined
+          ? `, rootUnboundOwn=${res.ruleBudget.rootUnboundOwn}`
+          : "";
+      lines.push(
+        `- **Rule Budget (projected)**: own=${res.ruleBudget.own}/${res.ruleBudget.ownLimit}, effective=${res.ruleBudget.effective}${rootPart}`,
+      );
+    }
+    if (res.budgetWarnings && res.budgetWarnings.length > 0) {
+      lines.push("", "## Budget Warnings");
+      for (const w of res.budgetWarnings) {
+        lines.push(`- [WARN] ${w}`);
+      }
+    }
+    lines.push(
+      "",
+      "## Verdict Note",
+      "",
+      formatSafeMarkdownCodeFence(res.verdictBody, "text"),
+      "",
+      "## Body",
+      "",
+      formatSafeMarkdownCodeFence(res.body, "markdown"),
+      "",
+      "## Confirm Command",
+      "",
+      formatSafeMarkdownCodeFence(res.confirmCommand, "sh"),
+    );
+    if (res.authHint) {
+      lines.push("", `> Note: ${res.authHint}`);
+    }
+    return lines.join("\n");
+  }
+
+  const lines: string[] = [
+    `# Rule Approved${res.replayed ? " (Idempotent Replay)" : ""}`,
+    "",
+    `- **Proposal**: \`${res.proposalId}\` (closed by \`${res.closureId}\`)`,
+    `- **Rule**: \`${res.ruleId}\` (\`${res.rule.title}\`)`,
+    `- **Review SHA**: \`${res.reviewSha}\``,
+  ];
+  if (res.ruleBudget) {
+    const rootPart =
+      res.ruleBudget.rootUnboundOwn !== undefined
+        ? `, rootUnboundOwn=${res.ruleBudget.rootUnboundOwn}`
+        : "";
+    lines.push(
+      `- **Rule Budget**: own=${res.ruleBudget.own}/${res.ruleBudget.ownLimit}, effective=${res.ruleBudget.effective}${rootPart}`,
+    );
+  }
+  if (typeof res.closure.payload.body === "string" && res.closure.payload.body) {
+    lines.push(
+      "",
+      "## Verdict Note",
+      "",
+      formatSafeMarkdownCodeFence(res.closure.payload.body, "text"),
+    );
+  }
+  if (res.budgetWarnings && res.budgetWarnings.length > 0) {
+    lines.push("", "## Budget Warnings");
+    for (const w of res.budgetWarnings) {
+      lines.push(`- [WARN] ${w}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function formatRuleRejectMarkdown(res: RejectRuleResult): string {
+  const lines: string[] = [
+    `# Proposal Rejected${res.replayed ? " (Idempotent Replay)" : ""}`,
+    "",
+    `- **Proposal**: \`${res.proposalId}\``,
+    `- **Closing Verdict**: \`${res.closureId}\``,
+  ];
+  if (typeof res.closure.payload.reason === "string" && res.closure.payload.reason) {
+    lines.push(
+      "",
+      "## Reason",
+      "",
+      formatSafeMarkdownCodeFence(res.closure.payload.reason, "text"),
+    );
   }
   return lines.join("\n");
 }

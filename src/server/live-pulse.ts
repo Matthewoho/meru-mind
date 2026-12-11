@@ -570,6 +570,44 @@ export function withLivePulse(
       return out;
     },
 
+    async approveRule(params) {
+      const out = await inner.approveRule(params);
+      if (out.preview || out.replayed) {
+        safeObserve();
+        return out;
+      }
+      const safe = isPublicOrInternal(out.rule.sensitivity);
+      const ruleKeys = safe ? collectSafeEntryPulseKeys(out.rule) : [];
+      safeObserve({
+        realmId: out.rule.realmId,
+        action: safe
+          ? { op: "add_rule", title: out.rule.title }
+          : { op: "add_rule" },
+        keys: ruleKeys.length > 0 ? ruleKeys : undefined,
+        targetRef: safe ? out.rule.id : undefined,
+      });
+      return out;
+    },
+
+    async rejectRule(params) {
+      const out = await inner.rejectRule(params);
+      if (out.replayed) {
+        safeObserve();
+        return out;
+      }
+      const safe = isPublicOrInternal(out.closure.sensitivity);
+      const closureKeys = safe ? collectSafeEntryPulseKeys(out.closure) : [];
+      safeObserve({
+        realmId: out.closure.realmId,
+        action: safe
+          ? { op: "write_entry", recordKind: "verdict", title: out.closure.title }
+          : { op: "write_entry" },
+        keys: closureKeys.length > 0 ? closureKeys : undefined,
+        targetRef: safe ? out.closure.id : undefined,
+      });
+      return out;
+    },
+
     async redact(params) {
       let priorRecord: { orgId: string; title: string } | null = null;
       try {

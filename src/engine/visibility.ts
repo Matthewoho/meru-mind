@@ -1,7 +1,8 @@
 import { getAncestorIds, resolveAccess } from "../policy.js";
 import type { DbPort } from "../ports.js";
-import type {
-  AccessScope,
+import {
+  isRuleAsset,
+  type AccessScope,
   Actor,
   ChangeAssetClass,
   Distillation,
@@ -10,15 +11,87 @@ import type {
   Realm,
   RealmMount,
   SeabedEntry,
+  Sensitivity,
   SupersedeChainResult,
 } from "../types.js";
 
 const DRIVE_SOURCE_REF_RE = /^drive:\/\/([^/]+)\/(.+?)(?:@v\d+)?$/;
+export const RECORD_PAYLOAD_REF_KEYS = [
+  "proposalId",
+  "ruleId",
+  "sourceId",
+  "sourceRef",
+] as const;
+const DISTILLATION_HARD_FACT_ID_LIST_KEYS = [
+  "activeRuleIds",
+  "activeDecisionIds",
+  "activeThingIds",
+] as const;
+
+export function normalizeRefValue(raw: string): string {
+  return raw.trim().normalize("NFC");
+}
+
+export function collectDistillationRefsForPreload(
+  dists: Iterable<Distillation>,
+  out: string[] = [],
+): string[] {
+  for (const d of dists) {
+    for (const sid of d.sourceIds) {
+      const norm = normalizeRefValue(sid);
+      if (norm) out.push(norm);
+    }
+    if (d.hardFacts && typeof d.hardFacts === "object") {
+      for (const key of DISTILLATION_HARD_FACT_ID_LIST_KEYS) {
+        const list = d.hardFacts[key];
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (typeof item === "string") {
+              const norm = normalizeRefValue(item);
+              if (norm) out.push(norm);
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function collectRecordRefsForPreload(
+  records: Iterable<LedgerRecord>,
+  out: string[] = [],
+): string[] {
+  const pushNorm = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const norm = normalizeRefValue(raw);
+    if (norm) out.push(norm);
+  };
+  for (const r of records) {
+    for (const ref of r.refs) pushNorm(ref);
+    pushNorm(r.thingId);
+    pushNorm(r.sourceRef);
+    pushNorm(r.supersedesId);
+    if (r.supersedesIds) {
+      for (const sid of r.supersedesIds) pushNorm(sid);
+    }
+    pushNorm(r.supersededById);
+    if (r.payload && typeof r.payload === "object") {
+      for (const key of RECORD_PAYLOAD_REF_KEYS) {
+        const val = r.payload[key];
+        if (typeof val === "string") {
+          pushNorm(val);
+        }
+      }
+    }
+  }
+  return out;
+}
 
 export function parseDriveSourceRef(
   sourceRef: string,
 ): { realmId: string; relPath: string } | null {
-  const m = DRIVE_SOURCE_REF_RE.exec(sourceRef.trim());
+  const m = DRIVE_SOURCE_REF_RE.exec(normalizeRefValue(sourceRef));
   if (!m) return null;
   return { realmId: m[1]!, relPath: m[2]! };
 }
@@ -133,6 +206,9 @@ export interface VisibilityHelpers {
   isOrphanSuperseded(rec: LedgerRecord): boolean;
   resolveCurrentHeadId(rec: LedgerRecord): string | null;
   traverseSupersedeDag(start: LedgerRecord): SupersedeChainResult;
+  withExcludedSensitivities(
+    excludeSensitivities?: readonly Sensitivity[],
+  ): VisibilityHelpers;
 }
 
 /**
@@ -149,6 +225,7 @@ export function createVisibilityHelpers(params: {
   ledgerRealmIds?: string[];
   seabedRealmIds?: string[];
   includeDescendantSeabed?: boolean;
+  excludeSensitivities?: readonly Sensitivity[];
 }): VisibilityHelpers {
   const {
     db,
@@ -161,6 +238,14 @@ export function createVisibilityHelpers(params: {
   } = params;
   const ledgerRealmIds = params.ledgerRealmIds ?? scope.readableLedgerIds;
   const seabedRealmIds = params.seabedRealmIds ?? scope.readableSeabedIds;
+  const explicitExcludedSet =
+    params.excludeSensitivities !== undefined
+      ? new Set<Sensitivity>(params.excludeSensitivities)
+      : null;
+  const refExcludedSet = new Set<Sensitivity>([
+    "secret",
+    ...(params.excludeSensitivities ?? []),
+  ]);
 
   const ledgerSet = new Set(ledgerRealmIds);
   const seabedSet = new Set(seabedRealmIds);
@@ -174,21 +259,27 @@ export function createVisibilityHelpers(params: {
   const seabedCache = new Map<string, SeabedEntry | null>();
   const distCache = new Map<string, Distillation | null>();
 
-  const getCachedRecord = (id: string): LedgerRecord | null => {
+  const getCachedRecord = (rawId: string): LedgerRecord | null => {
+    const id = normalizeRefValue(rawId);
+    if (!id) return null;
     if (recordCache.has(id)) return recordCache.get(id)!;
     const rec = db.getRecord(id);
     recordCache.set(id, rec);
     return rec;
   };
 
-  const getCachedSeabed = (id: string): SeabedEntry | null => {
+  const getCachedSeabed = (rawId: string): SeabedEntry | null => {
+    const id = normalizeRefValue(rawId);
+    if (!id) return null;
     if (seabedCache.has(id)) return seabedCache.get(id)!;
     const sea = db.getSeabedEntry(id);
     seabedCache.set(id, sea);
     return sea;
   };
 
-  const getCachedDistillation = (id: string): Distillation | null => {
+  const getCachedDistillation = (rawId: string): Distillation | null => {
+    const id = normalizeRefValue(rawId);
+    if (!id) return null;
     if (distCache.has(id)) return distCache.get(id)!;
     const dist = db.getDistillation(id);
     distCache.set(id, dist);
@@ -197,7 +288,9 @@ export function createVisibilityHelpers(params: {
 
   const preloadRefs = (refs: string[]): void => {
     const toCheck: string[] = [];
-    for (const ref of refs) {
+    for (const rawRef of refs) {
+      if (!rawRef) continue;
+      const ref = normalizeRefValue(rawRef);
       if (!ref || parseDriveSourceRef(ref) || realmIdSet.has(ref)) continue;
       if (
         !recordCache.has(ref) &&
@@ -252,6 +345,9 @@ export function createVisibilityHelpers(params: {
   };
 
   const canSeeRecord = (rec: LedgerRecord): boolean => {
+    if (explicitExcludedSet && explicitExcludedSet.has(rec.sensitivity)) {
+      return false;
+    }
     if (!ledgerSet.has(rec.realmId)) return false;
     const access = resolveAccess({
       realms,
@@ -259,13 +355,16 @@ export function createVisibilityHelpers(params: {
       actor,
       viewerRealmId,
       targetRealmId: rec.realmId,
-      assetKind: rec.kind === "rule" ? "rule" : "ledger",
+      assetKind: isRuleAsset(rec) ? "rule" : "ledger",
       orgPolicy: scope.policy,
     });
     return access !== "none";
   };
 
   const canSeeSeabed = (sea: SeabedEntry): boolean => {
+    if (explicitExcludedSet && explicitExcludedSet.has(sea.sensitivity)) {
+      return false;
+    }
     if (!seabedSet.has(sea.realmId)) return false;
     const access = resolveAccess({
       realms,
@@ -284,13 +383,14 @@ export function createVisibilityHelpers(params: {
    * Fail-closed source visibility check strictly for `card_object` L5 source closure.
    * NEVER falls back to `true` for missing/dangling/unknown IDs (unlike `isRefVisible`).
    */
-  const isStrictCardSourceVisible = (sid: string): boolean => {
+  const isStrictCardSourceVisible = (rawSid: string): boolean => {
+    const sid = normalizeRefValue(rawSid);
     if (!sid) return false;
     const rec = getCachedRecord(sid);
     if (rec) {
       if (
         rec.orgId !== scope.orgId ||
-        rec.sensitivity === "secret" ||
+        refExcludedSet.has(rec.sensitivity) ||
         rec.redactedAt !== null ||
         rec.status === "retracted"
       ) {
@@ -302,7 +402,7 @@ export function createVisibilityHelpers(params: {
     if (sea) {
       if (
         sea.orgId !== scope.orgId ||
-        sea.sensitivity === "secret" ||
+        refExcludedSet.has(sea.sensitivity) ||
         sea.redactedAt !== null
       ) {
         return false;
@@ -344,6 +444,21 @@ export function createVisibilityHelpers(params: {
           }
         }
       }
+    } else if (explicitExcludedSet && explicitExcludedSet.size > 0) {
+      const distRefs = collectDistillationRefsForPreload([dist]);
+      if (distRefs.length > 0) {
+        preloadRefs(distRefs);
+        for (const sid of distRefs) {
+          const rec = getCachedRecord(sid);
+          if (rec && explicitExcludedSet.has(rec.sensitivity)) {
+            return false;
+          }
+          const sea = rec ? null : getCachedSeabed(sid);
+          if (sea && explicitExcludedSet.has(sea.sensitivity)) {
+            return false;
+          }
+        }
+      }
     }
     return true;
   };
@@ -363,19 +478,21 @@ export function createVisibilityHelpers(params: {
     );
   };
 
-  const isRefVisible = (ref: string): boolean => {
+  const isRefVisible = (rawRef: string): boolean => {
+    const ref = normalizeRefValue(rawRef);
+    if (!ref) return true;
     const driveRef = parseDriveSourceRef(ref);
     if (driveRef) {
       return canSeeDriveRealm(driveRef.realmId);
     }
     const rec = getCachedRecord(ref);
     if (rec) {
-      if (rec.sensitivity === "secret") return false;
+      if (refExcludedSet.has(rec.sensitivity)) return false;
       return canSeeRecord(rec);
     }
     const sea = getCachedSeabed(ref);
     if (sea) {
-      if (sea.sensitivity === "secret") return false;
+      if (refExcludedSet.has(sea.sensitivity)) return false;
       return canSeeSeabed(sea);
     }
     const dist = getCachedDistillation(ref);
@@ -467,8 +584,26 @@ export function createVisibilityHelpers(params: {
           ? [rec.supersedesId]
           : [];
     const visibleSupersedesIds = rawSupersedesIds.filter(isRefVisible);
+    let sanitizedPayload = rec.payload;
+    if (rec.payload && typeof rec.payload === "object") {
+      let payloadChanged = false;
+      for (const key of RECORD_PAYLOAD_REF_KEYS) {
+        const val = rec.payload[key];
+        if (typeof val === "string" && val.length > 0 && !isRefVisible(val)) {
+          if (!payloadChanged) {
+            sanitizedPayload = { ...rec.payload };
+            payloadChanged = true;
+          }
+          delete sanitizedPayload[key];
+        }
+      }
+    }
     return {
       ...rec,
+      thingId: rec.thingId && isRefVisible(rec.thingId) ? rec.thingId : null,
+      sourceRef:
+        rec.sourceRef && isRefVisible(rec.sourceRef) ? rec.sourceRef : null,
+      payload: sanitizedPayload,
       refs: rec.refs.filter(isRefVisible),
       supersedesId: visibleSupersedesIds[0] ?? null,
       supersedesIds: visibleSupersedesIds,
@@ -489,6 +624,14 @@ export function createVisibilityHelpers(params: {
     const cleanHardFacts = { ...dist.hardFacts };
     delete cleanHardFacts.basisRealmIds;
     delete cleanHardFacts.objectRef;
+    for (const key of DISTILLATION_HARD_FACT_ID_LIST_KEYS) {
+      const list = cleanHardFacts[key];
+      if (Array.isArray(list)) {
+        cleanHardFacts[key] = list.filter(
+          (item) => typeof item !== "string" || isRefVisible(item),
+        );
+      }
+    }
     return {
       ...dist,
       hardFacts: cleanHardFacts,
@@ -511,7 +654,7 @@ export function createVisibilityHelpers(params: {
     if (!cur || cur.id === rec.id) return null;
     // Redacted chain head means there is NO active current version
     if (cur.status !== "active" || cur.redactedAt !== null) return null;
-    if (cur.sensitivity === "secret") return null;
+    if (refExcludedSet.has(cur.sensitivity)) return null;
     if (!canSeeRecord(cur)) return null;
     return cur.id;
   };
@@ -565,7 +708,7 @@ export function createVisibilityHelpers(params: {
     const visibleNodes = collected.filter(
       (node) =>
         canSeeRecord(node) &&
-        (node.sensitivity !== "secret" || node.id === start.id),
+        (node.id === start.id || !refExcludedSet.has(node.sensitivity)),
     );
 
     // Deterministic topological sort (predecessors before successors),
@@ -636,13 +779,7 @@ export function createVisibilityHelpers(params: {
       orderedVisible.push(...remaining);
     }
 
-    const refsToPreload: string[] = [];
-    for (const n of orderedVisible) {
-      refsToPreload.push(...n.refs);
-      if (n.supersedesId) refsToPreload.push(n.supersedesId);
-      if (n.supersedesIds) refsToPreload.push(...n.supersedesIds);
-      if (n.supersededById) refsToPreload.push(n.supersededById);
-    }
+    const refsToPreload = collectRecordRefsForPreload(orderedVisible);
     preloadRefs(refsToPreload);
 
     const sanitizedNodes = orderedVisible.map(sanitizeRecord);
@@ -655,7 +792,7 @@ export function createVisibilityHelpers(params: {
           n.status === "active" &&
           n.supersededById === null &&
           n.redactedAt === null &&
-          n.sensitivity !== "secret" &&
+          !refExcludedSet.has(n.sensitivity) &&
           canSeeRecord(n),
       );
       if (activeHeads.length === 1) {
@@ -672,7 +809,25 @@ export function createVisibilityHelpers(params: {
     };
   };
 
-  return {
+  const withExcludedSensitivities = (
+    nextExcludeSensitivities?: readonly Sensitivity[],
+  ): VisibilityHelpers => {
+    if (!nextExcludeSensitivities || nextExcludeSensitivities.length === 0) {
+      return helpers;
+    }
+    const merged = Array.from(
+      new Set<Sensitivity>([
+        ...(params.excludeSensitivities ?? []),
+        ...nextExcludeSensitivities,
+      ]),
+    );
+    return createVisibilityHelpers({
+      ...params,
+      excludeSensitivities: merged,
+    });
+  };
+
+  const helpers: VisibilityHelpers = {
     canSeeRecord,
     canSeeSeabed,
     canSeeDistillation,
@@ -690,7 +845,9 @@ export function createVisibilityHelpers(params: {
     isOrphanSuperseded,
     resolveCurrentHeadId,
     traverseSupersedeDag,
+    withExcludedSensitivities,
   };
+  return helpers;
 }
 
 export interface FilterableChangeFrame {

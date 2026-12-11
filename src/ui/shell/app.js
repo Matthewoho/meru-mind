@@ -4,6 +4,21 @@ import { createMindClient, applyHighlightRanges, computeHighlightRanges, loadMar
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+// Mirror of src/rule-semantics.ts (parity enforced by test/v095-rule-semantics-gate.test.ts)
+const RULE_SUBTYPE_METHODOLOGY = "methodology";
+
+function isRuleAsset(rec) {
+  return rec?.kind === "rule";
+}
+
+function isBindingRule(rec) {
+  return isRuleAsset(rec) && rec?.extKind !== RULE_SUBTYPE_METHODOLOGY;
+}
+
+function isMethodologyRule(rec) {
+  return isRuleAsset(rec) && rec?.extKind === RULE_SUBTYPE_METHODOLOGY;
+}
+
 function makeMeruSubLogo(size = 18) {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("width", String(size));
@@ -42,6 +57,7 @@ const VOCAB = {
     kindClaim: "Claim",
     kindVerdict: "Verdict",
     kindRule: "Rule",
+    kindMethodology: "Methodology",
     kindEntry: "Entry",
     kindAll: "All",
 
@@ -57,9 +73,26 @@ const VOCAB = {
     // Rule origin & whisper banner
     ruleLocal: "Local",
     ruleInherited: "Inherited",
+    ruleGroupRealmOwn: "Local",
+    ruleGroupRealmInherited: "Inherited",
+    ruleGroupRealmScoped: "Object-scoped",
     rulesBannerCount: (n) => "Rules (" + n + ")",
     rulesBannerHint: "Expand realm rules",
     rulesBannerCollapse: "Collapse realm rules",
+    bindingRulesTab: "Rules",
+    methodologiesTab: "Methodologies",
+    governanceBinding: (n) => "Rules " + n,
+    governanceMethodology: (n) => "Methodologies " + n,
+    governancePending: (n) => "Pending proposals " + n,
+    governancePendingStale: (n, stale) => "Pending proposals " + n + " (" + stale + " stale)",
+    governanceDigestLabel: "Digest",
+    governanceOverBudgetTitle: "Governance budget exceeded",
+    governanceBannerExpand: "Expand rules & methodologies",
+    governanceBannerCollapse: "Collapse rules & methodologies",
+    governanceTabsLabel: "Governance categories",
+    methodologyOpenHint: "Open full playbook",
+    methodologyEmpty: "No methodologies in this scope.",
+    bindingRulesEmpty: "No binding rules in this scope.",
 
     // Topbar & navigation
     toggleNav: "Toggle navigation",
@@ -328,6 +361,7 @@ const VOCAB = {
     propEntries: "Entries",
     propObjects: "Objects",
     propRules: "Rules",
+    propMethodologies: "Methodologies",
     propLinked: "Linked",
 
     // Profile & Auth
@@ -531,6 +565,7 @@ const VOCAB = {
     freshnessReasonSep: "; ",
     freshnessHardStaleSummary: (preview, total) =>
       "Outdated: " + preview + (total > 2 ? (" (" + total + " changes total)") : "") + " (re-settle required)",
+    freshnessHardStaleRetracted: "Summary was invalidated because a cited rule changed or was redacted (re-settle required).",
     hardStaleExpand: "Show outdated text",
     hardStaleCollapse: "Hide outdated text",
     hardStaleLoading: "Loading historic text...",
@@ -638,6 +673,7 @@ const VOCAB = {
     kindClaim: "主张",
     kindVerdict: "裁决",
     kindRule: "规矩",
+    kindMethodology: "方法论",
     kindEntry: "记录",
     kindAll: "全部",
 
@@ -653,9 +689,26 @@ const VOCAB = {
     // Rule origin & whisper banner
     ruleLocal: "本识界",
     ruleInherited: "继承自上级",
+    ruleGroupRealmOwn: "本识界",
+    ruleGroupRealmInherited: "继承自上级",
+    ruleGroupRealmScoped: "绑定对象",
     rulesBannerCount: (n) => "规矩 " + n + " 条",
     rulesBannerHint: "展开本识界规矩",
     rulesBannerCollapse: "收起本识界规矩",
+    bindingRulesTab: "硬规矩",
+    methodologiesTab: "方法论",
+    governanceBinding: (n) => "硬规矩 " + n,
+    governanceMethodology: (n) => "方法论 " + n,
+    governancePending: (n) => "待收口提案 " + n,
+    governancePendingStale: (n, stale) => "待收口提案 " + n + "（" + stale + " 条过期）",
+    governanceDigestLabel: "指纹",
+    governanceOverBudgetTitle: "治理预算告警",
+    governanceBannerExpand: "展开硬规矩与方法论",
+    governanceBannerCollapse: "收起硬规矩与方法论",
+    governanceTabsLabel: "治理分类",
+    methodologyOpenHint: "点击阅读完整步骤",
+    methodologyEmpty: "当前范围暂无方法论。",
+    bindingRulesEmpty: "当前范围暂无硬规矩。",
 
     // Topbar & navigation
     toggleNav: "切换导航栏",
@@ -924,6 +977,7 @@ const VOCAB = {
     propEntries: "记录",
     propObjects: "对象",
     propRules: "规矩",
+    propMethodologies: "方法论",
     propLinked: "关联数",
 
     // Profile & Auth
@@ -1124,6 +1178,7 @@ const VOCAB = {
     freshnessReasonSep: "；",
     freshnessHardStaleSummary: (preview, total) =>
       "已过时：" + preview + (total > 2 ? (" 等 " + total + " 项变更") : "") + "（需重新 settle）",
+    freshnessHardStaleRetracted: "引用的规矩已变更或撤回，原摘要已失效（需重新 settle）。",
     hardStaleExpand: "展开历史文本",
     hardStaleCollapse: "收起历史文本",
     hardStaleLoading: "正在加载历史文本…",
@@ -1289,6 +1344,10 @@ const ICONS = {
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 5 } },
   ], size),
   kindRule: (size = 14) => makeSvg(["M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3Z"], size),
+  kindMethodology: (size = 14) => makeSvg([
+    { tag: "circle", attrs: { cx: 12, cy: 12, r: 9 } },
+    "M16.24 7.76l-2.12 6.36-6.36 2.12 2.12-6.36 6.36-2.12Z",
+  ], size),
   kindNeutral: (size = 14) => makeSvg([
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 8 } },
   ], size),
@@ -1466,8 +1525,48 @@ const ICONS = {
   ], size),
 };
 
-function kindMeta(rawKind) {
+function kindMeta(rawKind, extKind, guidanceKind) {
+  if (rawKind && typeof rawKind === "object") {
+    const rawGKind = typeof rawKind.guidanceKind === "string" ? rawKind.guidanceKind : "";
+    const isRuleByPred = typeof isRuleAsset === "function" ? isRuleAsset(rawKind) : false;
+    const isMethByPred = typeof isMethodologyRule === "function" ? isMethodologyRule(rawKind) : false;
+    if (isRuleByPred) {
+      if (rawGKind === "binding") {
+        return { key: "rule", label: st("kindRule"), icon: ICONS.kindRule };
+      }
+      if (rawGKind === RULE_SUBTYPE_METHODOLOGY || isMethByPred) {
+        return { key: "methodology", label: st("kindMethodology"), icon: ICONS.kindMethodology };
+      }
+      return { key: "rule", label: st("kindRule"), icon: ICONS.kindRule };
+    }
+    const rawRecordKind = typeof rawKind.kind === "string" ? rawKind.kind : "";
+    if (!rawRecordKind) {
+      if (rawGKind === RULE_SUBTYPE_METHODOLOGY) {
+        return { key: "methodology", label: st("kindMethodology"), icon: ICONS.kindMethodology };
+      }
+      if (rawGKind === "binding") {
+        return { key: "rule", label: st("kindRule"), icon: ICONS.kindRule };
+      }
+    }
+    switch (rawRecordKind) {
+      case "finding":
+        return { key: "finding", label: st("kindFinding"), icon: ICONS.kindFinding };
+      case "decision":
+        return { key: "decision", label: st("kindDecision"), icon: ICONS.kindDecision };
+      case "proposal":
+        return { key: "proposal", label: st("kindProposal"), icon: ICONS.kindProposal };
+      case "claim":
+        return { key: "claim", label: st("kindClaim"), icon: ICONS.kindClaim };
+      case "verdict":
+        return { key: "verdict", label: st("kindVerdict"), icon: ICONS.kindVerdict };
+      default:
+        return { key: "other", label: st("kindEntry"), icon: ICONS.kindNeutral };
+    }
+  }
+
   const k = String(rawKind || "").trim().toLowerCase();
+  const exactExt = typeof extKind === "string" ? extKind : "";
+  const exactGKind = typeof guidanceKind === "string" ? guidanceKind : "";
   switch (k) {
     case "finding":
       return { key: "finding", label: st("kindFinding"), icon: ICONS.kindFinding };
@@ -1480,10 +1579,26 @@ function kindMeta(rawKind) {
     case "verdict":
       return { key: "verdict", label: st("kindVerdict"), icon: ICONS.kindVerdict };
     case "rule":
+      if (exactGKind === "binding") {
+        return { key: "rule", label: st("kindRule"), icon: ICONS.kindRule };
+      }
+      if (exactGKind === RULE_SUBTYPE_METHODOLOGY || exactExt === RULE_SUBTYPE_METHODOLOGY) {
+        return { key: "methodology", label: st("kindMethodology"), icon: ICONS.kindMethodology };
+      }
       return { key: "rule", label: st("kindRule"), icon: ICONS.kindRule };
+    case "methodology":
+      return { key: "methodology", label: st("kindMethodology"), icon: ICONS.kindMethodology };
     default:
       return { key: "other", label: st("kindEntry"), icon: ICONS.kindNeutral };
   }
+}
+
+function recordKindMeta(item, kindFallback) {
+  if (item && typeof item === "object") {
+    if (item.kind || item.guidanceKind) return kindMeta(item);
+    return kindMeta(kindFallback || "");
+  }
+  return kindMeta(item || kindFallback || "");
 }
 
 function statusMeta(rawStatus, isRedacted = false) {
@@ -2586,7 +2701,7 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
 
   for (const item of items) {
     const hl = searchResults.highlights?.[item.id] || null;
-    const km = kindMeta(item.extKind || item.kind);
+    const km = typeof recordKindMeta === "function" ? recordKindMeta(item) : kindMeta(item);
     const row = document.createElement("button");
     row.type = "button";
     row.className = "search-result-row" + (isStale ? " is-stale-row" : "");
@@ -3718,6 +3833,9 @@ const state = {
   entryKindFilter: "all",
   entrySearchFilter: "",
   rulesBannerExpanded: false,
+  realmMethodologies: [],
+  realmGovernanceStats: null,
+  realmGuidanceTab: "binding",
   realmObjects: [],
   objectFilter: "",
   objectsFilterKeepMounted: false,
@@ -3771,6 +3889,9 @@ const state = {
   selectedObjectActivePeers: [],
   previousObject: null,
   objectRulesExpanded: false,
+  objectMethodologies: [],
+  objectGovernanceStats: null,
+  objectGuidanceTab: "binding",
   objectPeersExpanded: false,
   objectDecisionsExpanded: false,
   objectStaleCardExpanded: false,
@@ -4366,11 +4487,16 @@ function prepareUnderlyingSurfaceRevalidationIfStale(opts = {}) {
       state.selectedObject = {
         ...state.selectedObject,
         rules: [],
+        methodologies: [],
+        governanceStats: null,
+        applicableGuidance: null,
         activeDecisions: { items: [], totalCount: 0 },
         recentProposals: { items: [], totalCount: 0, olderCount: 0 },
         pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
         narrativeCard: null,
       };
+      state.objectMethodologies = [];
+      state.objectGovernanceStats = null;
       state.objectEntries = [];
       state.objectEntriesLoadedRef = null;
       state.objectEntriesCursor = null;
@@ -7416,7 +7542,7 @@ function syncUrlFromState(replace = false) {
 }
 
 function getFilteredRealmEntries() {
-  const base = state.realmEntries.filter((x) => String(x.kind || "").toLowerCase() !== "rule");
+  const base = state.realmEntries.filter((x) => !isRuleAsset(x));
   const q = state.entrySearchFilter.trim().toLowerCase();
   const activeKind = String(state.entryKindFilter || "all").toLowerCase();
   return base.filter((item) => {
@@ -8128,6 +8254,9 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       state.entrySearchFilter = "";
       resetRealmSearch({ silent: true });
       state.rulesBannerExpanded = false;
+      state.realmMethodologies = [];
+      state.realmGovernanceStats = null;
+      state.realmGuidanceTab = "binding";
       state.realmEntriesTotal = null;
       state.realmEntriesLoadingMore = false;
       state.realmEntriesDesiredCount = 25;
@@ -8166,6 +8295,10 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         state.selectedChain = null;
         state.selectedObject = null;
         state.selectedObjectActivePeers = [];
+        state.objectMethodologies = [];
+        state.objectGovernanceStats = null;
+        state.objectGuidanceTab = "binding";
+        state.objectRulesExpanded = false;
         state.previousObject = null;
         if (!opts.keepActor) {
           state.actorActivity = null;
@@ -8203,6 +8336,10 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         state.selectedChain = null;
         state.selectedObject = null;
         state.selectedObjectActivePeers = [];
+        state.objectMethodologies = [];
+        state.objectGovernanceStats = null;
+        state.objectGuidanceTab = "binding";
+        state.objectRulesExpanded = false;
         state.previousObject = null;
         state.objectSyncedChangeGen = -1;
         state.objectSyncedRef = null;
@@ -8324,13 +8461,24 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
         state.realmEntriesRevalidating = false;
         state.realmEntriesError = briefErr?.message || st("loadEntryFailed");
         state.realmSyncedChangeGen = -1;
-        if (state.brief?.middleMind?.rules?.items?.length) {
+        state.realmMethodologies = [];
+        state.realmGovernanceStats = null;
+        if (state.brief) {
           state.brief = {
             ...state.brief,
-            middleMind: {
-              ...state.brief.middleMind,
-              rules: { ...state.brief.middleMind.rules, items: [] },
-            },
+            governanceStats: null,
+            applicableGuidance: null,
+            middleMind: state.brief.middleMind
+              ? {
+                  ...state.brief.middleMind,
+                  rules: state.brief.middleMind.rules
+                    ? { ...state.brief.middleMind.rules, items: [] }
+                    : { items: [], totalCount: 0, omittedCount: 0 },
+                  realmRules: [],
+                  scopedObjectRules: [],
+                  methodologies: [],
+                }
+              : state.brief.middleMind,
           };
         }
         if (
@@ -8346,6 +8494,12 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       }
     } else {
       state.brief = showRes?.refType === "realm" ? showRes.brief : null;
+      state.realmMethodologies = Array.isArray(state.brief?.middleMind?.methodologies)
+        ? state.brief.middleMind.methodologies
+        : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+          ? state.brief.applicableGuidance.methodologies
+          : []);
+      state.realmGovernanceStats = state.brief?.governanceStats || null;
       state.realmObjects = (objRes?.objects || objRes?.items || []).filter((o) => o.kind !== "category");
       cacheObjectScopesFromBriefAndRealm({ sourceGen: syncedGen, reqSeq: realmMetaReqSeq });
       if (inboxRes) state.inboxEntries = inboxRes.items || [];
@@ -8715,6 +8869,10 @@ async function openUnfiledTriageView(opts = {}) {
   state.openEntry = null;
   state.selectedObject = null;
   state.selectedObjectActivePeers = [];
+  state.objectMethodologies = [];
+  state.objectGovernanceStats = null;
+  state.objectGuidanceTab = "binding";
+  state.objectRulesExpanded = false;
   state.previousObject = null;
   state.objectSyncedChangeGen = -1;
   state.objectSyncedRef = null;
@@ -8891,6 +9049,12 @@ async function batchLinkSelectedUnfiled() {
     if (state.activeRealmPath === originRealmPath) {
       if (briefRes?.refType === "realm") {
         state.brief = briefRes.brief;
+        state.realmMethodologies = Array.isArray(state.brief?.middleMind?.methodologies)
+          ? state.brief.middleMind.methodologies
+          : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+            ? state.brief.applicableGuidance.methodologies
+            : []);
+        state.realmGovernanceStats = state.brief?.governanceStats || null;
         cacheObjectScopesFromBriefAndRealm({
           sourceGen: briefStartGen,
           reqSeq: briefMetaSeq,
@@ -8972,6 +9136,12 @@ async function batchMarkSelectedUnfiledNone() {
     if (state.activeRealmPath === originRealmPath) {
       if (briefRes?.refType === "realm") {
         state.brief = briefRes.brief;
+        state.realmMethodologies = Array.isArray(state.brief?.middleMind?.methodologies)
+          ? state.brief.middleMind.methodologies
+          : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+            ? state.brief.applicableGuidance.methodologies
+            : []);
+        state.realmGovernanceStats = state.brief?.governanceStats || null;
         cacheObjectScopesFromBriefAndRealm({
           sourceGen: briefStartGen,
           reqSeq: briefMetaSeq,
@@ -9293,6 +9463,12 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         teardownObjectNarrativeMarkdown();
       }
       state.selectedObject = res.card;
+      state.objectMethodologies = Array.isArray(res.card.methodologies)
+        ? res.card.methodologies
+        : (Array.isArray(res.card.applicableGuidance?.methodologies)
+          ? res.card.applicableGuidance.methodologies
+          : []);
+      state.objectGovernanceStats = res.card.governanceStats || null;
       const canonicalObjRef = res.card.ref || objRef;
       if (canonicalChanged) {
         state.objectEntriesReqSeq = (state.objectEntriesReqSeq || 0) + 1;
@@ -9363,6 +9539,7 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
       }
       if (canonicalChanged) {
         state.objectRulesExpanded = false;
+        state.objectGuidanceTab = "binding";
         state.objectPeersExpanded = false;
         state.objectDecisionsExpanded = false;
         state.objectStaleCardExpanded = false;
@@ -9461,11 +9638,16 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
         state.selectedObject = {
           ...state.selectedObject,
           rules: [],
+          methodologies: [],
+          governanceStats: null,
+          applicableGuidance: null,
           activeDecisions: { items: [], totalCount: 0 },
           recentProposals: { items: [], totalCount: 0, olderCount: 0 },
           pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
           narrativeCard: null,
         };
+        state.objectMethodologies = [];
+        state.objectGovernanceStats = null;
         state.objectRevalidating = false;
         state.objectEntriesLoading = false;
         state.objectEntriesLoadingMore = false;
@@ -9636,6 +9818,12 @@ async function refreshAfterEntryObjectMutation(entryId, originRealmPath) {
   }
   if (briefRes?.refType === "realm" && state.activeRealmPath === originRealmPath) {
     state.brief = briefRes.brief;
+    state.realmMethodologies = Array.isArray(state.brief?.middleMind?.methodologies)
+      ? state.brief.middleMind.methodologies
+      : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+        ? state.brief.applicableGuidance.methodologies
+        : []);
+    state.realmGovernanceStats = state.brief?.governanceStats || null;
     cacheObjectScopesFromBriefAndRealm({
       sourceGen: briefStartGen,
       reqSeq: briefMetaSeq,
@@ -9973,11 +10161,16 @@ function closeReaderToList(opts = {}) {
       state.selectedObject = {
         ...returnObj,
         rules: [],
+        methodologies: [],
+        governanceStats: null,
+        applicableGuidance: null,
         activeDecisions: { items: [], totalCount: 0 },
         recentProposals: { items: [], totalCount: 0, olderCount: 0 },
         pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
         narrativeCard: null,
       };
+      state.objectMethodologies = [];
+      state.objectGovernanceStats = null;
       state.focusedObjectRef = returnObj.ref || null;
       state.objectEntries = [];
       state.objectEntriesLoadedRef = null;
@@ -10001,6 +10194,12 @@ function closeReaderToList(opts = {}) {
   } else if (returnObj) {
     if (canReuseReturnObj) {
       state.selectedObject = returnObj;
+      state.objectMethodologies = Array.isArray(returnObj.methodologies)
+        ? returnObj.methodologies
+        : (Array.isArray(returnObj.applicableGuidance?.methodologies)
+          ? returnObj.applicableGuidance.methodologies
+          : []);
+      state.objectGovernanceStats = returnObj.governanceStats || null;
       state.focusedObjectRef = returnObj.ref || null;
       state.objectRevalidating = false;
       state.objectLoadError = null;
@@ -10014,11 +10213,16 @@ function closeReaderToList(opts = {}) {
       state.selectedObject = {
         ...returnObj,
         rules: [],
+        methodologies: [],
+        governanceStats: null,
+        applicableGuidance: null,
         activeDecisions: { items: [], totalCount: 0 },
         recentProposals: { items: [], totalCount: 0, olderCount: 0 },
         pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
         narrativeCard: null,
       };
+      state.objectMethodologies = [];
+      state.objectGovernanceStats = null;
       state.focusedObjectRef = returnObj.ref || null;
       state.objectEntries = [];
       state.objectEntriesLoadedRef = null;
@@ -10445,6 +10649,10 @@ async function openActorActivityInCenter(actorId, opts = {}) {
   teardownObjectNarrativeMarkdown();
   state.selectedObject = null;
   state.selectedObjectActivePeers = [];
+  state.objectMethodologies = [];
+  state.objectGovernanceStats = null;
+  state.objectGuidanceTab = "binding";
+  state.objectRulesExpanded = false;
   state.previousObject = null;
   state.objectSyncedChangeGen = -1;
   state.objectSyncedRef = null;
@@ -10596,6 +10804,10 @@ async function focusEntryInList(entryId, summaryHint = null) {
   state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
   state.focusedEntryId = entryId;
   state.selectedObject = null;
+  state.objectMethodologies = [];
+  state.objectGovernanceStats = null;
+  state.objectGuidanceTab = "binding";
+  state.objectRulesExpanded = false;
   state.focusedObjectRef = null;
   state.objectSyncedChangeGen = -1;
   state.objectSyncedRef = null;
@@ -10971,11 +11183,16 @@ async function refreshAll(opts = {}) {
           state.selectedObject = {
             ...state.selectedObject,
             rules: [],
+            methodologies: [],
+            governanceStats: null,
+            applicableGuidance: null,
             activeDecisions: { items: [], totalCount: 0 },
             recentProposals: { items: [], totalCount: 0, olderCount: 0 },
             pendingDecisions: { items: [], totalCount: 0, olderCount: 0 },
             narrativeCard: null,
           };
+          state.objectMethodologies = [];
+          state.objectGovernanceStats = null;
           state.objectEntries = [];
           state.objectEntriesLoadedRef = null;
           state.objectEntriesTotal = null;
@@ -11053,13 +11270,24 @@ async function refreshAll(opts = {}) {
           state.realmEntriesRevalidating = false;
           state.realmEntriesError = errMsg;
           state.realmSyncedChangeGen = -1;
-          if (state.brief?.middleMind?.rules?.items?.length) {
+          state.realmMethodologies = [];
+          state.realmGovernanceStats = null;
+          if (state.brief) {
             state.brief = {
               ...state.brief,
-              middleMind: {
-                ...state.brief.middleMind,
-                rules: { ...state.brief.middleMind.rules, items: [] },
-              },
+              governanceStats: null,
+              applicableGuidance: null,
+              middleMind: state.brief.middleMind
+                ? {
+                    ...state.brief.middleMind,
+                    rules: state.brief.middleMind.rules
+                      ? { ...state.brief.middleMind.rules, items: [] }
+                      : { items: [], totalCount: 0, omittedCount: 0 },
+                    realmRules: [],
+                    scopedObjectRules: [],
+                    methodologies: [],
+                  }
+                : state.brief.middleMind,
             };
           }
           if (state.activeTab === "inbox") {
@@ -11335,7 +11563,7 @@ async function submitCreateObject() {
 
 function buildStudioEntryRow(item, opts = {}) {
   const isRedacted = Boolean(item.redactedAt) || item.status === "retracted";
-  const km = kindMeta(item.extKind || item.kind);
+  const km = typeof recordKindMeta === "function" ? recordKindMeta(item) : kindMeta(item);
   const sm = statusMeta(item.status, isRedacted);
   const isSelected = state.focusedEntryId === item.id;
 
@@ -13484,71 +13712,314 @@ function buildTopbar() {
 /* ==================== Workspace Tab Sections ==================== */
 
 function buildRulesWhisperBanner(rules) {
-  if (!Array.isArray(rules) || rules.length === 0) return null;
+  const bindingRules = Array.isArray(rules) ? rules : [];
+  const briefPath = state.brief?.realm?.path;
+  const briefMatchesRealm = Boolean(
+    state.brief && (!briefPath || !state.activeRealmPath || briefPath === state.activeRealmPath),
+  );
+  const stats = state.realmGovernanceStats || (briefMatchesRealm ? (state.brief?.governanceStats || null) : null);
+  const methodologies = Array.isArray(state.realmMethodologies) && state.realmMethodologies.length > 0
+    ? state.realmMethodologies
+    : (briefMatchesRealm
+      ? (Array.isArray(state.brief?.middleMind?.methodologies)
+        ? state.brief.middleMind.methodologies
+        : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+          ? state.brief.applicableGuidance.methodologies
+          : []))
+      : []);
+  const digest = briefMatchesRealm ? (state.brief?.applicableGuidance?.digest || null) : null;
+  const realmRulesRaw = briefMatchesRealm && Array.isArray(state.brief?.middleMind?.realmRules)
+    ? state.brief.middleMind.realmRules
+    : null;
+  const scopedObjectRulesRaw = briefMatchesRealm && Array.isArray(state.brief?.middleMind?.scopedObjectRules)
+    ? state.brief.middleMind.scopedObjectRules
+    : null;
+
+  const bindingCount = typeof stats?.bindingCount === "number" ? stats.bindingCount : bindingRules.length;
+  const methodologyCount = typeof stats?.methodologyCount === "number" ? stats.methodologyCount : methodologies.length;
+  const pendingProposalsCount = typeof stats?.pendingProposalsCount === "number" ? stats.pendingProposalsCount : 0;
+  const staleProposalsCount = typeof stats?.staleProposalsCount === "number" ? stats.staleProposalsCount : 0;
+  const overBudget = Boolean(stats?.overBudget);
+  const warnings = Array.isArray(stats?.warnings) ? stats.warnings : [];
+  const hasScopedRows = Array.isArray(scopedObjectRulesRaw) && scopedObjectRulesRaw.length > 0;
+
+  if (
+    bindingCount === 0 &&
+    methodologyCount === 0 &&
+    pendingProposalsCount === 0 &&
+    !overBudget &&
+    bindingRules.length === 0 &&
+    methodologies.length === 0 &&
+    !hasScopedRows
+  ) {
+    return null;
+  }
+
+  const fmtCount = typeof fmtNum === "function" ? fmtNum : (n) => String(n);
+  const warnSep = state.lang === "zh-CN" ? "；" : "; ";
+  const summaryParts = [
+    st("governanceBinding", fmtCount(bindingCount)),
+    st("governanceMethodology", fmtCount(methodologyCount)),
+  ];
+  if (pendingProposalsCount > 0) {
+    summaryParts.push(
+      staleProposalsCount > 0
+        ? st("governancePendingStale", fmtCount(pendingProposalsCount), fmtCount(staleProposalsCount))
+        : st("governancePending", fmtCount(pendingProposalsCount)),
+    );
+  }
+  const summaryText = summaryParts.join(" · ");
+  const getToggleTitle = (expanded) => {
+    if (overBudget && warnings.length > 0) return warnings.join(warnSep);
+    return expanded ? st("governanceBannerCollapse") : st("governanceBannerExpand");
+  };
 
   const box = document.createElement("div");
-  box.className = "rules-whisper-banner" + (state.rulesBannerExpanded ? " expanded" : "");
+  box.className = "rules-whisper-banner"
+    + (state.rulesBannerExpanded ? " expanded" : "")
+    + (overBudget ? " is-over-budget" : "");
   box.dataset.ui = "rules-whisper-banner";
+  box.dataset.overBudget = overBudget ? "true" : "false";
+  if (digest) box.dataset.digest = digest;
 
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
   toggleBtn.className = "rules-whisper-toggle" + (state.rulesBannerExpanded ? " is-expanded" : "");
+  toggleBtn.dataset.ui = "governance-inventory-bar";
   toggleBtn.setAttribute("aria-expanded", String(Boolean(state.rulesBannerExpanded)));
-  toggleBtn.title = state.rulesBannerExpanded ? st("rulesBannerCollapse") : st("rulesBannerHint");
+  toggleBtn.title = getToggleTitle(Boolean(state.rulesBannerExpanded));
 
   const left = document.createElement("span");
   left.className = "rules-whisper-left";
-  left.appendChild(ICONS.kindRule(14));
+  left.appendChild(overBudget ? ICONS.alertTriangle(14) : ICONS.kindRule(14));
   const txt = document.createElement("span");
-  txt.textContent = st("rulesBannerCount", rules.length);
+  txt.className = "governance-inventory-summary";
+  txt.dataset.ui = "governance-inventory-summary";
+  txt.textContent = summaryText;
   left.appendChild(txt);
 
+  const right = document.createElement("span");
+  right.className = "rules-whisper-right";
+  if (digest) {
+    const digChip = document.createElement("span");
+    digChip.className = "governance-digest-chip";
+    digChip.dataset.ui = "governance-digest";
+    digChip.dataset.digest = digest;
+    digChip.title = st("governanceDigestLabel") + ": " + digest;
+    digChip.textContent = digest.length > 15 ? digest.slice(0, 15) : digest;
+    right.appendChild(digChip);
+  }
   const chev = document.createElement("span");
   chev.className = "rules-whisper-chev";
   chev.appendChild(ICONS.chevronRight());
+  right.appendChild(chev);
+
+  const renderRealmGovernanceBody = (panelHost, activeTab) => {
+    clearEl(panelHost);
+    if (activeTab === "methodology") {
+      if (methodologies.length === 0) {
+        const emptyEl = document.createElement("div");
+        emptyEl.className = "governance-empty-hint";
+        emptyEl.dataset.ui = "governance-methodology-empty";
+        emptyEl.textContent = st("methodologyEmpty");
+        panelHost.appendChild(emptyEl);
+        return;
+      }
+      const mList = document.createElement("div");
+      mList.className = "governance-methodology-list";
+      for (const m of methodologies) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "rule-row compact methodology-row" + (state.focusedEntryId === m.id ? " selected" : "");
+        row.dataset.ui = "methodology-row";
+        row.dataset.methodologyId = m.id;
+        row.dataset.listEntryId = m.id;
+        row.title = st("methodologyOpenHint");
+
+        const ico = document.createElement("span");
+        ico.className = "methodology-row-icon";
+        ico.appendChild(ICONS.kindMethodology(14));
+
+        const title = document.createElement("span");
+        title.className = "rule-title";
+        title.textContent = String(m.title || m.id);
+
+        const origin = document.createElement("span");
+        origin.className = "origin-tag";
+        origin.textContent = String(m.sourceRef || m.realmPath || "");
+
+        row.appendChild(ico);
+        row.appendChild(title);
+        row.appendChild(origin);
+        row.addEventListener("click", () => { void openEntryInCenter(m.id); });
+        mList.appendChild(row);
+      }
+      panelHost.appendChild(mList);
+      return;
+    }
+
+    const useClassified = Boolean(realmRulesRaw || scopedObjectRulesRaw);
+    const groups = useClassified
+      ? [
+          {
+            key: "inherited",
+            label: st("ruleGroupRealmInherited"),
+            items: (realmRulesRaw || []).filter((r) => r.inherited),
+          },
+          {
+            key: "own",
+            label: st("ruleGroupRealmOwn"),
+            items: (realmRulesRaw || []).filter((r) => !r.inherited),
+          },
+          {
+            key: "scoped",
+            label: st("ruleGroupRealmScoped"),
+            items: scopedObjectRulesRaw || [],
+          },
+        ]
+      : [
+          {
+            key: "inherited",
+            label: st("ruleGroupRealmInherited"),
+            items: bindingRules.filter((r) => r.inherited),
+          },
+          {
+            key: "own",
+            label: st("ruleGroupRealmOwn"),
+            items: bindingRules.filter((r) => !r.inherited),
+          },
+        ];
+
+    const nonEmptyGroups = groups.filter((g) => g.items.length > 0);
+    if (nonEmptyGroups.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "governance-empty-hint";
+      emptyEl.dataset.ui = "governance-binding-empty";
+      emptyEl.textContent = st("bindingRulesEmpty");
+      panelHost.appendChild(emptyEl);
+      return;
+    }
+
+    let ruleIdx = 0;
+    const showGroupHeaders = nonEmptyGroups.length > 1 || nonEmptyGroups[0].key === "scoped";
+    for (const grp of nonEmptyGroups) {
+      const gWrap = document.createElement("div");
+      gWrap.className = "object-rules-group";
+      gWrap.dataset.ruleGroup = grp.key;
+
+      if (showGroupHeaders) {
+        const gHead = document.createElement("div");
+        gHead.className = "object-rules-group-head";
+        gHead.textContent = grp.label + " (" + grp.items.length + ")";
+        gWrap.appendChild(gHead);
+      }
+
+      const gList = document.createElement("div");
+      gList.className = "object-rules-group-list";
+      for (const rule of grp.items) {
+        ruleIdx += 1;
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "rule-row compact" + (state.focusedEntryId === rule.id ? " selected" : "");
+        row.dataset.ruleId = rule.id;
+        row.dataset.listEntryId = rule.id;
+
+        const num = document.createElement("span");
+        num.className = "rule-idx";
+        num.textContent = String(ruleIdx);
+
+        const title = document.createElement("span");
+        title.className = "rule-title";
+        title.textContent = String(rule.title || rule.id);
+
+        const origin = document.createElement("span");
+        origin.className = "origin-tag";
+        if (Array.isArray(rule.objectRefs) && rule.objectRefs.length > 0) {
+          origin.textContent = rule.objectRefs.join(", ");
+        } else if (Array.isArray(rule.scopedObjectRefs) && rule.scopedObjectRefs.length > 0) {
+          origin.textContent = rule.scopedObjectRefs.join(", ");
+        } else {
+          origin.textContent = rule.realmPath || (rule.inherited ? st("ruleInherited") : st("ruleLocal"));
+        }
+
+        row.appendChild(num);
+        row.appendChild(title);
+        row.appendChild(origin);
+        row.addEventListener("click", () => { void openEntryInCenter(rule.id); });
+        gList.appendChild(row);
+      }
+      gWrap.appendChild(gList);
+      panelHost.appendChild(gWrap);
+    }
+  };
 
   const buildRulesListEl = () => {
     const list = document.createElement("div");
     list.className = "rules-whisper-list";
-    rules.forEach((rule, idx) => {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "rule-row compact" + (state.focusedEntryId === rule.id ? " selected" : "");
-      row.dataset.ruleId = rule.id;
-      row.dataset.listEntryId = rule.id;
+    list.dataset.ui = "realm-governance-panel";
 
-      const num = document.createElement("span");
-      num.className = "rule-idx";
-      num.textContent = String(idx + 1);
+    const tabsBar = document.createElement("div");
+    tabsBar.className = "governance-tabs-bar";
 
-      const title = document.createElement("span");
-      title.className = "rule-title";
-      title.textContent = rule.title;
+    const seg = document.createElement("div");
+    seg.className = "governance-tabs";
+    seg.dataset.ui = "governance-tabs";
+    seg.setAttribute("role", "tablist");
+    seg.setAttribute("aria-label", st("governanceTabsLabel"));
 
-      const origin = document.createElement("span");
-      origin.className = "origin-tag";
-      origin.textContent = rule.inherited ? st("ruleInherited") : st("ruleLocal");
+    const currentTab = state.realmGuidanceTab === "methodology" ? "methodology" : "binding";
+    const tabButtons = [];
+    const tabSpecs = [
+      { key: "binding", label: st("bindingRulesTab") + " (" + fmtCount(bindingCount) + ")" },
+      { key: "methodology", label: st("methodologiesTab") + " (" + fmtCount(methodologyCount) + ")" },
+    ];
 
-      row.appendChild(num);
-      row.appendChild(title);
-      row.appendChild(origin);
-      row.addEventListener("click", () => { void openEntryInCenter(rule.id); });
-      list.appendChild(row);
-    });
+    const panelHost = document.createElement("div");
+    panelHost.className = "governance-tab-panel";
+    panelHost.dataset.ui = "governance-tab-panel";
+    panelHost.setAttribute("role", "tabpanel");
+
+    for (const spec of tabSpecs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "governance-tab-btn" + (currentTab === spec.key ? " active" : "");
+      btn.dataset.tab = spec.key;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(currentTab === spec.key));
+      btn.textContent = spec.label;
+      btn.addEventListener("click", () => {
+        if (state.realmGuidanceTab === spec.key) return;
+        state.realmGuidanceTab = spec.key;
+        for (const tb of tabButtons) {
+          const isAct = tb.dataset.tab === spec.key;
+          tb.classList.toggle("active", isAct);
+          tb.setAttribute("aria-selected", String(isAct));
+        }
+        renderRealmGovernanceBody(panelHost, spec.key);
+      });
+      tabButtons.push(btn);
+      seg.appendChild(btn);
+    }
+
+    tabsBar.appendChild(seg);
+    list.appendChild(tabsBar);
+
+    renderRealmGovernanceBody(panelHost, currentTab);
+    list.appendChild(panelHost);
     return list;
   };
 
   let listEl = null;
 
   toggleBtn.appendChild(left);
-  toggleBtn.appendChild(chev);
+  toggleBtn.appendChild(right);
   toggleBtn.addEventListener("click", () => {
     state.rulesBannerExpanded = !state.rulesBannerExpanded;
     const expanded = Boolean(state.rulesBannerExpanded);
     box.classList.toggle("expanded", expanded);
     toggleBtn.classList.toggle("is-expanded", expanded);
     toggleBtn.setAttribute("aria-expanded", String(expanded));
-    toggleBtn.title = expanded ? st("rulesBannerCollapse") : st("rulesBannerHint");
+    toggleBtn.title = getToggleTitle(expanded);
     if (expanded) {
       if (listEl) {
         box.removeChild(listEl);
@@ -13577,7 +14048,44 @@ function buildRulesSection(rules) {
   sec.className = "content-section";
   sec.dataset.section = "rules";
 
-  if (rules.length === 0) {
+  const bindingRules = Array.isArray(rules) ? rules : [];
+  const briefPath = state.brief?.realm?.path;
+  const briefMatchesRealm = Boolean(
+    state.brief && (!briefPath || !state.activeRealmPath || briefPath === state.activeRealmPath),
+  );
+  const stats = state.realmGovernanceStats || (briefMatchesRealm ? (state.brief?.governanceStats || null) : null);
+  const methodologies = Array.isArray(state.realmMethodologies) && state.realmMethodologies.length > 0
+    ? state.realmMethodologies
+    : (briefMatchesRealm
+      ? (Array.isArray(state.brief?.middleMind?.methodologies)
+        ? state.brief.middleMind.methodologies
+        : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+          ? state.brief.applicableGuidance.methodologies
+          : []))
+      : []);
+  const digest = briefMatchesRealm ? (state.brief?.applicableGuidance?.digest || null) : null;
+  const realmRulesRaw = briefMatchesRealm && Array.isArray(state.brief?.middleMind?.realmRules)
+    ? state.brief.middleMind.realmRules
+    : null;
+  const scopedObjectRulesRaw = briefMatchesRealm && Array.isArray(state.brief?.middleMind?.scopedObjectRules)
+    ? state.brief.middleMind.scopedObjectRules
+    : null;
+
+  const bindingCount = typeof stats?.bindingCount === "number" ? stats.bindingCount : bindingRules.length;
+  const methodologyCount = typeof stats?.methodologyCount === "number" ? stats.methodologyCount : methodologies.length;
+  const pendingProposalsCount = typeof stats?.pendingProposalsCount === "number" ? stats.pendingProposalsCount : 0;
+  const staleProposalsCount = typeof stats?.staleProposalsCount === "number" ? stats.staleProposalsCount : 0;
+  const overBudget = Boolean(stats?.overBudget);
+  const warnings = Array.isArray(stats?.warnings) ? stats.warnings : [];
+
+  if (
+    bindingRules.length === 0 &&
+    methodologies.length === 0 &&
+    bindingCount === 0 &&
+    methodologyCount === 0 &&
+    pendingProposalsCount === 0 &&
+    !overBudget
+  ) {
     const empty = document.createElement("div");
     empty.className = "teaching-empty";
     empty.dataset.ui = "empty-rules";
@@ -13607,35 +14115,210 @@ function buildRulesSection(rules) {
     return sec;
   }
 
-  const list = document.createElement("div");
-  list.className = "rule-list";
-  rules.forEach((rule, idx) => {
-    const row = document.createElement("button");
-    row.type = "button";
-    const isFocused = state.focusedEntryId === rule.id;
-    row.className = "rule-row" + (isFocused ? " selected" : "");
-    row.dataset.ruleId = rule.id;
-    row.dataset.listEntryId = rule.id;
+  const fmtCount = typeof fmtNum === "function" ? fmtNum : (n) => String(n);
+  const warnSep = state.lang === "zh-CN" ? "；" : "; ";
+  const summaryParts = [
+    st("governanceBinding", fmtCount(bindingCount)),
+    st("governanceMethodology", fmtCount(methodologyCount)),
+  ];
+  if (pendingProposalsCount > 0) {
+    summaryParts.push(
+      staleProposalsCount > 0
+        ? st("governancePendingStale", fmtCount(pendingProposalsCount), fmtCount(staleProposalsCount))
+        : st("governancePending", fmtCount(pendingProposalsCount)),
+    );
+  }
 
-    const num = document.createElement("span");
-    num.className = "rule-idx";
-    num.textContent = String(idx + 1);
+  const invBar = document.createElement("div");
+  invBar.className = "governance-section-bar" + (overBudget ? " is-over-budget" : "");
+  invBar.dataset.ui = "realm-rules-inventory-bar";
+  invBar.dataset.overBudget = overBudget ? "true" : "false";
+  if (overBudget && warnings.length > 0) {
+    invBar.title = warnings.join(warnSep);
+  }
 
-    const title = document.createElement("span");
-    title.className = "rule-title";
-    title.textContent = rule.title;
+  const invLeft = document.createElement("span");
+  invLeft.className = "rules-whisper-left";
+  invLeft.appendChild(overBudget ? ICONS.alertTriangle(14) : ICONS.kindRule(14));
+  const invSummary = document.createElement("span");
+  invSummary.className = "governance-inventory-summary";
+  invSummary.dataset.ui = "governance-inventory-summary";
+  invSummary.textContent = summaryParts.join(" · ");
+  invLeft.appendChild(invSummary);
+  invBar.appendChild(invLeft);
 
-    const origin = document.createElement("span");
-    origin.className = "origin-tag";
-    origin.textContent = rule.inherited ? st("ruleInherited") : st("ruleLocal");
+  if (digest) {
+    const digChip = document.createElement("span");
+    digChip.className = "governance-digest-chip is-visible";
+    digChip.dataset.ui = "governance-digest";
+    digChip.dataset.digest = digest;
+    digChip.title = st("governanceDigestLabel") + ": " + digest;
+    digChip.textContent = digest.length > 15 ? digest.slice(0, 15) : digest;
+    invBar.appendChild(digChip);
+  }
+  sec.appendChild(invBar);
 
-    row.appendChild(num);
-    row.appendChild(title);
-    row.appendChild(origin);
-    row.addEventListener("click", () => { void openEntryInCenter(rule.id); });
-    list.appendChild(row);
-  });
-  sec.appendChild(list);
+  const tabsBar = document.createElement("div");
+  tabsBar.className = "governance-tabs-bar is-section";
+  const seg = document.createElement("div");
+  seg.className = "governance-tabs";
+  seg.dataset.ui = "governance-tabs";
+  seg.setAttribute("role", "tablist");
+  seg.setAttribute("aria-label", st("governanceTabsLabel"));
+
+  const currentTab = state.realmGuidanceTab === "methodology" ? "methodology" : "binding";
+  const panelHost = document.createElement("div");
+  panelHost.className = "governance-tab-panel";
+  panelHost.dataset.ui = "governance-tab-panel";
+  panelHost.setAttribute("role", "tabpanel");
+
+  const renderSectionTab = (activeTab) => {
+    clearEl(panelHost);
+    if (activeTab === "methodology") {
+      if (methodologies.length === 0) {
+        const emptyEl = document.createElement("div");
+        emptyEl.className = "governance-empty-hint";
+        emptyEl.dataset.ui = "governance-methodology-empty";
+        emptyEl.textContent = st("methodologyEmpty");
+        panelHost.appendChild(emptyEl);
+        return;
+      }
+      const list = document.createElement("div");
+      list.className = "rule-list governance-methodology-list";
+      for (const m of methodologies) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "rule-row methodology-row" + (state.focusedEntryId === m.id ? " selected" : "");
+        row.dataset.ui = "methodology-row";
+        row.dataset.methodologyId = m.id;
+        row.dataset.listEntryId = m.id;
+        row.title = st("methodologyOpenHint");
+
+        const ico = document.createElement("span");
+        ico.className = "methodology-row-icon";
+        ico.appendChild(ICONS.kindMethodology(14));
+
+        const title = document.createElement("span");
+        title.className = "rule-title";
+        title.textContent = String(m.title || m.id);
+
+        const origin = document.createElement("span");
+        origin.className = "origin-tag";
+        origin.textContent = String(m.sourceRef || m.realmPath || "");
+
+        row.appendChild(ico);
+        row.appendChild(title);
+        row.appendChild(origin);
+        row.addEventListener("click", () => { void openEntryInCenter(m.id); });
+        list.appendChild(row);
+      }
+      panelHost.appendChild(list);
+      return;
+    }
+
+    const useClassified = Boolean(realmRulesRaw || scopedObjectRulesRaw);
+    const groups = useClassified
+      ? [
+          { key: "inherited", label: st("ruleGroupRealmInherited"), items: (realmRulesRaw || []).filter((r) => r.inherited) },
+          { key: "own", label: st("ruleGroupRealmOwn"), items: (realmRulesRaw || []).filter((r) => !r.inherited) },
+          { key: "scoped", label: st("ruleGroupRealmScoped"), items: scopedObjectRulesRaw || [] },
+        ]
+      : [
+          { key: "inherited", label: st("ruleGroupRealmInherited"), items: bindingRules.filter((r) => r.inherited) },
+          { key: "own", label: st("ruleGroupRealmOwn"), items: bindingRules.filter((r) => !r.inherited) },
+        ];
+    const nonEmptyGroups = groups.filter((g) => g.items.length > 0);
+    if (nonEmptyGroups.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "governance-empty-hint";
+      emptyEl.dataset.ui = "governance-binding-empty";
+      emptyEl.textContent = st("bindingRulesEmpty");
+      panelHost.appendChild(emptyEl);
+      return;
+    }
+
+    let ruleIdx = 0;
+    const showGroupHeaders = nonEmptyGroups.length > 1 || nonEmptyGroups[0].key === "scoped";
+    for (const grp of nonEmptyGroups) {
+      const gWrap = document.createElement("div");
+      gWrap.className = "governance-rule-group";
+      gWrap.dataset.ruleGroup = grp.key;
+      if (showGroupHeaders) {
+        const gHead = document.createElement("div");
+        gHead.className = "object-rules-group-head";
+        gHead.textContent = grp.label + " (" + grp.items.length + ")";
+        gWrap.appendChild(gHead);
+      }
+      const list = document.createElement("div");
+      list.className = "rule-list";
+      for (const rule of grp.items) {
+        ruleIdx += 1;
+        const row = document.createElement("button");
+        row.type = "button";
+        const isFocused = state.focusedEntryId === rule.id;
+        row.className = "rule-row" + (isFocused ? " selected" : "");
+        row.dataset.ruleId = rule.id;
+        row.dataset.listEntryId = rule.id;
+
+        const num = document.createElement("span");
+        num.className = "rule-idx";
+        num.textContent = String(ruleIdx);
+
+        const title = document.createElement("span");
+        title.className = "rule-title";
+        title.textContent = String(rule.title || rule.id);
+
+        const origin = document.createElement("span");
+        origin.className = "origin-tag";
+        if (Array.isArray(rule.objectRefs) && rule.objectRefs.length > 0) {
+          origin.textContent = rule.objectRefs.join(", ");
+        } else if (Array.isArray(rule.scopedObjectRefs) && rule.scopedObjectRefs.length > 0) {
+          origin.textContent = rule.scopedObjectRefs.join(", ");
+        } else {
+          origin.textContent = rule.realmPath || (rule.inherited ? st("ruleInherited") : st("ruleLocal"));
+        }
+
+        row.appendChild(num);
+        row.appendChild(title);
+        row.appendChild(origin);
+        row.addEventListener("click", () => { void openEntryInCenter(rule.id); });
+        list.appendChild(row);
+      }
+      gWrap.appendChild(list);
+      panelHost.appendChild(gWrap);
+    }
+  };
+
+  const tabButtons = [];
+  for (const spec of [
+    { key: "binding", label: st("bindingRulesTab") + " (" + fmtCount(bindingCount) + ")" },
+    { key: "methodology", label: st("methodologiesTab") + " (" + fmtCount(methodologyCount) + ")" },
+  ]) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "governance-tab-btn" + (currentTab === spec.key ? " active" : "");
+    btn.dataset.tab = spec.key;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(currentTab === spec.key));
+    btn.textContent = spec.label;
+    btn.addEventListener("click", () => {
+      if (state.realmGuidanceTab === spec.key) return;
+      state.realmGuidanceTab = spec.key;
+      for (const tb of tabButtons) {
+        const isAct = tb.dataset.tab === spec.key;
+        tb.classList.toggle("active", isAct);
+        tb.setAttribute("aria-selected", String(isAct));
+      }
+      renderSectionTab(spec.key);
+    });
+    tabButtons.push(btn);
+    seg.appendChild(btn);
+  }
+  tabsBar.appendChild(seg);
+  sec.appendChild(tabsBar);
+
+  renderSectionTab(currentTab);
+  sec.appendChild(panelHost);
   return sec;
 }
 
@@ -14150,7 +14833,7 @@ function buildEntriesSection(rules, rc) {
     sec.appendChild(rulesBanner);
   }
 
-  const allNonRuleEntries = state.realmEntries.filter((x) => x.kind !== "rule");
+  const allNonRuleEntries = state.realmEntries.filter((x) => !isRuleAsset(x));
   const subtreeConclusions = rc.subtreeConclusions ?? 0;
   const childRealmsCount = rc.childRealmsCount ?? 0;
   const hasAnyEntries = allNonRuleEntries.length > 0;
@@ -14546,7 +15229,7 @@ function buildEntriesSection(rules, rc) {
       return;
     }
 
-    const liveNonRuleEntries = (state.realmEntries || []).filter((x) => x.kind !== "rule");
+    const liveNonRuleEntries = (state.realmEntries || []).filter((x) => !isRuleAsset(x));
     const liveHasAnyEntries = liveNonRuleEntries.length > 0;
     const liveHasActiveFilter =
       (state.entryKindFilter || "all") !== "all" ||
@@ -14658,7 +15341,7 @@ function buildEntriesSection(rules, rc) {
         renderEntriesList(true, { preserveScroll: true, prevScrollTop: lockedScrollTop });
         const tabCnt = document.querySelector('.tab-btn[data-tab="entries"] .tab-count');
         if (tabCnt) {
-          const nonRuleCount = state.realmEntries.filter((x) => x.kind !== "rule").length;
+          const nonRuleCount = state.realmEntries.filter((x) => !isRuleAsset(x)).length;
           const nextTabCount = Math.max(
             state.brief?.buckets?.conclusions ?? rc.directConclusions ?? 0,
             nonRuleCount,
@@ -14734,7 +15417,7 @@ function buildEntriesSection(rules, rc) {
     if (filterGroupEl) {
       const livePresent = new Set(
         (state.realmEntries || [])
-          .filter((x) => x.kind !== "rule")
+          .filter((x) => !isRuleAsset(x))
           .map((x) => String(x.kind || "").toLowerCase())
           .filter(Boolean),
       );
@@ -15127,7 +15810,7 @@ function buildDocumentReader() {
 
   const e = state.openEntry;
   const isRedacted = Boolean(e.redactedAt) || e.status === "retracted";
-  const km = kindMeta(e.extKind || e.kind);
+  const km = typeof recordKindMeta === "function" ? recordKindMeta(e) : kindMeta(e);
   const sm = statusMeta(e.status, isRedacted);
   const rawBody = isRedacted
     ? st("redactedBody")
@@ -15377,7 +16060,7 @@ function buildDocumentReader() {
   }
   const readerObjChips = !isRedacted ? getEntryObjectChips(e) : [];
   const linkedObjChipsCount = Array.isArray(e.objectRefs) ? e.objectRefs.length : 0;
-  const isRuleOrThing = e.kind === "rule" || e.kind === "thing";
+  const isRuleOrThing = isRuleAsset(e) || e.kind === "thing";
   const canEditEntryObjects = !isRuleOrThing && isPulseRealmWritable(e.realmPath || state.activeRealmPath);
   if (!isRedacted && (readerObjChips.length > 0 || e.aboutExplicitNone || !isRuleOrThing)) {
     const chipsWrap = document.createElement("span");
@@ -15616,9 +16299,29 @@ function getObjectActivePeers(card) {
 function buildObjectSignalBarEl(card, opts = {}) {
   if (!card) return null;
   const rules = Array.isArray(card.rules) ? card.rules : [];
+  const cardMatchesState = Boolean(state.selectedObject && state.selectedObject.ref === card.ref);
+  const stats = card.governanceStats || (cardMatchesState ? state.objectGovernanceStats : null) || null;
+  const methodologies = Array.isArray(card.methodologies)
+    ? card.methodologies
+    : (Array.isArray(card.applicableGuidance?.methodologies)
+      ? card.applicableGuidance.methodologies
+      : (cardMatchesState && Array.isArray(state.objectMethodologies) ? state.objectMethodologies : []));
+  const bindingCount = typeof stats?.bindingCount === "number" ? stats.bindingCount : rules.length;
+  const methodologyCount = typeof stats?.methodologyCount === "number" ? stats.methodologyCount : methodologies.length;
+  const pendingProposalsCount = typeof stats?.pendingProposalsCount === "number" ? stats.pendingProposalsCount : 0;
+  const staleProposalsCount = typeof stats?.staleProposalsCount === "number" ? stats.staleProposalsCount : 0;
+  const overBudget = Boolean(stats?.overBudget);
+  const warnings = Array.isArray(stats?.warnings) ? stats.warnings : [];
+  const hasGovernance =
+    bindingCount > 0 ||
+    methodologyCount > 0 ||
+    pendingProposalsCount > 0 ||
+    overBudget ||
+    rules.length > 0 ||
+    methodologies.length > 0;
   const objectPeers = getObjectActivePeers(card);
   const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
-  if (rules.length === 0 && objectPeers.length === 0 && mentionsCount === 0) {
+  if (!hasGovernance && objectPeers.length === 0 && mentionsCount === 0) {
     return null;
   }
 
@@ -15627,22 +16330,40 @@ function buildObjectSignalBarEl(card, opts = {}) {
   signalBar.dataset.ui = "object-signal-bar";
   signalBar.setAttribute("role", "toolbar");
 
-  if (rules.length > 0) {
+  if (hasGovernance) {
+    const warnSep = state.lang === "zh-CN" ? "；" : "; ";
+    const summaryParts = [
+      st("governanceBinding", fmtNum(bindingCount)),
+      st("governanceMethodology", fmtNum(methodologyCount)),
+    ];
+    if (pendingProposalsCount > 0) {
+      summaryParts.push(
+        staleProposalsCount > 0
+          ? st("governancePendingStale", fmtNum(pendingProposalsCount), fmtNum(staleProposalsCount))
+          : st("governancePending", fmtNum(pendingProposalsCount)),
+      );
+    }
+    const getGovTitle = (expanded) => {
+      if (overBudget && warnings.length > 0) return warnings.join(warnSep);
+      return expanded ? st("governanceBannerCollapse") : st("governanceBannerExpand");
+    };
+
     const rulesBtn = document.createElement("button");
     rulesBtn.type = "button";
-    rulesBtn.className = "signal-pill" + (state.objectRulesExpanded ? " active" : "");
+    rulesBtn.className = "signal-pill governance-inventory-pill"
+      + (state.objectRulesExpanded ? " active" : "")
+      + (overBudget ? " is-over-budget" : "");
     rulesBtn.dataset.ui = "signal-rules-btn";
+    rulesBtn.dataset.governanceBar = "object";
+    rulesBtn.dataset.overBudget = overBudget ? "true" : "false";
     rulesBtn.setAttribute("aria-expanded", String(Boolean(state.objectRulesExpanded)));
-    rulesBtn.appendChild(ICONS.kindRule(14));
-    const lbl = document.createElement("span");
-    lbl.className = "signal-pill-label";
-    lbl.textContent = st("signalRules");
-    rulesBtn.appendChild(lbl);
-    const cnt = document.createElement("span");
-    cnt.className = "signal-pill-count";
-    cnt.dataset.ui = "signal-rules-count";
-    cnt.textContent = fmtNum(rules.length);
-    rulesBtn.appendChild(cnt);
+    rulesBtn.title = getGovTitle(Boolean(state.objectRulesExpanded));
+    rulesBtn.appendChild(overBudget ? ICONS.alertTriangle(14) : ICONS.kindRule(14));
+    const summaryEl = document.createElement("span");
+    summaryEl.className = "signal-pill-label governance-inventory-summary";
+    summaryEl.dataset.ui = "governance-inventory-summary";
+    summaryEl.textContent = summaryParts.join(" · ");
+    rulesBtn.appendChild(summaryEl);
     const chev = document.createElement("span");
     chev.className = "signal-pill-chev";
     chev.appendChild(state.objectRulesExpanded ? ICONS.chevronDown() : ICONS.chevronRight());
@@ -15652,6 +16373,7 @@ function buildObjectSignalBarEl(card, opts = {}) {
       const expanded = Boolean(state.objectRulesExpanded);
       rulesBtn.classList.toggle("active", expanded);
       rulesBtn.setAttribute("aria-expanded", String(expanded));
+      rulesBtn.title = getGovTitle(expanded);
       clearEl(chev);
       chev.appendChild(expanded ? ICONS.chevronDown() : ICONS.chevronRight());
       if (opts && typeof opts.onToggleRules === "function") {
@@ -15792,7 +16514,9 @@ function buildObjectPeersPanelEl(card) {
 }
 
 function buildObjectBriefSummaryRow(item, kindFallback) {
-  const km = kindMeta(item.kind || kindFallback);
+  const km = typeof recordKindMeta === "function"
+    ? recordKindMeta(item, kindFallback)
+    : kindMeta(item && (item.kind || item.guidanceKind) ? item : kindFallback);
   const row = document.createElement("button");
   row.type = "button";
   row.className = "object-brief-row";
@@ -15957,6 +16681,23 @@ function buildObjectPage() {
 
   // 2. Single-Row Linear SVG Signal Bar (V5: zero count-0 items, V6: zero inventory numbers, V7: exact untruncated rules)
   const rules = Array.isArray(card.rules) ? card.rules : [];
+  const objStats = card.governanceStats || state.objectGovernanceStats || null;
+  const objMethodologies = Array.isArray(card.methodologies)
+    ? card.methodologies
+    : (Array.isArray(card.applicableGuidance?.methodologies)
+      ? card.applicableGuidance.methodologies
+      : (Array.isArray(state.objectMethodologies) ? state.objectMethodologies : []));
+  const objDigest = card.applicableGuidance?.digest || null;
+  const objBindingCount = typeof objStats?.bindingCount === "number" ? objStats.bindingCount : rules.length;
+  const objMethodologyCount = typeof objStats?.methodologyCount === "number" ? objStats.methodologyCount : objMethodologies.length;
+  const objOverBudget = Boolean(objStats?.overBudget);
+  const hasAnyObjGovernance =
+    rules.length > 0 ||
+    objMethodologies.length > 0 ||
+    objBindingCount > 0 ||
+    objMethodologyCount > 0 ||
+    (typeof objStats?.pendingProposalsCount === "number" && objStats.pendingProposalsCount > 0) ||
+    objOverBudget;
   const proposalSummary = card.recentProposals || card.pendingDecisions || {};
   const recentProposalItems = Array.isArray(proposalSummary.items) ? proposalSummary.items : [];
   const recentProposalTotal = typeof proposalSummary.totalCount === "number"
@@ -15975,29 +16716,65 @@ function buildObjectPage() {
   const objectPeers = getObjectActivePeers(card);
   const mentionsCount = typeof card.unfiledMentionsCount === "number" ? card.unfiledMentionsCount : 0;
 
-  // Expandable Untruncated Rules Drawer host (in-place toggle, zero full render)
+  // Expandable Untruncated Rules & Methodologies Drawer host (in-place toggle, zero full render)
   const objectRulesHost = document.createElement("div");
   objectRulesHost.dataset.ui = "object-rules-host";
 
-  const renderObjectRulesPanel = (animateOpen = false) => {
-    clearEl(objectRulesHost);
-    if (!state.objectRulesExpanded || rules.length === 0) {
-      objectRulesHost.hidden = true;
+  const renderObjectGovernanceBody = (panelHost, activeTab) => {
+    clearEl(panelHost);
+    if (activeTab === "methodology") {
+      if (objMethodologies.length === 0) {
+        const emptyEl = document.createElement("div");
+        emptyEl.className = "governance-empty-hint";
+        emptyEl.dataset.ui = "governance-methodology-empty";
+        emptyEl.textContent = st("methodologyEmpty");
+        panelHost.appendChild(emptyEl);
+        return;
+      }
+      const mList = document.createElement("div");
+      mList.className = "object-rules-group-list governance-methodology-list";
+      for (const m of objMethodologies) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "rule-row compact methodology-row";
+        row.dataset.ui = "methodology-row";
+        row.dataset.methodologyId = m.id;
+        row.title = st("methodologyOpenHint");
+
+        const ico = document.createElement("span");
+        ico.className = "methodology-row-icon";
+        ico.appendChild(ICONS.kindMethodology(14));
+
+        const title = document.createElement("span");
+        title.className = "rule-title";
+        title.textContent = String(m.title || m.id);
+
+        const src = document.createElement("span");
+        src.className = "origin-tag";
+        src.textContent = String(m.sourceRef || m.realmPath || "");
+
+        row.appendChild(ico);
+        row.appendChild(title);
+        row.appendChild(src);
+        row.addEventListener("click", () => {
+          void openEntryInCenter(m.id, { fromObject: true });
+        });
+        mList.appendChild(row);
+      }
+      panelHost.appendChild(mList);
       return;
     }
-    objectRulesHost.hidden = false;
-    const rulesPanel = document.createElement("section");
-    rulesPanel.className = "object-rules-panel" + (animateOpen ? " meru-panel-enter" : "");
-    rulesPanel.dataset.ui = "object-rules-panel";
 
     const groups = [
-      { key: "realm", label: st("ruleGroupWall"), tooltip: st("ruleGroupWallTooltip"), items: rules.filter((r) => r.scopeSource === "realm") },
-      { key: "object", label: st("ruleGroupObject"), tooltip: st("ruleGroupObjectTooltip"), items: rules.filter((r) => r.scopeSource === "object") },
-      { key: "with", label: st("ruleGroupWith"), tooltip: st("ruleGroupWithTooltip"), items: rules.filter((r) => r.scopeSource === "with") },
+      { key: "realm", label: st("ruleGroupWall"), tooltip: st("ruleGroupWallTooltip"), items: rules.filter((r) => (r.scopeSource || r.source || "realm") === "realm") },
+      { key: "object", label: st("ruleGroupObject"), tooltip: st("ruleGroupObjectTooltip"), items: rules.filter((r) => (r.scopeSource || r.source) === "object") },
+      { key: "with", label: st("ruleGroupWith"), tooltip: st("ruleGroupWithTooltip"), items: rules.filter((r) => (r.scopeSource || r.source) === "with") },
     ];
     let ruleIdx = 0;
+    let renderedAnyGroup = false;
     for (const grp of groups) {
       if (grp.items.length === 0) continue;
+      renderedAnyGroup = true;
       const gWrap = document.createElement("div");
       gWrap.className = "object-rules-group";
       gWrap.dataset.ruleGroup = grp.key;
@@ -16040,8 +16817,85 @@ function buildObjectPage() {
         gList.appendChild(row);
       }
       gWrap.appendChild(gList);
-      rulesPanel.appendChild(gWrap);
+      panelHost.appendChild(gWrap);
     }
+    if (!renderedAnyGroup) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "governance-empty-hint";
+      emptyEl.dataset.ui = "governance-binding-empty";
+      emptyEl.textContent = st("bindingRulesEmpty");
+      panelHost.appendChild(emptyEl);
+    }
+  };
+
+  const renderObjectRulesPanel = (animateOpen = false) => {
+    clearEl(objectRulesHost);
+    if (!state.objectRulesExpanded || !hasAnyObjGovernance) {
+      objectRulesHost.hidden = true;
+      return;
+    }
+    objectRulesHost.hidden = false;
+    const rulesPanel = document.createElement("section");
+    rulesPanel.className = "object-rules-panel"
+      + (animateOpen ? " meru-panel-enter" : "")
+      + (objOverBudget ? " is-over-budget" : "");
+    rulesPanel.dataset.ui = "object-rules-panel";
+
+    const tabsBar = document.createElement("div");
+    tabsBar.className = "governance-tabs-bar";
+
+    const seg = document.createElement("div");
+    seg.className = "governance-tabs";
+    seg.dataset.ui = "governance-tabs";
+    seg.setAttribute("role", "tablist");
+    seg.setAttribute("aria-label", st("governanceTabsLabel"));
+
+    const currentTab = state.objectGuidanceTab === "methodology" ? "methodology" : "binding";
+    const panelHost = document.createElement("div");
+    panelHost.className = "governance-tab-panel";
+    panelHost.dataset.ui = "governance-tab-panel";
+    panelHost.setAttribute("role", "tabpanel");
+
+    const tabButtons = [];
+    for (const spec of [
+      { key: "binding", label: st("bindingRulesTab") + " (" + fmtNum(objBindingCount) + ")" },
+      { key: "methodology", label: st("methodologiesTab") + " (" + fmtNum(objMethodologyCount) + ")" },
+    ]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "governance-tab-btn" + (currentTab === spec.key ? " active" : "");
+      btn.dataset.tab = spec.key;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(currentTab === spec.key));
+      btn.textContent = spec.label;
+      btn.addEventListener("click", () => {
+        if (state.objectGuidanceTab === spec.key) return;
+        state.objectGuidanceTab = spec.key;
+        for (const tb of tabButtons) {
+          const isAct = tb.dataset.tab === spec.key;
+          tb.classList.toggle("active", isAct);
+          tb.setAttribute("aria-selected", String(isAct));
+        }
+        renderObjectGovernanceBody(panelHost, spec.key);
+      });
+      tabButtons.push(btn);
+      seg.appendChild(btn);
+    }
+    tabsBar.appendChild(seg);
+
+    if (objDigest) {
+      const digChip = document.createElement("span");
+      digChip.className = "governance-digest-chip is-visible";
+      digChip.dataset.ui = "governance-digest";
+      digChip.dataset.digest = objDigest;
+      digChip.title = st("governanceDigestLabel") + ": " + objDigest;
+      digChip.textContent = objDigest.length > 15 ? objDigest.slice(0, 15) : objDigest;
+      tabsBar.appendChild(digChip);
+    }
+
+    rulesPanel.appendChild(tabsBar);
+    renderObjectGovernanceBody(panelHost, currentTab);
+    rulesPanel.appendChild(panelHost);
     objectRulesHost.appendChild(rulesPanel);
   };
   objectRulesHost._syncRulesPanel = renderObjectRulesPanel;
@@ -16112,7 +16966,7 @@ function buildObjectPage() {
       const mList = document.createElement("div");
       mList.className = "object-mentions-list";
       for (const item of state.objectMentionsItems) {
-        const km = kindMeta(item.extKind || item.kind);
+        const km = typeof recordKindMeta === "function" ? recordKindMeta(item) : kindMeta(item);
         const itemSt = state.objectMentionsItemStatus.get(item.id) || null;
 
         const row = document.createElement("div");
@@ -16216,6 +17070,12 @@ function buildObjectPage() {
             ]);
             if (freshBrief?.refType === "realm" && state.activeRealmPath === originRealmPath) {
               state.brief = freshBrief.brief;
+              state.realmMethodologies = Array.isArray(state.brief?.middleMind?.methodologies)
+                ? state.brief.middleMind.methodologies
+                : (Array.isArray(state.brief?.applicableGuidance?.methodologies)
+                  ? state.brief.applicableGuidance.methodologies
+                  : []);
+              state.realmGovernanceStats = state.brief?.governanceStats || null;
               cacheObjectScopesFromBriefAndRealm({
                 sourceGen: reconcileStartGen,
                 reqSeq: reconcileMetaSeq,
@@ -16229,6 +17089,12 @@ function buildObjectPage() {
               && state.selectedObject?.ref === targetObjRef
             ) {
               state.selectedObject = freshCard.card;
+              state.objectMethodologies = Array.isArray(freshCard.card.methodologies)
+                ? freshCard.card.methodologies
+                : (Array.isArray(freshCard.card.applicableGuidance?.methodologies)
+                  ? freshCard.card.applicableGuidance.methodologies
+                  : []);
+              state.objectGovernanceStats = freshCard.card.governanceStats || null;
               if (freshCard.card.object?.id && typeof applyObjectMetaUpdate === "function") {
                 applyObjectMetaUpdate(
                   freshCard.card.object.id,
@@ -16440,15 +17306,26 @@ function buildObjectPage() {
   }
 
   // 5. L3 Narrative Card (`card_object`) with V3 Freshness UI & XSS-Safe <meru-markdown>
-  if (card.narrativeCard) {
-    const nc = card.narrativeCard;
-    const freshness = card.cardFreshness || nc.freshness || { status: "fresh", summaryLine: null, reasons: [] };
+  //    Also renders a calm body-free `hard_stale` notice when `card_object` was cascade-retracted
+  //    (`narrativeCard` absent while `cardFreshness.status === "hard_stale"`).
+  const hasNarrativeCard = Boolean(card.narrativeCard);
+  const hasBodyFreeHardStale =
+    !hasNarrativeCard && card.cardFreshness?.status === "hard_stale";
+  if (hasNarrativeCard || hasBodyFreeHardStale) {
+    const nc = card.narrativeCard || null;
+    const freshness =
+      card.cardFreshness ||
+      nc?.freshness ||
+      { status: "fresh", summaryLine: null, reasons: [] };
     const status = freshness.status || "fresh";
 
     const sec = document.createElement("section");
     sec.className = "object-section object-narrative-section is-" + status;
     sec.dataset.section = "object-narrative-card";
     sec.dataset.freshness = status;
+    if (!nc) {
+      sec.dataset.retracted = "true";
+    }
 
     const secHead = document.createElement("div");
     secHead.className = "object-narrative-head";
@@ -16475,6 +17352,12 @@ function buildObjectPage() {
     freshBadge.className = "freshness-badge is-" + status;
     freshBadge.dataset.ui = "card-freshness-badge";
     freshBadge.dataset.freshness = status;
+    const hardStaleDetail =
+      status === "hard_stale" &&
+      ((Array.isArray(freshness.reasons) && freshness.reasons.length > 0) ||
+        Boolean(freshness.summaryLine))
+        ? formatFreshnessSummary(freshness)
+        : "";
     if (status === "fresh") {
       freshBadge.textContent = st("freshnessFresh");
       freshBadge.title = st("freshnessFreshTooltip");
@@ -16488,7 +17371,9 @@ function buildObjectPage() {
       freshBadge.title = st("freshnessSoftStaleTooltip", newerCount);
     } else {
       freshBadge.textContent = st("freshnessHardStale");
-      freshBadge.title = formatFreshnessSummary(freshness) || st("freshnessHardStaleTooltip");
+      freshBadge.title =
+        hardStaleDetail ||
+        (nc ? st("freshnessHardStaleTooltip") : st("freshnessHardStaleRetracted"));
     }
     secHead.appendChild(freshBadge);
     sec.appendChild(secHead);
@@ -16510,68 +17395,76 @@ function buildObjectPage() {
 
     if (status === "hard_stale") {
       // Collapsed by default to a 1-line warning banner; historic text fetched strictly on demand
+      // when an active (non-retracted) card exists, and omitted completely when cascade-retracted.
       const banner = document.createElement("div");
       banner.className = "hard-stale-banner";
       banner.dataset.ui = "hard-stale-banner";
+      if (!nc) {
+        banner.dataset.retracted = "true";
+      }
 
       const bannerLeft = document.createElement("div");
       bannerLeft.className = "hard-stale-banner-left";
       bannerLeft.appendChild(ICONS.alertTriangle(14));
       const bannerText = document.createElement("span");
       bannerText.className = "hard-stale-banner-text";
-      bannerText.textContent = formatFreshnessSummary(freshness) || st("freshnessHardStale");
+      bannerText.textContent =
+        hardStaleDetail ||
+        (nc ? st("freshnessHardStale") : st("freshnessHardStaleRetracted"));
       bannerLeft.appendChild(bannerText);
       banner.appendChild(bannerLeft);
 
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "hard-stale-toggle-btn";
-      toggleBtn.dataset.ui = "hard-stale-expand-btn";
-      toggleBtn.setAttribute("aria-expanded", String(state.objectStaleCardExpanded));
-      toggleBtn.disabled = state.objectStaleCardLoading;
-      toggleBtn.textContent = state.objectStaleCardLoading
-        ? st("hardStaleLoading")
-        : (state.objectStaleCardExpanded ? st("hardStaleCollapse") : st("hardStaleExpand"));
-      toggleBtn.addEventListener("click", async () => {
-        if (state.objectStaleCardLoading) return;
-        if (state.objectStaleCardExpanded) {
-          state.objectStaleCardExpanded = false;
-          render();
-          return;
-        }
-        state.objectStaleCardExpanded = true;
-        const targetCardId = nc.id || null;
-        if (
-          state.objectStaleCardHistoricMd !== null &&
-          state.objectStaleCardHistoricCardId === targetCardId
-        ) {
-          render();
-          return;
-        }
-        const targetRef = card.ref;
-        state.objectStaleCardLoading = true;
-        render();
-        try {
-          const staleRes = await client.show(targetRef, { include_stale_narrative: 1 });
-          if (state.selectedObject?.ref !== targetRef) return;
-          state.objectStaleCardHistoricMd = staleRes?.card?.narrativeCard?.historicNarrativeMd ?? "";
-          state.objectStaleCardHistoricCardId = staleRes?.card?.narrativeCard?.id || targetCardId;
-        } catch (err) {
-          if (state.selectedObject?.ref !== targetRef) return;
-          state.objectStaleCardHistoricMd = "";
-          state.objectStaleCardHistoricCardId = null;
-          showToast(err?.message || st("loadObjectFailed"));
-        } finally {
-          if (state.selectedObject?.ref === targetRef) {
-            state.objectStaleCardLoading = false;
+      if (nc) {
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "hard-stale-toggle-btn";
+        toggleBtn.dataset.ui = "hard-stale-expand-btn";
+        toggleBtn.setAttribute("aria-expanded", String(state.objectStaleCardExpanded));
+        toggleBtn.disabled = state.objectStaleCardLoading;
+        toggleBtn.textContent = state.objectStaleCardLoading
+          ? st("hardStaleLoading")
+          : (state.objectStaleCardExpanded ? st("hardStaleCollapse") : st("hardStaleExpand"));
+        toggleBtn.addEventListener("click", async () => {
+          if (state.objectStaleCardLoading) return;
+          if (state.objectStaleCardExpanded) {
+            state.objectStaleCardExpanded = false;
             render();
+            return;
           }
-        }
-      });
-      banner.appendChild(toggleBtn);
+          state.objectStaleCardExpanded = true;
+          const targetCardId = nc.id || null;
+          if (
+            state.objectStaleCardHistoricMd !== null &&
+            state.objectStaleCardHistoricCardId === targetCardId
+          ) {
+            render();
+            return;
+          }
+          const targetRef = card.ref;
+          state.objectStaleCardLoading = true;
+          render();
+          try {
+            const staleRes = await client.show(targetRef, { include_stale_narrative: 1 });
+            if (state.selectedObject?.ref !== targetRef) return;
+            state.objectStaleCardHistoricMd = staleRes?.card?.narrativeCard?.historicNarrativeMd ?? "";
+            state.objectStaleCardHistoricCardId = staleRes?.card?.narrativeCard?.id || targetCardId;
+          } catch (err) {
+            if (state.selectedObject?.ref !== targetRef) return;
+            state.objectStaleCardHistoricMd = "";
+            state.objectStaleCardHistoricCardId = null;
+            showToast(err?.message || st("loadObjectFailed"));
+          } finally {
+            if (state.selectedObject?.ref === targetRef) {
+              state.objectStaleCardLoading = false;
+              render();
+            }
+          }
+        });
+        banner.appendChild(toggleBtn);
+      }
       sec.appendChild(banner);
 
-      if (state.objectStaleCardExpanded && !state.objectStaleCardLoading) {
+      if (nc && state.objectStaleCardExpanded && !state.objectStaleCardLoading) {
         if (state.objectStaleCardHistoricMd) {
           sec.appendChild(mountNarrativeMarkdown(state.objectStaleCardHistoricMd, true));
         } else {
@@ -16581,11 +17474,11 @@ function buildObjectPage() {
           sec.appendChild(unavail);
         }
       }
-    } else if (nc.narrativeMd || nc.safeNarrativeMd) {
+    } else if (nc && (nc.narrativeMd || nc.safeNarrativeMd)) {
       sec.appendChild(mountNarrativeMarkdown(nc.narrativeMd || nc.safeNarrativeMd, false));
     }
 
-    if (nc.settledBy || nc.createdAt) {
+    if (nc && (nc.settledBy || nc.createdAt)) {
       const foot = document.createElement("div");
       foot.className = "object-narrative-meta";
       foot.textContent = [
@@ -17926,7 +18819,7 @@ function buildUnfiledTriageView() {
     list.dataset.ui = "unfiled-entry-list";
 
     for (const item of entriesForActiveRealm) {
-      const km = kindMeta(item.extKind || item.kind);
+      const km = typeof recordKindMeta === "function" ? recordKindMeta(item) : kindMeta(item);
       const itemSt = state.unfiledItemStatus.get(item.id) || null;
       const checked = state.unfiledSelectedIds.has(item.id);
 
@@ -19179,7 +20072,7 @@ function populateActorHistorySection(histSec, aa) {
       const isSeabed = item.sourceType === "seabed";
       const km = isSeabed
         ? { key: "raw", label: st("actorActivityKindRaw"), icon: ICONS.archive }
-        : kindMeta(item.extKind || item.kind);
+        : (typeof recordKindMeta === "function" ? recordKindMeta(item) : kindMeta(item));
       const row = document.createElement("div");
       row.className = "actor-history-row";
       row.dataset.ui = "actor-history-row";
@@ -19669,7 +20562,7 @@ function buildWorkspace() {
 
   const rules = state.brief?.middleMind?.rules?.items || [];
   const rc = state.realmCounts[state.activeRealmPath] || {};
-  const nonRuleEntries = state.realmEntries.filter((x) => x.kind !== "rule");
+  const nonRuleEntries = state.realmEntries.filter((x) => !isRuleAsset(x));
   const directEntriesCount = state.brief?.buckets?.conclusions ?? rc.directConclusions ?? nonRuleEntries.length;
   const activeRealmObj = state.realms.find((r) => r.path === state.activeRealmPath);
 
@@ -19711,10 +20604,15 @@ function buildWorkspace() {
   tabs.className = "tab-bar";
   tabs.setAttribute("role", "tablist");
 
+  const briefStats = state.realmGovernanceStats || state.brief?.governanceStats || null;
+  const bindingRulesCount = typeof briefStats?.bindingCount === "number" ? briefStats.bindingCount : rules.length;
+  const methodologiesCount = typeof briefStats?.methodologyCount === "number"
+    ? briefStats.methodologyCount
+    : (Array.isArray(state.realmMethodologies) ? state.realmMethodologies.length : (state.brief?.middleMind?.methodologies?.length || 0));
   const tabDefs = [
     { id: "entries", label: st("tabEntries"), icon: ICONS.entries, count: Math.max(directEntriesCount, nonRuleEntries.length) },
     { id: "objects", label: st("tabObjects"), icon: ICONS.objects, count: state.realmObjects.length },
-    { id: "rules", label: st("tabRules"), icon: ICONS.rules, count: rules.length },
+    { id: "rules", label: st("tabRules"), icon: ICONS.rules, count: bindingRulesCount + methodologiesCount },
   ];
   if (state.hasInboxRealm) {
     tabDefs.push({ id: "inbox", label: st("tabInbox"), icon: ICONS.inbox, count: state.inboxEntries.length });
@@ -19945,7 +20843,7 @@ function buildInspector() {
   if (focusEntry) {
     const e = focusEntry;
     const isRedacted = Boolean(e.redactedAt) || e.status === "retracted";
-    const km = kindMeta(e.extKind || e.kind);
+    const km = typeof recordKindMeta === "function" ? recordKindMeta(e) : kindMeta(e);
     const sm = statusMeta(e.status, isRedacted);
 
     if (!state.openEntry) {
@@ -20092,7 +20990,7 @@ function buildInspector() {
       const rail = document.createElement("div");
       rail.className = "chain-rail";
       for (const n of state.selectedChain.nodes) {
-        const nKm = kindMeta(n.extKind || n.kind);
+        const nKm = typeof recordKindMeta === "function" ? recordKindMeta(n) : kindMeta(n);
         const nRedacted = Boolean(n.redactedAt) || n.status === "retracted";
         const nSm = statusMeta(n.status, nRedacted);
         const node = document.createElement("button");
@@ -20180,14 +21078,26 @@ function buildInspector() {
   // Mode 3: Realm properties (when inspector explicitly toggled open with nothing selected)
   const activeRealmObj = state.realms.find((r) => r.path === state.activeRealmPath);
   const rc = state.realmCounts[state.activeRealmPath] || {};
-  const rulesCount = state.brief?.middleMind?.rules?.items?.length || 0;
-  scroll.appendChild(buildPropList([
+  const gStats = state.realmGovernanceStats || state.brief?.governanceStats || null;
+  const rulesCount = typeof gStats?.bindingCount === "number"
+    ? gStats.bindingCount
+    : (state.brief?.middleMind?.rules?.items?.length || 0);
+  const methCount = typeof gStats?.methodologyCount === "number"
+    ? gStats.methodologyCount
+    : (Array.isArray(state.realmMethodologies)
+      ? state.realmMethodologies.length
+      : (state.brief?.middleMind?.methodologies?.length || 0));
+  const realmProps = [
     { label: st("propPath"), value: state.activeRealmPath, mono: true },
     { label: st("propName"), value: realmDisplayName(activeRealmObj) },
     { label: st("propEntries"), value: fmtNum(rc.subtreeConclusions ?? rc.directConclusions ?? 0), mono: true },
     { label: st("propObjects"), value: fmtNum(rc.subtreeObjects ?? state.realmObjects.length), mono: true },
     { label: st("propRules"), value: fmtNum(rulesCount), mono: true },
-  ]));
+  ];
+  if (methCount > 0) {
+    realmProps.push({ label: st("propMethodologies"), value: fmtNum(methCount), mono: true });
+  }
+  scroll.appendChild(buildPropList(realmProps));
 
   const inspectorRealmPeersHost = document.createElement("div");
   inspectorRealmPeersHost.dataset.ui = "inspector-realm-peers-host";
@@ -21262,6 +22172,16 @@ function renderPopover() {
       client.pump.stop();
       await client.logout();
       state.whoami = null;
+      state.brief = null;
+      state.selectedObject = null;
+      state.realmMethodologies = [];
+      state.realmGovernanceStats = null;
+      state.realmGuidanceTab = "binding";
+      state.rulesBannerExpanded = false;
+      state.objectMethodologies = [];
+      state.objectGovernanceStats = null;
+      state.objectGuidanceTab = "binding";
+      state.objectRulesExpanded = false;
       render();
     });
     pop.appendChild(signOut);

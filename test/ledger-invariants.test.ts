@@ -129,6 +129,7 @@ describe("Ledger invariants: supersede chains, human-only rules, verdicts & blin
       viewerRealmId: rootRealm.id,
       kind: "rule",
       title: "Production deploys require human sign-off",
+      payload: { body: "Every production deploy requires explicit human approval." },
     });
     expect(rule.kind).toBe("rule");
   });

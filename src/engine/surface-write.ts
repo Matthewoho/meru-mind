@@ -13,9 +13,11 @@ import { extractReadableText } from "../format/snippet.js";
 import type { DbPort } from "../ports.js";
 import {
   isObjectInactive,
+  isRuleAsset,
   MindError,
   type AccessScope,
   type Actor,
+  type ApplicableGuidance,
   type AttachmentInput,
   type LedgerRecord,
   type MindObject,
@@ -47,10 +49,9 @@ import {
   resolveVisibleRealm,
 } from "./objects.js";
 import {
-  collectObjectScopedRules,
-  collectWallRules,
-  computeGoverningRealmIds,
-  tryNormalizeResourceTag,
+  collectApplicableGuidance,
+  resolveRecordGovernanceScopes,
+  shouldAttachApplicableGuidance,
 } from "./object-rules.js";
 import {
   buildRepairedAboutArgs,
@@ -138,6 +139,8 @@ export interface WriteEchoResult {
   relatedActive?: RelatedActiveEcho[];
   proposalHint?: string;
   boundRules?: BoundRuleEcho[];
+  applicableGuidance?: ApplicableGuidance;
+  guidanceDigest?: string | null;
   resolvedViaAlias?: AboutAliasResolutionItem[];
   unfiled?: boolean;
   suggestedObjects?: SuggestedObjectEcho[];
@@ -1014,7 +1017,7 @@ export async function findRelatedActiveForEcho(params: {
       if (item.sourceType !== "record") continue;
       if (item.id === params.newRecord.id) continue;
       if (item.status !== "active") continue;
-      if (item.kind === "rule" && params.newRecord.kind !== "rule") continue;
+      if (isRuleAsset(item) && !isRuleAsset(params.newRecord)) continue;
       out.push({
         id: item.id,
         kind: item.kind as RecordKind,
@@ -1032,12 +1035,128 @@ export async function findRelatedActiveForEcho(params: {
 }
 
 /**
- * I3 write-time bound-rules echo (non-blocking, never runs on `secret` writes):
- * Collects visible active rules binding the new record via:
- * 1. Target realm & its visible realm ancestors (wall rules), PLUS
- * 2. Union of `object ∪ tag ∪ thing` and same-`kind:name` visible objects (L8/L9),
- *    walking `within` ancestors upward, strictly filtered to rules whose realm is
- *    the target realm or its visible ancestors (NEVER leaks sibling rules, ZERO hidden counts).
+ * Shared post-write applicable guidance & legacy `boundRules` echo collector.
+ * Uses the unified `collectApplicableGuidance` kernel (NEVER swallows errors silently).
+ * For `sensitivity === "secret"` writes, returns explicit `status: "withheld"` with `digest: null`
+ * and empty `boundRules` (zero disclosure of rules/bindings).
+ */
+export function collectWriteApplicableGuidance(params: {
+  db: DbPort;
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  scope: AccessScope;
+  newRecord: LedgerRecord;
+  about?: string[];
+}): {
+  applicableGuidance: ApplicableGuidance;
+  boundRules: BoundRuleEcho[];
+} {
+  const { db, realms, mounts, actor, viewerRealmId, scope, newRecord } = params;
+  const orgId = newRecord.orgId;
+  const vis = createVisibilityHelpers({
+    db,
+    realms,
+    mounts,
+    actor,
+    viewerRealmId,
+    scope,
+  });
+  const realmPath = vis.getSanitizedRealmPath(newRecord.realmId);
+
+  if (newRecord.sensitivity === "secret") {
+    return {
+      applicableGuidance: {
+        version: 1,
+        status: "withheld",
+        digest: null,
+        scopeLabel: realmPath,
+        binding: [],
+        bindingCount: 0,
+        methodologies: [],
+        methodologyCount: 0,
+      },
+      boundRules: [],
+    };
+  }
+
+  const allVisibleObjects = vis.sanitizeObjects(
+    db.listObjects({
+      orgId,
+      realmIds: scope.readableLedgerIds,
+    }),
+  );
+  const {
+    scopes: recordScopes,
+    preloadedObjIdsByEntry,
+    preloadedTagsByEntry,
+  } = resolveRecordGovernanceScopes({
+    db,
+    orgId,
+    scope,
+    vis,
+    entries: [
+      {
+        sourceType: "record",
+        id: newRecord.id,
+        record: newRecord,
+        realmId: newRecord.realmId,
+        realmPath,
+        thingId: newRecord.thingId,
+      },
+    ],
+  });
+  const primaryScope = recordScopes[0] ?? {
+    realmId: newRecord.realmId,
+    realmPath,
+    objectIds: [],
+    resourceTags: [],
+    thingId: newRecord.thingId,
+  };
+  const linkedObjIds = primaryScope.objectIds ?? [];
+
+  const visibleObjectsById = new Map(allVisibleObjects.map((o) => [o.id, o]));
+  const dupKeys = computeDuplicateObjectKeys(allVisibleObjects);
+  const visibleObjectRefs = linkedObjIds
+    .map((oid) => visibleObjectsById.get(oid))
+    .filter((o): o is MindObject => Boolean(o))
+    .map((o) =>
+      formatCanonicalObjectRef(o, vis.getSanitizedRealmPath(o.realmId), dupKeys),
+    );
+  const scopeLabel =
+    visibleObjectRefs.length > 0
+      ? `${realmPath} · ${visibleObjectRefs.join(", ")}`
+      : realmPath;
+
+  const applicableGuidance = collectApplicableGuidance({
+    db,
+    realms,
+    orgId,
+    scope,
+    vis,
+    sanitizedVisibleObjects: allVisibleObjects,
+    primaryScope,
+    scopeLabel,
+    excludeRecordId: newRecord.id,
+    preloadedObjIdsByEntry,
+    preloadedTagsByEntry,
+  });
+
+  const boundRules: BoundRuleEcho[] = applicableGuidance.binding.map((r) => ({
+    id: r.id,
+    title: r.title,
+    realmPath: r.realmPath,
+    scopeSource: r.source === "realm" ? "realm" : "object",
+    sourceRef: r.sourceRef,
+  }));
+
+  return { applicableGuidance, boundRules };
+}
+
+/**
+ * I3 write-time bound-rules echo (backward-compatible projection of `collectWriteApplicableGuidance`;
+ * never swallows exceptions silently).
  */
 export function findBoundRulesForEcho(params: {
   db: DbPort;
@@ -1049,214 +1168,7 @@ export function findBoundRulesForEcho(params: {
   newRecord: LedgerRecord;
   about?: string[];
 }): BoundRuleEcho[] {
-  if (params.newRecord.sensitivity === "secret") {
-    return [];
-  }
-  try {
-    const { db, realms, mounts, actor, viewerRealmId, scope, newRecord } = params;
-    const orgId = newRecord.orgId;
-    const governing = computeGoverningRealmIds({
-      realms,
-      orgId,
-      targetRealmId: newRecord.realmId,
-      scope,
-    });
-    if (governing.size === 0) return [];
-
-    const vis = createVisibilityHelpers({
-      db,
-      realms,
-      mounts,
-      actor,
-      viewerRealmId,
-      scope,
-    });
-    const allVisibleObjects = vis.sanitizeObjects(
-      db.listObjects({
-        orgId,
-        realmIds: scope.readableLedgerIds,
-      }),
-    );
-    const visibleObjectsById = new Map(allVisibleObjects.map((o) => [o.id, o]));
-
-    const wallRules = collectWallRules({
-      db,
-      realms,
-      orgId,
-      targetRealmId: newRecord.realmId,
-      scope,
-      vis,
-      sanitizedVisibleObjects: allVisibleObjects,
-      allowedRealmIds: governing,
-    });
-
-    // Gather all object / tag / thing targets attached to the new record (L8/L9 union)
-    const linkedObjIds = db.listObjectIdsForEntry(newRecord.id, orgId);
-    const linkedTags = db.listResourceTagsForEntry(newRecord.id, orgId);
-
-    const targetObjects = new Map<string, (typeof allVisibleObjects)[number]>();
-    const targetTagPairs = new Set<string>();
-
-    const addKindNameMatches = (kind: string, name: string) => {
-      const kLower = kind.toLowerCase();
-      const nLower = name.toLowerCase();
-      const norm = tryNormalizeResourceTag(`${kLower}:${nLower}`);
-      if (norm) targetTagPairs.add(norm);
-      for (const o of allVisibleObjects) {
-        if (
-          o.kind.toLowerCase() === kLower &&
-          o.name.toLowerCase() === nLower
-        ) {
-          targetObjects.set(o.id, o);
-        }
-      }
-    };
-
-    for (const oid of linkedObjIds) {
-      const obj = visibleObjectsById.get(oid);
-      if (obj) {
-        targetObjects.set(obj.id, obj);
-        addKindNameMatches(obj.kind, obj.name);
-      }
-    }
-
-    for (const tag of linkedTags) {
-      const colonIdx = tag.indexOf(":");
-      if (colonIdx > 0 && colonIdx < tag.length - 1) {
-        addKindNameMatches(tag.slice(0, colonIdx), tag.slice(colonIdx + 1));
-      } else {
-        const norm = tryNormalizeResourceTag(tag);
-        if (norm) targetTagPairs.add(norm);
-      }
-    }
-
-    if (newRecord.thingId) {
-      const thingRec = db.getRecord(newRecord.thingId);
-      if (
-        thingRec &&
-        thingRec.orgId === orgId &&
-        thingRec.sensitivity !== "secret" &&
-        thingRec.redactedAt === null &&
-        vis.canSeeRecord(thingRec) &&
-        thingRec.externalRef
-      ) {
-        const ext = thingRec.externalRef.trim();
-        const colonIdx = ext.indexOf(":");
-        if (colonIdx > 0 && colonIdx < ext.length - 1) {
-          addKindNameMatches(ext.slice(0, colonIdx), ext.slice(colonIdx + 1));
-        } else if (ext) {
-          addKindNameMatches("thing", ext);
-        }
-      }
-    }
-
-    for (const rawAbout of params.about ?? []) {
-      const trimmed = rawAbout.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = parseRefSyntax(trimmed);
-        if (parsed.kind !== "object") continue;
-        if (parsed.objectId) {
-          const obj = visibleObjectsById.get(parsed.objectId);
-          if (obj) {
-            targetObjects.set(obj.id, obj);
-            addKindNameMatches(obj.kind, obj.name);
-          }
-        } else if (parsed.objectKind && parsed.objectName) {
-          addKindNameMatches(parsed.objectKind, parsed.objectName);
-        }
-      } catch {
-        // Ignore unparseable hints during non-blocking echo
-      }
-    }
-
-    const objectScopedRules: Array<{
-      id: string;
-      title: string;
-      realmPath: string;
-      scopeSource: "realm" | "object";
-      sourceRef: string;
-    }> = [];
-
-    for (const obj of targetObjects.values()) {
-      const rules = collectObjectScopedRules({
-        db,
-        realms,
-        orgId,
-        object: obj,
-        objectKind: obj.kind,
-        objectName: obj.name,
-        scopedRealmId: newRecord.realmId,
-        scope,
-        vis,
-        sanitizedVisibleObjects: allVisibleObjects,
-        scopeSource: "object",
-        allowedRealmIds: governing,
-        governingRealmOverride: governing,
-      });
-      for (const r of rules) {
-        objectScopedRules.push({
-          id: r.id,
-          title: r.title,
-          realmPath: r.realmPath,
-          scopeSource: "object",
-          sourceRef: r.sourceRef,
-        });
-      }
-    }
-
-    for (const normTag of targetTagPairs) {
-      const colonIdx = normTag.indexOf(":");
-      if (colonIdx <= 0 || colonIdx >= normTag.length - 1) continue;
-      const rules = collectObjectScopedRules({
-        db,
-        realms,
-        orgId,
-        object: null,
-        objectKind: normTag.slice(0, colonIdx),
-        objectName: normTag.slice(colonIdx + 1),
-        scopedRealmId: newRecord.realmId,
-        scope,
-        vis,
-        sanitizedVisibleObjects: allVisibleObjects,
-        scopeSource: "object",
-        allowedRealmIds: governing,
-        governingRealmOverride: governing,
-      });
-      for (const r of rules) {
-        objectScopedRules.push({
-          id: r.id,
-          title: r.title,
-          realmPath: r.realmPath,
-          scopeSource: "object",
-          sourceRef: r.sourceRef,
-        });
-      }
-    }
-
-    // Merge & deduplicate by rule ID (wall rules first, then object-scoped rules)
-    const seen = new Set<string>();
-    const out: BoundRuleEcho[] = [];
-    for (const r of wallRules) {
-      if (r.id === newRecord.id || seen.has(r.id)) continue;
-      seen.add(r.id);
-      out.push({
-        id: r.id,
-        title: r.title,
-        realmPath: r.realmPath,
-        scopeSource: "realm",
-        sourceRef: r.sourceRef,
-      });
-    }
-    for (const r of objectScopedRules) {
-      if (r.id === newRecord.id || seen.has(r.id)) continue;
-      seen.add(r.id);
-      out.push(r);
-    }
-    return out;
-  } catch {
-    return [];
-  }
+  return collectWriteApplicableGuidance(params).boundRules;
 }
 
 /**
@@ -2101,16 +2013,46 @@ export async function buildWriteEcho(params: {
     scopeCeiling: scope,
   });
 
-  const boundRules = findBoundRulesForEcho({
-    db,
-    realms,
-    mounts,
-    actor,
-    viewerRealmId,
-    scope,
-    newRecord,
-    about: params.about,
-  });
+  let boundRules: BoundRuleEcho[] = [];
+  let applicableGuidance: ApplicableGuidance | undefined;
+  let guidanceDigest: string | null | undefined;
+  try {
+    const collected = collectWriteApplicableGuidance({
+      db,
+      realms,
+      mounts,
+      actor,
+      viewerRealmId,
+      scope,
+      newRecord,
+      about: params.about,
+    });
+    boundRules = collected.boundRules;
+    if (shouldAttachApplicableGuidance(collected.applicableGuidance)) {
+      applicableGuidance = collected.applicableGuidance;
+      guidanceDigest = collected.applicableGuidance.digest;
+    }
+  } catch (err) {
+    // Post-commit collector error MUST NOT fail the committed write NOR fake status="complete" with empty rules!
+    console.warn(
+      "[meru-mind] post-write applicableGuidance collection failed:",
+      err instanceof Error ? err.message : String(err),
+    );
+    const targetRealmObj = realms.find((r) => r.id === newRecord.realmId);
+    const fallbackScopeLabel = targetRealmObj?.path ?? "/";
+    applicableGuidance = {
+      version: 1,
+      status: "unavailable",
+      digest: null,
+      scopeLabel: fallbackScopeLabel,
+      binding: [],
+      bindingCount: 0,
+      methodologies: [],
+      methodologyCount: 0,
+      retryRef: newRecord.id,
+    };
+    guidanceDigest = null;
+  }
 
   let resolvedAbout: ResolveAboutRefsForWriteResult | null =
     params.resolvedAbout ?? null;
@@ -2143,6 +2085,8 @@ export async function buildWriteEcho(params: {
     return {
       ...(relatedActive.length > 0 ? { relatedActive } : {}),
       ...(boundRules.length > 0 ? { boundRules } : {}),
+      ...(applicableGuidance ? { applicableGuidance } : {}),
+      ...(guidanceDigest !== undefined ? { guidanceDigest } : {}),
       ...(resolvedViaAlias.length > 0 ? { resolvedViaAlias } : {}),
     };
   }
@@ -2364,6 +2308,8 @@ export async function buildWriteEcho(params: {
     ...(relatedActive.length > 0 ? { relatedActive } : {}),
     ...(proposalHint ? { proposalHint } : {}),
     ...(boundRules.length > 0 ? { boundRules } : {}),
+    ...(applicableGuidance ? { applicableGuidance } : {}),
+    ...(guidanceDigest !== undefined ? { guidanceDigest } : {}),
     ...(resolvedViaAlias.length > 0 ? { resolvedViaAlias } : {}),
     ...(unfiled ? { unfiled: true } : {}),
     ...(suggestedObjects && suggestedObjects.length > 0

@@ -1,3 +1,4 @@
+import type { DbPort } from "../ports.js";
 import type { LedgerRecord } from "../types.js";
 
 /**
@@ -119,4 +120,71 @@ export function isProposalWithinRecentWindow(
   const tsMs = resolveProposalTimestampMs(record);
   if (tsMs === null) return false;
   return tsMs >= nowMs - windowMs;
+}
+
+/**
+ * Unified legacy-settlement predicate (mirrors SQLite `LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL` 1-for-1):
+ * ONLY an active, non-redacted, non-secret same-realm HUMAN verdict with `payload.proposalId === proposal.id`
+ * settles a legacy proposal without `supersededById`.
+ * Agent verdicts and `refs`-only citations NEVER settle a proposal.
+ */
+export function isLegacyHumanSettlingVerdictForProposal(
+  verdict: LedgerRecord,
+  proposal: Pick<LedgerRecord, "id" | "realmId">,
+): boolean {
+  return (
+    verdict.realmId === proposal.realmId &&
+    verdict.kind === "verdict" &&
+    verdict.authorKind === "human" &&
+    verdict.status === "active" &&
+    verdict.redactedAt === null &&
+    verdict.sensitivity !== "secret" &&
+    typeof verdict.payload.proposalId === "string" &&
+    verdict.payload.proposalId === proposal.id
+  );
+}
+
+/**
+ * Returns `proposalId -> settling legacy human verdict` for all supplied proposals settled by a
+ * pre-v0.9.5 active, non-redacted, non-secret same-realm human verdict carrying `payload.proposalId`.
+ * Uses direct indexed SQLite filtering (zero JS pagination over unrelated verdicts).
+ */
+export function findLegacyHumanSettlingVerdicts(
+  db: DbPort,
+  proposals: ReadonlyArray<Pick<LedgerRecord, "id" | "realmId">>,
+): Map<string, LedgerRecord> {
+  const out = new Map<string, LedgerRecord>();
+  if (proposals.length === 0) return out;
+
+  if (proposals.length === 1) {
+    const p = proposals[0]!;
+    const hit = db.findLegacySettlingHumanVerdictForProposal(p.realmId, p.id);
+    if (hit) {
+      out.set(p.id, hit);
+    }
+    return out;
+  }
+
+  const targetsByRealm = new Map<string, string[]>();
+  for (const p of proposals) {
+    let arr = targetsByRealm.get(p.realmId);
+    if (!arr) {
+      arr = [];
+      targetsByRealm.set(p.realmId, arr);
+    }
+    arr.push(p.id);
+  }
+
+  for (const [realmId, proposalIds] of targetsByRealm.entries()) {
+    const realmHits = db.findLegacySettlingHumanVerdictsByRealm(
+      realmId,
+      proposalIds,
+    );
+    for (const [pid, verdict] of realmHits.entries()) {
+      if (!out.has(pid)) {
+        out.set(pid, verdict);
+      }
+    }
+  }
+  return out;
 }

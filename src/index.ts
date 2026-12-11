@@ -24,6 +24,7 @@ import type {
 import { MindError } from "./types.js";
 
 export * from "./types.js";
+export * from "./rule-semantics.js";
 export * from "./policy.js";
 export * from "./ports.js";
 export {
@@ -81,6 +82,9 @@ export type {
   SurfaceMoveInput,
   SurfaceSettleInput,
   SurfaceAddRuleInput,
+  SurfaceAddRuleResult,
+  SurfaceApproveRuleInput,
+  SurfaceRejectRuleInput,
   SurfaceRedactInput,
   SurfaceCreateRealmInput,
   SurfaceCreateUploadTicketInput,
@@ -406,11 +410,16 @@ export {
   type PreparedAttachmentsResult,
 } from "./engine/ledger.js";
 export {
+  collectDoctorGovernanceContext,
   runRealmDoctor,
   type DoctorFinding,
   type DoctorFindingCode,
+  type DoctorGovernanceInput,
+  type DoctorGovernanceRealmRow,
   type DoctorReport,
+  type DoctorRuleTextViolation,
   type DoctorSeverity,
+  type DoctorUntriggerableMethodology,
 } from "./engine/doctor.js";
 export {
   canonicalizeJson,
@@ -461,6 +470,7 @@ export {
   formatCreateObjectHint,
   suggestVisibleObjectsForWriteText,
   writeEverydayConclusion,
+  collectWriteApplicableGuidance,
   findBoundRulesForEcho,
   findCrossKindVisibleObjectsForUnresolvedAbout,
   findSameKindNearNameVisibleObjects,
@@ -573,16 +583,44 @@ export { exportRecordsAsMarkdown } from "./engine/export-md.js";
 export {
   classifyRulesForViewer,
   collectActiveDecisionHeads,
+  collectApplicableGuidance,
+  collectApplicableMethodologies,
+  collectBriefMethodologiesForRealm,
   collectObjectCardEntryIds,
   collectObjectScopedRules,
   collectWallRules,
   computeGoverningRealmIds,
+  computeGovernanceInventoryForObject,
+  computeGovernanceInventoryForRealm,
+  computeGuidanceDigest,
+  computeRuleBudgetForRealm,
   evaluateCardObjectFreshness,
   extractRuleBodyText,
+  fetchActiveRuleAssetsInRealms,
+  formatShortGuidanceDigest,
   hasActiveRulesOnObjectHierarchy,
+  resolveRecordGovernanceScopes,
   sanitizeNarrativeForAgent,
+  shouldAttachApplicableGuidance,
+  shouldRenderApplicableGuidanceFooter,
   walkVisibleWithinAncestors,
+  type GuidanceDigestRuleInput,
+  type GuidanceObjectRefTarget,
+  type GuidanceTargetScope,
+  type RecordGovernanceScopeInput,
 } from "./engine/object-rules.js";
+export {
+  assertNoNulByte,
+  assertValidRuleWriteContent,
+  computeRuleApprovalReviewSha,
+  computeRuleApprovalReviewShaV1,
+  computeRuleApprovalReviewShaV1WithVerdictBody,
+  normalizeReviewShaPrefix,
+  parseOptionalRuleSubtype,
+  REVIEW_SHA_PREFIX_RE,
+  type RuleApprovalReviewShaInput,
+  type ValidatedRuleWriteContent,
+} from "./engine/rule-validation.js";
 export {
   createVisibilityHelpers,
   filterVisibleChangeFrames,
@@ -621,6 +659,7 @@ export {
   restoreWritablePermissions,
 } from "./engine/slice.js";
 export {
+  formatApplicableGuidanceFooter,
   formatBehaviorBadge,
   formatBriefMarkdown,
   formatCatMarkdown,
@@ -637,6 +676,8 @@ export {
   formatObjectsMarkdown,
   formatRecallMarkdown,
   formatReplayMarkdown,
+  formatRuleApproveMarkdown,
+  formatRuleRejectMarkdown,
   formatSearchMarkdown,
   formatShowMarkdown,
   formatTagsMarkdown,

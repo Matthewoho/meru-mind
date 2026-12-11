@@ -656,7 +656,8 @@ describe("v0.9.4 — Pure SmoothSlots & Hardened Obsidian Liquid Glass", () => {
       WeakMap, Map, Set, Math, Number, String, Boolean, Array, Promise,
     };
 
-    vm.runInNewContext(`${smoothSrc}\n${createCtrlSrc}\n${entriesSrc}\nglobalThis.__build = buildEntriesSection;`, ctx);
+    const isRuleAssetSrc = extractBlock(DEFAULT_SHELL_JS, "function isRuleAsset(");
+    vm.runInNewContext(`${isRuleAssetSrc}\n${smoothSrc}\n${createCtrlSrc}\n${entriesSrc}\nglobalThis.__build = buildEntriesSection;`, ctx);
     const sec = (ctx.__build as (rules: unknown[], rc: Record<string, number>) => FakeEl)([], {
       directConclusions: 1,
       subtreeConclusions: 1,

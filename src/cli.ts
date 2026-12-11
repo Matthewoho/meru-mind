@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline/promises";
 import {
   assertStrictAboutResolved,
   assertValidIdempotencyKeyChars,
@@ -9,6 +10,7 @@ import {
   assertWritePermission,
   buildWriteEcho,
   buildWriteRecordPayload,
+  collectDoctorGovernanceContext,
   createAuthToken,
   createInvite,
   createMindEngine,
@@ -17,6 +19,7 @@ import {
   ejectDefaultUiShell,
   exportRecordsAsMarkdown,
   finalizeRedactedAttachments,
+  formatApplicableGuidanceFooter,
   formatChangesMarkdown,
   formatCreateObjectHint,
   formatDoctorMarkdown,
@@ -27,6 +30,8 @@ import {
   formatImportMdMarkdown,
   formatImportVerifyMarkdown,
   formatLsMarkdown,
+  formatRuleApproveMarkdown,
+  formatRuleRejectMarkdown,
   formatSearchMarkdown,
   formatShellSafeArg,
   formatShowMarkdown,
@@ -55,6 +60,7 @@ import {
   resolveUnifiedObjectRead,
   resolveVisibleRealm,
   resolveWriteTargetRealm,
+  RULE_SUBTYPE_METHODOLOGY,
   runRealmDoctor,
   runUpgrade,
   saveProfileCredential,
@@ -159,6 +165,10 @@ const BOOLEAN_FLAGS = new Set([
   "no-require-about",
   "no-pulse",
   "pulse",
+  "methodology",
+  "reclassify",
+  "preview",
+  "yes",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -638,12 +648,18 @@ Examples:
   meru-mind file write file:/ops/sop.md --content "# SOP" --message "Initial draft"
   meru-mind file write file:/ops/sop.md --file ./sop.md --expected-version 1
 `,
-  rule: `Risk: high-risk-write (human-only; --as-human required)
-When to use: Add a governance rule inherited by descendant realms.
+  rule: `Risk: high-risk-write (human-only; --as-human required in local mode)
+When to use: Add a binding rule or methodology, or approve/reject a proposal into a rule atomically.
 Usage:
-  meru-mind rule add --in <realm> --title <T> --body <B> [--about <obj>]... [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] --as-human
+  meru-mind rule add --in <realm> --title <T> --body <B> [--methodology] [--reclassify] [--about <obj>]... [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] --as-human
+  meru-mind rule approve <proposal_id> [--methodology] [--in <realm>] [--supersedes <rule_id>]... [--title <T>] [--body <B>] [--verdict-body|--note <text>] [--sensitivity <level>] [--reclassify] [--sha <hex>] [--expect-head <none|rec_id>] [--preview] [--yes] --as-human
+  meru-mind rule reject <proposal_id> --reason <text> --as-human
 Examples:
   meru-mind rule add --in / --title "Require CI" --body "All merges must pass CI." --as-human
+  meru-mind rule add --in / --methodology --title "When debugging -> four-step method" --body "## 何时用\n...\n## 步骤\n...\n## 完成定义\n...\n## 受控入口\n..." --as-human
+  meru-mind rule approve rec_P --preview --as-human
+  meru-mind rule approve rec_P --sha <12+hex> --as-human
+  meru-mind rule reject rec_P --reason "Duplicate of existing rule" --as-human
 `,
   raw: `Risk: write [experimental]
 When to use: Append immutable raw seabed entries (messages, artifacts, evidence, signals) from scripts/collectors (experimental).
@@ -1587,12 +1603,18 @@ async function main(): Promise<void> {
     flagStr(flags, "url") ?? process.env.MERU_MIND_URL?.trim()
   )?.trim();
   if (remoteUrl) {
-    const remoteToken = (
-      flagStr(flags, "token")?.trim() ||
-      process.env.MERU_MIND_TOKEN?.trim() ||
-      lookupSavedCredential(remoteUrl)?.token?.trim() ||
-      ""
-    );
+    const explicitCliToken = flagStr(flags, "token")?.trim() || "";
+    const envToken = process.env.MERU_MIND_TOKEN?.trim() || "";
+    const savedToken =
+      explicitCliToken || envToken
+        ? ""
+        : lookupSavedCredential(remoteUrl)?.token?.trim() || "";
+    const tokenSource: "flag" | "env" | "saved" = explicitCliToken
+      ? "flag"
+      : envToken
+        ? "env"
+        : "saved";
+    const remoteToken = explicitCliToken || envToken || savedToken;
     if (!remoteToken) {
       throw new MindError(
         "ACCESS_DENIED",
@@ -1603,6 +1625,7 @@ async function main(): Promise<void> {
     await runRemoteCliCommand({
       baseUrl: remoteUrl,
       token: remoteToken,
+      tokenSource,
       positionals,
       flags,
       multiFlags,
@@ -2182,7 +2205,6 @@ async function main(): Promise<void> {
         allowAliasResolution,
       });
       const relatedActive = echo.relatedActive ?? [];
-      const boundRules = echo.boundRules ?? [];
       const payloadOut = {
         ...rec,
         realmPath: routed.realm.path,
@@ -2194,6 +2216,12 @@ async function main(): Promise<void> {
         ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
         ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
         ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+        ...(echo.applicableGuidance
+          ? { applicableGuidance: echo.applicableGuidance }
+          : {}),
+        ...(echo.guidanceDigest !== undefined
+          ? { guidanceDigest: echo.guidanceDigest }
+          : {}),
         ...(echo.resolvedViaAlias
           ? { resolvedViaAlias: echo.resolvedViaAlias }
           : {}),
@@ -2226,16 +2254,10 @@ async function main(): Promise<void> {
               })
               .join("\n")
           : "";
-      const ruleFooter =
-        boundRules.length > 0
-          ? "\n\nBound rules in scope:\n" +
-            boundRules
-              .map(
-                (r) =>
-                  `- [rule] \`${r.id}\` ${r.title} (${r.scopeSource}: \`${r.sourceRef}\`, realm \`${r.realmPath}\`)`,
-              )
-              .join("\n")
-          : "";
+      const renderedGuidance = formatApplicableGuidanceFooter(
+        echo.applicableGuidance,
+      );
+      const ruleFooter = renderedGuidance ? `\n\n${renderedGuidance}` : "";
       const suggestFooter =
         echo.suggestedObjects && echo.suggestedObjects.length > 0
           ? "\n\nUnfiled entry — suggested objects to link:\n" +
@@ -2307,7 +2329,21 @@ async function main(): Promise<void> {
           includeObjects: true,
           scopeCeiling: ctx.boundScope,
         });
-        const report = runRealmDoctor(treeRes, engine.db.getStorageBloatStats());
+        const governanceCtx = collectDoctorGovernanceContext({
+          db: engine.db,
+          realms: ctx.realms,
+          mounts: engine.db.listMounts(),
+          actor,
+          viewerRealmId: ctx.boundViewerRealmId,
+          orgId: ctx.org.id,
+          tree: treeRes,
+          scope: ctx.boundScope,
+        });
+        const report = runRealmDoctor(
+          treeRes,
+          engine.db.getStorageBloatStats(),
+          governanceCtx,
+        );
         output(report, formatDoctorMarkdown(report));
         return;
       }
@@ -3671,6 +3707,8 @@ async function main(): Promise<void> {
             "in",
             "title",
             "body",
+            "methodology",
+            "reclassify",
             "about",
             "strict-about",
             "supersedes",
@@ -3685,6 +3723,8 @@ async function main(): Promise<void> {
         const inRef = requireFlag(flags, "in", "rule add");
         const title = requireFlag(flags, "title", "rule add");
         const body = requireFlag(flags, "body", "rule add");
+        const isMethodology = flagBool(flags, "methodology");
+        const reclassify = flagBool(flags, "reclassify");
         const hasExplicitRuleStrict = "strict-about" in flags;
         const ruleStrictAbout = hasExplicitRuleStrict
           ? flagBool(flags, "strict-about")
@@ -3723,6 +3763,8 @@ async function main(): Promise<void> {
             in: inRef,
             title,
             body,
+            ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+            ...(reclassify ? { reclassify: true } : {}),
             about:
               multiFlags["about"] !== undefined
                 ? multiFlags["about"].slice()
@@ -3738,6 +3780,198 @@ async function main(): Promise<void> {
             retryLocalActor: ruleLocalActorRetry,
           });
           output(rec, formatGenericMarkdown("Rule Added", rec));
+          return;
+        } finally {
+          await surface.close();
+        }
+      }
+      if (sub === "approve") {
+        assertAllowedFlags(
+          flags,
+          [
+            "methodology",
+            "in",
+            "supersedes",
+            "title",
+            "body",
+            "verdict-body",
+            "note",
+            "sensitivity",
+            "reclassify",
+            "sha",
+            "expect-head",
+            "preview",
+            "yes",
+          ],
+          "rule approve",
+        );
+        const proposalId = third?.trim();
+        if (!proposalId) {
+          throw new MindError(
+            "INVALID_REF",
+            "rule approve requires <proposal_id>",
+            { try: "meru-mind rule approve <proposal_id> --preview --as-human" },
+          );
+        }
+        const ctx = resolveSessionContext({ engine, flags });
+        const surface = new LocalMindSurface({
+          engine,
+          principal: {
+            tokenId: null,
+            orgId: ctx.org.id,
+            actor,
+            boundRealmId: ctx.boundViewerRealmId,
+            boundSource: ctx.boundSource,
+            authKind: "local",
+          },
+          ownsEngine: false,
+        });
+        try {
+          const isMethodology = flagBool(flags, "methodology");
+          const reclassify = flagBool(flags, "reclassify");
+          const previewFlag = flagBool(flags, "preview");
+          const shaFlag = flagStr(flags, "sha")?.trim();
+          const rawExpectHead = flagStr(flags, "expect-head");
+          let expectedHead: string | null | undefined;
+          if (rawExpectHead !== undefined) {
+            const trimmed = rawExpectHead.trim();
+            if (!trimmed) {
+              throw new MindError(
+                "INVALID_INPUT",
+                "Flag --expect-head requires 'none' or a record ID",
+              );
+            }
+            expectedHead =
+              trimmed.toLowerCase() === "none" || trimmed.toLowerCase() === "null"
+                ? null
+                : trimmed;
+          }
+          const ruleActorFlag = flagStr(flags, "actor");
+          const ruleFamilyFlag = flagStr(flags, "family");
+          const ruleOrgFlag = flagStr(flags, "org")?.trim();
+          const ruleHomeFlag = flagStr(flags, "home");
+          const ruleLocalActorRetry: LocalActorRetryFlags = {
+            ...(flagBool(flags, "as-human") ? { asHuman: true } : {}),
+            ...(ruleActorFlag ? { actorId: ruleActorFlag } : {}),
+            ...(ruleFamilyFlag ? { actorFamily: ruleFamilyFlag } : {}),
+            ...(ruleOrgFlag ? { orgId: ruleOrgFlag } : {}),
+            ...(ruleHomeFlag !== undefined && ruleHomeFlag.length > 0
+              ? { home: ruleHomeFlag }
+              : {}),
+          };
+          const verdictBodyFlag = flagStr(flags, "verdict-body");
+          const noteFlag = flagStr(flags, "note");
+          if (verdictBodyFlag !== undefined && noteFlag !== undefined) {
+            throw new MindError(
+              "INVALID_INPUT",
+              "Pass either --verdict-body or --note, not both",
+            );
+          }
+          const verdictBody = verdictBodyFlag ?? noteFlag;
+          const commonInput = {
+            proposalId,
+            ...(flagStr(flags, "in") ? { in: flagStr(flags, "in") } : {}),
+            ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+            ...(flagStr(flags, "title") !== undefined
+              ? { title: flagStr(flags, "title") }
+              : {}),
+            ...(flagStr(flags, "body") !== undefined
+              ? { body: flagStr(flags, "body") }
+              : {}),
+            ...(verdictBody !== undefined ? { verdictBody } : {}),
+            ...(flagStr(flags, "sensitivity") !== undefined
+              ? { sensitivity: flagStr(flags, "sensitivity") as Sensitivity }
+              : {}),
+            supersedes: flagMulti(multiFlags, "supersedes"),
+            ...(reclassify ? { reclassify: true } : {}),
+            ...(expectedHead !== undefined ? { expectedHead } : {}),
+            retryLocalActor: ruleLocalActorRetry,
+          };
+
+          const isInteractiveTty = Boolean(
+            process.stdin.isTTY && process.stdout.isTTY,
+          );
+          if (previewFlag || (!shaFlag && !isInteractiveTty)) {
+            const previewRes = await surface.approveRule({
+              ...commonInput,
+              mode: "preview",
+            });
+            output(previewRes, formatRuleApproveMarkdown(previewRes));
+            return;
+          }
+          if (shaFlag) {
+            const commitRes = await surface.approveRule({
+              ...commonInput,
+              mode: "commit",
+              reviewSha: shaFlag,
+            });
+            output(commitRes, formatRuleApproveMarkdown(commitRes));
+            return;
+          }
+          // Interactive TTY without --sha / --preview: preview first, then confirm y/N
+          const previewRes = await surface.approveRule({
+            ...commonInput,
+            mode: "preview",
+          });
+          if (previewRes.preview) {
+            process.stdout.write(`${formatRuleApproveMarkdown(previewRes)}\n\n`);
+            const rl = readline.createInterface({
+              input: process.stdin,
+              output: process.stdout,
+            });
+            let answer = "";
+            try {
+              answer = (await rl.question("Approve and publish this rule? [y/N]: "))
+                .trim()
+                .toLowerCase();
+            } finally {
+              rl.close();
+            }
+            if (answer !== "y" && answer !== "yes") {
+              process.stdout.write("Cancelled. No changes were written.\n");
+              return;
+            }
+            const commitRes = await surface.approveRule({
+              ...commonInput,
+              mode: "commit",
+              reviewSha: previewRes.reviewSha,
+            });
+            output(commitRes, formatRuleApproveMarkdown(commitRes));
+            return;
+          }
+          output(previewRes, formatRuleApproveMarkdown(previewRes));
+          return;
+        } finally {
+          await surface.close();
+        }
+      }
+      if (sub === "reject") {
+        assertAllowedFlags(flags, ["reason"], "rule reject");
+        const proposalId = third?.trim();
+        if (!proposalId) {
+          throw new MindError(
+            "INVALID_REF",
+            "rule reject requires <proposal_id>",
+            { try: 'meru-mind rule reject <proposal_id> --reason "<reason>" --as-human' },
+          );
+        }
+        const reason = requireFlag(flags, "reason", "rule reject");
+        const ctx = resolveSessionContext({ engine, flags });
+        const surface = new LocalMindSurface({
+          engine,
+          principal: {
+            tokenId: null,
+            orgId: ctx.org.id,
+            actor,
+            boundRealmId: ctx.boundViewerRealmId,
+            boundSource: ctx.boundSource,
+            authKind: "local",
+          },
+          ownsEngine: false,
+        });
+        try {
+          const res = await surface.rejectRule({ proposalId, reason });
+          output(res, formatRuleRejectMarkdown(res));
           return;
         } finally {
           await surface.close();

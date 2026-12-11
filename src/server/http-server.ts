@@ -13,7 +13,13 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { LocalSignedAttachmentAdapter } from "../adapters/attachment-local.js";
 import { FrozenDriveAdapter } from "../adapters/frozen-drive.js";
 import { buildContentCspHeader } from "../engine/attachments.js";
+import {
+  collectDoctorGovernanceContext,
+  runRealmDoctor,
+} from "../engine/doctor.js";
 import { sweepAttachments } from "../engine/ledger.js";
+import { resolveAccessScope } from "../policy.js";
+import { parseOptionalRuleSubtype } from "../engine/rule-validation.js";
 import { toSurfaceError } from "../format/errors.js";
 import {
   createMindEngine,
@@ -26,12 +32,14 @@ import type {
   EmbedderPort,
 } from "../ports.js";
 import {
+  isOrgRootHumanAdmin,
   LocalMindSurface,
   markAttachmentsSwept,
 } from "../surface-local.js";
 import type {
   MindSurface,
   SurfaceAddRuleInput,
+  SurfaceApproveRuleInput,
   SurfaceCreateObjectInput,
   SurfaceCreateRealmInput,
   SurfaceUpdateRealmInput,
@@ -43,6 +51,7 @@ import type {
   SurfaceMoveObjectInput,
   SurfaceRawAddInput,
   SurfaceRedactInput,
+  SurfaceRejectRuleInput,
   SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
   SurfaceSettleInput,
@@ -2046,6 +2055,16 @@ export async function startMindServer(
             }
 
             if (method === "POST" && pathname === "/v1/rules") {
+              if (principal.authKind === "cookie") {
+                throw new MindError(
+                  "ACCESS_DENIED",
+                  '"rule add" is not allowed from a browser Cookie session (read + reversible actions only). Run this operation with a CLI Bearer token instead.',
+                  {
+                    reason: "cookie_session_restricted",
+                    try: 'meru-mind rule add --in <realm> --title "<title>" --body "<body>"',
+                  },
+                );
+              }
               const raw = await readJsonBody(req);
               if (
                 raw.about !== undefined &&
@@ -2090,10 +2109,38 @@ export async function startMindServer(
                   'Fields "in", "title", and "body" must be non-empty strings',
                 );
               }
+              const subtype =
+                "subtype" in raw
+                  ? parseOptionalRuleSubtype(raw.subtype)
+                  : undefined;
+              if (
+                "reclassify" in raw &&
+                raw.reclassify !== undefined &&
+                typeof raw.reclassify !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "reclassify" must be a boolean',
+                );
+              }
+              if (
+                "sensitivity" in raw &&
+                raw.sensitivity !== undefined &&
+                typeof raw.sensitivity !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "sensitivity" must be a string',
+                );
+              }
               const body: SurfaceAddRuleInput = {
                 in: raw.in,
                 title: raw.title,
                 body: raw.body,
+                ...(subtype !== undefined ? { subtype } : {}),
+                ...(typeof raw.reclassify === "boolean"
+                  ? { reclassify: raw.reclassify }
+                  : {}),
                 about: raw.about as string[] | undefined,
                 supersedes: raw.supersedes as string[] | undefined,
                 because: raw.because as string[] | undefined,
@@ -2111,6 +2158,195 @@ export async function startMindServer(
                     : undefined,
               };
               const out = await surface.addRule(body);
+              sendJson(res, 200, out);
+              return;
+            }
+
+            if (method === "POST" && pathname === "/v1/rules/approve") {
+              // Reject Cookie sessions BEFORE touching body or proposal (zero existence oracle)
+              if (principal.authKind === "cookie") {
+                throw new MindError(
+                  "ACCESS_DENIED",
+                  '"rule approve" is not allowed from a browser Cookie session (read + reversible actions only). Run this operation with a CLI Bearer token instead.',
+                  {
+                    reason: "cookie_session_restricted",
+                    try: "meru-mind rule approve <proposal_id> --preview",
+                  },
+                );
+              }
+              const raw = await readJsonBody(req);
+              if (raw.mode !== "preview" && raw.mode !== "commit") {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "mode" must be "preview" or "commit"',
+                );
+              }
+              if (typeof raw.proposalId !== "string" || !raw.proposalId.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "proposalId" must be a non-empty string',
+                );
+              }
+              if (
+                "in" in raw &&
+                raw.in !== undefined &&
+                (typeof raw.in !== "string" || !raw.in.trim())
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "in" must be a non-empty string when provided',
+                );
+              }
+              const subtype =
+                "subtype" in raw
+                  ? parseOptionalRuleSubtype(raw.subtype)
+                  : undefined;
+              if (
+                "title" in raw &&
+                raw.title !== undefined &&
+                typeof raw.title !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "title" must be a string',
+                );
+              }
+              if (
+                "body" in raw &&
+                raw.body !== undefined &&
+                typeof raw.body !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "body" must be a string',
+                );
+              }
+              if (
+                "sensitivity" in raw &&
+                raw.sensitivity !== undefined &&
+                typeof raw.sensitivity !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "sensitivity" must be a string',
+                );
+              }
+              if (
+                "supersedes" in raw &&
+                raw.supersedes !== undefined &&
+                (!Array.isArray(raw.supersedes) ||
+                  !raw.supersedes.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "supersedes" must be an array of strings',
+                );
+              }
+              if (
+                "reclassify" in raw &&
+                raw.reclassify !== undefined &&
+                typeof raw.reclassify !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "reclassify" must be a boolean',
+                );
+              }
+              if (
+                "reviewSha" in raw &&
+                raw.reviewSha !== undefined &&
+                typeof raw.reviewSha !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "reviewSha" must be a string',
+                );
+              }
+              let expectedHead: string | null | undefined;
+              if ("expectedHead" in raw && raw.expectedHead !== undefined) {
+                if (raw.expectedHead === null) {
+                  expectedHead = null;
+                } else if (
+                  typeof raw.expectedHead === "string" &&
+                  raw.expectedHead.trim().length > 0
+                ) {
+                  expectedHead = raw.expectedHead.trim();
+                } else {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    'Field "expectedHead" must be null or a non-empty string when provided',
+                  );
+                }
+              }
+              if (
+                "verdictBody" in raw &&
+                raw.verdictBody !== undefined &&
+                typeof raw.verdictBody !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "verdictBody" must be a string',
+                );
+              }
+              const body: SurfaceApproveRuleInput = {
+                mode: raw.mode,
+                proposalId: raw.proposalId.trim(),
+                ...(typeof raw.in === "string" ? { in: raw.in.trim() } : {}),
+                ...(subtype !== undefined ? { subtype } : {}),
+                ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+                ...(typeof raw.body === "string" ? { body: raw.body } : {}),
+                ...(typeof raw.sensitivity === "string"
+                  ? { sensitivity: raw.sensitivity as Sensitivity }
+                  : {}),
+                ...(Array.isArray(raw.supersedes)
+                  ? { supersedes: raw.supersedes as string[] }
+                  : {}),
+                ...(typeof raw.reclassify === "boolean"
+                  ? { reclassify: raw.reclassify }
+                  : {}),
+                ...(typeof raw.reviewSha === "string"
+                  ? { reviewSha: raw.reviewSha }
+                  : {}),
+                ...(expectedHead !== undefined ? { expectedHead } : {}),
+                ...(typeof raw.verdictBody === "string"
+                  ? { verdictBody: raw.verdictBody }
+                  : {}),
+              };
+              const out = await surface.approveRule(body);
+              sendJson(res, 200, out);
+              return;
+            }
+
+            if (method === "POST" && pathname === "/v1/rules/reject") {
+              // Reject Cookie sessions BEFORE touching body or proposal (zero existence oracle)
+              if (principal.authKind === "cookie") {
+                throw new MindError(
+                  "ACCESS_DENIED",
+                  '"rule reject" is not allowed from a browser Cookie session (read + reversible actions only). Run this operation with a CLI Bearer token instead.',
+                  {
+                    reason: "cookie_session_restricted",
+                    try: 'meru-mind rule reject <proposal_id> --reason "<reason>"',
+                  },
+                );
+              }
+              const raw = await readJsonBody(req);
+              if (typeof raw.proposalId !== "string" || !raw.proposalId.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "proposalId" must be a non-empty string',
+                );
+              }
+              if (typeof raw.reason !== "string" || !raw.reason.trim()) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "reason" must be a non-empty string',
+                );
+              }
+              const body: SurfaceRejectRuleInput = {
+                proposalId: raw.proposalId.trim(),
+                reason: raw.reason,
+              };
+              const out = await surface.rejectRule(body);
               sendJson(res, 200, out);
               return;
             }
@@ -2931,6 +3167,46 @@ export async function startMindServer(
                 path: authPath,
                 loginUrl: `${publicBase}${authPath}`,
               });
+              return;
+            }
+
+            if (method === "GET" && pathname === "/v1/admin/doctor") {
+              const treeRes = await surface.tree({
+                depth: "all",
+                includeObjects: true,
+              });
+              const realms = engine!.db.listRealms();
+              const mounts = engine!.db.listMounts();
+              const org = engine!.db.getOrg(orgId);
+              const doctorScope = resolveAccessScope({
+                realms,
+                mounts,
+                viewerRealmId: principal.boundRealmId,
+                orgPolicy: org?.policy ?? "open",
+                includeDescendantSeabed: false,
+              });
+              const governanceCtx = collectDoctorGovernanceContext({
+                db: engine!.db,
+                realms,
+                mounts,
+                actor: principal.actor,
+                viewerRealmId: principal.boundRealmId,
+                orgId,
+                tree: treeRes,
+                scope: doctorScope,
+              });
+              const includeStorageStats = isOrgRootHumanAdmin(
+                engine!.db,
+                principal,
+              );
+              const report = runRealmDoctor(
+                treeRes,
+                includeStorageStats
+                  ? engine!.db.getStorageBloatStats()
+                  : undefined,
+                governanceCtx,
+              );
+              sendJson(res, 200, report);
               return;
             }
 

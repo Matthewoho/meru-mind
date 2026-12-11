@@ -138,7 +138,10 @@ export interface PendingVectorItem {
  * serialize `change_log` appends or explicitly tolerate sequence gaps when polling cursors.
  */
 export interface RealmRecordCountRow {
+  /** Active binding rules (kind = 'rule' AND (ext_kind IS NULL OR ext_kind != 'methodology')). */
   rules: number;
+  /** Active methodologies (kind = 'rule' AND ext_kind = 'methodology'). */
+  methodologies?: number;
   conclusions: number;
   things: number;
   decisions: number;
@@ -174,6 +177,8 @@ export interface DbPort {
 
   close(): void;
   transaction<T>(fn: () => T): T;
+  /** Runs `fn` inside a `BEGIN DEFERRED` read-only snapshot transaction (re-entrant if already inside a transaction). */
+  readTransaction<T>(fn: () => T): T;
   /** Runs `fn` inside a BEGIN IMMEDIATE transaction and ALWAYS rolls back (emitting zero committed change events). */
   dryRunTransaction<T>(fn: () => T): T;
   getQueryCount(): number;
@@ -223,7 +228,8 @@ export interface DbPort {
     until?: string;
     /** Defaults to ["secret"] so secret entries are excluded from all list/timeline paths */
     excludeSensitivities?: Sensitivity[];
-    limit?: number;
+    /** Pass `null` to fetch all matching rows in a single snapshot-consistent SQL query (no LIMIT/OFFSET drift or redundant COUNT). */
+    limit?: number | null;
     offset?: number;
   }): { items: SeabedEntry[]; total: number };
   listAllSeabedEntries(): SeabedEntry[];
@@ -305,7 +311,8 @@ export interface DbPort {
     until?: string;
     /** Defaults to ["secret"] so secret entries are excluded from all list/timeline paths */
     excludeSensitivities?: Sensitivity[];
-    limit?: number;
+    /** Pass `null` to fetch all matching rows in a single snapshot-consistent SQL query (no LIMIT/OFFSET drift or redundant COUNT). */
+    limit?: number | null;
     offset?: number;
   }): { items: LedgerRecord[]; total: number };
   listRecordsWindow(params: {
@@ -354,6 +361,25 @@ export interface DbPort {
     olderCount: number;
     windowDays: number;
   };
+  listStalePendingHumanQuestions(filter: {
+    realmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+    limit?: number;
+    nowMs?: number;
+    windowDays?: number;
+  }): {
+    items: LedgerRecord[];
+    total: number;
+    windowDays: number;
+  };
+  findLegacySettlingHumanVerdictForProposal(
+    realmId: string,
+    proposalId: string,
+  ): LedgerRecord | null;
+  findLegacySettlingHumanVerdictsByRealm(
+    realmId: string,
+    proposalIds: string[],
+  ): Map<string, LedgerRecord>;
   countRecordsByKind(filter: {
     realmIds: string[];
     includeSuperseded?: boolean;
@@ -583,6 +609,7 @@ export interface DbPort {
     realmId: string,
     layer: DistillationLayer,
     periodKey: string,
+    options?: { includeRetracted?: boolean },
   ): Distillation | null;
   getLatestDistillationsByRealms(
     realmIds: string[],

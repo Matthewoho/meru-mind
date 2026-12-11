@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import readline from "node:readline/promises";
 import {
   prepareAttachmentOutputPath,
   prepareCliAttachments,
@@ -11,9 +12,13 @@ import {
   formatChangesMarkdown,
   formatDoctorMarkdown,
   formatGenericMarkdown,
+  formatApplicableGuidanceFooter,
   formatImportBatchMarkdown,
   formatImportVerifyMarkdown,
+  formatLosslessShellArg,
   formatLsMarkdown,
+  formatRuleApproveMarkdown,
+  formatRuleRejectMarkdown,
   formatSearchMarkdown,
   formatShowMarkdown,
   formatTokenListMarkdown,
@@ -26,12 +31,15 @@ import {
   planMarkdownImport,
   planSourceVerification,
   RemoteMindSurface,
+  RULE_SUBTYPE_METHODOLOGY,
   runRealmDoctor,
   validateExplicitWriteAbout,
   validateObjectCreateBaseInputs,
   type ActorRole,
+  type ApproveRuleResult,
   type DefaultAboutHint,
   type DistillationLayer,
+  type DoctorReport,
   type ImportBatchItemResult,
   type ImportBatchRealmProjection,
   type ImportBatchResult,
@@ -51,6 +59,7 @@ import {
 export interface RemoteCliDispatchParams {
   baseUrl: string;
   token: string;
+  tokenSource?: "flag" | "env" | "saved";
   positionals: string[];
   flags: Record<string, string | boolean>;
   multiFlags: Record<string, string[]>;
@@ -373,6 +382,10 @@ export async function runRemoteCliCommand(
       const proposalHintFooter = res.proposalHint
         ? `\n\nTip: ${res.proposalHint}`
         : "";
+      const renderedGuidance = formatApplicableGuidanceFooter(
+        res.applicableGuidance,
+      );
+      const guidanceFooter = renderedGuidance ? `\n\n${renderedGuidance}` : "";
       output(
         {
           ...res.record,
@@ -384,6 +397,12 @@ export async function runRemoteCliCommand(
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
           ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
+          ...(res.applicableGuidance
+            ? { applicableGuidance: res.applicableGuidance }
+            : {}),
+          ...(res.guidanceDigest !== undefined
+            ? { guidanceDigest: res.guidanceDigest }
+            : {}),
           ...(res.resolvedViaAlias
             ? { resolvedViaAlias: res.resolvedViaAlias }
             : {}),
@@ -400,7 +419,7 @@ export async function runRemoteCliCommand(
         `${formatGenericMarkdown(
           `Written [${res.record.kind}] (routed: ${res.routedBy})`,
           res,
-        )}${aliasFooter}${proposalHintFooter}`,
+        )}${aliasFooter}${guidanceFooter}${proposalHintFooter}`,
       );
       return;
     }
@@ -492,10 +511,14 @@ export async function runRemoteCliCommand(
           : rawOcc === "none" || rawOcc === "null"
             ? null
             : rawOcc;
+      const isMethodology = bool(flags, "methodology");
+      const reclassify = bool(flags, "reclassify");
       const res = await surface.addRule({
         in: reqStr(flags, "in", "rule add"),
         title: reqStr(flags, "title", "rule add"),
         body: reqStr(flags, "body", "rule add"),
+        ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+        ...(reclassify ? { reclassify: true } : {}),
         about:
           multiFlags["about"] !== undefined
             ? multiFlags["about"].slice()
@@ -508,6 +531,165 @@ export async function runRemoteCliCommand(
       });
       output(res, formatGenericMarkdown("Rule Added", res));
       return;
+    }
+
+    if (cmd === "rule" && sub === "approve") {
+      const proposalId = third?.trim();
+      if (!proposalId) {
+        throw new MindError(
+          "INVALID_REF",
+          "rule approve requires <proposal_id>",
+          { try: "meru-mind rule approve <proposal_id> --preview" },
+        );
+      }
+      const isMethodology = bool(flags, "methodology");
+      const reclassify = bool(flags, "reclassify");
+      const previewFlag = bool(flags, "preview");
+      const shaFlag = str(flags, "sha")?.trim();
+      const rawExpectHead = str(flags, "expect-head");
+      let expectedHead: string | null | undefined;
+      if (rawExpectHead !== undefined) {
+        const trimmed = rawExpectHead.trim();
+        if (!trimmed) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Flag --expect-head requires 'none' or a record ID",
+          );
+        }
+        expectedHead =
+          trimmed.toLowerCase() === "none" || trimmed.toLowerCase() === "null"
+            ? null
+            : trimmed;
+      }
+      const verdictBodyFlag = str(flags, "verdict-body");
+      const noteFlag = str(flags, "note");
+      if (verdictBodyFlag !== undefined && noteFlag !== undefined) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Pass either --verdict-body or --note, not both",
+        );
+      }
+      const verdictBody = verdictBodyFlag ?? noteFlag;
+      const commonInput = {
+        proposalId,
+        ...(str(flags, "in") ? { in: str(flags, "in") } : {}),
+        ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+        ...(str(flags, "title") !== undefined ? { title: str(flags, "title") } : {}),
+        ...(str(flags, "body") !== undefined ? { body: str(flags, "body") } : {}),
+        ...(verdictBody !== undefined ? { verdictBody } : {}),
+        ...(str(flags, "sensitivity") !== undefined
+          ? { sensitivity: str(flags, "sensitivity") as Sensitivity }
+          : {}),
+        supersedes: multi(multiFlags, "supersedes"),
+        ...(reclassify ? { reclassify: true } : {}),
+        ...(expectedHead !== undefined ? { expectedHead } : {}),
+      };
+      const explicitUrlFlag = str(flags, "url")?.trim();
+      const authViaExplicitTokenFlag =
+        params.tokenSource === "flag" ||
+        (params.tokenSource === undefined &&
+          Boolean(str(flags, "token")?.trim()));
+      const decorateRemotePreview = <T extends ApproveRuleResult>(res: T): T => {
+        if (!res.preview) return res;
+        let confirmCommand = res.confirmCommand;
+        if (explicitUrlFlag) {
+          const urlFlagPart = `--url ${formatLosslessShellArg(explicitUrlFlag)}`;
+          confirmCommand = confirmCommand.startsWith("meru-mind ")
+            ? `meru-mind ${urlFlagPart} ${confirmCommand.slice("meru-mind ".length)}`
+            : `${confirmCommand} ${urlFlagPart}`;
+        }
+        return {
+          ...res,
+          confirmCommand,
+          ...(authViaExplicitTokenFlag
+            ? {
+                authHint:
+                  "Pass --token, export MERU_MIND_TOKEN, or use saved credentials from 'meru-mind login' when running confirmCommand (plaintext token omitted from preview for safety).",
+              }
+            : {}),
+        };
+      };
+      const isInteractiveTty = Boolean(
+        process.stdin.isTTY && process.stdout.isTTY,
+      );
+      if (previewFlag || (!shaFlag && !isInteractiveTty)) {
+        const previewRes = decorateRemotePreview(
+          await surface.approveRule({
+            ...commonInput,
+            mode: "preview",
+          }),
+        );
+        output(previewRes, formatRuleApproveMarkdown(previewRes));
+        return;
+      }
+      if (shaFlag) {
+        const commitRes = await surface.approveRule({
+          ...commonInput,
+          mode: "commit",
+          reviewSha: shaFlag,
+        });
+        output(commitRes, formatRuleApproveMarkdown(commitRes));
+        return;
+      }
+      const previewRes = decorateRemotePreview(
+        await surface.approveRule({
+          ...commonInput,
+          mode: "preview",
+        }),
+      );
+      if (previewRes.preview) {
+        process.stdout.write(`${formatRuleApproveMarkdown(previewRes)}\n\n`);
+        const rl = readline.createInterface({
+          input: process.stdin,
+          output: process.stdout,
+        });
+        let answer = "";
+        try {
+          answer = (await rl.question("Approve and publish this rule? [y/N]: "))
+            .trim()
+            .toLowerCase();
+        } finally {
+          rl.close();
+        }
+        if (answer !== "y" && answer !== "yes") {
+          process.stdout.write("Cancelled. No changes were written.\n");
+          return;
+        }
+        const commitRes = await surface.approveRule({
+          ...commonInput,
+          mode: "commit",
+          reviewSha: previewRes.reviewSha,
+        });
+        output(commitRes, formatRuleApproveMarkdown(commitRes));
+        return;
+      }
+      output(previewRes, formatRuleApproveMarkdown(previewRes));
+      return;
+    }
+
+    if (cmd === "rule" && sub === "reject") {
+      const proposalId = third?.trim();
+      if (!proposalId) {
+        throw new MindError(
+          "INVALID_REF",
+          "rule reject requires <proposal_id>",
+          { try: 'meru-mind rule reject <proposal_id> --reason "<reason>"' },
+        );
+      }
+      const res = await surface.rejectRule({
+        proposalId,
+        reason: reqStr(flags, "reason", "rule reject"),
+      });
+      output(res, formatRuleRejectMarkdown(res));
+      return;
+    }
+
+    if (cmd === "rule") {
+      throw new MindError(
+        "UNKNOWN_COMMAND",
+        `Unknown rule subcommand "${sub ?? ""}"`,
+        { try: "meru-mind rule --help" },
+      );
     }
 
     if (cmd === "redact") {
@@ -1541,6 +1723,38 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "admin" && sub === "doctor") {
+      const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/admin/doctor`;
+      const resp = await fetch(targetUrl, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+      });
+      if (resp.ok) {
+        const report = (await resp.json()) as DoctorReport;
+        output(report, formatDoctorMarkdown(report));
+        return;
+      }
+      if (resp.status !== 404) {
+        const text = await resp.text();
+        let payload: Record<string, unknown> = {};
+        if (text) {
+          try {
+            payload = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            payload = { message: text };
+          }
+        }
+        throw new MindError(
+          resp.status === 401 || resp.status === 403
+            ? "ACCESS_DENIED"
+            : "INVALID_INPUT",
+          typeof payload.message === "string"
+            ? payload.message
+            : `Remote doctor failed (HTTP ${resp.status})`,
+        );
+      }
       const treeRes = await surface.tree({
         depth: "all",
         includeObjects: true,

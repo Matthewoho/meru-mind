@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Lexer } from "marked";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -94,16 +95,24 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
       resourceTags: ["service:sibling-probe"],
     });
 
-    // Secret rule inside /b1 itself tagged `service:secret-probe` (not visible/governing to agents)
-    await engine.ledger.appendRecord({
+    // Legacy pre-v0.9.5 secret rule inside /b1 tagged `service:secret-probe` (not visible/governing to agents;
+    // v0.9.5 blocks new secret rules via public SDK, so seed a realistic legacy row directly in SQLite).
+    const secretProbeRule = await engine.ledger.appendRecord({
       actor: humanB1,
       viewerRealmId: b1.id,
       kind: "rule",
       title: "Secret B1 Rule",
       payload: { body: "Classified internal note." },
       resourceTags: ["service:secret-probe"],
-      sensitivity: "secret",
     });
+    const rawDb = new DatabaseSync(path.join(homeDir, "mind.sqlite"));
+    try {
+      rawDb
+        .prepare("UPDATE records SET sensitivity = 'secret' WHERE id = ?")
+        .run(secretProbeRule.id);
+    } finally {
+      rawDb.close();
+    }
 
     // Ancestor `/` writes a real governing rule tagged `service:governed`
     await engine.ledger.appendRecord({

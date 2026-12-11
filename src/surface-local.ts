@@ -56,6 +56,16 @@ import {
 } from "./engine/surface-write.js";
 import { UNFILED_RECORD_KINDS_SET } from "./engine/unfiled.js";
 import { buildWriteRecordPayload } from "./engine/content-hash.js";
+import {
+  isRuleAsset,
+  isRuleSubtypeMethodology,
+  ruleSubtypeToExtKind,
+} from "./rule-semantics.js";
+import { computeRuleBudgetForRealm } from "./engine/object-rules.js";
+import {
+  assertValidRuleWriteContent,
+  parseOptionalRuleSubtype,
+} from "./engine/rule-validation.js";
 import { ChangeWakeBus, MindPump } from "./server/pump.js";
 import { getActorPulseVisibility } from "./server/pulse.js";
 import {
@@ -77,6 +87,8 @@ import {
 import type {
   MindSurface,
   SurfaceAddRuleInput,
+  SurfaceAddRuleResult,
+  SurfaceApproveRuleInput,
   SurfaceChangesParams,
   SurfaceCreateObjectInput,
   SurfaceCreateRealmInput,
@@ -92,6 +104,7 @@ import type {
   SurfaceMoveObjectInput,
   SurfaceRawAddInput,
   SurfaceRedactInput,
+  SurfaceRejectRuleInput,
   SurfaceSearchParams,
   SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
@@ -107,6 +120,7 @@ import type {
 import {
   MindError,
   type AccessScope,
+  type ApproveRuleResult,
   type AttachmentDownloadTicket,
   type AuthTokenPublic,
   type ChangeLogEntry,
@@ -130,6 +144,7 @@ import {
   type RealmMount,
   type RealmUnarchiveResult,
   type RedactResult,
+  type RejectRuleResult,
   type SeabedEntry,
   type SearchResult,
   type Sensitivity,
@@ -863,6 +878,12 @@ export class LocalMindSurface implements MindSurface {
       ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
       ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
       ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
+      ...(echo.applicableGuidance
+        ? { applicableGuidance: echo.applicableGuidance }
+        : {}),
+      ...(echo.guidanceDigest !== undefined
+        ? { guidanceDigest: echo.guidanceDigest }
+        : {}),
       ...(echo.resolvedViaAlias
         ? { resolvedViaAlias: echo.resolvedViaAlias }
         : {}),
@@ -1150,7 +1171,7 @@ export class LocalMindSurface implements MindSurface {
     };
   }
 
-  async addRule(params: SurfaceAddRuleInput): Promise<LedgerRecord> {
+  async addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult> {
     const rawAbout = params.about ?? [];
     const previewAbout = rawAbout
       .filter((a): a is string => typeof a === "string" && a.trim().length > 0)
@@ -1159,9 +1180,16 @@ export class LocalMindSurface implements MindSurface {
       previewAbout.length > 0
         ? ` ${previewAbout.map((a) => `--about ${a}`).join(" ")}`
         : "";
-    const cliCmd = `meru-mind rule add --in ${params.in} --title ${JSON.stringify(params.title)} --body ${JSON.stringify(params.body)}${aboutHint} --as-human`;
+    const methHint = isRuleSubtypeMethodology(params.subtype)
+      ? " --methodology"
+      : "";
+    const reclassifyHint = params.reclassify ? " --reclassify" : "";
+    const cliCmd = `meru-mind rule add --in ${params.in}${methHint}${reclassifyHint} --title ${JSON.stringify(params.title)} --body ${JSON.stringify(params.body)}${aboutHint} --as-human`;
     this.assertNotWeakenedCookie("rule add", cliCmd);
     this.assertHuman("add rules", cliCmd);
+    const subtype = parseOptionalRuleSubtype(params.subtype);
+    const extKind = ruleSubtypeToExtKind(subtype);
+    const reclassify = Boolean(params.reclassify);
     const ctx = this.resolveScopeContext(false);
     const targetRealm = resolveVisibleRealm({
       realms: ctx.realms,
@@ -1199,8 +1227,14 @@ export class LocalMindSurface implements MindSurface {
     }
     const aboutList = rawAbout.map((a) => a.trim());
     const sensitivity: Sensitivity = params.sensitivity ?? "internal";
+    const validatedContent = assertValidRuleWriteContent({
+      title: params.title,
+      body: params.body,
+      subtype,
+      sensitivity,
+    });
     assertNoAccidentalSecret({
-      texts: [params.title, params.body],
+      texts: [validatedContent.title, validatedContent.body],
       sensitivity,
       surfaceHint: "Remove plaintext credentials before adding a rule.",
     });
@@ -1284,14 +1318,15 @@ export class LocalMindSurface implements MindSurface {
     const becauseList = (params.because ?? [])
       .map((s) => s.trim())
       .filter(Boolean);
-    return this.engine.ledger.appendRecord({
+    const record = await this.engine.ledger.appendRecord({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       targetRealmId: targetRealm.id,
       thingId: resolvedAbout.thingId,
       kind: "rule",
-      title: params.title.trim(),
-      payload: buildWriteRecordPayload(params.body.trim()),
+      extKind,
+      title: validatedContent.title,
+      payload: buildWriteRecordPayload(validatedContent.body),
       refs: becauseList,
       objectIds: resolvedAbout.objectIds,
       resourceTags: resolvedAbout.resourceTags,
@@ -1300,10 +1335,111 @@ export class LocalMindSurface implements MindSurface {
       retryIdempotencyKey: ruleIdemKey,
       retryLocalActor: ruleLocalActor,
       supersedesIds: supersedesList.length > 0 ? supersedesList : undefined,
+      reclassify,
       occurredAt: params.occurredAt,
       sensitivity: params.sensitivity,
       idempotencyKey: params.idempotencyKey,
       writeScope: this.effectiveWriteScope(),
+      allowRedactedReingest:
+        this.principal.authKind === "local" &&
+        this.principal.actor.kind === "human",
+    });
+    const isMethodology = isRuleSubtypeMethodology(subtype);
+    const budgetInfo = !isMethodology
+      ? computeRuleBudgetForRealm({
+          db: this.engine.db,
+          realms: ctx.realms,
+          orgId: ctx.org.id,
+          targetRealmId: targetRealm.id,
+          scope: ctx.scope,
+          vis,
+          sanitizedVisibleObjects: vis.sanitizeObjects(
+            this.engine.db.listObjects({
+              orgId: ctx.org.id,
+              realmIds: ctx.scope.readableLedgerIds,
+            }),
+          ),
+        })
+      : null;
+    const budgetWarnings = [
+      ...validatedContent.warnings,
+      ...(budgetInfo?.warnings ?? []),
+    ];
+    return {
+      ...record,
+      ...(budgetWarnings.length > 0 ? { budgetWarnings } : {}),
+      ...(budgetInfo ? { ruleBudget: budgetInfo.ruleBudget } : {}),
+    };
+  }
+
+  async approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult> {
+    const rawProposalId =
+      typeof params?.proposalId === "string" ? params.proposalId.trim() : "";
+    const cliCmd = rawProposalId
+      ? `meru-mind rule approve ${formatShellSafeArg(rawProposalId)} --preview --as-human`
+      : "meru-mind rule approve <proposal_id> --preview --as-human";
+    // Reject Cookie sessions BEFORE reading the proposal (zero existence oracle)
+    this.assertNotWeakenedCookie("rule approve", cliCmd);
+    this.assertHuman("approve rule proposals", cliCmd);
+    if (!rawProposalId) {
+      throw new MindError("INVALID_INPUT", "proposalId must be a non-empty string");
+    }
+    const ctx = this.resolveScopeContext(false);
+    const targetRealmId =
+      params.in !== undefined
+        ? resolveVisibleRealm({
+            realms: ctx.realms,
+            orgId: ctx.org.id,
+            ref: params.in,
+            scope: ctx.scope,
+          }).id
+        : undefined;
+    return this.engine.ledger.approveRuleProposal({
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      mode: params.mode,
+      proposalId: rawProposalId,
+      targetRealmId,
+      explicitTargetRealmRef: params.in,
+      subtype: params.subtype,
+      title: params.title,
+      body: params.body,
+      sensitivity: params.sensitivity,
+      supersedesIds: params.supersedes,
+      reclassify: params.reclassify,
+      reviewSha: params.reviewSha,
+      expectedHead: params.expectedHead,
+      verdictBody: params.verdictBody,
+      writeScope: this.effectiveWriteScope(),
+      scopeCeiling: ctx.scope,
+      allowRedactedReingest:
+        this.principal.authKind === "local" &&
+        this.principal.actor.kind === "human",
+      includeAsHumanHint: this.principal.authKind === "local",
+      retryLocalActor: params.retryLocalActor,
+    });
+  }
+
+  async rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult> {
+    const rawProposalId =
+      typeof params?.proposalId === "string" ? params.proposalId.trim() : "";
+    const cliCmd = rawProposalId
+      ? `meru-mind rule reject ${formatShellSafeArg(rawProposalId)} --reason "<reason>" --as-human`
+      : 'meru-mind rule reject <proposal_id> --reason "<reason>" --as-human';
+    // Reject Cookie sessions BEFORE reading the proposal (zero existence oracle)
+    this.assertNotWeakenedCookie("rule reject", cliCmd);
+    this.assertHuman("reject rule proposals", cliCmd);
+    if (!rawProposalId) {
+      throw new MindError("INVALID_INPUT", "proposalId must be a non-empty string");
+    }
+    const ctx = this.resolveScopeContext(false);
+    return this.engine.ledger.rejectRuleProposal({
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      proposalId: rawProposalId,
+      reason: params.reason,
+      writeScope: this.effectiveWriteScope(),
+      scopeCeiling: ctx.scope,
       allowRedactedReingest:
         this.principal.authKind === "local" &&
         this.principal.actor.kind === "human",
@@ -1690,7 +1826,7 @@ export class LocalMindSurface implements MindSurface {
       rec &&
       rec.orgId === ctx.org.id &&
       ctx.scope.readableLedgerIds.includes(rec.realmId) &&
-      rec.kind === "rule"
+      isRuleAsset(rec)
     ) {
       const cliCmd = `meru-mind object link ${formatShellSafeArg(entryId)} --to ${formatShellSafeArg(params.objectRef)} --as-human`;
       this.assertNotWeakenedCookie("object link on rule", cliCmd);
@@ -1719,7 +1855,7 @@ export class LocalMindSurface implements MindSurface {
       rec &&
       rec.orgId === ctx.org.id &&
       ctx.scope.readableLedgerIds.includes(rec.realmId) &&
-      rec.kind === "rule"
+      isRuleAsset(rec)
     ) {
       const cliCmd = `meru-mind object unlink ${formatShellSafeArg(entryId)} --from ${formatShellSafeArg(params.objectRef)} --as-human`;
       this.assertNotWeakenedCookie("object unlink on rule", cliCmd);
