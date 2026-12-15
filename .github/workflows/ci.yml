@@ -22,6 +22,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install zsh for shell-replay parity tests
         run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Check committed UI assets are in sync
+        run: node scripts/generate-ui-assets.mjs --check
       - run: pnpm typecheck
       - run: pnpm build
       - run: pnpm test

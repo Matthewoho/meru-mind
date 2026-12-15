@@ -520,6 +520,7 @@ const VOCAB = {
     newObjectCreateFailed: "Could not create object.",
     newObjectReadOnlyHint: "This realm is read-only in the browser session. Run this command via CLI:",
     objectsFilterAll: "All",
+    objectsKindFilterLabel: "Object category",
 
     // Center Object Page (v0.7.0)
     signalRules: "Rules",
@@ -1135,6 +1136,7 @@ const VOCAB = {
     newObjectCreateFailed: "创建对象失败。",
     newObjectReadOnlyHint: "当前浏览器会话对该识界为只读，请在终端运行以下 CLI 命令：",
     objectsFilterAll: "全部",
+    objectsKindFilterLabel: "对象分类",
 
     // Center Object Page (v0.7.0)
     signalRules: "规矩",
@@ -3631,6 +3633,286 @@ function createIconSwitch({ uiId, ariaLabel, variant, options, activeKey, datase
   return seg;
 }
 
+const MERU_SEG_RAIL_SELECTOR = ".search-pill-group, .meru-choice-group, .kind-switcher, .kind-filter-group, .governance-tabs";
+const MERU_SEG_BTN_SELECTOR = "button.search-pill-btn, button.meru-choice-btn, button.kind-switcher-btn, button.kind-filter-btn, button.governance-tab-btn";
+
+function getDirectSegButtons(rail) {
+  if (!rail || typeof rail.querySelectorAll !== "function") return [];
+  return Array.from(rail.querySelectorAll(MERU_SEG_BTN_SELECTOR)).filter(
+    (b) => b.parentNode === rail,
+  );
+}
+
+function segButtonKey(btn) {
+  if (!btn) return "";
+  return (
+    btn.dataset?.kind ||
+    btn.dataset?.kindFilter ||
+    btn.dataset?.choice ||
+    btn.dataset?.searchScope ||
+    btn.dataset?.searchKind ||
+    btn.dataset?.val ||
+    btn.dataset?.tab ||
+    String(btn.textContent || "").trim()
+  );
+}
+
+function resolveSegRailKey(rail) {
+  if (!rail) return "";
+  const base =
+    rail.dataset?.ui ||
+    (typeof rail.getAttribute === "function" ? rail.getAttribute("aria-label") : "") ||
+    "";
+  if (!base) return "";
+  let scope = "main";
+  if (typeof rail.closest === "function") {
+    if (rail.closest(".search-modal-panel")) scope = "search-modal";
+    else if (rail.closest(".settings-grid")) scope = "settings";
+    else if (rail.closest(".modal-panel")) scope = "modal";
+    else if (rail.closest(".is-canvas")) scope = "canvas";
+    else if (rail.closest(".object-rules-panel")) scope = "object-rules";
+    else if (rail.closest(".is-section")) scope = "rules-section";
+    else if (rail.closest('[data-ui="realm-governance-panel"]')) scope = "realm-rules-banner";
+  }
+  const ctx = rail.dataset?.segContext || "";
+  return ctx ? `${scope}:${ctx}:${base}` : `${scope}:${base}`;
+}
+
+function isSegButtonActive(btn) {
+  if (!btn) return false;
+  if (btn.classList && btn.classList.contains("active")) return true;
+  if (typeof btn.getAttribute === "function") {
+    if (
+      btn.getAttribute("aria-pressed") === "true" ||
+      btn.getAttribute("aria-checked") === "true" ||
+      btn.getAttribute("aria-selected") === "true"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSegButtonRendered(btn) {
+  if (!btn || btn.isConnected === false || btn.hidden) return false;
+  if (typeof btn.getAttribute === "function" && btn.getAttribute("hidden") !== null) return false;
+  if (typeof btn.closest === "function" && btn.closest("[hidden]")) return false;
+  let anc = btn.parentNode;
+  while (anc && anc.nodeType !== 9) {
+    if (anc.hidden) return false;
+    if (anc.style && anc.style.display === "none") return false;
+    anc = anc.parentNode;
+  }
+  if (btn.style) {
+    if (btn.style.display === "none") return false;
+    if (btn.style.visibility === "hidden" || btn.style.visibility === "collapse") return false;
+  }
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    try {
+      const cs = window.getComputedStyle(btn);
+      if (cs) {
+        if (cs.display === "none") return false;
+        if (cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      }
+    } catch {}
+  }
+  return btn.offsetWidth > 0 && btn.offsetHeight > 0;
+}
+
+function isSegButtonKeyboardEligible(btn) {
+  if (!btn || btn.disabled || btn.hidden || btn.inert === true) return false;
+  if (typeof btn.getAttribute === "function") {
+    if (btn.getAttribute("hidden") !== null || btn.getAttribute("inert") !== null) return false;
+  }
+  if (typeof btn.closest === "function" && btn.closest("[inert], [hidden]")) return false;
+  let anc = btn.parentNode;
+  while (anc && anc.nodeType !== 9) {
+    if (anc.hidden || anc.inert === true) return false;
+    if (anc.style && anc.style.display === "none") return false;
+    anc = anc.parentNode;
+  }
+  if (btn.style) {
+    if (btn.style.display === "none") return false;
+    if (btn.style.visibility === "hidden" || btn.style.visibility === "collapse") return false;
+  }
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function" && btn.isConnected !== false) {
+    try {
+      const cs = window.getComputedStyle(btn);
+      if (cs) {
+        if (cs.display === "none") return false;
+        if (cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      }
+    } catch {}
+  }
+  return true;
+}
+
+function isSegButtonPointerEligible(btn) {
+  if (!btn || btn.isConnected === false) return false;
+  if (!isSegButtonKeyboardEligible(btn)) return false;
+  if (btn.style && btn.style.pointerEvents === "none") return false;
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    try {
+      const cs = window.getComputedStyle(btn);
+      if (cs && cs.pointerEvents === "none") return false;
+    } catch {}
+  }
+  return btn.offsetWidth > 0 && btn.offsetHeight > 0;
+}
+
+function syncRailRovingTabIndex(rail) {
+  const buttons = getDirectSegButtons(rail);
+  if (buttons.length === 0) return null;
+  const eligible = buttons.filter((b) => isSegButtonKeyboardEligible(b));
+  const activeEligible = eligible.find((b) => isSegButtonActive(b)) || eligible[0] || null;
+  for (const b of buttons) {
+    b.tabIndex = b === activeEligible ? 0 : -1;
+  }
+  return activeEligible;
+}
+
+function attachSegmentedKeyboardNav(rail, opts = {}) {
+  if (!rail || !rail.dataset) return;
+  if (rail.dataset.segKeynav === "1") return;
+  rail.dataset.segKeynav = "1";
+  const allowVertical = Boolean(opts.verticalArrows);
+
+  rail.addEventListener("keydown", (ev) => {
+    if (!ev || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    const key = ev.key;
+    const isNext = key === "ArrowRight" || (allowVertical && key === "ArrowDown");
+    const isPrev = key === "ArrowLeft" || (allowVertical && key === "ArrowUp");
+    const isHome = key === "Home";
+    const isEnd = key === "End";
+    if (!isNext && !isPrev && !isHome && !isEnd) return;
+
+    const rawTarget = ev.target;
+    let curBtn = null;
+    if (rawTarget && typeof rawTarget.closest === "function") {
+      curBtn = rawTarget.closest(MERU_SEG_BTN_SELECTOR);
+    } else if (rawTarget && rawTarget.parentNode === rail) {
+      curBtn = rawTarget;
+    }
+    if (!curBtn || curBtn.parentNode !== rail) return;
+
+    const buttons = getDirectSegButtons(rail);
+    const eligible = buttons.filter((b) => isSegButtonKeyboardEligible(b));
+    if (eligible.length === 0) return;
+    const curIdx = eligible.indexOf(curBtn);
+    if (curIdx < 0) return;
+
+    ev.preventDefault();
+    if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+
+    let nextIdx = curIdx;
+    if (isNext) nextIdx = (curIdx + 1) % eligible.length;
+    else if (isPrev) nextIdx = (curIdx - 1 + eligible.length) % eligible.length;
+    else if (isHome) nextIdx = 0;
+    else if (isEnd) nextIdx = eligible.length - 1;
+
+    const nextBtn = eligible[nextIdx];
+    if (!nextBtn) return;
+
+    const railKey = resolveSegRailKey(rail);
+    const targetKey = segButtonKey(nextBtn);
+    const wasConnected = rail.isConnected !== false;
+
+    for (const b of buttons) {
+      b.tabIndex = b === nextBtn ? 0 : -1;
+    }
+    if (typeof nextBtn.focus === "function") {
+      try {
+        nextBtn.focus({ preventScroll: true });
+      } catch {
+        try { nextBtn.focus(); } catch {}
+      }
+    }
+
+    const hadActiveEl = typeof document !== "undefined" && document.activeElement === nextBtn;
+    if (nextBtn !== curBtn || !isSegButtonActive(nextBtn)) {
+      if (typeof opts.onSelect === "function") {
+        opts.onSelect(nextBtn, targetKey);
+      } else if (typeof nextBtn.click === "function") {
+        nextBtn.click();
+      }
+    }
+
+    if (rail.isConnected !== false) {
+      syncRailRovingTabIndex(rail);
+    }
+
+    if (typeof document !== "undefined" && wasConnected) {
+      const ae = document.activeElement;
+      const focusDisplaced =
+        nextBtn.isConnected === false ||
+        (hadActiveEl &&
+          ae !== nextBtn &&
+          (!ae || ae === document.body || ae === document.documentElement || ae.isConnected === false));
+      if (focusDisplaced) {
+        let restoreTarget =
+          nextBtn.isConnected !== false && isSegButtonKeyboardEligible(nextBtn) ? nextBtn : null;
+        if (!restoreTarget && railKey && typeof document.querySelectorAll === "function") {
+          for (const candidateRail of document.querySelectorAll(MERU_SEG_RAIL_SELECTOR)) {
+            if (candidateRail.isConnected === false) continue;
+            if (resolveSegRailKey(candidateRail) !== railKey) continue;
+            const match = getDirectSegButtons(candidateRail).find(
+              (b) => segButtonKey(b) === targetKey && isSegButtonKeyboardEligible(b),
+            );
+            if (match) {
+              restoreTarget = match;
+              break;
+            }
+          }
+        }
+        if (restoreTarget && typeof restoreTarget.focus === "function") {
+          try {
+            restoreTarget.focus({ preventScroll: true });
+          } catch {
+            try { restoreTarget.focus(); } catch {}
+          }
+        }
+      }
+    }
+  });
+}
+
+function linkTabPanelAria(tabButtons, panelHost, idPrefix, activeKey) {
+  if (!panelHost || !idPrefix) return;
+  const panelId = idPrefix + "-panel";
+  panelHost.id = panelId;
+  if (typeof panelHost.setAttribute === "function") {
+    panelHost.setAttribute("id", panelId);
+    if (!panelHost.getAttribute("role")) {
+      panelHost.setAttribute("role", "tabpanel");
+    }
+  }
+  let activeTabId = "";
+  const buttons = Array.isArray(tabButtons) ? tabButtons : [];
+  for (const tb of buttons) {
+    if (!tb) continue;
+    const rawKey = segButtonKey(tb) || "tab";
+    const safeKey =
+      String(rawKey).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "tab";
+    const tabId = idPrefix + "-tab-" + safeKey;
+    tb.id = tabId;
+    if (typeof tb.setAttribute === "function") {
+      tb.setAttribute("id", tabId);
+      tb.setAttribute("aria-controls", panelId);
+    }
+    const isAct = activeKey !== undefined ? rawKey === activeKey : isSegButtonActive(tb);
+    if (isAct) activeTabId = tabId;
+  }
+  if (!activeTabId && buttons[0]) {
+    activeTabId =
+      buttons[0].id ||
+      (typeof buttons[0].getAttribute === "function" ? buttons[0].getAttribute("id") : "") ||
+      "";
+  }
+  if (activeTabId && typeof panelHost.setAttribute === "function") {
+    panelHost.setAttribute("aria-labelledby", activeTabId);
+  }
+}
+
 /**
  * Quiet monochrome segmented choice group (replaces native OS <select> in Settings).
  */
@@ -3663,22 +3945,42 @@ function createChoiceGroup({ ariaLabel, options, activeKey, onChange, uiId }) {
         b.tabIndex = act ? 0 : -1;
         if (act && moveFocus && typeof b.focus === "function") b.focus();
       }
+      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(group);
       onChange(nextKey);
     };
     btn.addEventListener("click", () => selectOption(opt.key, false));
     btn.addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowRight" || ev.key === "ArrowDown" || ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
-        ev.preventDefault();
-        const curIdx = btns.indexOf(btn);
-        if (curIdx < 0 || btns.length === 0) return;
-        const step = (ev.key === "ArrowRight" || ev.key === "ArrowDown") ? 1 : -1;
-        const nextBtn = btns[(curIdx + step + btns.length) % btns.length];
-        if (nextBtn && nextBtn.dataset.choice) selectOption(nextBtn.dataset.choice, true);
+      if (
+        ev.key !== "ArrowRight" &&
+        ev.key !== "ArrowDown" &&
+        ev.key !== "ArrowLeft" &&
+        ev.key !== "ArrowUp" &&
+        ev.key !== "Home" &&
+        ev.key !== "End"
+      ) {
+        return;
       }
+      ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      const eligible = btns.filter((b) =>
+        typeof isSegButtonKeyboardEligible === "function"
+          ? isSegButtonKeyboardEligible(b)
+          : !b.disabled && !b.hidden,
+      );
+      const curIdx = eligible.indexOf(btn);
+      if (curIdx < 0 || eligible.length === 0) return;
+      let nextIdx = curIdx;
+      if (ev.key === "ArrowRight" || ev.key === "ArrowDown") nextIdx = (curIdx + 1) % eligible.length;
+      else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") nextIdx = (curIdx - 1 + eligible.length) % eligible.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = eligible.length - 1;
+      const nextBtn = eligible[nextIdx];
+      if (nextBtn && nextBtn.dataset.choice) selectOption(nextBtn.dataset.choice, true);
     });
     btns.push(btn);
     group.appendChild(btn);
   }
+  if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(group);
   return group;
 }
 
@@ -3732,6 +4034,9 @@ function loadSavedSidebarWidth() {
 function applySidebarWidthVar(px) {
   const clamped = clampSidebarWidth(px);
   document.documentElement.style.setProperty("--meru-sidebar-w", clamped + "px");
+  if (typeof liquidSegmentedRails !== "undefined" && liquidSegmentedRails) {
+    liquidSegmentedRails.scheduleSync();
+  }
   return clamped;
 }
 
@@ -4062,6 +4367,13 @@ function applySurface(surface) {
       liquidGlassRuntime.disable();
     }
   }
+  if (typeof liquidSegmentedRails !== "undefined" && liquidSegmentedRails) {
+    if (normalized === "liquid-glass") {
+      liquidSegmentedRails.enable();
+    } else {
+      liquidSegmentedRails.disable();
+    }
+  }
   const btn = document.querySelector('[data-ui="surface-toggle"]');
   if (btn) {
     const isOn = normalized === "liquid-glass";
@@ -4203,9 +4515,11 @@ function getModalLayer() {
 }
 
 let lastSearchOpenerEl = null;
+let lastSettingsOpenerEl = null;
 let activeSearchModalUpdater = null;
 let activeCanvasSearchUpdater = null;
 let activeRealmSearchUpdater = null;
+let activeRealmKindFilterSyncer = null;
 let activeObjectStreamSearchUpdater = null;
 let globalSearchDebounceTimer = null;
 let realmSearchDebounceTimer = null;
@@ -4230,6 +4544,7 @@ function renderModalLayer(force = true) {
   if (!force && nextKey === renderedModalKey) {
     return;
   }
+  const prevModalType = renderedModalKey ? renderedModalKey.split("|")[0] : null;
   if (typeof teardownAttachmentPreviewMedia === "function") {
     teardownAttachmentPreviewMedia(layer);
   }
@@ -4237,6 +4552,8 @@ function renderModalLayer(force = true) {
     state.attachmentPreview = null;
   }
   let searchCaret = null;
+  let preservedModalFocus = null;
+  let preservedSettingsScrollTop = null;
   if (state.modal === "search") {
     const prevInp = layer.querySelector("#studio-search-input");
     const prevBody = layer.querySelector('[data-ui="search-modal-body"]');
@@ -4250,12 +4567,59 @@ function renderModalLayer(force = true) {
         end: typeof prevInp.selectionEnd === "number" ? prevInp.selectionEnd : null,
       };
     }
+  } else if (state.modal === "settings" && prevModalType === "settings") {
+    const prevPane = typeof layer.querySelector === "function" ? layer.querySelector(".settings-pane") : null;
+    const prevTabBtn = typeof layer.querySelector === "function" ? layer.querySelector(".settings-nav-btn.active") : null;
+    if (prevPane && prevTabBtn?.dataset?.settingsTab === state.settingsTab) {
+      preservedSettingsScrollTop = prevPane.scrollTop;
+    }
+  }
+  if (
+    state.modal &&
+    prevModalType === state.modal &&
+    typeof document !== "undefined" &&
+    document.activeElement &&
+    typeof layer.contains === "function" &&
+    layer.contains(document.activeElement)
+  ) {
+    const ae = document.activeElement;
+    if (ae.dataset?.choice && typeof ae.closest === "function") {
+      const grp = ae.closest(".meru-choice-group");
+      if (grp?.dataset?.ui) {
+        preservedModalFocus = { kind: "choice", groupUi: grp.dataset.ui, choice: ae.dataset.choice };
+      }
+    } else if (ae.dataset?.searchScope) {
+      preservedModalFocus = { kind: "search-scope", scope: ae.dataset.searchScope };
+    } else if (ae.dataset?.searchKind) {
+      preservedModalFocus = { kind: "search-kind", searchKind: ae.dataset.searchKind };
+    } else if (ae.dataset?.settingsTab) {
+      preservedModalFocus = { kind: "settings-tab", tab: ae.dataset.settingsTab };
+    } else if (ae.dataset?.ui) {
+      preservedModalFocus = { kind: "ui", ui: ae.dataset.ui };
+    }
   }
   activeSearchModalUpdater = null;
+  const syncBackgroundModalInert = (active) => {
+    if (typeof app === "undefined" || !app) return;
+    const wasInert = Boolean(app.inert);
+    app.inert = Boolean(active);
+    if (!active && typeof app.removeAttribute === "function") {
+      app.removeAttribute("inert");
+    }
+    if (wasInert && !active && typeof app.querySelectorAll === "function" && typeof syncRailRovingTabIndex === "function") {
+      for (const rail of app.querySelectorAll(MERU_SEG_RAIL_SELECTOR)) {
+        syncRailRovingTabIndex(rail);
+      }
+      if (typeof MeruLiquidSegmentedRails !== "undefined" && MeruLiquidSegmentedRails.active) {
+        MeruLiquidSegmentedRails.syncAll();
+      }
+    }
+  };
   clearEl(layer);
   renderedModalKey = nextKey;
   if (!nextKey) {
     lastAnimatedModalType = null;
+    syncBackgroundModalInert(false);
     return;
   }
   const isNewModalOpen = Boolean(state.modal && state.modal !== lastAnimatedModalType);
@@ -4271,8 +4635,32 @@ function renderModalLayer(force = true) {
       }
     }
     layer.appendChild(modal);
+    syncBackgroundModalInert(true);
+  } else {
+    syncBackgroundModalInert(false);
+  }
+  if (state.modal === "settings" && preservedSettingsScrollTop !== null && typeof layer.querySelector === "function") {
+    const nextSettingsPane = layer.querySelector(".settings-pane");
+    if (nextSettingsPane) {
+      nextSettingsPane.scrollTop = preservedSettingsScrollTop;
+    }
   }
   lastAnimatedModalType = state.modal || null;
+  if (isNewModalOpen && state.modal === "settings") {
+    const settingsPanel = layer.querySelector(".modal-panel");
+    if (settingsPanel && typeof settingsPanel.querySelector === "function") {
+      const initialFocus =
+        settingsPanel.querySelector(".settings-nav-btn.active") ||
+        settingsPanel.querySelector('button:not([disabled]):not([tabindex="-1"])');
+      if (initialFocus && typeof initialFocus.focus === "function") {
+        try {
+          initialFocus.focus({ preventScroll: true });
+        } catch {
+          try { initialFocus.focus(); } catch {}
+        }
+      }
+    }
+  }
   if (state.modal === "search") {
     const nextBody = layer.querySelector('[data-ui="search-modal-body"]');
     if (nextBody && typeof state.search.scrollTop === "number") {
@@ -4288,12 +4676,68 @@ function renderModalLayer(force = true) {
       }
     }
   }
+  if (!searchCaret?.focused && preservedModalFocus && typeof layer.querySelectorAll === "function") {
+    let nextFocusEl = null;
+    if (preservedModalFocus.kind === "choice") {
+      for (const grp of layer.querySelectorAll(".meru-choice-group")) {
+        if (grp.dataset?.ui !== preservedModalFocus.groupUi) continue;
+        for (const btn of grp.querySelectorAll("button.meru-choice-btn")) {
+          if (btn.dataset?.choice === preservedModalFocus.choice) {
+            nextFocusEl = btn;
+            break;
+          }
+        }
+        if (nextFocusEl) break;
+      }
+    } else if (preservedModalFocus.kind === "search-scope") {
+      for (const btn of layer.querySelectorAll("button.search-pill-btn")) {
+        if (btn.dataset?.searchScope === preservedModalFocus.scope) {
+          nextFocusEl = btn;
+          break;
+        }
+      }
+    } else if (preservedModalFocus.kind === "search-kind") {
+      for (const btn of layer.querySelectorAll("button.search-pill-btn")) {
+        if (btn.dataset?.searchKind === preservedModalFocus.searchKind) {
+          nextFocusEl = btn;
+          break;
+        }
+      }
+    } else if (preservedModalFocus.kind === "settings-tab") {
+      for (const btn of layer.querySelectorAll("button.settings-nav-btn")) {
+        if (btn.dataset?.settingsTab === preservedModalFocus.tab) {
+          nextFocusEl = btn;
+          break;
+        }
+      }
+    } else if (preservedModalFocus.kind === "ui") {
+      for (const el of layer.querySelectorAll("[data-ui]")) {
+        if (el.dataset?.ui === preservedModalFocus.ui) {
+          nextFocusEl = el;
+          break;
+        }
+      }
+    }
+    if (nextFocusEl && typeof nextFocusEl.focus === "function") {
+      try {
+        nextFocusEl.focus({ preventScroll: true });
+      } catch {
+        try { nextFocusEl.focus(); } catch {}
+      }
+      if (typeof nextFocusEl.scrollIntoView === "function") {
+        try {
+          nextFocusEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } catch {}
+      }
+    }
+  }
 }
 
 function closeModal(opts = {}) {
   const o = opts && !(opts instanceof Event) ? opts : {};
   if (!state.modal && !renderedModalKey) return;
   const wasSearch = state.modal === "search";
+  const wasSettings = state.modal === "settings";
   const wasAttachmentPreview = state.modal === "attachment-preview";
   const attachmentOpenerEl = wasAttachmentPreview ? (state.attachmentPreview?.openedByEl || null) : null;
   if (wasSearch) {
@@ -4334,6 +4778,33 @@ function closeModal(opts = {}) {
     }
   } else if (wasSearch) {
     lastSearchOpenerEl = null;
+  } else if (wasSettings) {
+    const isFocusableVisible = (el) =>
+      Boolean(
+        el &&
+          document.contains(el) &&
+          !el.disabled &&
+          !el.hidden &&
+          el.inert !== true &&
+          (typeof el.closest !== "function" || !el.closest("[inert], [hidden]")) &&
+          el.offsetParent !== null,
+      );
+    const savedOpener = typeof lastSettingsOpenerEl !== "undefined" ? lastSettingsOpenerEl : null;
+    const target =
+      (isFocusableVisible(savedOpener) ? savedOpener : null) ||
+      (typeof document.querySelector === "function"
+        ? [
+            document.querySelector('[data-ui="settings-trigger"]'),
+            document.querySelector('[data-ui="sidebar-toggle-btn"]'),
+            document.querySelector('[data-ui="global-search-trigger"]'),
+          ].find(isFocusableVisible) || null
+        : null);
+    if (typeof lastSettingsOpenerEl !== "undefined") {
+      lastSettingsOpenerEl = null;
+    }
+    if (o.restoreFocus !== false && target && typeof target.focus === "function") {
+      try { target.focus(); } catch {}
+    }
   } else if (wasAttachmentPreview && o.restoreFocus !== false && attachmentOpenerEl && document.contains(attachmentOpenerEl)) {
     if (typeof attachmentOpenerEl.focus === "function") {
       try { attachmentOpenerEl.focus(); } catch {}
@@ -5119,6 +5590,7 @@ function buildSearchFilterBar(opts = {}) {
     scopeButtons.set(sc.id, btn);
     scopeGroup.appendChild(btn);
   }
+  if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(scopeGroup);
   left.appendChild(scopeGroup);
 
   const kindGroup = document.createElement("div");
@@ -5149,6 +5621,7 @@ function buildSearchFilterBar(opts = {}) {
     kindButtons.set(kd.id, btn);
     kindGroup.appendChild(btn);
   }
+  if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(kindGroup);
   left.appendChild(kindGroup);
   bar.appendChild(left);
 
@@ -5188,6 +5661,9 @@ function buildSearchFilterBar(opts = {}) {
     const activeObjRef = getSearchTargetObjectRef(searchState);
     const targetRealmPath = getSearchTargetRealmPath(searchState);
     const effScope = getEffectiveSearchScope(searchState);
+    const segCtx = "search:" + (targetRealmPath || state.activeRealmPath || "/") + "|" + (activeObjRef || "");
+    scopeGroup.dataset.segContext = segCtx;
+    kindGroup.dataset.segContext = segCtx;
 
     if (objectsOnlyChip) {
       objectsOnlyChip.hidden = !isObjOnly;
@@ -5216,6 +5692,11 @@ function buildSearchFilterBar(opts = {}) {
       const active = (searchState.kind || "all") === id;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-pressed", String(active));
+    }
+
+    if (typeof syncRailRovingTabIndex === "function") {
+      syncRailRovingTabIndex(scopeGroup);
+      syncRailRovingTabIndex(kindGroup);
     }
 
     histBtn.classList.toggle("active", Boolean(searchState.history));
@@ -6880,9 +7361,27 @@ function isTabInkAnimationRunning() {
   return Boolean(activeTabInkAnim && activeTabInkAnim.playState === "running");
 }
 
+function isSegRailDragActive() {
+  return Boolean(
+    typeof liquidSegmentedRails !== "undefined" &&
+      liquidSegmentedRails &&
+      typeof liquidSegmentedRails.hasActiveDrag === "function" &&
+      liquidSegmentedRails.hasActiveDrag(),
+  );
+}
+
+function isEntriesTransitionInFlight() {
+  return Boolean(state && (state.realmEntriesLoading || state.objectEntriesLoading));
+}
+
 function flushDeferredRenderIfIdle() {
   if (!deferredRenderPending) return;
-  if ((activeEntranceEl && activeEntranceEl.isConnected) || isTabInkAnimationRunning()) {
+  if (
+    (activeEntranceEl && activeEntranceEl.isConnected) ||
+    isTabInkAnimationRunning() ||
+    isSegRailDragActive() ||
+    isEntriesTransitionInFlight()
+  ) {
     return;
   }
   deferredRenderPending = false;
@@ -13503,6 +14002,7 @@ function buildSidebar() {
 
   const gearBtn = makeIconBtn(ICONS.settings(), st("settingsTooltip"), () => {
     closePopover();
+    lastSettingsOpenerEl = gearBtn;
     state.modal = "settings";
     renderModalLayer();
   });
@@ -13964,6 +14464,7 @@ function buildRulesWhisperBanner(rules) {
     const seg = document.createElement("div");
     seg.className = "governance-tabs";
     seg.dataset.ui = "governance-tabs";
+    seg.dataset.segContext = "realm:" + (state.activeRealmPath || "/");
     seg.setAttribute("role", "tablist");
     seg.setAttribute("aria-label", st("governanceTabsLabel"));
 
@@ -13979,28 +14480,47 @@ function buildRulesWhisperBanner(rules) {
     panelHost.dataset.ui = "governance-tab-panel";
     panelHost.setAttribute("role", "tabpanel");
 
+    const activateTab = (nextKey, moveFocus = false) => {
+      if (state.realmGuidanceTab !== nextKey) {
+        state.realmGuidanceTab = nextKey;
+        for (const tb of tabButtons) {
+          const isAct = tb.dataset.tab === nextKey;
+          tb.classList.toggle("active", isAct);
+          tb.setAttribute("aria-selected", String(isAct));
+          tb.tabIndex = isAct ? 0 : -1;
+        }
+        if (typeof linkTabPanelAria === "function") {
+          linkTabPanelAria(tabButtons, panelHost, "realm-banner-gov", nextKey);
+        }
+        if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(seg);
+        renderRealmGovernanceBody(panelHost, nextKey);
+      }
+      if (moveFocus) {
+        const activeBtn = tabButtons.find((tb) => tb.dataset.tab === nextKey);
+        if (activeBtn && typeof activeBtn.focus === "function") activeBtn.focus();
+      }
+    };
+
     for (const spec of tabSpecs) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "governance-tab-btn" + (currentTab === spec.key ? " active" : "");
+      const isSelected = currentTab === spec.key;
+      btn.className = "governance-tab-btn" + (isSelected ? " active" : "");
       btn.dataset.tab = spec.key;
       btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", String(currentTab === spec.key));
+      btn.setAttribute("aria-selected", String(isSelected));
+      btn.tabIndex = isSelected ? 0 : -1;
       btn.textContent = spec.label;
-      btn.addEventListener("click", () => {
-        if (state.realmGuidanceTab === spec.key) return;
-        state.realmGuidanceTab = spec.key;
-        for (const tb of tabButtons) {
-          const isAct = tb.dataset.tab === spec.key;
-          tb.classList.toggle("active", isAct);
-          tb.setAttribute("aria-selected", String(isAct));
-        }
-        renderRealmGovernanceBody(panelHost, spec.key);
-      });
+      btn.addEventListener("click", () => activateTab(spec.key, false));
       tabButtons.push(btn);
       seg.appendChild(btn);
     }
 
+    if (typeof linkTabPanelAria === "function") {
+      linkTabPanelAria(tabButtons, panelHost, "realm-banner-gov", currentTab);
+    }
+    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(seg);
+    if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(seg);
     tabsBar.appendChild(seg);
     list.appendChild(tabsBar);
 
@@ -14163,6 +14683,7 @@ function buildRulesSection(rules) {
   const seg = document.createElement("div");
   seg.className = "governance-tabs";
   seg.dataset.ui = "governance-tabs";
+  seg.dataset.segContext = "realm:" + (state.activeRealmPath || "/");
   seg.setAttribute("role", "tablist");
   seg.setAttribute("aria-label", st("governanceTabsLabel"));
 
@@ -14290,30 +14811,48 @@ function buildRulesSection(rules) {
   };
 
   const tabButtons = [];
+  const activateSectionTab = (nextKey, moveFocus = false) => {
+    if (state.realmGuidanceTab !== nextKey) {
+      state.realmGuidanceTab = nextKey;
+      for (const tb of tabButtons) {
+        const isAct = tb.dataset.tab === nextKey;
+        tb.classList.toggle("active", isAct);
+        tb.setAttribute("aria-selected", String(isAct));
+        tb.tabIndex = isAct ? 0 : -1;
+      }
+      if (typeof linkTabPanelAria === "function") {
+        linkTabPanelAria(tabButtons, panelHost, "realm-section-gov", nextKey);
+      }
+      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(seg);
+      renderSectionTab(nextKey);
+    }
+    if (moveFocus) {
+      const activeBtn = tabButtons.find((tb) => tb.dataset.tab === nextKey);
+      if (activeBtn && typeof activeBtn.focus === "function") activeBtn.focus();
+    }
+  };
   for (const spec of [
     { key: "binding", label: st("bindingRulesTab") + " (" + fmtCount(bindingCount) + ")" },
     { key: "methodology", label: st("methodologiesTab") + " (" + fmtCount(methodologyCount) + ")" },
   ]) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "governance-tab-btn" + (currentTab === spec.key ? " active" : "");
+    const isSelected = currentTab === spec.key;
+    btn.className = "governance-tab-btn" + (isSelected ? " active" : "");
     btn.dataset.tab = spec.key;
     btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-selected", String(currentTab === spec.key));
+    btn.setAttribute("aria-selected", String(isSelected));
+    btn.tabIndex = isSelected ? 0 : -1;
     btn.textContent = spec.label;
-    btn.addEventListener("click", () => {
-      if (state.realmGuidanceTab === spec.key) return;
-      state.realmGuidanceTab = spec.key;
-      for (const tb of tabButtons) {
-        const isAct = tb.dataset.tab === spec.key;
-        tb.classList.toggle("active", isAct);
-        tb.setAttribute("aria-selected", String(isAct));
-      }
-      renderSectionTab(spec.key);
-    });
+    btn.addEventListener("click", () => activateSectionTab(spec.key, false));
     tabButtons.push(btn);
     seg.appendChild(btn);
   }
+  if (typeof linkTabPanelAria === "function") {
+    linkTabPanelAria(tabButtons, panelHost, "realm-section-gov", currentTab);
+  }
+  if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(seg);
+  if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(seg);
   tabsBar.appendChild(seg);
   sec.appendChild(tabsBar);
 
@@ -14532,17 +15071,42 @@ function buildObjectsSection() {
   const pillsWrap = document.createElement("div");
   pillsWrap.className = "kind-filter-group objects-kind-pills";
   pillsWrap.dataset.ui = "objects-kind-pills";
+  pillsWrap.dataset.segContext = "realm:" + (state.activeRealmPath || "/");
   pillsWrap.setAttribute("role", "tablist");
+  pillsWrap.setAttribute("aria-label", st("objectsKindFilterLabel"));
+
+  const pillButtons = [];
+  const activatePill = (nextKey, moveFocus = false) => {
+    if (state.objectKindFilter !== nextKey) {
+      state.objectKindFilter = nextKey;
+      for (const sibling of pillButtons) {
+        const active = sibling.dataset.kindFilter === nextKey;
+        sibling.classList.toggle("active", active);
+        sibling.setAttribute("aria-selected", String(active));
+        sibling.tabIndex = active ? 0 : -1;
+      }
+      if (typeof linkTabPanelAria === "function") {
+        linkTabPanelAria(pillButtons, listWrap, "realm-objects-dir", nextKey);
+      }
+      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(pillsWrap);
+      renderObjectsDirectory({ animate: true });
+    }
+    if (moveFocus) {
+      const nextBtn = pillButtons.find((b) => b.dataset.kindFilter === nextKey);
+      if (nextBtn && typeof nextBtn.focus === "function") nextBtn.focus();
+    }
+  };
 
   const buildFilterPill = (key, labelText, count, rawKindForIcon) => {
     const isAct = state.objectKindFilter === key;
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.role = "tab";
+    btn.setAttribute("role", "tab");
     btn.className = "kind-filter-btn objects-kind-pill" + (isAct ? " active" : "");
     btn.dataset.ui = "objects-kind-pill";
     btn.dataset.kindFilter = key;
     btn.setAttribute("aria-selected", String(isAct));
+    btn.tabIndex = isAct ? 0 : -1;
     if (rawKindForIcon) {
       btn.title = rawKindForIcon;
       btn.appendChild(iconForObjectKind(rawKindForIcon, 13));
@@ -14554,16 +15118,8 @@ function buildObjectsSection() {
     cnt.className = "objects-pill-count";
     cnt.textContent = fmtNum(count);
     btn.appendChild(cnt);
-    btn.addEventListener("click", () => {
-      if (state.objectKindFilter === key) return;
-      state.objectKindFilter = key;
-      for (const sibling of pillsWrap.querySelectorAll(".objects-kind-pill")) {
-        const active = sibling.dataset.kindFilter === key;
-        sibling.classList.toggle("active", active);
-        sibling.setAttribute("aria-selected", String(active));
-      }
-      renderObjectsDirectory({ animate: true });
-    });
+    btn.addEventListener("click", () => activatePill(key, false));
+    pillButtons.push(btn);
     return btn;
   };
 
@@ -14572,6 +15128,8 @@ function buildObjectsSection() {
     for (const ks of allKindStats) {
       pillsWrap.appendChild(buildFilterPill(ks.kind, objectKindLabel(ks.kind), ks.count, ks.kind));
     }
+    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(pillsWrap);
+    if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(pillsWrap);
     toolbarLeft.appendChild(pillsWrap);
   }
 
@@ -14592,6 +15150,12 @@ function buildObjectsSection() {
   const listWrap = document.createElement("div");
   listWrap.className = "objects-directory-groups";
   listWrap.dataset.ui = "objects-directory-groups";
+  if (pillButtons.length > 0) {
+    listWrap.setAttribute("role", "tabpanel");
+    if (typeof linkTabPanelAria === "function") {
+      linkTabPanelAria(pillButtons, listWrap, "realm-objects-dir", state.objectKindFilter);
+    }
+  }
   const objectsSlot = typeof createSmoothSlotController === "function"
     ? createSmoothSlotController(listWrap)
     : {
@@ -15448,6 +16012,7 @@ function buildEntriesSection(rules, rc) {
         btn.classList.toggle("active", isAct);
         btn.setAttribute("aria-pressed", String(isAct));
       }
+      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(filterGroupEl);
     }
     if (histCbEl) {
       histCbEl.checked = Boolean(state.showLedgerHistory);
@@ -15580,6 +16145,13 @@ function buildEntriesSection(rules, rc) {
         return;
       }
       renderEntriesList(false, { animate: !state.realmEntriesError });
+      if (typeof flushDeferredRenderIfIdle === "function") {
+        setTimeout(() => flushDeferredRenderIfIdle(), 0);
+      }
+    }).finally(() => {
+      if (typeof flushDeferredRenderIfIdle === "function") {
+        setTimeout(() => flushDeferredRenderIfIdle(), 0);
+      }
     });
   };
 
@@ -15587,6 +16159,7 @@ function buildEntriesSection(rules, rc) {
     const filterGroup = document.createElement("div");
     filterGroup.className = "kind-filter-group";
     filterGroup.dataset.ui = "realm-kind-filter-group";
+    filterGroup.dataset.segContext = "realm:" + (state.activeRealmPath || "/");
     filterGroup.setAttribute("role", "group");
     filterGroup.setAttribute("aria-label", st("composerKindLabel"));
     filterGroupEl = filterGroup;
@@ -15597,7 +16170,17 @@ function buildEntriesSection(rules, rc) {
       filterGroup.appendChild(btn);
     }
     syncRealmKindFilterButtons({ preserveExistingExtra: false });
+    if (typeof activeRealmKindFilterSyncer !== "undefined") {
+      activeRealmKindFilterSyncer = (syncOpts = {}) => {
+        if (filterGroupEl && filterGroupEl.isConnected !== false) {
+          syncRealmKindFilterButtons(syncOpts);
+        }
+      };
+    }
+    if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(filterGroup);
     leftTools.appendChild(filterGroup);
+  } else if (typeof activeRealmKindFilterSyncer !== "undefined") {
+    activeRealmKindFilterSyncer = null;
   }
 
   if (hasAnyEntries || hasSubtreeEntries || hasActiveFilter || hasPendingOrError) {
@@ -16847,6 +17430,7 @@ function buildObjectPage() {
     const seg = document.createElement("div");
     seg.className = "governance-tabs";
     seg.dataset.ui = "governance-tabs";
+    seg.dataset.segContext = "object:" + String(card.ref || state.selectedObject?.ref || "");
     seg.setAttribute("role", "tablist");
     seg.setAttribute("aria-label", st("governanceTabsLabel"));
 
@@ -16857,30 +17441,48 @@ function buildObjectPage() {
     panelHost.setAttribute("role", "tabpanel");
 
     const tabButtons = [];
+    const activateObjectTab = (nextKey, moveFocus = false) => {
+      if (state.objectGuidanceTab !== nextKey) {
+        state.objectGuidanceTab = nextKey;
+        for (const tb of tabButtons) {
+          const isAct = tb.dataset.tab === nextKey;
+          tb.classList.toggle("active", isAct);
+          tb.setAttribute("aria-selected", String(isAct));
+          tb.tabIndex = isAct ? 0 : -1;
+        }
+        if (typeof linkTabPanelAria === "function") {
+          linkTabPanelAria(tabButtons, panelHost, "object-gov", nextKey);
+        }
+        if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(seg);
+        renderObjectGovernanceBody(panelHost, nextKey);
+      }
+      if (moveFocus) {
+        const activeBtn = tabButtons.find((tb) => tb.dataset.tab === nextKey);
+        if (activeBtn && typeof activeBtn.focus === "function") activeBtn.focus();
+      }
+    };
     for (const spec of [
       { key: "binding", label: st("bindingRulesTab") + " (" + fmtNum(objBindingCount) + ")" },
       { key: "methodology", label: st("methodologiesTab") + " (" + fmtNum(objMethodologyCount) + ")" },
     ]) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "governance-tab-btn" + (currentTab === spec.key ? " active" : "");
+      const isSelected = currentTab === spec.key;
+      btn.className = "governance-tab-btn" + (isSelected ? " active" : "");
       btn.dataset.tab = spec.key;
       btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", String(currentTab === spec.key));
+      btn.setAttribute("aria-selected", String(isSelected));
+      btn.tabIndex = isSelected ? 0 : -1;
       btn.textContent = spec.label;
-      btn.addEventListener("click", () => {
-        if (state.objectGuidanceTab === spec.key) return;
-        state.objectGuidanceTab = spec.key;
-        for (const tb of tabButtons) {
-          const isAct = tb.dataset.tab === spec.key;
-          tb.classList.toggle("active", isAct);
-          tb.setAttribute("aria-selected", String(isAct));
-        }
-        renderObjectGovernanceBody(panelHost, spec.key);
-      });
+      btn.addEventListener("click", () => activateObjectTab(spec.key, false));
       tabButtons.push(btn);
       seg.appendChild(btn);
     }
+    if (typeof linkTabPanelAria === "function") {
+      linkTabPanelAria(tabButtons, panelHost, "object-gov", currentTab);
+    }
+    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(seg);
+    if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(seg);
     tabsBar.appendChild(seg);
 
     if (objDigest) {
@@ -17592,6 +18194,7 @@ function buildObjectPage() {
   const objFilterGroup = document.createElement("div");
   objFilterGroup.className = "kind-filter-group";
   objFilterGroup.dataset.ui = "object-kind-filter-group";
+  objFilterGroup.dataset.segContext = "object:" + String(card.ref || state.selectedObject?.ref || "");
   objFilterGroup.setAttribute("role", "group");
   objFilterGroup.setAttribute("aria-label", st("composerKindLabel"));
 
@@ -17625,6 +18228,7 @@ function buildObjectPage() {
     objKindBtnMap.set(k, btn);
     objFilterGroup.appendChild(btn);
   }
+  if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(objFilterGroup);
   objKindFilterBar.appendChild(objFilterGroup);
 
   const syncObjectStreamToolbar = (syncOpts = {}) => {
@@ -17667,6 +18271,7 @@ function buildObjectPage() {
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-pressed", String(isAct));
     }
+    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(objFilterGroup);
 
     const renderedKinds = ["all", ...objCoreKinds, ...desiredExtraKinds];
     const needFallbackChip = curKind !== "all" && !renderedKinds.includes(curKind);
@@ -18033,57 +18638,63 @@ function buildObjectPage() {
     triggerScrollToStream();
 
     const startSearchSeq = state.objectStreamSearch?.seq || 0;
-    const loadRes = await loadObjectEntries(targetRef, true, { clearOnFailure: true });
-    const settleObjectSearchIfIdle = () => {
-      const osNow = state.objectStreamSearch;
-      const searchInFlight =
-        Boolean(osNow && osNow.status === "loading") ||
-        Boolean(osNow && osNow.debounceTimer) ||
-        (typeof objectStreamSearchDebounceTimer !== "undefined" && Boolean(objectStreamSearchDebounceTimer)) ||
-        Boolean(osNow && (osNow.seq || 0) !== startSearchSeq);
-      if (!searchInFlight && (streamSlot.hasStale() || streamWrap.getAttribute("aria-busy") === "true")) {
-        renderObjectStreamList(false, { animate: false });
-      }
-    };
-    if (
-      !isPageMounted() ||
-      myTransSeq !== objStreamTransSeq ||
-      (loadRes && loadRes.stale) ||
-      state.navEpoch !== startNavEpoch ||
-      state.serverChangeGen !== startServerGen ||
-      state.selectedObject?.ref !== targetRef ||
-      (state.objectEntryKindFilter || "all") !== nextKind ||
-      Boolean(state.objectShowHistory) !== nextHistory
-    ) {
+    try {
+      const loadRes = await loadObjectEntries(targetRef, true, { clearOnFailure: true });
+      const settleObjectSearchIfIdle = () => {
+        const osNow = state.objectStreamSearch;
+        const searchInFlight =
+          Boolean(osNow && osNow.status === "loading") ||
+          Boolean(osNow && osNow.debounceTimer) ||
+          (typeof objectStreamSearchDebounceTimer !== "undefined" && Boolean(objectStreamSearchDebounceTimer)) ||
+          Boolean(osNow && (osNow.seq || 0) !== startSearchSeq);
+        if (!searchInFlight && (streamSlot.hasStale() || streamWrap.getAttribute("aria-busy") === "true")) {
+          renderObjectStreamList(false, { animate: false });
+        }
+      };
       if (
-        isPageMounted() &&
-        myTransSeq === objStreamTransSeq &&
-        state.serverChangeGen !== startServerGen
+        !isPageMounted() ||
+        myTransSeq !== objStreamTransSeq ||
+        (loadRes && loadRes.stale) ||
+        state.navEpoch !== startNavEpoch ||
+        state.serverChangeGen !== startServerGen ||
+        state.selectedObject?.ref !== targetRef ||
+        (state.objectEntryKindFilter || "all") !== nextKind ||
+        Boolean(state.objectShowHistory) !== nextHistory
       ) {
-        if (state.objectEntriesError || state.objectLoadError) {
-          state.objectEntriesLoading = false;
-          state.objectRevalidating = false;
-          if (!String(state.objectStreamSearchQuery || "").trim()) {
-            renderObjectStreamList(false, { animate: false });
-          } else {
-            settleObjectSearchIfIdle();
-          }
-        } else if (!state.objectEntriesLoading && !state.objectRevalidating) {
-          if (!String(state.objectStreamSearchQuery || "").trim()) {
-            streamSlot.clearImmediate();
-          } else {
-            settleObjectSearchIfIdle();
+        if (
+          isPageMounted() &&
+          myTransSeq === objStreamTransSeq &&
+          state.serverChangeGen !== startServerGen
+        ) {
+          if (state.objectEntriesError || state.objectLoadError) {
+            state.objectEntriesLoading = false;
+            state.objectRevalidating = false;
+            if (!String(state.objectStreamSearchQuery || "").trim()) {
+              renderObjectStreamList(false, { animate: false });
+            } else {
+              settleObjectSearchIfIdle();
+            }
+          } else if (!state.objectEntriesLoading && !state.objectRevalidating) {
+            if (!String(state.objectStreamSearchQuery || "").trim()) {
+              streamSlot.clearImmediate();
+            } else {
+              settleObjectSearchIfIdle();
+            }
           }
         }
+        return;
       }
-      return;
+      syncObjectStreamToolbar({ preserveExistingExtra: false });
+      if (String(state.objectStreamSearchQuery || "").trim()) {
+        settleObjectSearchIfIdle();
+        return;
+      }
+      renderObjectStreamList(false, { animate: !state.objectEntriesError });
+    } finally {
+      if (typeof flushDeferredRenderIfIdle === "function") {
+        setTimeout(() => flushDeferredRenderIfIdle(), 0);
+      }
     }
-    syncObjectStreamToolbar({ preserveExistingExtra: false });
-    if (String(state.objectStreamSearchQuery || "").trim()) {
-      settleObjectSearchIfIdle();
-      return;
-    }
-    renderObjectStreamList(false, { animate: !state.objectEntriesError });
   };
 
   function renderObjectStreamList(restoreFocus = false, opts = {}) {
@@ -19845,6 +20456,11 @@ function populateActorHistorySection(histSec, aa) {
 
     const filterGroup = document.createElement("div");
     filterGroup.className = "kind-filter-group";
+    filterGroup.dataset.ui = "actor-kind-filter-group";
+    filterGroup.dataset.segContext = "actor:" + String(aa.actorId || "");
+    filterGroup.setAttribute("role", "group");
+    filterGroup.setAttribute("aria-label", st("composerKindLabel"));
+    if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(filterGroup);
     const markFilterPointerDown = () => {
       actorFilterPointerDown = true;
     };
@@ -19962,6 +20578,10 @@ function populateActorHistorySection(histSec, aa) {
     const isActive = fBtn.dataset.kindFilter === activeFilter;
     fBtn.classList.toggle("active", isActive);
     fBtn.setAttribute("aria-pressed", String(isActive));
+  }
+  const actorFilterGroup = histHead.querySelector('[data-ui="actor-kind-filter-group"]');
+  if (actorFilterGroup && typeof syncRailRovingTabIndex === "function") {
+    syncRailRovingTabIndex(actorFilterGroup);
   }
 
   const focusSnap = captureActorHistoryFocus(histBody);
@@ -23133,8 +23753,16 @@ function renderModal() {
       }
       if (ev.key === "Tab") {
         const focusables = Array.from(
-          panel.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'),
-        ).filter((el) => !el.hidden && el.offsetParent !== null);
+          panel.querySelectorAll(
+            'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => {
+          if (el.hidden || el.disabled || el.inert === true) return false;
+          if (typeof el.tabIndex === "number" && el.tabIndex < 0) return false;
+          if (typeof el.getAttribute === "function" && el.getAttribute("tabindex") === "-1") return false;
+          if (typeof el.closest === "function" && el.closest("[hidden], [inert]")) return false;
+          return el.offsetParent !== null;
+        });
         if (focusables.length > 0) {
           const first = focusables[0];
           const last = focusables[focusables.length - 1];
@@ -23313,6 +23941,11 @@ function renderModal() {
     const kindSwitcher = document.createElement("div");
     kindSwitcher.className = "kind-switcher";
     kindSwitcher.dataset.ui = "composer-kind-switcher";
+    const composerSupKey = isResolvingProposal ? state.writeSupersedes.join(",") : "";
+    kindSwitcher.dataset.segContext =
+      (isResolvingProposal ? `composer:resolve:${composerSupKey}` : "composer:write") +
+      ":" +
+      String(composerRealm || "/");
     kindSwitcher.setAttribute("role", "radiogroup");
     kindSwitcher.setAttribute("aria-label", st("composerKindLabel"));
 
@@ -23330,11 +23963,12 @@ function renderModal() {
         const active = kb.dataset.kind === nextKind;
         kb.classList.toggle("active", active);
         kb.setAttribute("aria-checked", String(active));
-        kb.setAttribute("aria-pressed", String(active));
+        kb.tabIndex = active ? 0 : -1;
       }
+      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
     };
 
-    kindOptions.forEach((k, idx) => {
+    kindOptions.forEach((k) => {
       const km = kindMeta(k);
       const kb = document.createElement("button");
       kb.type = "button";
@@ -23343,28 +23977,46 @@ function renderModal() {
       kb.dataset.kind = k;
       kb.setAttribute("role", "radio");
       kb.setAttribute("aria-checked", String(isAct));
-      kb.setAttribute("aria-pressed", String(isAct));
+      kb.tabIndex = isAct ? 0 : -1;
       kb.appendChild(km.icon(14));
       const lbl = document.createElement("span");
       lbl.textContent = km.label;
       kb.appendChild(lbl);
       kb.addEventListener("click", () => applyKindSelection(k));
       kb.addEventListener("keydown", (ev) => {
-        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
-          ev.preventDefault();
-          const nextIdx = (idx + 1) % kindOptions.length;
-          applyKindSelection(kindOptions[nextIdx]);
-          kindBtns[nextIdx].focus();
-        } else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
-          ev.preventDefault();
-          const prevIdx = (idx - 1 + kindOptions.length) % kindOptions.length;
-          applyKindSelection(kindOptions[prevIdx]);
-          kindBtns[prevIdx].focus();
+        if (
+          ev.key !== "ArrowRight" &&
+          ev.key !== "ArrowDown" &&
+          ev.key !== "ArrowLeft" &&
+          ev.key !== "ArrowUp" &&
+          ev.key !== "Home" &&
+          ev.key !== "End"
+        ) {
+          return;
         }
+        ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const eligible = kindBtns.filter((b) =>
+          typeof isSegButtonKeyboardEligible === "function"
+            ? isSegButtonKeyboardEligible(b)
+            : !b.disabled && !b.hidden,
+        );
+        const curIdx = eligible.indexOf(kb);
+        if (curIdx < 0 || eligible.length === 0) return;
+        let nextIdx = curIdx;
+        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") nextIdx = (curIdx + 1) % eligible.length;
+        else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") nextIdx = (curIdx - 1 + eligible.length) % eligible.length;
+        else if (ev.key === "Home") nextIdx = 0;
+        else if (ev.key === "End") nextIdx = eligible.length - 1;
+        const nextBtn = eligible[nextIdx];
+        if (!nextBtn || !nextBtn.dataset.kind) return;
+        if (typeof nextBtn.focus === "function") nextBtn.focus();
+        applyKindSelection(nextBtn.dataset.kind);
       });
       kindBtns.push(kb);
       kindSwitcher.appendChild(kb);
     });
+    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
     foot.appendChild(kindSwitcher);
 
     const saveBtn = document.createElement("button");
@@ -23672,6 +24324,7 @@ function renderModal() {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "settings-nav-btn" + (state.settingsTab === item.id ? " active" : "");
+      b.dataset.settingsTab = item.id;
       b.textContent = item.label;
       b.addEventListener("click", () => {
         state.settingsTab = item.id;
@@ -23777,8 +24430,52 @@ function renderModal() {
       }
     }
 
+    if (typeof pane.querySelector === "function" && !pane.querySelector("button, input, a[href], [tabindex]")) {
+      pane.tabIndex = 0;
+      pane.setAttribute("role", "region");
+      pane.setAttribute("aria-label", st(state.settingsTab === "shortcuts" ? "shortcuts" : "realtimeAuth"));
+    }
+
     grid.appendChild(pane);
     panel.appendChild(grid);
+    panel.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeModal({ restoreFocus: true });
+        return;
+      }
+      if (ev.key === "Tab") {
+        const focusables = Array.from(
+          panel.querySelectorAll(
+            'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => {
+          if (el.hidden || el.disabled || el.inert === true) return false;
+          if (typeof el.tabIndex === "number" && el.tabIndex < 0) return false;
+          if (typeof el.getAttribute === "function" && el.getAttribute("tabindex") === "-1") return false;
+          if (typeof el.closest === "function" && el.closest("[hidden], [inert]")) return false;
+          return el.offsetParent !== null;
+        });
+        if (focusables.length === 0) {
+          ev.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const activeInside = typeof panel.contains === "function" && panel.contains(document.activeElement);
+        if (!activeInside) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus();
+        } else if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    });
   } else if (state.modal === "attachment-preview" && state.attachmentPreview?.ticket) {
     const { attachment, ticket } = state.attachmentPreview;
     if (!isSafeAttachmentUrl(ticket.url)) return null;
@@ -24217,11 +24914,21 @@ function render() {
   const isNavigationRender = Boolean(
     pendingNav !== null || state.navEpoch !== lastRenderedNavEpoch || !state.whoami,
   );
+  const segDragActive = typeof isSegRailDragActive === "function" && isSegRailDragActive();
+  const entriesInFlight = typeof isEntriesTransitionInFlight === "function" && isEntriesTransitionInFlight();
   if (
     !isNavigationRender &&
-    ((activeEntranceEl && activeEntranceEl.isConnected) || isTabInkAnimationRunning())
+    ((activeEntranceEl && activeEntranceEl.isConnected) ||
+      isTabInkAnimationRunning() ||
+      segDragActive ||
+      entriesInFlight)
   ) {
     deferredRenderPending = true;
+    if (segDragActive) {
+      if (typeof activeRealmKindFilterSyncer === "function") {
+        try { activeRealmKindFilterSyncer({ preserveExistingExtra: false }); } catch {}
+      }
+    }
     return;
   }
   deferredRenderPending = false;
@@ -24281,6 +24988,26 @@ function render() {
   const sidebarFocusSnap = !activeScopedInput && existingSidebarEl
     ? captureSidebarFocusKey(existingSidebarEl)
     : null;
+  let activeSegFocusSnap = null;
+  if (
+    !activeScopedInput &&
+    !sidebarFocusSnap &&
+    typeof document !== "undefined" &&
+    document.activeElement &&
+    typeof app.contains === "function" &&
+    app.contains(document.activeElement) &&
+    typeof document.activeElement.closest === "function" &&
+    typeof resolveSegRailKey === "function" &&
+    typeof segButtonKey === "function"
+  ) {
+    const focusedBtn = document.activeElement.closest(MERU_SEG_BTN_SELECTOR);
+    const focusedRail = focusedBtn ? focusedBtn.closest(MERU_SEG_RAIL_SELECTOR) : null;
+    if (focusedBtn && focusedRail) {
+      const rKey = resolveSegRailKey(focusedRail);
+      const bKey = segButtonKey(focusedBtn);
+      if (rKey && bKey) activeSegFocusSnap = { railKey: rKey, btnKey: bKey };
+    }
+  }
 
   clearEl(app);
   if (typeof SmoothSlots !== "undefined" && SmoothSlots && typeof SmoothSlots.pruneDisconnected === "function") {
@@ -24361,6 +25088,25 @@ function render() {
     }
   } else if (sidebarFocusSnap) {
     restoreSidebarFocusKey(nextSidebarEl, sidebarFocusSnap);
+  } else if (
+    activeSegFocusSnap &&
+    typeof shell.querySelectorAll === "function" &&
+    typeof resolveSegRailKey === "function" &&
+    typeof getDirectSegButtons === "function" &&
+    typeof segButtonKey === "function"
+  ) {
+    for (const candidateRail of shell.querySelectorAll(MERU_SEG_RAIL_SELECTOR)) {
+      if (resolveSegRailKey(candidateRail) !== activeSegFocusSnap.railKey) continue;
+      const match = getDirectSegButtons(candidateRail).find((b) => segButtonKey(b) === activeSegFocusSnap.btnKey);
+      if (match && typeof match.focus === "function") {
+        try {
+          match.focus({ preventScroll: true });
+        } catch {
+          try { match.focus(); } catch {}
+        }
+      }
+      break;
+    }
   }
 
   syncTabInkBar(shell, nav, interruptedTabInk);
@@ -24423,6 +25169,50 @@ window.addEventListener(
 
 window.addEventListener("keydown", (ev) => {
   if (isImeComposingEvent(ev)) return;
+  if (ev.key === "Tab" && state.modal && !ev.defaultPrevented) {
+    const activePanel =
+      typeof document.querySelector === "function"
+        ? document.querySelector("#meru-modal-layer .modal-panel")
+        : null;
+    if (activePanel && typeof activePanel.querySelectorAll === "function") {
+      const focusables = Array.from(
+        activePanel.querySelectorAll(
+          'button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => {
+        if (el.hidden || el.disabled || el.inert === true) return false;
+        if (typeof el.tabIndex === "number" && el.tabIndex < 0) return false;
+        if (typeof el.getAttribute === "function" && el.getAttribute("tabindex") === "-1") return false;
+        if (typeof el.closest === "function" && el.closest("[hidden], [inert]")) return false;
+        return el.offsetParent !== null;
+      });
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const activeInside =
+        typeof activePanel.contains === "function" &&
+        Boolean(document.activeElement) &&
+        activePanel.contains(document.activeElement);
+      if (!activeInside) {
+        ev.preventDefault();
+        (ev.shiftKey ? last : first).focus();
+        return;
+      }
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+        return;
+      }
+      if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+        return;
+      }
+    }
+  }
   const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
   const inInput = tag === "input" || tag === "textarea" || Boolean(ev.target && ev.target.isContentEditable);
 
@@ -24438,8 +25228,16 @@ window.addEventListener("keydown", (ev) => {
   if ((ev.metaKey || ev.ctrlKey) && ev.key === ",") {
     ev.preventDefault();
     closePopover();
-    state.modal = state.modal === "settings" ? null : "settings";
-    renderModalLayer();
+    if (state.modal === "settings") {
+      closeModal({ restoreFocus: true });
+    } else {
+      lastSettingsOpenerEl =
+        typeof document !== "undefined" && document.activeElement && document.activeElement !== document.body
+          ? document.activeElement
+          : document.querySelector('[data-ui="settings-trigger"]');
+      state.modal = "settings";
+      renderModalLayer();
+    }
     return;
   }
   if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key === "\\" || ev.code === "Backslash")) {
@@ -25495,11 +26293,11 @@ class MeruLiquidGlassRuntime {
     this.observer = new MutationObserver((records) => {
       const hasExternalChange = records.some((m) => {
         const tgt = m.target;
-        if (tgt && tgt.classList && tgt.classList.contains("lg-canvas-layer")) return false;
-        if (m.type === "attributes" && (m.attributeName === "data-lg-host" || m.attributeName === "data-lg-ready")) return false;
+        if (tgt && tgt.classList && (tgt.classList.contains("lg-canvas-layer") || tgt.classList.contains("meru-seg-thumb"))) return false;
+        if (m.type === "attributes" && (m.attributeName === "data-lg-host" || m.attributeName === "data-lg-ready" || m.attributeName === "data-seg-ready")) return false;
         if (m.type === "childList") {
           const allOwn = [...m.addedNodes, ...m.removedNodes].every(
-            (n) => n && n.classList && n.classList.contains("lg-canvas-layer"),
+            (n) => n && n.classList && (n.classList.contains("lg-canvas-layer") || n.classList.contains("meru-seg-thumb")),
           );
           if (allOwn) return false;
         }
@@ -25810,6 +26608,916 @@ class MeruLiquidGlassRuntime {
       this.dirtyGlass = false;
     }
   }
+}
+
+class MeruLiquidSegmentedRails {
+  constructor() {
+    this.rails = new WeakMap();
+    this.tracked = new Set();
+    this.lastByKey = new Map();
+    this.observer = null;
+    this.resizeObserver = null;
+    this.reducedMotionMql = null;
+    this.rafId = 0;
+    this._onResize = () => this.scheduleSync();
+    this._onReducedMotionChange = (ev) => this._handleReducedMotionChange(ev);
+  }
+
+  _isLiquidGlass() {
+    return typeof document !== "undefined" && document.documentElement?.dataset?.surface === "liquid-glass";
+  }
+
+  _isReducedMotion() {
+    if (typeof prefersReducedMotion === "function") return Boolean(prefersReducedMotion());
+    if (this.reducedMotionMql && typeof this.reducedMotionMql.matches === "boolean") {
+      return this.reducedMotionMql.matches;
+    }
+    return Boolean(
+      typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)")?.matches,
+    );
+  }
+
+  _getButtons(rail) {
+    return getDirectSegButtons(rail).filter((b) => isSegButtonRendered(b));
+  }
+
+  _getActiveButton(buttons) {
+    return buttons.find((b) => isSegButtonActive(b)) || null;
+  }
+
+  _btnKey(btn) {
+    return segButtonKey(btn);
+  }
+
+  _railKey(rail) {
+    return resolveSegRailKey(rail);
+  }
+
+  _syncMultilineAttr(rail, buttons) {
+    const isMultiRow =
+      buttons.length > 1 && buttons.some((b) => Math.abs(b.offsetTop - buttons[0].offsetTop) > 2);
+    if (isMultiRow) rail.setAttribute("data-seg-multiline", "1");
+    else rail.removeAttribute("data-seg-multiline");
+    return isMultiRow;
+  }
+
+  _isLiveEnabledButton(btn, liveButtons) {
+    return Boolean(btn && liveButtons.includes(btn) && isSegButtonPointerEligible(btn));
+  }
+
+  _reconcileObservedButtons(rail, rec) {
+    if (!rec || !rec.observedButtons) return;
+    const directBtns = getDirectSegButtons(rail);
+    const nextSet = new Set(directBtns);
+    for (const oldBtn of Array.from(rec.observedButtons)) {
+      if (!nextSet.has(oldBtn)) {
+        if (this.resizeObserver && typeof this.resizeObserver.unobserve === "function") {
+          try { this.resizeObserver.unobserve(oldBtn); } catch {}
+        }
+        rec.observedButtons.delete(oldBtn);
+      }
+    }
+    for (const btn of directBtns) {
+      if (!rec.observedButtons.has(btn)) {
+        if (this.resizeObserver && typeof this.resizeObserver.observe === "function") {
+          try {
+            this.resizeObserver.observe(btn, { box: "border-box" });
+          } catch {
+            try { this.resizeObserver.observe(btn); } catch {}
+          }
+        }
+        rec.observedButtons.add(btn);
+      }
+    }
+  }
+
+  _resolveDragAtPoint(rail, buttons, clientX, clientY) {
+    const enabled = buttons.filter((b) => this._isLiveEnabledButton(b, buttons));
+    if (enabled.length === 0 || typeof clientX !== "number" || !Number.isFinite(clientX)) return null;
+    const rect = rail.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = (typeof clientY === "number" && Number.isFinite(clientY) ? clientY : rect.top + rect.height / 2) - rect.top;
+    const nearest = this._pickDragTarget(enabled, x, y);
+    if (!nearest) return null;
+    const w = nearest.offsetWidth;
+    const h = nearest.offsetHeight;
+    const top = nearest.offsetTop;
+    const rowBtns = enabled.filter((b) => Math.abs(b.offsetTop - top) <= 2);
+    const minLeft = Math.min(...rowBtns.map((b) => b.offsetLeft));
+    const maxRight = Math.max(...rowBtns.map((b) => b.offsetLeft + b.offsetWidth));
+    const clampedLeft = Math.max(minLeft, Math.min(Math.max(minLeft, maxRight - w), x - w / 2));
+    return { nearest, dragPos: { left: clampedLeft, top, width: w, height: h } };
+  }
+
+  _applyDragThumb(rec, dragPos) {
+    rec.dragPos = dragPos;
+    rec.thumb.classList.add("is-dragging", "is-gliding");
+    rec.thumb.style.width = `${dragPos.width}px`;
+    rec.thumb.style.height = `${dragPos.height}px`;
+    const sx = this._isReducedMotion() ? 1 : 1.09;
+    const sy = this._isReducedMotion() ? 1 : 0.92;
+    rec.thumb.style.transform = `translate3d(${dragPos.left}px, ${dragPos.top}px, 0) scaleX(${sx}) scaleY(${sy})`;
+  }
+
+  _pickDragTarget(buttons, x, y) {
+    if (!buttons || buttons.length === 0) return null;
+    // Tier 1: Direct containment hit against visible button box
+    for (const b of buttons) {
+      const left = b.offsetLeft;
+      const right = left + b.offsetWidth;
+      const top = b.offsetTop;
+      const bottom = top + b.offsetHeight;
+      if (x >= left && x <= right && y >= top && y <= bottom) {
+        return b;
+      }
+    }
+    const centerDist = (b) =>
+      Math.hypot(b.offsetLeft + b.offsetWidth / 2 - x, b.offsetTop + b.offsetHeight / 2 - y);
+
+    // Tier 2: Same-row gap hit (buttons vertically spanning y)
+    const sameRow = buttons.filter((b) => y >= b.offsetTop && y <= b.offsetTop + b.offsetHeight);
+    if (sameRow.length > 0) {
+      let best = sameRow[0];
+      let bestDx = Math.max(best.offsetLeft - x, 0, x - (best.offsetLeft + best.offsetWidth));
+      let bestCd = centerDist(best);
+      for (let i = 1; i < sameRow.length; i++) {
+        const b = sameRow[i];
+        const dx = Math.max(b.offsetLeft - x, 0, x - (b.offsetLeft + b.offsetWidth));
+        const cd = centerDist(b);
+        if (dx < bestDx || (dx === bestDx && cd < bestCd)) {
+          best = b;
+          bestDx = dx;
+          bestCd = cd;
+        }
+      }
+      return best;
+    }
+
+    // Tier 3: Nearest rectangle edge distance across all enabled buttons
+    let best = buttons[0];
+    let bestEdge = Math.hypot(
+      Math.max(best.offsetLeft - x, 0, x - (best.offsetLeft + best.offsetWidth)),
+      Math.max(best.offsetTop - y, 0, y - (best.offsetTop + best.offsetHeight)),
+    );
+    let bestCd = centerDist(best);
+    for (let i = 1; i < buttons.length; i++) {
+      const b = buttons[i];
+      const dx = Math.max(b.offsetLeft - x, 0, x - (b.offsetLeft + b.offsetWidth));
+      const dy = Math.max(b.offsetTop - y, 0, y - (b.offsetTop + b.offsetHeight));
+      const edge = Math.hypot(dx, dy);
+      const cd = centerDist(b);
+      if (edge < bestEdge || (edge === bestEdge && cd < bestCd)) {
+        best = b;
+        bestEdge = edge;
+        bestCd = cd;
+      }
+    }
+    return best;
+  }
+
+  _handleReducedMotionChange(ev) {
+    if (!this._isLiquidGlass()) return;
+    const reduced = ev && typeof ev.matches === "boolean" ? ev.matches : this._isReducedMotion();
+    const sx = reduced ? 1 : 1.09;
+    const sy = reduced ? 1 : 0.92;
+    for (const rail of Array.from(this.tracked)) {
+      if (rail.isConnected === false) continue;
+      const rec = this.rails.get(rail);
+      if (!rec) continue;
+      if (rec.dragging && rec.moved && rec.dragPos) {
+        clearTimeout(rec.glideTimer);
+        clearTimeout(rec.settleTimer);
+        rec.glideTimer = 0;
+        rec.settleTimer = 0;
+        const { left, top, width, height } = rec.dragPos;
+        rec.thumb.style.width = `${width}px`;
+        rec.thumb.style.height = `${height}px`;
+        rec.thumb.style.transform = `translate3d(${left}px, ${top}px, 0) scaleX(${sx}) scaleY(${sy})`;
+      } else if (rec.lastRect) {
+        const { left, top, width, height } = rec.lastRect;
+        this._placeThumb(rec, left, top, width, height, false);
+      }
+    }
+  }
+
+  _pruneDisconnected() {
+    const now = Date.now();
+    for (const [k, v] of this.lastByKey.entries()) {
+      if (now - v.ts > 1000) this.lastByKey.delete(k);
+    }
+    for (const rail of Array.from(this.tracked)) {
+      if (!rail.isConnected) {
+        const rec = this.rails.get(rail);
+        if (rec) {
+          if (rec.railKey && rec.lastRect && rec.lastBtnKey !== null) {
+            this.lastByKey.set(rec.railKey, {
+              ...rec.lastRect,
+              btnKey: rec.lastBtnKey,
+              ts: now,
+            });
+          }
+          if (typeof rec.cleanup === "function") rec.cleanup();
+          if (rec.observedButtons) {
+            for (const btn of rec.observedButtons) {
+              if (this.resizeObserver && typeof this.resizeObserver.unobserve === "function") {
+                try { this.resizeObserver.unobserve(btn); } catch {}
+              }
+            }
+            rec.observedButtons.clear();
+          }
+          if (rec.thumb && rec.thumb.parentNode) {
+            rec.thumb.parentNode.removeChild(rec.thumb);
+          }
+        }
+        rail.removeAttribute("data-seg-ready");
+        rail.removeAttribute("data-seg-multiline");
+        if (this.resizeObserver && typeof this.resizeObserver.unobserve === "function") {
+          try { this.resizeObserver.unobserve(rail); } catch {}
+        }
+        this.rails.delete(rail);
+        this.tracked.delete(rail);
+      }
+    }
+  }
+
+  _attachRail(rail) {
+    if (this.rails.has(rail)) return this.rails.get(rail);
+    const thumb = document.createElement("div");
+    thumb.className = "meru-seg-thumb";
+    thumb.dataset.ui = "meru-seg-thumb";
+    thumb.setAttribute("aria-hidden", "true");
+    rail.insertBefore(thumb, rail.firstChild);
+
+    const rec = {
+      thumb,
+      railKey: "",
+      lastBtnKey: null,
+      lastRect: null,
+      glideTimer: 0,
+      settleTimer: 0,
+      dragging: false,
+      moved: false,
+      dragStartX: 0,
+      dragStartY: null,
+      lastClientX: null,
+      lastClientY: null,
+      pointerId: null,
+      capturedId: null,
+      dragTarget: null,
+      dragPos: null,
+      targetInvalidated: false,
+      lastHandledEvent: null,
+      windowEndCleanup: null,
+      observedButtons: new Set(),
+    };
+
+    const detachWindowEnd = () => {
+      if (typeof rec.windowEndCleanup === "function") {
+        rec.windowEndCleanup();
+        rec.windowEndCleanup = null;
+      }
+    };
+
+    const finishDrag = (commit, upClientX = null, upClientY = null) => {
+      if (!rec.dragging) return;
+      const wasMoved = rec.moved;
+      const cachedTarget = rec.dragTarget;
+      const wasInvalidated = rec.targetInvalidated;
+      const fallbackX = rec.lastClientX;
+      const fallbackY = rec.lastClientY;
+      const capId = rec.capturedId;
+      rec.dragging = false;
+      rec.moved = false;
+      rec.lastClientX = null;
+      rec.lastClientY = null;
+      rec.pointerId = null;
+      rec.capturedId = null;
+      rec.dragTarget = null;
+      rec.dragPos = null;
+      rec.targetInvalidated = false;
+      rec.lastHandledEvent = null;
+      clearTimeout(rec.glideTimer);
+      clearTimeout(rec.settleTimer);
+      rec.glideTimer = 0;
+      rec.settleTimer = 0;
+      detachWindowEnd();
+      thumb.classList.remove("is-dragging");
+      if (capId !== null && typeof rail.releasePointerCapture === "function") {
+        try { rail.releasePointerCapture(capId); } catch {}
+      }
+      if (wasMoved) {
+        if (rail.isConnected === false) {
+          thumb.classList.remove("is-gliding");
+          return;
+        }
+        if (commit) {
+          const liveButtons = this._getButtons(rail);
+          const intendedGone =
+            wasInvalidated ||
+            (Boolean(cachedTarget) && !this._isLiveEnabledButton(cachedTarget, liveButtons));
+          if (!intendedGone) {
+            const dropX = typeof upClientX === "number" && Number.isFinite(upClientX) ? upClientX : fallbackX;
+            const dropY = typeof upClientY === "number" && Number.isFinite(upClientY) ? upClientY : fallbackY;
+            const liveHit = this._resolveDragAtPoint(rail, liveButtons, dropX, dropY);
+            const target = liveHit ? liveHit.nearest : cachedTarget;
+            if (this._isLiveEnabledButton(target, liveButtons)) {
+              const curActive = this._getActiveButton(liveButtons);
+              const hadFocusInRail =
+                typeof document !== "undefined" &&
+                Boolean(document.activeElement) &&
+                typeof rail.contains === "function" &&
+                rail.contains(document.activeElement);
+              const role =
+                (typeof target.getAttribute === "function" ? target.getAttribute("role") : null) ||
+                target.role ||
+                null;
+              const shouldFocus = role === "radio" || role === "tab" || hadFocusInRail;
+              const railKey = this._railKey(rail);
+              const targetKey = this._btnKey(target);
+              if (target !== curActive && typeof target.click === "function") {
+                target.click();
+              }
+              if (shouldFocus) {
+                let focusTarget = target.isConnected !== false ? target : null;
+                if (
+                  !focusTarget &&
+                  railKey &&
+                  typeof document !== "undefined" &&
+                  typeof document.querySelectorAll === "function"
+                ) {
+                  for (const candidateRail of document.querySelectorAll(MERU_SEG_RAIL_SELECTOR)) {
+                    if (candidateRail === rail || candidateRail.isConnected === false) continue;
+                    if (this._railKey(candidateRail) !== railKey) continue;
+                    const match = this._getButtons(candidateRail).find(
+                      (b) => this._btnKey(b) === targetKey && isSegButtonKeyboardEligible(b),
+                    );
+                    if (match) {
+                      focusTarget = match;
+                      break;
+                    }
+                  }
+                }
+                if (focusTarget && typeof focusTarget.focus === "function") {
+                  try {
+                    focusTarget.focus({ preventScroll: true });
+                  } catch {
+                    try { focusTarget.focus(); } catch {}
+                  }
+                }
+              }
+            }
+          }
+        }
+        // Always ensure thumb snaps back cleanly (on cancel, removed/disabled target, same-button drop, or async/no-op click)
+        if (rail.isConnected !== false) {
+          this._syncRail(rail, true);
+        }
+      }
+      if (typeof flushDeferredRenderIfIdle === "function") {
+        setTimeout(() => flushDeferredRenderIfIdle(), 0);
+      }
+    };
+
+    const isForeignPointer = (e) =>
+      rec.pointerId !== null && Boolean(e) && typeof e.pointerId === "number" && e.pointerId !== rec.pointerId;
+
+    const onPointerUp = (e) => {
+      if (!rec.dragging) return;
+      if (isForeignPointer(e)) return;
+      if (e && rec.lastHandledEvent === e) return;
+      if (e) rec.lastHandledEvent = e;
+      if (e && typeof e.button === "number" && e.button !== 0) {
+        if (e.pointerType === "mouse" && typeof e.buttons === "number" && (e.buttons & 1) === 0) {
+          finishDrag(false);
+        }
+        return;
+      }
+      const hasEventCoords =
+        Boolean(e) &&
+        typeof e.clientX === "number" &&
+        Number.isFinite(e.clientX) &&
+        !(e.clientX === 0 && e.clientY === 0 && !e.isTrusted && rec.lastClientX !== null);
+      const upX = hasEventCoords ? e.clientX : rec.lastClientX;
+      const upY =
+        hasEventCoords && typeof e.clientY === "number" && Number.isFinite(e.clientY)
+          ? e.clientY
+          : rec.lastClientY;
+      finishDrag(true, upX, upY);
+    };
+
+    const onPointerCancel = (e) => {
+      if (!rec.dragging) return;
+      if (isForeignPointer(e)) return;
+      if (e && rec.lastHandledEvent === e) return;
+      if (e) rec.lastHandledEvent = e;
+      finishDrag(false);
+    };
+
+    const onLostPointerCapture = (e) => {
+      if (!rec.dragging || rec.capturedId === null) return;
+      if (e && e.target && e.target !== rail) return;
+      if (e && typeof e.pointerId === "number" && e.pointerId !== rec.capturedId) return;
+      rec.capturedId = null;
+      finishDrag(false);
+    };
+
+    const onWindowBlur = () => {
+      if (!rec.dragging) return;
+      finishDrag(false);
+    };
+
+    const onPointerMove = (e) => {
+      if (!rec.dragging || !this._isLiquidGlass()) return;
+      if (isForeignPointer(e)) return;
+      if (e && rec.lastHandledEvent === e) return;
+      if (e) rec.lastHandledEvent = e;
+      if (e.pointerType === "mouse" && typeof e.buttons === "number" && (e.buttons & 1) === 0) {
+        finishDrag(false);
+        return;
+      }
+      rec.lastClientX = e.clientX;
+      rec.lastClientY = typeof e.clientY === "number" ? e.clientY : null;
+      if (rec.targetInvalidated) return;
+      const liveButtons = this._getButtons(rail);
+      if (rec.moved && rec.dragTarget && !this._isLiveEnabledButton(rec.dragTarget, liveButtons)) {
+        rec.targetInvalidated = true;
+        rec.dragTarget = null;
+        rec.dragPos = null;
+        rec.thumb.classList.remove("is-dragging");
+        const curActive = this._getActiveButton(liveButtons);
+        if (curActive && curActive.offsetWidth > 0 && curActive.offsetHeight > 0) {
+          this._placeThumb(rec, curActive.offsetLeft, curActive.offsetTop, curActive.offsetWidth, curActive.offsetHeight, false);
+        } else {
+          rail.removeAttribute("data-seg-ready");
+          clearTimeout(rec.glideTimer);
+          clearTimeout(rec.settleTimer);
+          rec.glideTimer = 0;
+          rec.settleTimer = 0;
+          rec.thumb.classList.remove("is-gliding");
+        }
+        return;
+      }
+      const buttons = liveButtons.filter((b) => isSegButtonPointerEligible(b));
+      if (buttons.length === 0) return;
+      const isMultiRow = this._syncMultilineAttr(rail, liveButtons);
+      const dx = e.clientX - rec.dragStartX;
+      const dy = typeof e.clientY === "number" && rec.dragStartY !== null ? e.clientY - rec.dragStartY : 0;
+      if (!rec.moved && (Math.abs(dx) > 6 || (isMultiRow && Math.abs(dy) > 6))) {
+        rec.moved = true;
+        clearTimeout(rec.glideTimer);
+        clearTimeout(rec.settleTimer);
+        rec.glideTimer = 0;
+        rec.settleTimer = 0;
+        if (typeof e.pointerId === "number" && typeof rail.setPointerCapture === "function") {
+          try {
+            rail.setPointerCapture(e.pointerId);
+            rec.capturedId = e.pointerId;
+          } catch {
+            rec.capturedId = null;
+          }
+        }
+      }
+      if (!rec.moved) return;
+      const hit = this._resolveDragAtPoint(rail, buttons, rec.lastClientX, rec.lastClientY);
+      if (!hit) return;
+      rec.dragTarget = hit.nearest;
+      this._applyDragThumb(rec, hit.dragPos);
+    };
+
+    const onPointerDown = (e) => {
+      if (!this._isLiquidGlass() || rail.isConnected === false || e.button !== 0 || rec.dragging) return;
+      rec.dragging = true;
+      rec.moved = false;
+      rec.pointerId = typeof e.pointerId === "number" ? e.pointerId : null;
+      rec.capturedId = null;
+      rec.dragTarget = null;
+      rec.dragPos = null;
+      rec.targetInvalidated = false;
+      rec.lastHandledEvent = null;
+      rec.dragStartX = e.clientX;
+      rec.dragStartY = typeof e.clientY === "number" ? e.clientY : null;
+      rec.lastClientX = e.clientX;
+      rec.lastClientY = rec.dragStartY;
+      detachWindowEnd();
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("pointermove", onPointerMove);
+        window.addEventListener("pointerup", onPointerUp);
+        window.addEventListener("pointercancel", onPointerCancel);
+        window.addEventListener("blur", onWindowBlur);
+        rec.windowEndCleanup = () => {
+          window.removeEventListener("pointermove", onPointerMove);
+          window.removeEventListener("pointerup", onPointerUp);
+          window.removeEventListener("pointercancel", onPointerCancel);
+          window.removeEventListener("blur", onWindowBlur);
+        };
+      }
+    };
+
+    rail.addEventListener("pointerdown", onPointerDown);
+    rail.addEventListener("pointermove", onPointerMove);
+    rail.addEventListener("pointerup", onPointerUp);
+    rail.addEventListener("pointercancel", onPointerCancel);
+    rail.addEventListener("lostpointercapture", onLostPointerCapture);
+    rec.cleanup = () => {
+      const capId = rec.capturedId;
+      rec.dragging = false;
+      rec.moved = false;
+      rec.lastClientX = null;
+      rec.lastClientY = null;
+      rec.pointerId = null;
+      rec.capturedId = null;
+      rec.dragTarget = null;
+      rec.dragPos = null;
+      rec.targetInvalidated = false;
+      rec.lastHandledEvent = null;
+      detachWindowEnd();
+      clearTimeout(rec.glideTimer);
+      clearTimeout(rec.settleTimer);
+      rec.glideTimer = 0;
+      rec.settleTimer = 0;
+      thumb.classList.remove("is-dragging", "is-gliding");
+      if (capId !== null && typeof rail.releasePointerCapture === "function") {
+        try { rail.releasePointerCapture(capId); } catch {}
+      }
+      rail.removeEventListener("pointerdown", onPointerDown);
+      rail.removeEventListener("pointermove", onPointerMove);
+      rail.removeEventListener("pointerup", onPointerUp);
+      rail.removeEventListener("pointercancel", onPointerCancel);
+      rail.removeEventListener("lostpointercapture", onLostPointerCapture);
+    };
+
+    if (this.resizeObserver && typeof this.resizeObserver.observe === "function") {
+      try {
+        this.resizeObserver.observe(rail, { box: "border-box" });
+      } catch {
+        try { this.resizeObserver.observe(rail); } catch {}
+      }
+    }
+    this._reconcileObservedButtons(rail, rec);
+
+    this.rails.set(rail, rec);
+    this.tracked.add(rail);
+    return rec;
+  }
+
+  _placeThumb(rec, left, top, width, height, animate) {
+    const { thumb } = rec;
+    clearTimeout(rec.glideTimer);
+    clearTimeout(rec.settleTimer);
+    rec.glideTimer = 0;
+    rec.settleTimer = 0;
+    if (!animate || this._isReducedMotion()) {
+      thumb.classList.remove("is-gliding");
+      thumb.style.transition = "none";
+      thumb.style.width = `${width}px`;
+      thumb.style.height = `${height}px`;
+      thumb.style.transform = `translate3d(${left}px, ${top}px, 0) scaleX(1) scaleY(1)`;
+      void thumb.offsetWidth;
+      thumb.style.transition = "";
+      return;
+    }
+    thumb.classList.add("is-gliding");
+    thumb.style.width = `${width}px`;
+    thumb.style.height = `${height}px`;
+    thumb.style.transform = `translate3d(${left}px, ${top}px, 0) scaleX(1.09) scaleY(0.92)`;
+    rec.glideTimer = setTimeout(() => {
+      rec.glideTimer = 0;
+      if (rec.dragging && rec.moved) return;
+      thumb.style.transform = `translate3d(${left}px, ${top}px, 0) scaleX(1) scaleY(1)`;
+      rec.settleTimer = setTimeout(() => {
+        rec.settleTimer = 0;
+        if (rec.dragging && rec.moved) return;
+        thumb.classList.remove("is-gliding");
+      }, 140);
+    }, 105);
+  }
+
+  hasActiveDrag() {
+    for (const rail of this.tracked) {
+      if (rail.isConnected === false) continue;
+      const rec = this.rails.get(rail);
+      if (rec && rec.dragging) return true;
+    }
+    return false;
+  }
+
+  _syncRail(rail, forceAnimate = false) {
+    if (!rail || rail.isConnected === false) return;
+    if (typeof rail.closest === "function" && rail.closest('.meru-slot-stale, [data-meru-stale="1"]')) {
+      return;
+    }
+    if (typeof syncRailRovingTabIndex === "function") {
+      syncRailRovingTabIndex(rail);
+    }
+    if (!this._isLiquidGlass()) {
+      rail.removeAttribute("data-seg-ready");
+      rail.removeAttribute("data-seg-multiline");
+      return;
+    }
+    const buttons = this._getButtons(rail);
+    this._syncMultilineAttr(rail, buttons);
+    const active = this._getActiveButton(buttons);
+    const existing = this.rails.get(rail);
+    if (existing) {
+      this._reconcileObservedButtons(rail, existing);
+    }
+    if (existing && existing.dragging && existing.moved) {
+      if (existing.targetInvalidated) {
+        if (active && active.offsetWidth > 0 && active.offsetHeight > 0) {
+          this._placeThumb(existing, active.offsetLeft, active.offsetTop, active.offsetWidth, active.offsetHeight, false);
+        } else {
+          rail.removeAttribute("data-seg-ready");
+          clearTimeout(existing.glideTimer);
+          clearTimeout(existing.settleTimer);
+          existing.glideTimer = 0;
+          existing.settleTimer = 0;
+          existing.thumb.classList.remove("is-dragging", "is-gliding");
+        }
+        return;
+      }
+      if (existing.dragTarget && !this._isLiveEnabledButton(existing.dragTarget, buttons)) {
+        existing.targetInvalidated = true;
+        existing.dragTarget = null;
+        existing.dragPos = null;
+        existing.thumb.classList.remove("is-dragging");
+        if (active && active.offsetWidth > 0 && active.offsetHeight > 0) {
+          this._placeThumb(existing, active.offsetLeft, active.offsetTop, active.offsetWidth, active.offsetHeight, false);
+        } else {
+          rail.removeAttribute("data-seg-ready");
+          clearTimeout(existing.glideTimer);
+          clearTimeout(existing.settleTimer);
+          existing.glideTimer = 0;
+          existing.settleTimer = 0;
+          existing.thumb.classList.remove("is-gliding");
+        }
+        return;
+      }
+      if (existing.lastClientX !== null) {
+        const refreshed = this._resolveDragAtPoint(rail, buttons, existing.lastClientX, existing.lastClientY);
+        if (refreshed) {
+          existing.dragTarget = refreshed.nearest;
+          this._applyDragThumb(existing, refreshed.dragPos);
+        }
+      }
+      return;
+    }
+    if (!active || active.offsetWidth <= 0 || active.offsetHeight <= 0) {
+      rail.removeAttribute("data-seg-ready");
+      if (existing) {
+        clearTimeout(existing.glideTimer);
+        clearTimeout(existing.settleTimer);
+        existing.glideTimer = 0;
+        existing.settleTimer = 0;
+        existing.thumb.classList.remove("is-gliding");
+      }
+      return;
+    }
+    const wasReady = rail.getAttribute("data-seg-ready") === "1";
+    const railKey = this._railKey(rail);
+    if (!wasReady && railKey && this.tracked.size > 0) {
+      this._pruneDisconnected();
+    }
+    const rec = this._attachRail(rail);
+    if (rec.dragging && rec.moved) return;
+
+    const left = active.offsetLeft;
+    const top = active.offsetTop;
+    const width = active.offsetWidth;
+    const height = active.offsetHeight;
+    const curKey = this._btnKey(active);
+    const sameContext = !rec.railKey || rec.railKey === railKey;
+
+    // Skip no-op syncs so unrelated DOM mutations never abort an in-flight 290ms glide
+    if (
+      wasReady &&
+      !forceAnimate &&
+      sameContext &&
+      rec.lastBtnKey === curKey &&
+      rec.lastRect &&
+      rec.lastRect.left === left &&
+      rec.lastRect.top === top &&
+      rec.lastRect.width === width &&
+      rec.lastRect.height === height
+    ) {
+      rec.railKey = railKey;
+      return;
+    }
+
+    if (!wasReady && railKey) {
+      const prev = this.lastByKey.get(railKey);
+      if (prev) {
+        this.lastByKey.delete(railKey);
+        if (Date.now() - prev.ts < 450 && prev.btnKey !== curKey) {
+          rail.setAttribute("data-seg-ready", "1");
+          this._placeThumb(rec, prev.left, prev.top, prev.width, prev.height, false);
+          this._placeThumb(rec, left, top, width, height, true);
+          rec.railKey = railKey;
+          rec.lastBtnKey = curKey;
+          rec.lastRect = { left, top, width, height };
+          return;
+        }
+      }
+    }
+
+    const shouldAnimate =
+      forceAnimate || (wasReady && sameContext && rec.lastBtnKey !== null && rec.lastBtnKey !== curKey);
+    rail.setAttribute("data-seg-ready", "1");
+    this._placeThumb(rec, left, top, width, height, shouldAnimate);
+    rec.railKey = railKey;
+    rec.lastBtnKey = curKey;
+    rec.lastRect = { left, top, width, height };
+  }
+
+  syncAll() {
+    this.rafId = 0;
+    this._pruneDisconnected();
+    if (typeof document === "undefined" || !this._isLiquidGlass()) return;
+    const nodes = document.querySelectorAll(MERU_SEG_RAIL_SELECTOR);
+    for (const rail of nodes) {
+      if (typeof rail.closest === "function" && rail.closest('.meru-slot-stale, [data-meru-stale="1"]')) continue;
+      this._syncRail(rail, false);
+    }
+  }
+
+  scheduleSync() {
+    if (this.rafId || typeof requestAnimationFrame !== "function" || !this._isLiquidGlass()) return;
+    this.rafId = requestAnimationFrame(() => this.syncAll());
+  }
+
+  enable() {
+    if (typeof window === "undefined" || typeof document === "undefined" || this.observer) return;
+    window.addEventListener("resize", this._onResize, { passive: true });
+    if (typeof window.matchMedia === "function") {
+      try {
+        const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
+        if (mql) {
+          this.reducedMotionMql = mql;
+          if (typeof mql.addEventListener === "function") {
+            mql.addEventListener("change", this._onReducedMotionChange);
+          } else if (typeof mql.addListener === "function") {
+            mql.addListener(this._onReducedMotionChange);
+          }
+        }
+      } catch {}
+    }
+    if (typeof ResizeObserver === "function") {
+      try {
+        this.resizeObserver = new ResizeObserver(() => this.scheduleSync());
+        for (const rail of this.tracked) {
+          try {
+            this.resizeObserver.observe(rail, { box: "border-box" });
+          } catch {
+            try { this.resizeObserver.observe(rail); } catch {}
+          }
+          const rec = this.rails.get(rail);
+          if (rec && rec.observedButtons) {
+            rec.observedButtons.clear();
+            this._reconcileObservedButtons(rail, rec);
+          }
+        }
+      } catch {
+        this.resizeObserver = null;
+      }
+    }
+    this.observer = new MutationObserver((records) => {
+      const relevant = records.some((m) => {
+        const tgt = m.target;
+        if (tgt && tgt.classList && (tgt.classList.contains("meru-seg-thumb") || tgt.classList.contains("lg-canvas-layer"))) return false;
+        if (m.type === "attributes" && (m.attributeName === "data-seg-ready" || m.attributeName === "data-seg-multiline" || m.attributeName === "data-lg-host" || m.attributeName === "data-lg-ready")) return false;
+        if (m.type === "attributes" && m.attributeName === "style") {
+          const inRail = Boolean(tgt && typeof tgt.closest === "function" && tgt.closest(MERU_SEG_RAIL_SELECTOR));
+          const wrapsRail = !inRail && Boolean(tgt && typeof tgt.querySelector === "function" && tgt.querySelector(MERU_SEG_RAIL_SELECTOR));
+          return inRail || wrapsRail;
+        }
+        if (m.type === "childList") {
+          const allOwn = [...m.addedNodes, ...m.removedNodes].every(
+            (n) => n && n.classList && (n.classList.contains("meru-seg-thumb") || n.classList.contains("lg-canvas-layer")),
+          );
+          if (allOwn) return false;
+        }
+        return true;
+      });
+      if (relevant) this.scheduleSync();
+    });
+    if (document.body) {
+      this.observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "inert", "aria-pressed", "aria-checked", "aria-selected", "hidden", "disabled"],
+      });
+    }
+    this.scheduleSync();
+  }
+
+  disable() {
+    if (this.rafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.observer) {
+      this.observer.disconnect();
+      this.observer = null;
+    }
+    if (this.resizeObserver) {
+      try { this.resizeObserver.disconnect(); } catch {}
+      this.resizeObserver = null;
+    }
+    if (this.reducedMotionMql) {
+      try {
+        if (typeof this.reducedMotionMql.removeEventListener === "function") {
+          this.reducedMotionMql.removeEventListener("change", this._onReducedMotionChange);
+        } else if (typeof this.reducedMotionMql.removeListener === "function") {
+          this.reducedMotionMql.removeListener(this._onReducedMotionChange);
+        }
+      } catch {}
+      this.reducedMotionMql = null;
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("resize", this._onResize);
+    }
+    for (const rail of Array.from(this.tracked)) {
+      const rec = this.rails.get(rail);
+      if (rec) {
+        if (typeof rec.cleanup === "function") rec.cleanup();
+        if (rec.observedButtons) rec.observedButtons.clear();
+        if (rec.thumb && rec.thumb.parentNode) rec.thumb.parentNode.removeChild(rec.thumb);
+      }
+      rail.removeAttribute("data-seg-ready");
+      rail.removeAttribute("data-seg-multiline");
+      this.rails.delete(rail);
+    }
+    this.tracked.clear();
+    this.lastByKey.clear();
+    if (typeof flushDeferredRenderIfIdle === "function") {
+      setTimeout(() => flushDeferredRenderIfIdle(), 0);
+    }
+  }
+}
+
+function startSegKeyboardRovingObserver() {
+  if (typeof document === "undefined" || !document.body || typeof MutationObserver !== "function") return null;
+  let raf = 0;
+  const pendingRails = new Set();
+  const flush = () => {
+    raf = 0;
+    const batch = Array.from(pendingRails);
+    pendingRails.clear();
+    for (const rail of batch) {
+      if (rail && rail.isConnected !== false) {
+        syncRailRovingTabIndex(rail);
+      }
+    }
+  };
+  const queue = (rail) => {
+    if (!rail || rail.isConnected === false) return;
+    pendingRails.add(rail);
+    if (!raf) {
+      if (typeof requestAnimationFrame === "function") {
+        raf = requestAnimationFrame(flush);
+      } else {
+        raf = setTimeout(flush, 0);
+      }
+    }
+  };
+  const mo = new MutationObserver((records) => {
+    for (const m of records) {
+      const tgt = m.target;
+      if (!tgt) continue;
+      if (tgt.classList && (tgt.classList.contains("meru-seg-thumb") || tgt.classList.contains("lg-canvas-layer"))) continue;
+      if (m.type === "attributes") {
+        const rail = typeof tgt.closest === "function" ? tgt.closest(MERU_SEG_RAIL_SELECTOR) : null;
+        if (rail) queue(rail);
+      } else if (m.type === "childList") {
+        const parentRail = typeof tgt.closest === "function" ? tgt.closest(MERU_SEG_RAIL_SELECTOR) : null;
+        if (parentRail) queue(parentRail);
+        for (const n of m.addedNodes || []) {
+          if (!n || typeof n.matches !== "function") continue;
+          if (n.matches(MERU_SEG_RAIL_SELECTOR)) queue(n);
+          else if (typeof n.querySelectorAll === "function") {
+            for (const r of n.querySelectorAll(MERU_SEG_RAIL_SELECTOR)) queue(r);
+          }
+        }
+      }
+    }
+  });
+  mo.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled", "hidden", "inert", "class", "style", "aria-pressed", "aria-checked", "aria-selected"],
+  });
+  return mo;
+}
+
+var liquidSegmentedRails = typeof window !== "undefined" && typeof document !== "undefined" ? new MeruLiquidSegmentedRails() : null;
+if (typeof document !== "undefined") {
+  startSegKeyboardRovingObserver();
+}
+if (liquidSegmentedRails && savedSurface === "liquid-glass") {
+  liquidSegmentedRails.enable();
 }
 
 const liquidGlassRuntime = typeof window !== "undefined" && typeof document !== "undefined" ? new MeruLiquidGlassRuntime() : null;

@@ -2,6 +2,14 @@
 
 All notable changes to `@meru-mind/core` are documented in this file.
 
+## [0.9.6] - 2026-12-14
+
+Zero SQLite schema migration Studio UI release (Schema stays `v18`: `33` core tables, `38` core indexes, `0` `sqlite_stat%` rows; `src/policy.ts` and `src/server/ui-assets.ts` 0-byte diff; `PULSE_SNAPSHOT_VERSION = 5`; MCP strictly `7` tools `<= 6000` wire JSON chars with full stdio/HTTP deep equality; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` strictly `25` lines).
+
+### Studio UI — Monolithic Obsidian/Frosted Liquid Glass Modals & Universal Click-and-Drag Segmented Slider
+- **Monolithic Liquid Glass Modals (`src/ui/shell/styles.css`, `src/server/ui-shell.generated.ts`)**: Eliminated horizontal band fills and divider seams inside `html[data-surface="liquid-glass"]` modals across `⌘K` Search (`.search-header`, `.search-filter-bar`, `.search-modal-footer`, recessed `.search-modal-body .empty-state` / `.search-short-hint`), Composer (`.composer-header`, `.composer-footer`), and Settings (scoped `.modal-panel > .inspector-head` and `.modal-panel .settings-nav` clearing both desktop `border-right` and mobile `@media (max-width: 780px)` `border-bottom` without touching right-rail `.inspector-col > .inspector-head`), while explicitly preserving `.attachment-preview-header`'s solid high-contrast surface over media/HTML preview content.
+- **Universal Click-and-Drag Liquid Glass Segmented Slider (`src/ui/shell/app.js`, `src/ui/shell/styles.css`, `test/v096-monolithic-glass-and-segmented-slider.test.ts`)**: Introduced `MeruLiquidSegmentedRails` across all 5 segmented control families (`.search-pill-group`, `.meru-choice-group`, `.kind-switcher`, `.kind-filter-group`, `.governance-tabs`) with a single real fail-closed `.meru-seg-thumb` (`data-seg-ready="1"`), elastic glide-and-settle (`scaleX(1.09) scaleY(0.92)` -> `1`, disabled under `prefers-reduced-motion: reduce`), mid-glide `syncAll()` immunity, cross-rerender glide continuity via `lastByKey`, 2D nearest-button drag selection skipping disabled options, `SmoothSlots` stale-clone exclusion (`.meru-slot-stale, [data-meru-stale="1"]`), strict multi-pointer `pointerId` isolation (with non-`once` window `pointerup`/`pointercancel` listeners cleaned up deterministically via `detachWindowEnd()`), same-row button-bounds drag clamping (`[minLeft, maxRight - w]`), and complete `disable()` teardown (`MutationObserver`, timers, listeners, thumbs, `data-seg-ready`, and `lastByKey`).
+
 ## [0.9.5] - 2026-12-11
 
 Zero SQLite schema migration release (Schema stays `v18`: `33` core tables, `38` core indexes, `0` `sqlite_stat%` rows; `src/policy.ts` 0-byte diff; `PULSE_SNAPSHOT_VERSION = 5`; MCP strictly `7` tools `<= 6000` wire JSON chars with full stdio/HTTP deep equality; `TOP_LEVEL_HELP <= 30` lines; `skills/meru-mind/SKILL.md` strictly `25` lines).

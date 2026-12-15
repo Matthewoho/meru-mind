@@ -154,7 +154,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.9.5`）
+### 已知局限（`v0.9.6`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -185,7 +185,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.9.5`）
+## 已交付能力演进（`v0.2.0` → `v0.9.6`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -227,6 +227,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.9.3`**：零迁移 Studio 防闪屏局部切换、安全无闪返回阅读器与交互细节打磨（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——将识界记录流、对象记录流、成员活动历史与对象目录的类型筛选/历史开关/内联搜索收口为局部原位切换（保留按钮、滚动容器与对象 `<meru-markdown>` 叙事卡 DOM 节点身份、同步清失效旧行、临时 `min-height` + `aria-busy` 占高、纯 CSS 120ms `.meru-loading-delayed` 延迟显字且绝不延误错误/重试/WS 撤回、仅在前台结算时单次播放 `.meru-panel-enter`）；在同代干净条件下支持阅读器无闪返回成员活动页与对象页（`objectSyncedRef` + `objectSyncedChangeGen` 任何变更或失配即失败关闭清旧重验）；原地化规矩条、对象规则与现行决定展开面板，为弹窗/弹层/附件补齐一次性入场与深色预加载主题底色（`var(--meru-surface)`、`.is-loading-img`）；桌面端 `@media (width > 780px)` 将 `scrollbar-gutter: stable` 扩展至 `.reader-scroll, .modal-body, .attachment-stage-markdown` 并为 `.workspace-scroll` 补齐 `overflow-x: hidden`；定义深浅主题 `--meru-surface-active`（零未定义 `--meru-*` 变量）、补齐 `:active` 触感与 17 处 `:focus-visible` 焦点环、补全 `prefers-reduced-motion` 并清理非阅读器视图中的错位 `readerRevalidatingError` 分支。
 - **`v0.9.4`**：零迁移 Studio 局部 `SmoothSlots` 亮度连续过渡与默认加固版黑曜石液态玻璃材质（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts` 与 `src/server/ui-assets.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——严格在识界记录流、对象记录流、成员活动历史与对象目录 4 个核心列表槽位落地轻量 `SmoothSlots` 控制器：以彻底脱敏的 `inert` 冻结旧层（清 `data-ui`/`id`/入场类、禁用原生控件、承接中途打断透明度 `--meru-stale-start`）取代清屏空帧，快路径无闪烁亮度连续入场（`.meru-slot-enter`），慢路径 100ms 柔暗 + 220ms 延迟覆盖层（`prefers-reduced-motion` 保留 220ms `step-end`），修复旧 `/v1/ls` 503 与新搜索竞态及 Actor Load More 无关重绘滚动快照，并在导航/WS/前台刷新/登出时通过 `failClosedAll()` 失败关闭；将黑曜石/轻霜单色调液态玻璃材质（`data-surface="liquid-glass"`，支持顶栏一键切换与设置 `role="radiogroup"` 持久切回 `"standard"`）升级为 Studio 默认材质，事件驱动 WebGL2 折射零空转重绘、视口裁剪零文本背景抓绘、兄弟画布同步浮层入场、`disable()`/`enable()` 与 `webglcontextlost`/`restored` 完整资源回收与旧监听摘除、瞬态初始化 GL 错误有界重试（最多 2 次），以及覆盖 `gl.getError()`/`isContextLost()`/`drawImage()` 的原子 fail-closed CSS 回退保障。
 - **`v0.9.5`**：零迁移规矩精妙治理（硬规矩 ⊥ 方法论）、六入口无状态 `applicableGuidance`、稳定 `digest`、`doctor` 盘点与 Studio 治理双栏（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——以单一真源双谓词（`isRuleAsset` / `isBindingRule` / `isMethodologyRule`）与 AST/SQL/Studio 静态门禁将硬规矩与 `extKind: "methodology"` 方法论彻底分流，新增 `rule add --methodology`、人类专属 `--reclassify` 与两阶段原子 `rule approve`/`rule reject`（`BEGIN IMMEDIATE` 单事务 `reviewSha` 防 TOCTOU + `verdict` 收口提案，Cookie 严守 `403`）；在 `show`/`ls`/`search`/`write` 六入口统一随读必达 `applicableGuidance`、稳定 SHA-256 `digest`（`g1:<sha256>`）与仅吐触发标题行的自足方法论尾注；在 `admin doctor` 新增预算与过期提案检查并在双语 README 补齐可直接复制的宿主持久规则；Studio 同步升级识界/对象顶部一行同源盘点条、分段式 `[硬规矩 | 方法论]` 双栏（方法论仅显触发标题，点击进阅读器看完整四段正文）与加固 `kindMeta` 分类。
+- **`v0.9.6`**：零迁移 Studio 一体成型液态玻璃弹窗与全站点击/拖拽液态玻璃分段滑块（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts` 与 `src/server/ui-assets.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——在 `data-surface="liquid-glass"` 下消除 `⌘K` 搜索、新建弹窗与设置弹窗的横向分割线与分层条带底色（严格限定 `.modal-panel > .inspector-head` 与 `.modal-panel .settings-nav` 同步覆盖桌面右边框与移动端 `@media (max-width: 780px)` 下边框，不误伤右栏检查器且保留 `.attachment-preview-header` 预览控件高对比实底），并在全站 5 类分段控件轨道（`.search-pill-group`、`.meru-choice-group`、`.kind-switcher`、`.kind-filter-group`、`.governance-tabs`）上线 `MeruLiquidSegmentedRails` 真实液态玻璃滑块（失败关闭 `data-seg-ready="1"`、弹性拉伸滑移与 `prefers-reduced-motion` 适配、跳过 `SmoothSlots` 冻结克隆、严格多指 `pointerId` 隔离、按同行按钮真实边界夹紧拖拽、跳过禁用项与完整 `disable()` 资源/缓存回收）。
 
 ## 开源协议
 
