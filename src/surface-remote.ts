@@ -88,6 +88,52 @@ const WIRE_TO_ENGINE_CODE: Record<string, MindErrorCode> = {
   not_bound: "NOT_BOUND",
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isErrorLikePayload(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    typeof value.error === "string" &&
+    typeof value.message === "string"
+  );
+}
+
+function throwInvalidPayload(
+  baseUrl: string,
+  endpoint: string,
+  detail?: string,
+): never {
+  throw new MindError(
+    "UNAVAILABLE",
+    `Unexpected response from Meru Mind server at ${baseUrl}: ${endpoint} did not return a valid Meru Mind payload${detail ? ` (${detail})` : ""}`,
+    {
+      try: "Verify MERU_MIND_URL points to a Meru Mind API endpoint",
+    },
+  );
+}
+
+export function assertValidWhoamiPayload(
+  info: unknown,
+  baseUrl: string,
+): asserts info is WhoamiResult {
+  if (
+    !isPlainObject(info) ||
+    !isPlainObject(info.org) ||
+    typeof info.org.id !== "string" ||
+    !isPlainObject(info.bound) ||
+    typeof info.bound.realmId !== "string" ||
+    !isPlainObject(info.actor) ||
+    typeof info.actor.id !== "string" ||
+    typeof info.actor.kind !== "string" ||
+    !isPlainObject(info.write) ||
+    typeof info.write.scope !== "string"
+  ) {
+    throwInvalidPayload(baseUrl, "/v1/whoami");
+  }
+}
+
 function encodePulseNoteHeader(raw?: string | null): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -200,12 +246,14 @@ export class RemoteMindSurface implements MindSurface {
     };
     const surface = new RemoteMindSurface(options, placeholder);
     const info = await surface.whoami();
+    assertValidWhoamiPayload(info, surface.baseUrl);
     surface._principal = {
       tokenId: null,
       orgId: info.org.id,
       actor: info.actor,
       boundRealmId: info.bound.realmId,
-      boundSource: info.bound.source,
+      boundSource:
+        typeof info.bound.source === "string" ? info.bound.source : "remote",
       authKind: "bearer",
       writeScope: info.write.scope ?? "self",
       ...(info.noPulse ? { noPulse: true } : {}),
@@ -226,6 +274,7 @@ export class RemoteMindSurface implements MindSurface {
       body?: unknown;
       signal?: AbortSignal;
       extraHeaders?: Record<string, string>;
+      validate?: (parsed: unknown) => boolean;
     },
   ): Promise<T> {
     const url = new URL(`${this.baseUrl}${endpoint}`);
@@ -269,6 +318,8 @@ export class RemoteMindSurface implements MindSurface {
       ...(options?.extraHeaders ?? {}),
     };
 
+    const isCallerAbort = (): boolean => Boolean(options?.signal?.aborted);
+
     let res: Response;
     try {
       res = await this.fetchImpl(url.toString(), {
@@ -278,17 +329,40 @@ export class RemoteMindSurface implements MindSurface {
         signal: options?.signal,
       });
     } catch (err) {
+      if (isCallerAbort()) {
+        throw err;
+      }
       throw new MindError(
-        "INVALID_INPUT",
+        "UNAVAILABLE",
         `Failed to connect to Meru Mind server at ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        {
+          try: "Check that the Meru Mind server is running and MERU_MIND_URL is reachable",
+        },
       );
     }
 
-    const text = await res.text();
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (err) {
+      if (isCallerAbort()) {
+        throw err;
+      }
+      throw new MindError(
+        "UNAVAILABLE",
+        `Failed to read response from Meru Mind server at ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        {
+          try: "Check that the Meru Mind server is running and MERU_MIND_URL is reachable",
+        },
+      );
+    }
+
     let parsed: unknown = null;
-    if (text) {
+    let parsedIsJson = false;
+    if (text.trim().length > 0) {
       try {
         parsed = JSON.parse(text);
+        parsedIsJson = true;
       } catch {
         parsed = { message: text };
       }
@@ -303,7 +377,28 @@ export class RemoteMindSurface implements MindSurface {
     }
 
     if (!res.ok) {
-      const errObj = (parsed ?? {}) as Partial<SurfaceErrorPayload>;
+      const errObj = (
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? parsed
+          : {}
+      ) as Partial<SurfaceErrorPayload>;
+      if (res.status >= 500) {
+        const rawMsg =
+          parsedIsJson &&
+          typeof errObj.message === "string" &&
+          errObj.message.trim().length > 0
+            ? errObj.message.trim()
+            : null;
+        throw new MindError(
+          "UNAVAILABLE",
+          rawMsg
+            ? `Meru Mind server error (HTTP ${res.status}): ${rawMsg}`
+            : `Meru Mind server error (HTTP ${res.status}) from ${endpoint}`,
+          {
+            try: "Check the Meru Mind server logs and try again",
+          },
+        );
+      }
       const engineCode =
         (errObj.error ? WIRE_TO_ENGINE_CODE[errObj.error] : undefined) ??
         (res.status === 401 || res.status === 403
@@ -315,7 +410,9 @@ export class RemoteMindSurface implements MindSurface {
               : "INVALID_INPUT");
       throw new MindError(
         engineCode,
-        errObj.message ?? `HTTP ${res.status} from ${endpoint}`,
+        typeof errObj.message === "string" && errObj.message.length > 0
+          ? errObj.message
+          : `HTTP ${res.status} from ${endpoint}`,
         {
           ...(errObj.details &&
           typeof errObj.details === "object" &&
@@ -328,12 +425,34 @@ export class RemoteMindSurface implements MindSurface {
       );
     }
 
+    if (!parsedIsJson || parsed === null || typeof parsed !== "object") {
+      throw new MindError(
+        "UNAVAILABLE",
+        `Unexpected non-JSON response (HTTP ${res.status}) from Meru Mind server at ${this.baseUrl}`,
+        {
+          try: "Verify MERU_MIND_URL points to a Meru Mind API endpoint",
+        },
+      );
+    }
+
+    if (isErrorLikePayload(parsed)) {
+      throwInvalidPayload(this.baseUrl, endpoint, "error payload on 2xx response");
+    }
+
+    if (options?.validate && !options.validate(parsed)) {
+      throwInvalidPayload(this.baseUrl, endpoint);
+    }
+
     return parsed as T;
   }
 
   async whoami(): Promise<WhoamiResult> {
-    const res = await this.request<WhoamiResult>("GET", "/v1/whoami");
-    if (res.latestSeq > this.lastReadSeq) {
+    const res = await this.request<unknown>("GET", "/v1/whoami");
+    assertValidWhoamiPayload(res, this.baseUrl);
+    if (
+      typeof res.latestSeq === "number" &&
+      res.latestSeq > this.lastReadSeq
+    ) {
       this.lastReadSeq = res.latestSeq;
     }
     return res;
@@ -347,6 +466,7 @@ export class RemoteMindSurface implements MindSurface {
         objects: params?.includeObjects,
         limit: params?.limit,
       },
+      validate: (v) => isPlainObject(v) && Array.isArray(v.realmTree),
     });
   }
 
@@ -367,6 +487,7 @@ export class RemoteMindSurface implements MindSurface {
         limit: params?.limit,
         cursor: params?.cursor,
       },
+      validate: (v) => isPlainObject(v) && Array.isArray(v.items),
     });
   }
 
@@ -384,6 +505,7 @@ export class RemoteMindSurface implements MindSurface {
         include_descendant_seabed: params.includeDescendantSeabed,
         include_stale_narrative: params.includeStaleNarrative,
       },
+      validate: (v) => isPlainObject(v) && typeof v.refType === "string",
     });
   }
 
@@ -401,6 +523,7 @@ export class RemoteMindSurface implements MindSurface {
         limit: params.limit,
         cursor: params.cursor,
       },
+      validate: (v) => isPlainObject(v) && Array.isArray(v.items),
     });
   }
 
@@ -416,8 +539,12 @@ export class RemoteMindSurface implements MindSurface {
         wait: params?.waitSeconds,
       },
       signal: params?.signal,
+      validate: (v) =>
+        isPlainObject(v) &&
+        Array.isArray(v.entries) &&
+        typeof v.latestSeq === "number",
     });
-    if (res.latestSeq > this.lastReadSeq) {
+    if (typeof res.latestSeq === "number" && res.latestSeq > this.lastReadSeq) {
       this.lastReadSeq = res.latestSeq;
     }
     return res;
@@ -439,24 +566,47 @@ export class RemoteMindSurface implements MindSurface {
         ...(effectiveStrictAbout ? { strictAbout: true } : {}),
         ...(lastReadSeq > 0 ? { lastReadSeq } : {}),
       },
+      validate: (v) =>
+        isPlainObject(v) &&
+        isPlainObject(v.record) &&
+        typeof v.record.id === "string",
     });
   }
 
   async rawAdd(params: SurfaceRawAddInput): Promise<SeabedEntry> {
+    const effectiveStrictAbout =
+      params.strictAbout !== undefined
+        ? params.strictAbout
+        : this.defaultStrictAbout !== undefined
+          ? this.defaultStrictAbout
+          : parseStrictAboutEnv();
+    const { strictAbout: _omitStrict, ...rest } = params;
     return this.request<SeabedEntry>("POST", "/v1/raw", {
-      body: params,
+      body: {
+        ...rest,
+        ...(effectiveStrictAbout ? { strictAbout: true } : {}),
+      },
+      validate: (v) => isPlainObject(v) && typeof v.id === "string",
     });
   }
 
   async settle(params: SurfaceSettleInput): Promise<Distillation> {
     return this.request<Distillation>("POST", "/v1/settle", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.id === "string" &&
+        typeof v.layer === "string",
     });
   }
 
   async move(params: SurfaceMoveInput): Promise<MoveEntriesResult> {
     return this.request<MoveEntriesResult>("POST", "/v1/move", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        Array.isArray(v.moved) &&
+        typeof v.targetRealmId === "string",
     });
   }
 
@@ -464,40 +614,73 @@ export class RemoteMindSurface implements MindSurface {
     return this.request<ShowSupersedeChainResult>(
       "GET",
       `/v1/entry/${encodeURIComponent(entryId)}/chain`,
+      {
+        validate: (v) => isPlainObject(v) && Array.isArray(v.nodes),
+      },
     );
   }
 
   async addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult> {
-    return this.request<SurfaceAddRuleResult>("POST", "/v1/rules", { body: params });
+    return this.request<SurfaceAddRuleResult>("POST", "/v1/rules", {
+      body: params,
+      validate: (v) => isPlainObject(v) && typeof v.id === "string",
+    });
   }
 
   async approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult> {
     return this.request<ApproveRuleResult>("POST", "/v1/rules/approve", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.preview === "boolean" &&
+        typeof v.proposalId === "string",
     });
   }
 
   async rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult> {
     return this.request<RejectRuleResult>("POST", "/v1/rules/reject", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.proposalId === "string" &&
+        typeof v.closureId === "string",
     });
   }
 
   async redact(params: SurfaceRedactInput): Promise<RedactResult> {
-    return this.request<RedactResult>("POST", "/v1/redact", { body: params });
+    return this.request<RedactResult>("POST", "/v1/redact", {
+      body: params,
+      validate: (v) => isPlainObject(v) && typeof v.entryId === "string",
+    });
   }
 
   async createRealm(params: SurfaceCreateRealmInput): Promise<Realm> {
-    return this.request<Realm>("POST", "/v1/realms", { body: params });
+    return this.request<Realm>("POST", "/v1/realms", {
+      body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.id === "string" &&
+        typeof v.path === "string",
+    });
   }
 
   async updateRealm(params: SurfaceUpdateRealmInput): Promise<Realm> {
-    return this.request<Realm>("POST", "/v1/realms/set", { body: params });
+    return this.request<Realm>("POST", "/v1/realms/set", {
+      body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.id === "string" &&
+        typeof v.path === "string",
+    });
   }
 
   async mountRealm(params: SurfaceMountRealmInput): Promise<RealmMount> {
     return this.request<RealmMount>("POST", "/v1/realms/mount", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.id === "string" &&
+        typeof v.viewerRealmId === "string",
     });
   }
 
@@ -508,7 +691,10 @@ export class RemoteMindSurface implements MindSurface {
     const res = await this.request<{ unmounted: boolean }>(
       "POST",
       "/v1/realms/unmount",
-      { body: params },
+      {
+        body: params,
+        validate: (v) => isPlainObject(v) && typeof v.unmounted === "boolean",
+      },
     );
     return res.unmounted;
   }
@@ -516,18 +702,30 @@ export class RemoteMindSurface implements MindSurface {
   async archiveRealm(params: { ref: string }): Promise<RealmArchiveResult> {
     return this.request<RealmArchiveResult>("POST", "/v1/realms/archive", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        isPlainObject(v.realm) &&
+        typeof v.realm.id === "string",
     });
   }
 
   async unarchiveRealm(params: { ref: string }): Promise<RealmUnarchiveResult> {
     return this.request<RealmUnarchiveResult>("POST", "/v1/realms/unarchive", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        isPlainObject(v.realm) &&
+        typeof v.realm.id === "string",
     });
   }
 
   async setOrgPolicy(params: { policy: "open" | "tree" }): Promise<Organization> {
     return this.request<Organization>("POST", "/v1/org/policy", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.id === "string" &&
+        typeof v.policy === "string",
     });
   }
 
@@ -536,6 +734,11 @@ export class RemoteMindSurface implements MindSurface {
   ): Promise<SurfaceCreateTokenResult> {
     return this.request<SurfaceCreateTokenResult>("POST", "/v1/tokens", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.token === "string" &&
+        isPlainObject(v.record) &&
+        typeof v.record.id === "string",
     });
   }
 
@@ -544,12 +747,14 @@ export class RemoteMindSurface implements MindSurface {
   }): Promise<AuthTokenPublic[]> {
     return this.request<AuthTokenPublic[]>("GET", "/v1/tokens", {
       query: { include_revoked: params?.includeRevoked },
+      validate: (v) => Array.isArray(v),
     });
   }
 
   async updateToken(params: SurfaceUpdateTokenInput): Promise<AuthTokenPublic> {
     return this.request<AuthTokenPublic>("POST", "/v1/tokens/update", {
       body: params,
+      validate: (v) => isPlainObject(v) && typeof v.id === "string",
     });
   }
 
@@ -557,7 +762,10 @@ export class RemoteMindSurface implements MindSurface {
     const res = await this.request<{ revoked: boolean }>(
       "POST",
       "/v1/tokens/revoke",
-      { body: params },
+      {
+        body: params,
+        validate: (v) => isPlainObject(v) && typeof v.revoked === "boolean",
+      },
     );
     return res.revoked;
   }
@@ -567,12 +775,18 @@ export class RemoteMindSurface implements MindSurface {
   ): Promise<CreateObjectResult> {
     return this.request<CreateObjectResult>("POST", "/v1/objects", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        isPlainObject(v.object) &&
+        typeof v.object.id === "string" &&
+        typeof v.created === "boolean",
     });
   }
 
   async moveObject(params: SurfaceMoveObjectInput): Promise<MindObject> {
     return this.request<MindObject>("POST", "/v1/objects/move", {
       body: params,
+      validate: (v) => isPlainObject(v) && typeof v.id === "string",
     });
   }
 
@@ -580,7 +794,10 @@ export class RemoteMindSurface implements MindSurface {
     const res = await this.request<{ removed: boolean }>(
       "POST",
       "/v1/objects/delete",
-      { body: params },
+      {
+        body: params,
+        validate: (v) => isPlainObject(v) && typeof v.removed === "boolean",
+      },
     );
     return res.removed;
   }
@@ -588,6 +805,7 @@ export class RemoteMindSurface implements MindSurface {
   async linkObject(params: SurfaceLinkObjectInput): Promise<LinkObjectResult> {
     return this.request<LinkObjectResult>("POST", "/v1/objects/link", {
       body: params,
+      validate: (v) => isPlainObject(v) && typeof v.entryId === "string",
     });
   }
 
@@ -595,7 +813,10 @@ export class RemoteMindSurface implements MindSurface {
     const res = await this.request<{ removed: boolean }>(
       "POST",
       "/v1/objects/unlink",
-      { body: params },
+      {
+        body: params,
+        validate: (v) => isPlainObject(v) && typeof v.removed === "boolean",
+      },
     );
     return res.removed;
   }
@@ -605,6 +826,10 @@ export class RemoteMindSurface implements MindSurface {
   ): Promise<ObjectStateSetResult> {
     return this.request<ObjectStateSetResult>("POST", "/v1/objects/state", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        isPlainObject(v.object) &&
+        typeof v.object.id === "string",
     });
   }
 
@@ -613,6 +838,10 @@ export class RemoteMindSurface implements MindSurface {
   ): Promise<ObjectScopeSetResult> {
     return this.request<ObjectScopeSetResult>("POST", "/v1/objects/scope", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        isPlainObject(v.object) &&
+        typeof v.object.id === "string",
     });
   }
 
@@ -622,19 +851,31 @@ export class RemoteMindSurface implements MindSurface {
     return this.request<ObjectAliasUpdateResult>(
       "POST",
       "/v1/objects/aliases",
-      { body: params },
+      {
+        body: params,
+        validate: (v) =>
+          isPlainObject(v) &&
+          isPlainObject(v.object) &&
+          typeof v.object.id === "string" &&
+          Array.isArray(v.aliases),
+      },
     );
   }
 
   async importBatch(params: ImportBatchInput): Promise<ImportBatchResult> {
     return this.request<ImportBatchResult>("POST", "/v1/import/batch", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        Array.isArray(v.items) &&
+        typeof v.totalItems === "number",
     });
   }
 
   async verifyImport(params: VerifyImportInput): Promise<VerifyImportResult> {
     return this.request<VerifyImportResult>("POST", "/v1/import/verify", {
       body: params,
+      validate: (v) => isPlainObject(v) && typeof v.passed === "boolean",
     });
   }
 
@@ -645,6 +886,10 @@ export class RemoteMindSurface implements MindSurface {
   }): Promise<WorkBindingRecord> {
     return this.request<WorkBindingRecord>("POST", "/v1/work/bindings", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.provider === "string" &&
+        typeof v.realmId === "string",
     });
   }
 
@@ -652,13 +897,18 @@ export class RemoteMindSurface implements MindSurface {
     const res = await this.request<{ unbound: boolean }>(
       "POST",
       "/v1/work/unbind",
-      { body: params },
+      {
+        body: params,
+        validate: (v) => isPlainObject(v) && typeof v.unbound === "boolean",
+      },
     );
     return res.unbound;
   }
 
   async listWorkBindings(): Promise<WorkBindingRecord[]> {
-    return this.request<WorkBindingRecord[]>("GET", "/v1/work/bindings");
+    return this.request<WorkBindingRecord[]>("GET", "/v1/work/bindings", {
+      validate: (v) => Array.isArray(v),
+    });
   }
 
   async resolveWork(params: {
@@ -667,6 +917,10 @@ export class RemoteMindSurface implements MindSurface {
   }): Promise<SafeResolveResult> {
     return this.request<SafeResolveResult>("POST", "/v1/work/resolve", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.unavailable === "boolean" &&
+        typeof v.provider === "string",
     });
   }
 
@@ -681,6 +935,10 @@ export class RemoteMindSurface implements MindSurface {
         limit: params?.limit,
         cursor: params?.cursor,
       },
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.unavailable === "boolean" &&
+        typeof v.provider === "string",
     });
   }
 
@@ -689,10 +947,20 @@ export class RemoteMindSurface implements MindSurface {
   ): Promise<UploadTicketResult> {
     const out = await this.request<UploadTicketResult>("POST", "/v1/uploads", {
       body: params,
+      validate: (v) =>
+        isPlainObject(v) &&
+        typeof v.uploadUrl === "string" &&
+        v.uploadUrl.trim().length > 0,
     });
+    let uploadUrl: string;
+    try {
+      uploadUrl = new URL(out.uploadUrl, `${this.baseUrl}/`).toString();
+    } catch {
+      throwInvalidPayload(this.baseUrl, "/v1/uploads", "invalid uploadUrl");
+    }
     return {
       ...out,
-      uploadUrl: new URL(out.uploadUrl, `${this.baseUrl}/`).toString(),
+      uploadUrl,
     };
   }
 
@@ -700,19 +968,30 @@ export class RemoteMindSurface implements MindSurface {
     attachmentId: string,
     options?: { includeDescendantSeabed?: boolean; download?: boolean },
   ): Promise<AttachmentDownloadTicket> {
+    const endpoint = `/v1/attachments/${encodeURIComponent(attachmentId)}/ticket`;
     const out = await this.request<AttachmentDownloadTicket>(
       "GET",
-      `/v1/attachments/${encodeURIComponent(attachmentId)}/ticket`,
+      endpoint,
       {
         query: {
           include_descendant_seabed: options?.includeDescendantSeabed,
           download: options?.download ? "true" : undefined,
         },
+        validate: (v) =>
+          isPlainObject(v) &&
+          typeof v.url === "string" &&
+          v.url.trim().length > 0,
       },
     );
+    let url: string;
+    try {
+      url = new URL(out.url, `${this.baseUrl}/`).toString();
+    } catch {
+      throwInvalidPayload(this.baseUrl, endpoint, "invalid url");
+    }
     return {
       ...out,
-      url: new URL(out.url, `${this.baseUrl}/`).toString(),
+      url,
     };
   }
 

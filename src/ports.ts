@@ -299,6 +299,7 @@ export interface DbPort {
     externalRef: string,
     realmIds?: string[],
     excludeSensitivities?: Sensitivity[],
+    options?: { includeSuperseded?: boolean },
   ): LedgerRecord[];
   listRecords(filter: {
     realmIds: string[];

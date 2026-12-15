@@ -1866,16 +1866,16 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
     expect(objFocused).toBe(objPills[objPills.length - 2]);
   });
 
-  it("5. Enforces v0.9.6 release parity, hard budgets (Schema v18, deterministic 0-diff policy.ts & ui-assets.ts hashes, TOP_LEVEL_HELP 30, SKILL.md 25), CI drift gate order, ui-shell sync & OSS hygiene", async () => {
+  it("5. Enforces v0.9.7 release parity, hard budgets (Schema v18, deterministic 0-diff policy.ts & ui-assets.ts hashes, TOP_LEVEL_HELP 30, SKILL.md 25), CI drift gate order, ui-shell sync & OSS hygiene", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
       version: string;
     };
-    expect(pkg.version).toBe("0.9.6");
-    expect(MERU_MIND_VERSION).toBe("0.9.6");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.9.6"');
+    expect(pkg.version).toBe("0.9.7");
+    expect(MERU_MIND_VERSION).toBe("0.9.7");
+    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.9.7"');
 
     for (const rel of [
       "deploy/docker-compose.yml",
@@ -1884,11 +1884,12 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
       "docs/deployment-and-frontend.md",
     ]) {
       const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.6}");
+      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.7}");
       expect(content).not.toContain("MERU_MIND_TAG:-v0.9.5");
     }
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
+    expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
     expect(changelog.indexOf("## [0.9.6] - 2026-12-14")).toBeLessThan(
@@ -1896,14 +1897,16 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
     );
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.6`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.6`)");
+    expect(readme).toContain("Known Limitations (`v0.9.7`)");
+    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.7`)");
     expect(readme).toContain("- **`v0.9.6`**:");
+    expect(readme).toContain("- **`v0.9.7`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.6`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.6`）");
+    expect(readmeZh).toContain("已知局限（`v0.9.7`）");
+    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.7`）");
     expect(readmeZh).toContain("- **`v0.9.6`**：");
+    expect(readmeZh).toContain("- **`v0.9.7`**：");
 
     expect(fs.readFileSync(path.resolve("ARCHITECTURE.md"), "utf8")).toContain("(`v0.9.6`)");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.9.6`)");

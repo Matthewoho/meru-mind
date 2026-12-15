@@ -35,11 +35,13 @@ import {
 } from "../types.js";
 import {
   cleanSingleLineText,
+  containsPrivateAssetRef,
   getPulseActionMeta,
   isCredentialLikeText,
   isKnownPulseActionOp,
   MAX_ACTIVITY_CHARS,
   MAX_TARGET_REF_CHARS,
+  mergePulseAssetClass,
   sanitizeObservedActivity,
   settlePulseAction,
   stripLoneSurrogates,
@@ -54,7 +56,12 @@ import {
   type PulseTargetKind,
 } from "./pulse-keys.js";
 
-export { MAX_ACTIVITY_CHARS, sanitizeObservedActivity };
+export {
+  containsPrivateAssetRef,
+  MAX_ACTIVITY_CHARS,
+  mergePulseAssetClass,
+  sanitizeObservedActivity,
+};
 export type { PulseAssetClass, PulseCursor, PulseVisibility };
 
 export interface PulseEntry {
@@ -324,6 +331,8 @@ interface StoredPulse {
   intentSeenMs: number | null;
   /** Mode declared on homeRealmId */
   declaredMode: PulseMode;
+  /** Internal provenance: true only when `declaredMode === "working"` came from explicit intent (never exposed on wire JSON) */
+  declaredModeExplicit?: boolean;
   /** Per-equivalence-class trail buckets keyed by `${realmId}\0${assetClass}\0${w|r}`, each <= MAX_TRAIL_ITEMS newest-first */
   trailBuckets: Record<string, StoredTrailItem[]>;
   /** Per-equivalence-class pinned latest write keyed by `${realmId}\0${assetClass}` */
@@ -366,6 +375,8 @@ type SnapshotStoredPulse = Omit<
 
 interface SnapshotPayload {
   version: typeof PULSE_SNAPSHOT_VERSION;
+  /** Present and true on v0.9.7+ snapshots where seabed assetClass and explicit working provenance are isolated */
+  seabedIsolated?: boolean;
   savedAt: string;
   entries: SnapshotStoredPulse[];
 }
@@ -510,7 +521,33 @@ function sanitizeTargetRef(raw?: unknown): string | undefined {
   return cleaned;
 }
 
-function hasRawDetailDriveMarker(val: unknown, depth = 0): boolean {
+const KNOWN_TITLE_FREETEXT_KEYS = new Set(["title"]);
+const KNOWN_QUERY_FREETEXT_KEYS = new Set(["query"]);
+
+function parseStoredAssetClass(raw: unknown): PulseAssetClass | null {
+  if (raw === undefined) return "ledger";
+  if (raw === "ledger" || raw === "drive" || raw === "seabed") return raw;
+  return null;
+}
+
+function mergePulseAssetClasses(
+  ...classes: ReadonlyArray<PulseAssetClass | undefined>
+): PulseAssetClass | "DROP" {
+  let acc: PulseAssetClass = "ledger";
+  for (const next of classes) {
+    if (!next) continue;
+    const merged = mergePulseAssetClass(acc, next);
+    if (merged === "DROP") return "DROP";
+    acc = merged;
+  }
+  return acc;
+}
+
+function hasRawDetailDriveMarker(
+  val: unknown,
+  depth = 0,
+  skipTopLevelFreeTextKeys?: ReadonlySet<string>,
+): boolean {
   if (val === null || val === undefined) return false;
   if (depth > 8) return true; // fail-closed on abnormally deep snapshot detail payloads
   if (typeof val === "string") {
@@ -523,11 +560,48 @@ function hasRawDetailDriveMarker(val: unknown, depth = 0): boolean {
     return val.some((el) => hasRawDetailDriveMarker(el, depth + 1));
   }
   if (typeof val === "object") {
-    return Object.entries(val as Record<string, unknown>).some(
-      ([k, el]) =>
+    return Object.entries(val as Record<string, unknown>).some(([k, el]) => {
+      if (depth === 0 && skipTopLevelFreeTextKeys?.has(k)) {
+        return false;
+      }
+      return (
         hasRawDetailDriveMarker(k, depth + 1) ||
-        hasRawDetailDriveMarker(el, depth + 1),
+        hasRawDetailDriveMarker(el, depth + 1)
+      );
+    });
+  }
+  return false;
+}
+
+function hasRawDetailSeabedMarker(
+  val: unknown,
+  depth = 0,
+  skipTopLevelFreeTextKeys?: ReadonlySet<string>,
+): boolean {
+  if (val === null || val === undefined) return false;
+  if (depth > 8) return false; // deep-depth fail-closed is owned by drive marker check
+  if (typeof val === "string") {
+    const cleaned = stripLoneSurrogates(val)
+      .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+      .replace(/\uFFFD/g, "");
+    return (
+      /(?<![A-Za-z0-9_:])sea_[A-Za-z0-9_-]+/i.test(val) ||
+      /(?<![A-Za-z0-9_:])sea_[A-Za-z0-9_-]+/i.test(cleaned)
     );
+  }
+  if (Array.isArray(val)) {
+    return val.some((el) => hasRawDetailSeabedMarker(el, depth + 1));
+  }
+  if (typeof val === "object") {
+    return Object.entries(val as Record<string, unknown>).some(([k, el]) => {
+      if (depth === 0 && skipTopLevelFreeTextKeys?.has(k)) {
+        return false;
+      }
+      return (
+        hasRawDetailSeabedMarker(k, depth + 1) ||
+        hasRawDetailSeabedMarker(el, depth + 1)
+      );
+    });
   }
   return false;
 }
@@ -545,12 +619,27 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     return null;
   }
 
-  let kind = rec.kind as PulseActionKind;
-  let assetClass: PulseAssetClass =
-    rec.assetClass === "drive" ? "drive" : "ledger";
+  const storedAssetClass = parseStoredAssetClass(rec.assetClass);
+  if (!storedAssetClass) return null;
+  const storedKind = rec.kind as PulseActionKind;
+
+  let kind: PulseActionKind = storedKind;
+  let assetClass: PulseAssetClass = storedAssetClass;
   let summary: string | null = null;
   let detail: PulseActionDetail | undefined;
   let rawDetailHasDriveMarker = false;
+  let rawDetailHasSeabedMarker = false;
+
+  const mergeClass = (evidence: PulseAssetClass): boolean => {
+    const merged = mergePulseAssetClass(assetClass, evidence);
+    if (merged === "DROP") return false;
+    assetClass = merged;
+    return true;
+  };
+
+  if (storedKind === "raw" && !mergeClass("seabed")) {
+    return null;
+  }
 
   if (rec.detail !== undefined && rec.detail !== null) {
     if (
@@ -564,18 +653,52 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
       // Malformed / tampered detail payload: drop the entire item rather than trusting summary
       return null;
     }
-    rawDetailHasDriveMarker = hasRawDetailDriveMarker(
-      rec.detail as Record<string, unknown>,
-    );
     if (isKnownPulseActionOp(rec.detail)) {
       const settled = settlePulseAction(rec.detail);
       if (!settled) return null;
+      // Invariant P-1 contradiction checks:
+      // - Non-ledger stored assetClass (e.g. "seabed" or "drive") MUST NOT be downgraded
+      //   or rewritten by a conflicting known op.
+      // - Stored `kind === "raw"` MUST settle to a seabed op.
+      if (
+        storedAssetClass !== "ledger" &&
+        settled.assetClass !== storedAssetClass
+      ) {
+        return null;
+      }
+      if (storedKind === "raw" && settled.assetClass !== "seabed") {
+        return null;
+      }
+      if (!mergeClass(settled.assetClass)) return null;
+      const freeTextKeys =
+        settled.detail.op === "read_entry" ||
+        settled.detail.op === "write_entry" ||
+        settled.detail.op === "add_rule"
+          ? KNOWN_TITLE_FREETEXT_KEYS
+          : settled.detail.op === "search"
+            ? KNOWN_QUERY_FREETEXT_KEYS
+            : undefined;
+      rawDetailHasDriveMarker = hasRawDetailDriveMarker(
+        rec.detail as Record<string, unknown>,
+        0,
+        freeTextKeys,
+      );
+      rawDetailHasSeabedMarker = hasRawDetailSeabedMarker(
+        rec.detail as Record<string, unknown>,
+        0,
+        freeTextKeys,
+      );
       detail = settled.detail;
       summary = settled.summary;
       kind = settled.actionKind;
-      assetClass = settled.assetClass;
     } else {
-      // Valid future snake_case op (forward-compat): preserve drive provenance before stripping detail
+      // Valid future snake_case op (forward-compat): preserve structured provenance before stripping detail
+      rawDetailHasDriveMarker = hasRawDetailDriveMarker(
+        rec.detail as Record<string, unknown>,
+      );
+      rawDetailHasSeabedMarker = hasRawDetailSeabedMarker(
+        rec.detail as Record<string, unknown>,
+      );
       summary = sanitizeObservedActivity(
         typeof rec.summary === "string" ? rec.summary : null,
       );
@@ -587,7 +710,11 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
   }
 
   if (!summary) return null;
-  const keys = sanitizeStoredKeysFromSnapshot(rec.keys);
+  const searchQueryStripped =
+    detail?.op === "search" && detail.query === undefined;
+  const keys = searchQueryStripped
+    ? []
+    : sanitizeStoredKeysFromSnapshot(rec.keys);
   const targetRef = sanitizeTargetRef(
     typeof rec.targetRef === "string" ? rec.targetRef : null,
   );
@@ -595,16 +722,31 @@ function sanitizeTrailItemFromSnapshot(raw: unknown): StoredTrailItem | null {
     detail && "target" in detail && typeof detail.target === "string"
       ? detail.target
       : null;
-  if (
+
+  // Structured provenance only for known ops (ordinary free-text ledger titles never misclassify);
+  // legacy detail-less rows also check summary for `file:` compatibility.
+  const hasDriveProvenance =
     rawDetailHasDriveMarker ||
     (targetRef !== undefined && /^file:/i.test(targetRef)) ||
     keys.some((k) => /^file:/i.test(k.key)) ||
     (detailTarget !== null && /^file:/i.test(detailTarget)) ||
-    /\bfile:/i.test(summary)
-  ) {
-    // Unconditional fail-closed clamp: any snapshot row carrying `file:` provenance
-    // (known op, unknown future op raw detail, or legacy) MUST require drive readability.
-    assetClass = "drive";
+    (detail === undefined && /\bfile:/i.test(summary));
+  const hasSeabedProvenance =
+    rawDetailHasSeabedMarker ||
+    kind === "raw" ||
+    (targetRef !== undefined && /^sea_/i.test(targetRef)) ||
+    (detail === undefined && /(?<![A-Za-z0-9_:])sea_[A-Za-z0-9_-]+/i.test(summary));
+
+  if (hasDriveProvenance && !mergeClass("drive")) return null;
+  if (hasSeabedProvenance && !mergeClass("seabed")) return null;
+
+  if (targetRef !== undefined) {
+    if (assetClass === "seabed" && !/^sea_/i.test(targetRef)) {
+      return null;
+    }
+    if (assetClass === "drive" && !/^file:/i.test(targetRef)) {
+      return null;
+    }
   }
 
   return {
@@ -631,13 +773,35 @@ function sanitizeCursorFromSnapshot(raw: unknown): StoredPulseCursor | null {
   ) {
     return null;
   }
+  const storedAssetClass = parseStoredAssetClass(rec.assetClass);
+  if (!storedAssetClass) return null;
+
+  const hasRawTargetRef = rec.targetRef !== undefined && rec.targetRef !== null;
   const targetRef = sanitizeTargetRef(
     typeof rec.targetRef === "string" ? rec.targetRef : null,
   );
-  let assetClass: PulseAssetClass =
-    rec.assetClass === "drive" ? "drive" : "ledger";
-  if (targetRef !== undefined && /^file:/i.test(targetRef)) {
-    assetClass = "drive";
+  if (hasRawTargetRef && targetRef === undefined) {
+    if (typeof rec.targetRef !== "string" || rec.targetRef.trim().length > 0) {
+      return null;
+    }
+  }
+
+  let assetClass: PulseAssetClass = storedAssetClass;
+  if (targetRef !== undefined) {
+    const refAssetClass: PulseAssetClass = /^file:/i.test(targetRef)
+      ? "drive"
+      : /^sea_/i.test(targetRef)
+        ? "seabed"
+        : "ledger";
+    if (storedAssetClass === "seabed" && refAssetClass !== "seabed") {
+      return null;
+    }
+    if (storedAssetClass === "drive" && refAssetClass !== "drive") {
+      return null;
+    }
+    const merged = mergePulseAssetClass(storedAssetClass, refAssetClass);
+    if (merged === "DROP") return null;
+    assetClass = merged;
   }
   return {
     realmId: rec.realmId,
@@ -897,6 +1061,12 @@ function resolveCookieCursorRefForRealm(params: {
       return null;
     }
     if (id.startsWith("sea_")) {
+      if (
+        !scope.readableLedgerIds.includes(targetRealmId) ||
+        !scope.readableSeabedIds.includes(targetRealmId)
+      ) {
+        return null;
+      }
       const sea = db.getSeabedEntry(id);
       if (
         sea &&
@@ -906,7 +1076,7 @@ function resolveCookieCursorRefForRealm(params: {
         sea.sensitivity !== "confidential" &&
         sea.redactedAt === null
       ) {
-        return { targetRef: sea.id, assetClass: "ledger" };
+        return { targetRef: sea.id, assetClass: "seabed" };
       }
       return null;
     }
@@ -1335,6 +1505,7 @@ export class MindPulseStore {
     sanitizedMap: Map<string, Realm>,
     ledgerSet: ReadonlySet<string>,
     driveSet: ReadonlySet<string>,
+    seabedSet: ReadonlySet<string>,
     realmById: Map<string, Realm>,
     viewerPrincipal: Principal,
     isActorPrivate: (actorId: string) => boolean,
@@ -1368,7 +1539,9 @@ export class MindPulseStore {
     const realmOk = (id: string, cls: PulseAssetClass): boolean =>
       cls === "drive"
         ? !this.driveFrozen && driveSet.has(id)
-        : ledgerSet.has(id);
+        : cls === "seabed"
+          ? ledgerSet.has(id) && seabedSet.has(id)
+          : ledgerSet.has(id);
 
     const isTrailItemReadable = (item: StoredTrailItem): boolean =>
       realmOk(item.realmId, item.assetClass) &&
@@ -1491,7 +1664,11 @@ export class MindPulseStore {
       if (!cRealm) return null;
       const safeCursorTargetRef =
         stored.cursor.targetRef &&
-        !(this.driveFrozen && /^file:/i.test(stored.cursor.targetRef))
+        !(this.driveFrozen && /^file:/i.test(stored.cursor.targetRef)) &&
+        !(
+          /^sea_/i.test(stored.cursor.targetRef) &&
+          !realmOk(stored.cursor.realmId, "seabed")
+        )
           ? stored.cursor.targetRef
           : undefined;
       return {
@@ -2006,6 +2183,7 @@ export class MindPulseStore {
     });
     const ledgerSet = new Set(scope.readableLedgerIds);
     const driveSet = new Set(scope.readableDriveIds);
+    const seabedSet = new Set(scope.readableSeabedIds);
 
     const trimmedRealmRef =
       typeof params.realmRef === "string" ? params.realmRef.trim() : "";
@@ -2061,6 +2239,7 @@ export class MindPulseStore {
         sanitizedMap,
         ledgerSet,
         driveSet,
+        seabedSet,
         realmById,
         params.principal,
         () => false,
@@ -2172,6 +2351,7 @@ export class MindPulseStore {
       sanitizedMap,
       ledgerSet,
       driveSet,
+      seabedSet,
       realmById,
       params.principal,
       () => false,
@@ -2388,7 +2568,7 @@ export class MindPulseStore {
       existing !== undefined &&
       Object.values(existing.lastWriteBuckets).some(
         (lw) =>
-          (!this.driveFrozen || lw.assetClass !== "drive") &&
+          lw.assetClass === "ledger" &&
           lw.realmId === targetRealm.id &&
           nowMs - lw.atMs <= existingHomeTtl,
       );
@@ -2416,6 +2596,15 @@ export class MindPulseStore {
       nextDeclaredMode =
         reqMode ?? (sameHomeRealm ? existing!.declaredMode : "observing");
     }
+
+    const existingWasExplicitWorking =
+      sameHomeRealm && existing!.declaredModeExplicit === true;
+    const nextDeclaredModeExplicit =
+      nextDeclaredMode === "working" &&
+      (reqMode === "working" ||
+        (reqEvent === "turn_end" &&
+          (!sameHomeRealm || existingWasExplicitWorking)) ||
+        (reqEvent !== "turn_start" && existingWasExplicitWorking));
 
     const isLifecycleEvent = reqEvent === "turn_start" || reqEvent === "turn_end";
     const hasSubstantiveDeclaration =
@@ -2536,6 +2725,7 @@ export class MindPulseStore {
       declaredMs: nextDeclaredMs,
       intentSeenMs: nowMs,
       declaredMode: nextDeclaredMode,
+      declaredModeExplicit: nextDeclaredModeExplicit,
       trailBuckets: nextTrailBuckets,
       lastWriteBuckets: nextLastWriteBuckets,
       source: nextSource,
@@ -2549,11 +2739,13 @@ export class MindPulseStore {
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
     const ledgerSet = new Set(scope.readableLedgerIds);
     const driveSet = new Set(scope.readableDriveIds);
+    const seabedSet = new Set(scope.readableSeabedIds);
     const selfEntry = this.projectForViewer(
       stored,
       sanitizedMap,
       ledgerSet,
       driveSet,
+      seabedSet,
       realmById,
       params.principal,
       () => false,
@@ -2613,6 +2805,8 @@ export class MindPulseStore {
     mode?: PulseMode;
     /** When true on a non-Cookie session, advances `stored.cursor` to `resolvedTargetRealmId` (+ optional `targetRef`) */
     updateCursor?: boolean;
+    /** Set strictly by server-authorized seabed reads (e.g. `show sea_*` explicit descendant dive) */
+    authorizedDescendantSeabed?: boolean;
     /** Cookie-only background WS revalidation hint (server-verified against existing non-expired bucket item; ignored for Bearer) */
     revalidating?: boolean;
     /** Optional decoded intent note from `X-Meru-Pulse-Note` (anchored strictly to Home Realm; ignored on Cookie) */
@@ -2653,11 +2847,9 @@ export class MindPulseStore {
       settledAction?.actionKind ??
       rawActionMeta?.actionKind ??
       params.actionKind ??
-      (params.activity
-        ? params.mode === "working"
-          ? "write"
-          : "read"
-        : null);
+      (params.activity ? "read" : null);
+    const isWriteOperation =
+      inferredActionKind !== null && isWriteActionKind(inferredActionKind);
 
     // Navigation / liveness-only observations (tree, ls, show <realm>) without an explicit
     // pulseNote refresh existing sessions ONLY and NEVER create brand-new empty shell rows.
@@ -2674,24 +2866,98 @@ export class MindPulseStore {
     });
     const ledgerSet = new Set(scope.readableLedgerIds);
     const driveSet = new Set(scope.readableDriveIds);
+    const seabedSet = new Set(scope.readableSeabedIds);
 
     const writeScope = effectiveWriteScope(params.principal);
-    const itemAssetClass: PulseAssetClass =
-      settledAction?.assetClass ??
-      rawActionMeta?.assetClass ??
-      (params.assetClass === "drive" ? "drive" : "ledger");
-    const effectiveMode: PulseMode | undefined =
-      settledAction?.mode ?? params.mode;
+    const sanitizedTargetRef = sanitizeTargetRef(params.targetRef);
 
-    const isReadable = (
+    // Resolve itemAssetClass monotonically through the 4-value lattice (Invariant P-1).
+    let explicitClass: PulseAssetClass | undefined;
+    if (params.assetClass !== undefined) {
+      const parsed = parseStoredAssetClass(params.assetClass);
+      if (!parsed) return;
+      if (
+        parsed !== "ledger" &&
+        settledAction &&
+        settledAction.assetClass !== parsed
+      ) {
+        return;
+      }
+      explicitClass = parsed;
+    }
+    const actionAssetClass =
+      settledAction?.assetClass ?? rawActionMeta?.assetClass;
+    const targetRefAssetClass: PulseAssetClass | undefined =
+      sanitizedTargetRef !== undefined
+        ? /^file:/i.test(sanitizedTargetRef)
+          ? "drive"
+          : /^sea_/i.test(sanitizedTargetRef)
+            ? "seabed"
+            : undefined
+        : undefined;
+    const mergedItemClass = mergePulseAssetClasses(
+      explicitClass,
+      actionAssetClass,
+      inferredActionKind === "raw" ? "seabed" : undefined,
+      targetRefAssetClass,
+    );
+    if (mergedItemClass === "DROP") return;
+    const itemAssetClass: PulseAssetClass = mergedItemClass;
+
+    const diveSeabedSet =
+      itemAssetClass === "seabed"
+        ? new Set(
+            resolveAccessScope({
+              realms,
+              mounts,
+              viewerRealmId: params.principal.boundRealmId,
+              orgPolicy: org.policy,
+              includeDescendantSeabed: true,
+            }).readableSeabedIds,
+          )
+        : seabedSet;
+
+    const isWritable = (
       candidateId: string | null | undefined,
       assetKind: PulseAssetClass = "ledger",
     ): candidateId is string => {
       if (!candidateId || !realmById.has(candidateId)) return false;
-      if (assetKind === "drive" && this.driveFrozen) return false;
-      return assetKind === "drive"
-        ? driveSet.has(candidateId)
-        : ledgerSet.has(candidateId);
+      const access = resolveWriteAccess({
+        realms,
+        mounts,
+        actor: params.principal.actor,
+        viewerRealmId: params.principal.boundRealmId,
+        targetRealmId: candidateId,
+        assetKind,
+        orgPolicy: org.policy,
+        writeScope,
+        category: "content",
+      });
+      return access === "write";
+    };
+
+    // Invariant P-2: operation-authorized ingest (writes check write authorization; explicit-dive
+    // seabed reads check authorized dive scope; viewer projection still enforces non-diving scope).
+    const canObserveTarget = (
+      candidateId: string | null | undefined,
+      assetKind: PulseAssetClass = "ledger",
+    ): candidateId is string => {
+      if (!candidateId || !realmById.has(candidateId)) return false;
+      if (assetKind === "drive") {
+        return !this.driveFrozen && driveSet.has(candidateId);
+      }
+      if (assetKind === "seabed") {
+        if (!ledgerSet.has(candidateId)) return false;
+        if (isWriteOperation) {
+          return isWritable(candidateId, "seabed");
+        }
+        return (
+          seabedSet.has(candidateId) ||
+          (params.authorizedDescendantSeabed === true &&
+            diveSeabedSet.has(candidateId))
+        );
+      }
+      return ledgerSet.has(candidateId);
     };
 
     let resolvedTargetRealmId: string | null = params.realmId ?? null;
@@ -2712,28 +2978,9 @@ export class MindPulseStore {
         resolvedTargetRealmId = null;
       }
     }
-    if (!isReadable(resolvedTargetRealmId, itemAssetClass)) {
+    if (!canObserveTarget(resolvedTargetRealmId, itemAssetClass)) {
       resolvedTargetRealmId = null;
     }
-
-    const isWritable = (
-      candidateId: string | null | undefined,
-      assetKind: PulseAssetClass = "ledger",
-    ): candidateId is string => {
-      if (!candidateId || !realmById.has(candidateId)) return false;
-      const access = resolveWriteAccess({
-        realms,
-        mounts,
-        actor: params.principal.actor,
-        viewerRealmId: params.principal.boundRealmId,
-        targetRealmId: candidateId,
-        assetKind,
-        orgPolicy: org.policy,
-        writeScope,
-        category: "content",
-      });
-      return access === "write";
-    };
 
     const writableTargetRealmId = isWritable(resolvedTargetRealmId, itemAssetClass)
       ? resolvedTargetRealmId
@@ -2764,7 +3011,6 @@ export class MindPulseStore {
       : (Object.create(null) as Record<string, StoredTrailItem>);
     let nextCursor = existing?.cursor ?? null;
 
-    const sanitizedTargetRef = sanitizeTargetRef(params.targetRef);
     const internalTargetHmac =
       !sanitizedTargetRef &&
       typeof params.opaqueTargetId === "string" &&
@@ -2774,12 +3020,11 @@ export class MindPulseStore {
 
     // Bearer-only cursor update on explicit `show` observations (Cookie cursor moves ONLY via POST /v1/pulse)
     if (!isCookie && params.updateCursor === true && resolvedTargetRealmId !== null) {
-      const cursorAssetClass: PulseAssetClass =
-        itemAssetClass === "drive" ||
-        (sanitizedTargetRef !== undefined && /^file:/i.test(sanitizedTargetRef))
-          ? "drive"
-          : "ledger";
-      if (!this.driveFrozen || cursorAssetClass !== "drive") {
+      const cursorAssetClass: PulseAssetClass = itemAssetClass;
+      if (
+        (!this.driveFrozen || cursorAssetClass !== "drive") &&
+        canObserveTarget(resolvedTargetRealmId, cursorAssetClass)
+      ) {
         const existingCursorLive =
           existing?.cursor !== null &&
           existing?.cursor !== undefined &&
@@ -2815,9 +3060,17 @@ export class MindPulseStore {
         : (sanitizeObservedActivity(params.activity) ??
           sanitizeObservedActivity(params.fallbackActivity));
       if (safeSummary) {
-        const itemKeys = params.keys?.length
-          ? normalizeProvenancedKeys(params.keys)
-          : [];
+        const searchQueryStripped =
+          settledAction?.detail.op === "search" &&
+          settledAction.detail.query === undefined;
+        const rawItemKeys =
+          searchQueryStripped || !params.keys?.length
+            ? []
+            : normalizeProvenancedKeys(params.keys);
+        const itemKeys =
+          itemAssetClass === "ledger"
+            ? rawItemKeys.filter((k) => !/^file:/i.test(k.key))
+            : rawItemKeys;
         const trailItem: StoredTrailItem = {
           realmId: resolvedTargetRealmId,
           assetClass: itemAssetClass,
@@ -2831,7 +3084,7 @@ export class MindPulseStore {
           inWriteScope: writableTargetRealmId !== null,
         };
 
-        const isWrite = isWriteActionKind(inferredActionKind);
+        const isWrite = isWriteOperation;
         const bKey = trailBucketKey(resolvedTargetRealmId, itemAssetClass, isWrite);
         const bucket = (nextTrailBuckets[bKey] ?? []).filter(
           (it) => nowMs - it.atMs <= bucketTtl,
@@ -2979,10 +3232,7 @@ export class MindPulseStore {
           );
         }
 
-        if (
-          writableTargetRealmId !== null &&
-          (isWrite || effectiveMode === "working")
-        ) {
+        if (writableTargetRealmId !== null && isWriteOperation) {
           const lwKey = writeBucketKey(resolvedTargetRealmId, itemAssetClass);
           nextLastWriteBuckets[lwKey] = trailItem;
         }
@@ -3034,6 +3284,11 @@ export class MindPulseStore {
       : existingHomeLive
         ? existing!.declaredMode
         : "observing";
+    const nextDeclaredModeExplicit =
+      !isCookie &&
+      existingHomeLive &&
+      nextDeclaredMode === "working" &&
+      existing!.declaredModeExplicit === true;
     // observe() NEVER mutates turnPhase or turnEndedMs (only Bearer declare() sets them)
     const nextTurnPhase: TurnPhase = isCookie
       ? "none"
@@ -3115,6 +3370,7 @@ export class MindPulseStore {
       declaredMs: nextDeclaredMs,
       intentSeenMs: nextIntentSeenMs,
       declaredMode: nextDeclaredMode,
+      declaredModeExplicit: nextDeclaredModeExplicit,
       trailBuckets: nextTrailBuckets,
       lastWriteBuckets: nextLastWriteBuckets,
       activeReadTarget: isCookie ? nextActiveReadTarget : null,
@@ -3163,6 +3419,7 @@ export class MindPulseStore {
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
     const ledgerSet = new Set(scope.readableLedgerIds);
     const driveSet = new Set(scope.readableDriveIds);
+    const seabedSet = new Set(scope.readableSeabedIds);
 
     const privateCache = new Map<string, boolean>();
     const isActorPrivate = (actorId: string): boolean => {
@@ -3183,6 +3440,7 @@ export class MindPulseStore {
         sanitizedMap,
         ledgerSet,
         driveSet,
+        seabedSet,
         realmById,
         params.principal,
         isActorPrivate,
@@ -3614,11 +3872,23 @@ export class MindPulseStore {
         (matchesRef(nextCursor.targetRef) ||
           containsTargetId(nextCursor.targetRef))
       ) {
-        const { targetRef: _omit, ...restCursor } = nextCursor;
-        nextCursor = {
-          ...restCursor,
-          assetClass: "ledger",
-        };
+        const cursorAssetClass: PulseAssetClass =
+          nextCursor.assetClass === "seabed" || /^sea_/i.test(nextCursor.targetRef)
+            ? "seabed"
+            : nextCursor.assetClass === "drive" || /^file:/i.test(nextCursor.targetRef)
+              ? "drive"
+              : "ledger";
+        if (cursorAssetClass === "seabed" || cursorAssetClass === "drive") {
+          // Clear scrubbed seabed/drive cursor rather than downgrading to "ledger",
+          // so redaction never exposes private seabed/drive realm or timestamp metadata.
+          nextCursor = null;
+        } else {
+          const { targetRef: _omit, ...restCursor } = nextCursor;
+          nextCursor = {
+            ...restCursor,
+            assetClass: "ledger",
+          };
+        }
         purgedCount += 1;
         changed = true;
       }
@@ -3699,6 +3969,7 @@ export class MindPulseStore {
       });
     const payload: SnapshotPayload = {
       version: PULSE_SNAPSHOT_VERSION,
+      seabedIsolated: true,
       savedAt: new Date(nowMs).toISOString(),
       entries,
     };
@@ -3740,6 +4011,7 @@ export class MindPulseStore {
       if (parsed.version !== PULSE_SNAPSHOT_VERSION || !Array.isArray(parsed.entries)) {
         return 0;
       }
+      const isSeabedIsolatedSnapshot = parsed.seabedIsolated === true;
 
       const allRealms = db ? db.listRealms() : [];
       const allMounts = db ? db.listMounts() : [];
@@ -3753,7 +4025,14 @@ export class MindPulseStore {
       const orgCache = new Map<string, ReturnType<DbPort["getOrg"]>>();
       const scopeCache = new Map<
         string,
-        { scope: AccessScope; ledgerSet: Set<string>; driveSet: Set<string> }
+        {
+          scope: AccessScope;
+          diveScope: AccessScope;
+          ledgerSet: Set<string>;
+          driveSet: Set<string>;
+          seabedSet: Set<string>;
+          diveSeabedSet: Set<string>;
+        }
       >();
       const driveBaseNamesByRealm = new Map<string, Map<string, string>>();
 
@@ -3775,10 +4054,20 @@ export class MindPulseStore {
           orgPolicy: policy,
           includeDescendantSeabed: false,
         });
+        const diveScope = resolveAccessScope({
+          realms: allRealms,
+          mounts: allMounts,
+          viewerRealmId: boundRealmId,
+          orgPolicy: policy,
+          includeDescendantSeabed: true,
+        });
         const built = {
           scope,
+          diveScope,
           ledgerSet: new Set(scope.readableLedgerIds),
           driveSet: new Set(scope.readableDriveIds),
+          seabedSet: new Set(scope.readableSeabedIds),
+          diveSeabedSet: new Set(diveScope.readableSeabedIds),
         };
         scopeCache.set(key, built);
         return built;
@@ -3866,8 +4155,11 @@ export class MindPulseStore {
 
         let dbScope: {
           scope: AccessScope;
+          diveScope: AccessScope;
           ledgerSet: Set<string>;
           driveSet: Set<string>;
+          seabedSet: Set<string>;
+          diveSeabedSet: Set<string>;
         } | null = null;
         let verifiedOrg: ReturnType<DbPort["getOrg"]> = null;
         let verifiedWriteScope: "self" | "subtree" = "self";
@@ -3985,6 +4277,7 @@ export class MindPulseStore {
         // Re-key trailBuckets strictly by canonical `${realmId}\0${assetClass}\0${w|r}` (never trusting raw JSON keys)
         const trailBuckets: Record<string, StoredTrailItem[]> =
           Object.create(null);
+        const seabedActivityRealmIds = new Set<string>();
         const rawTrailBuckets = item.trailBuckets;
         if (
           rawTrailBuckets &&
@@ -3996,16 +4289,14 @@ export class MindPulseStore {
             for (const rawItem of rawList) {
               const parsedItem = sanitizeTrailItemFromSnapshot(rawItem);
               if (!parsedItem) continue;
+              if (parsedItem.assetClass === "seabed") {
+                seabedActivityRealmIds.add(parsedItem.realmId);
+              }
               if (this.driveFrozen && parsedItem.assetClass === "drive") continue;
               if (nowMs - parsedItem.atMs > restoredTrailTtlMs) continue;
               if (db && dbScope && verifiedOrg) {
                 const tiRealm = realmById.get(parsedItem.realmId);
                 if (!tiRealm || tiRealm.orgId !== item.orgId) continue;
-                const readable =
-                  parsedItem.assetClass === "drive"
-                    ? dbScope.driveSet.has(parsedItem.realmId)
-                    : dbScope.ledgerSet.has(parsedItem.realmId);
-                if (!readable) continue;
                 const tiWritable =
                   resolveWriteAccess({
                     realms: allRealms,
@@ -4022,6 +4313,17 @@ export class MindPulseStore {
                     writeScope: verifiedWriteScope,
                     category: "content",
                   }) === "write";
+                const isWriteItem = isWriteActionKind(parsedItem.kind);
+                const authorized =
+                  parsedItem.assetClass === "drive"
+                    ? !this.driveFrozen && dbScope.driveSet.has(parsedItem.realmId)
+                    : parsedItem.assetClass === "seabed"
+                      ? dbScope.ledgerSet.has(parsedItem.realmId) &&
+                        (isWriteItem
+                          ? tiWritable
+                          : dbScope.diveSeabedSet.has(parsedItem.realmId))
+                      : dbScope.ledgerSet.has(parsedItem.realmId);
+                if (!authorized) continue;
                 parsedItem.inWriteScope = tiWritable;
               }
               const canonicalKey = trailBucketKey(
@@ -4052,18 +4354,21 @@ export class MindPulseStore {
           for (const rawLw of Object.values(rawLastWriteBuckets)) {
             const parsedLw = sanitizeTrailItemFromSnapshot(rawLw);
             if (!parsedLw || !isWriteActionKind(parsedLw.kind)) continue;
+            if (parsedLw.assetClass === "seabed") {
+              seabedActivityRealmIds.add(parsedLw.realmId);
+            }
             if (this.driveFrozen && parsedLw.assetClass === "drive") continue;
             if (nowMs - parsedLw.atMs > restoredTrailTtlMs) continue;
             if (db && dbScope && verifiedOrg) {
               const lwRealm = realmById.get(parsedLw.realmId);
-              const readable =
+              const realmAuthorized =
                 lwRealm !== undefined &&
                 lwRealm.orgId === item.orgId &&
                 (parsedLw.assetClass === "drive"
-                  ? dbScope.driveSet.has(parsedLw.realmId)
+                  ? !this.driveFrozen && dbScope.driveSet.has(parsedLw.realmId)
                   : dbScope.ledgerSet.has(parsedLw.realmId));
               const writable =
-                readable &&
+                realmAuthorized &&
                 resolveWriteAccess({
                   realms: allRealms,
                   mounts: allMounts,
@@ -4098,7 +4403,18 @@ export class MindPulseStore {
             ? sanitizePulseNoteText(item.note)
             : null;
         let restoredCursor = sanitizeCursorFromSnapshot(item.cursor);
-        if (restoredCursor && this.driveFrozen && !db) {
+        if (
+          restoredCursor &&
+          !isSeabedIsolatedSnapshot &&
+          restoredCursor.assetClass === "ledger" &&
+          !restoredCursor.targetRef &&
+          (!isCookie || seabedActivityRealmIds.has(restoredCursor.realmId))
+        ) {
+          // Pre-v0.9.7 snapshots tagged confidential raw reads as ledger cursors without targetRef;
+          // discard ambiguous legacy targetless cursors fail-closed so seabed realm/timestamps never leak.
+          restoredCursor = null;
+        }
+        if (restoredCursor && this.driveFrozen) {
           if (
             restoredCursor.assetClass === "drive" ||
             (restoredCursor.targetRef && /^file:/i.test(restoredCursor.targetRef))
@@ -4111,22 +4427,23 @@ export class MindPulseStore {
           if (!cursorRealm || cursorRealm.orgId !== item.orgId) {
             restoredCursor = null;
           } else {
+            const cursorSeabedSet = !isCookie
+              ? dbScope.diveSeabedSet
+              : dbScope.seabedSet;
+            const cursorScope =
+              !isCookie && restoredCursor.assetClass === "seabed"
+                ? dbScope.diveScope
+                : dbScope.scope;
             const cursorReadable =
               restoredCursor.assetClass === "drive"
-                ? this.driveFrozen
-                  ? dbScope.ledgerSet.has(restoredCursor.realmId)
-                  : dbScope.driveSet.has(restoredCursor.realmId)
-                : dbScope.ledgerSet.has(restoredCursor.realmId);
+                ? !this.driveFrozen && dbScope.driveSet.has(restoredCursor.realmId)
+                : restoredCursor.assetClass === "seabed"
+                  ? dbScope.ledgerSet.has(restoredCursor.realmId) &&
+                    cursorSeabedSet.has(restoredCursor.realmId)
+                  : dbScope.ledgerSet.has(restoredCursor.realmId);
             if (!cursorReadable) {
               restoredCursor = null;
             } else {
-              if (this.driveFrozen && restoredCursor.assetClass === "drive") {
-                const { targetRef: _omitDriveTarget, ...restCursor } = restoredCursor;
-                restoredCursor = {
-                  ...restCursor,
-                  assetClass: "ledger",
-                };
-              }
               restoredCursor.inWriteScope =
                 !isCookie &&
                 resolveWriteAccess({
@@ -4170,7 +4487,7 @@ export class MindPulseStore {
                         db,
                         orgId: item.orgId,
                         realms: allRealms,
-                        scope: dbScope.scope,
+                        scope: cursorScope,
                         targetRealmId: restoredCursor.realmId,
                         rawRef: restoredCursor.targetRef,
                         driveFrozen: this.driveFrozen,
@@ -4182,7 +4499,7 @@ export class MindPulseStore {
                     db,
                     orgId: item.orgId,
                     realms: allRealms,
-                    scope: dbScope.scope,
+                    scope: cursorScope,
                     targetRealmId: restoredCursor.realmId,
                     rawRef: restoredCursor.targetRef,
                     driveFrozen: this.driveFrozen,
@@ -4190,11 +4507,48 @@ export class MindPulseStore {
                 }
 
                 if (validated) {
-                  restoredCursor = {
-                    ...restoredCursor,
-                    targetRef: validated.targetRef,
-                    assetClass: validated.assetClass,
-                  };
+                  const mergedClass = mergePulseAssetClass(
+                    restoredCursor.assetClass,
+                    validated.assetClass,
+                  );
+                  if (
+                    mergedClass === "DROP" ||
+                    (restoredCursor.assetClass !== "ledger" &&
+                      validated.assetClass !== restoredCursor.assetClass)
+                  ) {
+                    restoredCursor = null;
+                  } else {
+                    restoredCursor = {
+                      ...restoredCursor,
+                      targetRef: validated.targetRef,
+                      assetClass: mergedClass,
+                    };
+                  }
+                } else if (restoredCursor.assetClass === "seabed") {
+                  // Preserve seabed assetClass on failed target validation (e.g. offline redaction);
+                  // NEVER downgrade seabed cursors to ledger.
+                  if (
+                    dbScope.ledgerSet.has(restoredCursor.realmId) &&
+                    cursorSeabedSet.has(restoredCursor.realmId)
+                  ) {
+                    const { targetRef: _omit, ...restCursor } = restoredCursor;
+                    restoredCursor = {
+                      ...restCursor,
+                      assetClass: "seabed",
+                    };
+                  } else {
+                    restoredCursor = null;
+                  }
+                } else if (restoredCursor.assetClass === "drive") {
+                  if (!this.driveFrozen && dbScope.driveSet.has(restoredCursor.realmId)) {
+                    const { targetRef: _omit, ...restCursor } = restoredCursor;
+                    restoredCursor = {
+                      ...restCursor,
+                      assetClass: "drive",
+                    };
+                  } else {
+                    restoredCursor = null;
+                  }
                 } else if (dbScope.ledgerSet.has(restoredCursor.realmId)) {
                   const { targetRef: _omit, ...restCursor } = restoredCursor;
                   restoredCursor = {
@@ -4214,6 +4568,53 @@ export class MindPulseStore {
           item.lastCursorSeq >= 0
             ? item.lastCursorSeq
             : 0;
+        const restoredFocus =
+          !isCookie && Array.isArray(item.focus)
+            ? item.focus
+                .filter((x): x is string => typeof x === "string")
+                .map((x) => sanitizeFocusItem(x))
+                .filter((x): x is string => x !== null)
+                .slice(0, MAX_FOCUS_REFS)
+            : [];
+        const restoredDeclaredKeys = isCookie
+          ? []
+          : sanitizeStoredKeysFromSnapshot(item.declaredKeys);
+        const hasRestoredLedgerHomeWrite = Object.values(lastWriteBuckets).some(
+          (lw) =>
+            lw.assetClass === "ledger" &&
+            lw.realmId === effectiveHomeRealmId &&
+            nowMs - lw.atMs <= restoredTrailTtlMs,
+        );
+        const hasExplicitWorkingProvenance =
+          !isCookie &&
+          item.declaredMode === "working" &&
+          isSeabedIsolatedSnapshot &&
+          item.declaredModeExplicit === true;
+        const restoredDeclaredMode: PulseMode =
+          !isCookie &&
+          item.declaredMode === "working" &&
+          (hasExplicitWorkingProvenance || hasRestoredLedgerHomeWrite)
+            ? "working"
+            : "observing";
+        const downgradedTaintedWorking =
+          !isCookie &&
+          item.declaredMode === "working" &&
+          restoredDeclaredMode === "observing";
+        const hasOtherSubstantiveIntent =
+          safeNote !== null ||
+          restoredFocus.length > 0 ||
+          restoredDeclaredKeys.length > 0 ||
+          restoredTurnPhase === "turn_ended";
+        const effectiveRestoredTurnPhase: TurnPhase =
+          downgradedTaintedWorking && !hasOtherSubstantiveIntent
+            ? "none"
+            : restoredTurnPhase;
+        const effectiveRestoredDeclaredMs =
+          !isCookie &&
+          isValidEpochMs(item.declaredMs) &&
+          !(downgradedTaintedWorking && !hasOtherSubstantiveIntent)
+            ? item.declaredMs
+            : null;
         const restored: StoredPulse = {
           compositeKey: item.compositeKey,
           principalNamespace: item.principalNamespace,
@@ -4237,30 +4638,16 @@ export class MindPulseStore {
           ),
           actorKind: restoredActorKind,
           clientHint: isCookie ? "browser" : sanitizeClientHint(item.clientHint),
-          focus:
-            !isCookie && Array.isArray(item.focus)
-              ? item.focus
-                  .filter((x): x is string => typeof x === "string")
-                  .map((x) => sanitizeFocusItem(x))
-                  .filter((x): x is string => x !== null)
-                  .slice(0, MAX_FOCUS_REFS)
-              : [],
-          declaredKeys: isCookie
-            ? []
-            : sanitizeStoredKeysFromSnapshot(item.declaredKeys),
+          focus: restoredFocus,
+          declaredKeys: restoredDeclaredKeys,
           note: safeNote,
-          declaredMs:
-            !isCookie && isValidEpochMs(item.declaredMs)
-              ? item.declaredMs
-              : null,
+          declaredMs: effectiveRestoredDeclaredMs,
           intentSeenMs:
             !isCookie && isValidEpochMs(item.intentSeenMs)
               ? item.intentSeenMs
               : null,
-          declaredMode:
-            !isCookie && item.declaredMode === "working"
-              ? "working"
-              : "observing",
+          declaredMode: restoredDeclaredMode,
+          declaredModeExplicit: hasExplicitWorkingProvenance,
           trailBuckets,
           lastWriteBuckets,
           source:
@@ -4270,7 +4657,7 @@ export class MindPulseStore {
             item.source === "declared"
               ? item.source
               : "declared",
-          turnPhase: restoredTurnPhase,
+          turnPhase: effectiveRestoredTurnPhase,
           turnEndedMs:
             !isCookie && isValidEpochMs(item.turnEndedMs)
               ? item.turnEndedMs

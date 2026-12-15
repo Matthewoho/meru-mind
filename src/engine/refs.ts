@@ -12,6 +12,7 @@ import {
   type MindObject,
   type ObjectAlias,
   type Realm,
+  type Sensitivity,
 } from "../types.js";
 import {
   getDescendantObjectIds,
@@ -701,11 +702,17 @@ export interface UnifiedObjectResolution {
   ledgerRealmIds: string[];
   seabedRealmIds: string[];
   entryIds: string[];
+  /** Request-eligible entry IDs filtered by `includeSuperseded` (used by `search --about` so empty searches short-circuit identically to unused tags). */
+  eligibleEntryIds: string[];
+  /** Card-only visible, history-aware entry ID set (matches unified `entryIds` on `verb === "show"`). */
+  cardEntryIds?: string[];
   thingEntryIds?: string[];
   countsBySource: {
     viaObject: number;
     viaTag: number;
     viaThing: number;
+    records: number;
+    raw: number;
   };
 }
 
@@ -726,10 +733,17 @@ export function resolveUnifiedObjectRead(params: {
   vis: VisibilityHelpers;
   verb: "show" | "ls" | "search";
   allowEmpty?: boolean;
+  includeSuperseded?: boolean;
+  excludeSensitivities?: Sensitivity[];
 }): UnifiedObjectResolution {
   const { db, realms, orgId, parsed, scope, vis, verb } = params;
   const readableLedgerSet = new Set(scope.readableLedgerIds);
   const readableSeabedSet = new Set(scope.readableSeabedIds);
+  const includeSupersededForCounts = Boolean(params.includeSuperseded);
+  const excludedSensitivities: Sensitivity[] = Array.from(
+    new Set<Sensitivity>(["secret", ...(params.excludeSensitivities ?? [])]),
+  );
+  const excludedSensitivitySet = new Set(excludedSensitivities);
 
   const allVisibleObjects = vis.sanitizeObjects(
     db.listObjects({
@@ -738,12 +752,22 @@ export function resolveUnifiedObjectRead(params: {
     }),
   );
 
-  const filterVisibleEntryIds = (
+  const filterVisibleEntries = (
     rawIds: string[],
     restrictRealmId: string | null,
-  ): string[] => {
+  ): {
+    entryIds: string[];
+    countedRecordIds: Set<string>;
+    countedSeabedIds: Set<string>;
+  } => {
     const unique = Array.from(new Set(rawIds));
-    if (unique.length === 0) return [];
+    if (unique.length === 0) {
+      return {
+        entryIds: [],
+        countedRecordIds: new Set<string>(),
+        countedSeabedIds: new Set<string>(),
+      };
+    }
     const recs = db.getRecordsByIds(unique);
     const foundRecIds = new Set(recs.map((r) => r.id));
     const remainingForSea = unique.filter((id) => !foundRecIds.has(id));
@@ -751,17 +775,22 @@ export function resolveUnifiedObjectRead(params: {
       remainingForSea.length > 0 ? db.getSeabedEntriesByIds(remainingForSea) : [];
 
     const visible = new Set<string>();
+    const countedRecordIds = new Set<string>();
+    const countedSeabedIds = new Set<string>();
     for (const r of recs) {
       if (
         r.orgId === orgId &&
         (!restrictRealmId || r.realmId === restrictRealmId) &&
         readableLedgerSet.has(r.realmId) &&
-        r.sensitivity !== "secret" &&
+        !excludedSensitivitySet.has(r.sensitivity) &&
         r.redactedAt === null &&
         r.status !== "retracted" &&
         vis.canSeeRecord(r)
       ) {
         visible.add(r.id);
+        if (includeSupersededForCounts || r.status === "active") {
+          countedRecordIds.add(r.id);
+        }
       }
     }
     for (const s of seas) {
@@ -769,14 +798,19 @@ export function resolveUnifiedObjectRead(params: {
         s.orgId === orgId &&
         (!restrictRealmId || s.realmId === restrictRealmId) &&
         readableSeabedSet.has(s.realmId) &&
-        s.sensitivity !== "secret" &&
+        !excludedSensitivitySet.has(s.sensitivity) &&
         s.redactedAt === null &&
         vis.canSeeSeabed(s)
       ) {
         visible.add(s.id);
+        countedSeabedIds.add(s.id);
       }
     }
-    return Array.from(visible);
+    return {
+      entryIds: Array.from(visible),
+      countedRecordIds,
+      countedSeabedIds,
+    };
   };
 
   // Case 1: Exact obj_... or @obj/<encoded-id> ID
@@ -786,7 +820,7 @@ export function resolveUnifiedObjectRead(params: {
       throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
     }
     const objIds = [obj.id, ...getDescendantObjectIds(allVisibleObjects, obj.id)];
-    const visibleObjectEntryIds = filterVisibleEntryIds(
+    const visibleObjectEntries = filterVisibleEntries(
       db.listEntryIdsForObjects(orgId, objIds),
       null,
     );
@@ -802,11 +836,21 @@ export function resolveUnifiedObjectRead(params: {
       scopedRealmId: null,
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
-      entryIds: visibleObjectEntryIds,
+      entryIds: visibleObjectEntries.entryIds,
+      eligibleEntryIds: Array.from(
+        new Set([
+          ...visibleObjectEntries.countedRecordIds,
+          ...visibleObjectEntries.countedSeabedIds,
+        ]),
+      ),
       countsBySource: {
-        viaObject: visibleObjectEntryIds.length,
+        viaObject:
+          visibleObjectEntries.countedRecordIds.size +
+          visibleObjectEntries.countedSeabedIds.size,
         viaTag: 0,
         viaThing: 0,
+        records: visibleObjectEntries.countedRecordIds.size,
+        raw: visibleObjectEntries.countedSeabedIds.size,
       },
     };
   }
@@ -872,26 +916,30 @@ export function resolveUnifiedObjectRead(params: {
   const matchedObject = exactCaseMatch ?? matchingObjects[0] ?? null;
 
   // 1. Entries via entry_objects (visible object + visible descendants), filtered strictly to caller's visible scope
-  let objectEntryIds: string[] = [];
-  if (matchedObject) {
-    const objIds = [
-      matchedObject.id,
-      ...getDescendantObjectIds(allVisibleObjects, matchedObject.id),
-    ];
-    objectEntryIds = filterVisibleEntryIds(
-      db.listEntryIdsForObjects(orgId, objIds),
-      null,
-    );
-  }
+  const objectEntries = matchedObject
+    ? filterVisibleEntries(
+        db.listEntryIdsForObjects(orgId, [
+          matchedObject.id,
+          ...getDescendantObjectIds(allVisibleObjects, matchedObject.id),
+        ]),
+        null,
+      )
+    : {
+        entryIds: [],
+        countedRecordIds: new Set<string>(),
+        countedSeabedIds: new Set<string>(),
+      };
 
   // 2. Entries via resource_tags, filtered strictly to caller's visible scope (and scopedRealm when qualified)
   const rawTagEntryIds = db.listEntryIdsByResourceTag(orgId, normalizedTag);
-  const filteredTagEntryIds = filterVisibleEntryIds(
+  const tagEntries = filterVisibleEntries(
     rawTagEntryIds,
     scopedRealm ? scopedRealm.id : null,
   );
 
   // 3. Entries via records WHERE kind='thing' matching external_ref
+  //    Uncapped (`limit: null`) and history-aware via `params.includeSuperseded` across `show`, `ls`, and `search`
+  //    (strictly active-only when `includeSuperseded` is false/omitted).
   const thingLedgerRealmIds = scopedRealm
     ? readableLedgerSet.has(scopedRealm.id)
       ? [scopedRealm.id]
@@ -903,23 +951,26 @@ export function resolveUnifiedObjectRead(params: {
       orgId,
       normalizedTag,
       thingLedgerRealmIds,
-      ["secret"],
+      excludedSensitivities,
+      includeSupersededForCounts ? { includeSuperseded: true } : undefined,
     ),
     ...(objectKind === "thing"
       ? db.findRecordsByExternalRef(
           orgId,
           objectName,
           thingLedgerRealmIds,
-          ["secret"],
+          excludedSensitivities,
+          includeSupersededForCounts ? { includeSuperseded: true } : undefined,
         )
       : []),
   ].filter(
     (r) =>
       r.orgId === orgId &&
       r.kind === "thing" &&
-      r.status === "active" &&
       r.redactedAt === null &&
-      r.sensitivity !== "secret" &&
+      r.status !== "retracted" &&
+      (includeSupersededForCounts || r.status === "active") &&
+      !excludedSensitivitySet.has(r.sensitivity) &&
       readableLedgerSet.has(r.realmId) &&
       vis.canSeeRecord(r),
   );
@@ -934,17 +985,17 @@ export function resolveUnifiedObjectRead(params: {
       const linked = db.listRecords({
         realmIds: thingLedgerRealmIds,
         thingId: tid,
-        includeSuperseded: false,
-        excludeSensitivities: ["secret"],
-        limit: 500,
-        offset: 0,
+        includeSuperseded: includeSupersededForCounts,
+        excludeSensitivities: excludedSensitivities,
+        limit: null,
       });
       for (const r of linked.items) {
         if (
           r.orgId === orgId &&
-          r.sensitivity !== "secret" &&
+          !excludedSensitivitySet.has(r.sensitivity) &&
           r.redactedAt === null &&
           r.status !== "retracted" &&
+          (includeSupersededForCounts || r.status === "active") &&
           readableLedgerSet.has(r.realmId) &&
           vis.canSeeRecord(r)
         ) {
@@ -955,27 +1006,44 @@ export function resolveUnifiedObjectRead(params: {
   }
 
   const combinedEntryIds = Array.from(
-    new Set([...objectEntryIds, ...filteredTagEntryIds, ...thingEntryIdSet]),
+    new Set([
+      ...objectEntries.entryIds,
+      ...tagEntries.entryIds,
+      ...thingEntryIdSet,
+    ]),
   );
+  const cardEntryIds = verb === "show" ? combinedEntryIds : undefined;
+  const countedRecordUnion = new Set<string>([
+    ...objectEntries.countedRecordIds,
+    ...tagEntries.countedRecordIds,
+    ...thingEntryIdSet,
+  ]);
+  const countedSeabedUnion = new Set<string>([
+    ...objectEntries.countedSeabedIds,
+    ...tagEntries.countedSeabedIds,
+  ]);
 
-  // Verify at least one visible non-secret non-redacted entry exists if there is no object row
-  let visibleCount = 0;
-  if (!matchedObject && combinedEntryIds.length > 0) {
-    const check = db.lsEntriesByIdsUnified({
-      orgId,
-      entryIds: combinedEntryIds,
-      ledgerRealmIds: scope.readableLedgerIds,
-      seabedRealmIds: scope.readableSeabedIds,
-      includeSuperseded: true,
-      excludeSensitivities: ["secret"],
-      limit: 1,
-      offset: 0,
-    });
-    visibleCount = check.total;
-  }
-
-  if (!matchedObject && visibleCount === 0 && !params.allowEmpty) {
-    throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+  // Verify at least one visible non-secret non-redacted entry exists if there is no object row.
+  // Skip completely when `allowEmpty` is true so empty searches/filters never probe omitted history.
+  if (!matchedObject && !params.allowEmpty) {
+    let visibleCount = 0;
+    const visibilityCheckIds = cardEntryIds ?? combinedEntryIds;
+    if (visibilityCheckIds.length > 0) {
+      const check = db.lsEntriesByIdsUnified({
+        orgId,
+        entryIds: visibilityCheckIds,
+        ledgerRealmIds: scope.readableLedgerIds,
+        seabedRealmIds: scope.readableSeabedIds,
+        includeSuperseded: true,
+        excludeSensitivities: excludedSensitivities,
+        limit: 1,
+        offset: 0,
+      });
+      visibleCount = check.total;
+    }
+    if (visibleCount === 0) {
+      throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+    }
   }
 
   const realmPath = scopedRealm
@@ -1004,11 +1072,20 @@ export function resolveUnifiedObjectRead(params: {
     ledgerRealmIds: scope.readableLedgerIds,
     seabedRealmIds: scope.readableSeabedIds,
     entryIds: combinedEntryIds,
+    eligibleEntryIds: Array.from(
+      new Set([...countedRecordUnion, ...countedSeabedUnion]),
+    ),
+    ...(cardEntryIds ? { cardEntryIds } : {}),
     thingEntryIds: Array.from(thingEntryIdSet),
     countsBySource: {
-      viaObject: objectEntryIds.length,
-      viaTag: filteredTagEntryIds.length,
+      viaObject:
+        objectEntries.countedRecordIds.size +
+        objectEntries.countedSeabedIds.size,
+      viaTag:
+        tagEntries.countedRecordIds.size + tagEntries.countedSeabedIds.size,
       viaThing: thingEntryIdSet.size,
+      records: countedRecordUnion.size,
+      raw: countedSeabedUnion.size,
     },
   };
 }
@@ -1098,7 +1175,7 @@ export interface ResolveAboutRefsForWriteResult {
  * 5. Valid `<type>:<name>` with no object row -> `resourceTags` + `unresolvedRefs`
  * 6. `file:` prefix -> `INVALID_INPUT`; invalid format -> `INVALID_REF`
  */
-export type AboutWriteCommand = "write" | "rule";
+export type AboutWriteCommand = "write" | "rule" | "raw";
 
 export interface LocalActorRetryFlags {
   asHuman?: boolean;
@@ -1118,6 +1195,10 @@ export interface WriteRetryContext {
   supersedes?: string[];
   because?: string[];
   occurredAt?: string | null;
+  /** Optional raw seabed `--topic` preserved on `raw add` repair retries. */
+  topicId?: string;
+  /** Optional raw seabed `--source-ref` preserved on `raw add` repair retries. */
+  sourceRef?: string;
   /** Caller-supplied explicit idempotency key (NEVER auto-generated keys). */
   idempotencyKey?: string;
   /** Caller `--strict-about` setting (`true` -> `--strict-about`, explicit `false` -> `--strict-about=false`, `undefined` -> omit). */
@@ -1159,6 +1240,12 @@ const VALID_RETRY_WRITE_KINDS = new Set([
   "claim",
   "proposal",
   "verdict",
+]);
+const VALID_RETRY_RAW_KINDS = new Set([
+  "message",
+  "artifact",
+  "evidence",
+  "signal",
 ]);
 const VALID_NON_DEFAULT_SENSITIVITIES = new Set([
   "public",
@@ -1228,10 +1315,10 @@ export function buildRepairedAboutArgs(params: {
 }
 
 /**
- * Canonical builder for copy-and-run CLI retry hints on `write` and `rule add`.
+ * Canonical builder for copy-and-run CLI retry hints on `write`, `rule add`, and `raw add`.
  * Preserves caller intent (`--kind`, `--sensitivity`, `--supersedes`, `--because`, `--occurred-at`,
- * and all `--about` refs) so retrying a hint never silently alters record kind, downgrades sensitivity,
- * or drops predecessors/links.
+ * and all `--about` refs) so retrying a hint never silently alters record kind, switches operation type,
+ * downgrades sensitivity, or drops predecessors/links.
  */
 export function formatAboutCommandTryHint(
   command: AboutWriteCommand,
@@ -1243,12 +1330,27 @@ export function formatAboutCommandTryHint(
   const parts: string[] =
     effectiveCmd === "rule"
       ? ["meru-mind rule add", `--in ${inArg}`]
-      : ["meru-mind write", `--in ${inArg}`];
+      : effectiveCmd === "raw"
+        ? ["meru-mind raw add", `--in ${inArg}`]
+        : ["meru-mind write", `--in ${inArg}`];
 
   if (effectiveCmd === "write") {
     const rawKind = (retryContext?.kind ?? "").trim().toLowerCase();
     if (VALID_RETRY_WRITE_KINDS.has(rawKind) && rawKind !== "finding") {
       parts.push(`--kind ${rawKind}`);
+    }
+  } else if (effectiveCmd === "raw") {
+    const rawKind = (retryContext?.kind ?? "").trim().toLowerCase();
+    parts.push(
+      `--kind ${VALID_RETRY_RAW_KINDS.has(rawKind) ? rawKind : "message"}`,
+    );
+    const topicId = retryContext?.topicId?.trim();
+    if (topicId) {
+      parts.push(`--topic ${formatShellSafeArg(topicId)}`);
+    }
+    const sourceRef = retryContext?.sourceRef?.trim();
+    if (sourceRef) {
+      parts.push(`--source-ref ${formatShellSafeArg(sourceRef)}`);
     }
   }
 
@@ -1257,18 +1359,20 @@ export function formatAboutCommandTryHint(
     parts.push(`--sensitivity ${rawSens}`);
   }
 
-  const supIds = Array.from(
-    new Set((retryContext?.supersedes ?? []).map((s) => s.trim()).filter(Boolean)),
-  );
-  for (const supId of supIds) {
-    parts.push(`--supersedes ${formatShellSafeArg(supId)}`);
-  }
+  if (effectiveCmd !== "raw") {
+    const supIds = Array.from(
+      new Set((retryContext?.supersedes ?? []).map((s) => s.trim()).filter(Boolean)),
+    );
+    for (const supId of supIds) {
+      parts.push(`--supersedes ${formatShellSafeArg(supId)}`);
+    }
 
-  const becauseIds = Array.from(
-    new Set((retryContext?.because ?? []).map((s) => s.trim()).filter(Boolean)),
-  );
-  for (const refId of becauseIds) {
-    parts.push(`--because ${formatShellSafeArg(refId)}`);
+    const becauseIds = Array.from(
+      new Set((retryContext?.because ?? []).map((s) => s.trim()).filter(Boolean)),
+    );
+    for (const refId of becauseIds) {
+      parts.push(`--because ${formatShellSafeArg(refId)}`);
+    }
   }
 
   if (retryContext?.occurredAt === null) {
@@ -1285,7 +1389,11 @@ export function formatAboutCommandTryHint(
     parts.push(`--idempotency-key ${formatLosslessShellArg(idemKey)}`);
   }
 
-  parts.push('--title "<title>"', '--body "<body>"');
+  if (effectiveCmd === "raw") {
+    parts.push('--text "<text>"');
+  } else {
+    parts.push('--title "<title>"', '--body "<body>"');
+  }
 
   const aboutList = Array.isArray(aboutArgs) ? aboutArgs : [aboutArgs];
   for (const a of aboutList) {
@@ -1315,7 +1423,7 @@ export function resolveAboutRefsForWrite(params: {
   allowAliasResolution?: boolean;
   /** Optional explicit `--in <realm>` resolved by the caller (NEVER populated from bound/fallback realm). */
   explicitInRealm?: ExplicitInRealm | null;
-  /** Originating write surface command (`"write"` or `"rule"`); keeps retry hints on the right operation. */
+  /** Originating write surface command (`"write"`, `"rule"`, or `"raw"`); keeps retry hints on the right operation. */
   command?: AboutWriteCommand;
   /** Full write request intent preserved in repair retry hints (`kind`, `sensitivity`, `supersedes`, `because`, `occurredAt`, `about`). */
   retryContext?: WriteRetryContext;

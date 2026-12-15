@@ -8,10 +8,60 @@ const CJK_RUN_RE =
 
 /** Single source of truth for ASCII alphanumeric word characters (aligned with SQLite FTS5 unicode61, where `_` is a separator). */
 export const ASCII_WORD_CLASS = "A-Za-z0-9";
-/** Strict delimiter boundary class preserved for hyphen/slash/colon identifiers (e.g., `agent-worker` != `agent-worker-bridge`). */
+/** Strict delimiter boundary class preserved for colon-only identifiers (e.g., `service:order-db`, `redis:6380`). */
 export const IDENTIFIER_STRICT_BOUNDARY_CLASS = "A-Za-z0-9:/-";
+/** Boundary class for pure hyphen identifiers (e.g., `agent-worker` != `agent-worker-bridge`, while matching `service:order-db` and `/foo/agent-worker`). */
+export const HYPHEN_IDENTIFIER_BOUNDARY_CLASS = "A-Za-z0-9-";
+/** Left delimiter boundary class for slash/path identifiers (`foo/bar`, `/baz/qux`, `repo:org/name`); `-` MUST stay LAST so it is literal, never a range operator. */
+const SLASH_IDENTIFIER_LEFT_BOUNDARY_CLASS = "A-Za-z0-9:/\\uFF0F-";
 /** Superset character class for 1-char passage seam padding in SeaEngine (never creates a false boundary). */
 export const PASSAGE_SEAM_WORD_RE = /[A-Za-z0-9_:/-]/;
+
+const FULLWIDTH_DELIM_SPLIT_RE = /([\uFF1A\uFE55\uFE13\uFF0F]+)/;
+const FULLWIDTH_COLON_VARIANTS_RE = /[\uFF1A\uFE55\uFE13]/g;
+const ALL_FULLWIDTH_DELIM_RE = /[\uFF1A\uFE55\uFE13\uFF0F]/g;
+
+/**
+ * Replaces fullwidth CJK colon/slash punctuation (`：` U+FF1A, `﹕` U+FE55, `︓` U+FE13, `／` U+FF0F)
+ * 1:1 with an ASCII space for SQLite FTS5 indexing (where `:`, `/`, and spaces are all token separators).
+ */
+export function replaceFullwidthDelimiterPunctuation(text: string): string {
+  return text.replace(ALL_FULLWIDTH_DELIM_RE, " ");
+}
+
+/**
+ * Applies NFKC (and optional non-kana combining-diacritic stripping) while preserving
+ * fullwidth delimiter provenance:
+ * - Fullwidth colons (`：` U+FF1A, `﹕` U+FE55, `︓` U+FE13) stay canonical `\uFF1A` (never folded to ASCII `:`)
+ * - Fullwidth slash (`／` U+FF0F) stays `\uFF0F` (never folded to ASCII `/`)
+ *
+ * Preserving provenance lets matching and highlighting simultaneously:
+ * 1. Treat prose labels (`DBA：redis:6381`, `告警：order-db`) as word boundaries (never fusing into ASCII `:`/`/`), AND
+ * 2. Match interior/leading fullwidth identifiers (`redis：6379`, `foo／bar`, `目录：／baz／qux`) with exact 1:1 UTF-16 offsets.
+ */
+export function normalizePreservingFullwidthDelimiters(
+  text: string,
+  stripDiacritics = false,
+): string {
+  const foldChunk = (chunk: string): string =>
+    stripDiacritics
+      ? chunk
+          .normalize("NFD")
+          .replace(DIACRITIC_STRIP_KEEP_KANA_RE, "")
+          .normalize("NFKC")
+      : chunk.normalize("NFKC");
+  if (!FULLWIDTH_DELIM_SPLIT_RE.test(text)) {
+    return foldChunk(text);
+  }
+  return text
+    .split(FULLWIDTH_DELIM_SPLIT_RE)
+    .map((part, idx) =>
+      idx % 2 === 1
+        ? part.replace(FULLWIDTH_COLON_VARIANTS_RE, "\uFF1A")
+        : foldChunk(part),
+    )
+    .join("");
+}
 
 /**
  * Normalizes mixed CJK + Latin text for SQLite FTS5 unicode61:
@@ -24,7 +74,7 @@ export const PASSAGE_SEAM_WORD_RE = /[A-Za-z0-9_:/-]/;
  *     with zero cross-punctuation false positives.
  */
 export function normalizeForFts(text: string): string {
-  return text
+  return replaceFullwidthDelimiterPunctuation(text)
     .normalize("NFKC")
     .replace(CJK_RUN_RE, (run) => {
       const chars = Array.from(run);
@@ -121,7 +171,7 @@ const CJK_BIGRAM_STOPWORDS = new Set([
 ]);
 
 const SEGMENT_RE =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*/gu;
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|(?<![A-Za-z0-9:/-])\/[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*|[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*/gu;
 
 export const CJK_COVERAGE_THRESHOLD = 0.75;
 /** Max total inserted CJK characters allowed between ordered >=2-char blocks in an intact CJK run (v0.9.2). */
@@ -153,6 +203,8 @@ export interface SearchConcept {
   evaluateText(text: string, lowerText?: string): ConceptTextEvaluation;
   /** Covered per unified coverage rule (>= 0.75 or ordered CJK compound for intact L>=4 runs; 1.0 for non-CJK) */
   matchText(text: string, lowerText?: string): boolean;
+  /** Present on identifier concepts: true iff the identifier pattern occurs without strict boundaries (used to reject vector lookalike collisions). */
+  matchesUnbounded?(text: string): boolean;
 }
 
 export interface DateConcept {
@@ -292,7 +344,7 @@ function makeDateConcept(
   const isoBodyRe =
     year !== null
       ? new RegExp(
-          `(?<!\\d)${year}[-/.\\s]${mPat}[-/.\\s]${dPat}(?!\\d)`,
+          `(?<!\\d)${year}[-/\\uFF0F.\\s]${mPat}[-/\\uFF0F.\\s]${dPat}(?!\\d)`,
           "i",
         )
       : null;
@@ -306,7 +358,9 @@ function makeDateConcept(
   );
   const numericMdBodyRe =
     year === null
-      ? new RegExp(`(?<!\\d)${mPat}[-/]${dPat}(?!\\d|[-/]\\d)`)
+      ? new RegExp(
+          `(?<!\\d)${mPat}[-/\\uFF0F]${dPat}(?!\\d|[-/\\uFF0F]\\d)`,
+        )
       : null;
 
   const matchLiteralText = (text: string): boolean => {
@@ -460,10 +514,7 @@ export function buildDiacriticFoldMap(text: string): DiacriticFoldMap {
 
     const clusterEnd = i;
     const cluster = text.slice(clusterStart, clusterEnd);
-    const foldedCluster = cluster
-      .normalize("NFD")
-      .replace(DIACRITIC_STRIP_KEEP_KANA_RE, "")
-      .normalize("NFKC");
+    const foldedCluster = normalizePreservingFullwidthDelimiters(cluster, true);
 
     if (foldedCluster.length > 0) {
       parts.push(foldedCluster);
@@ -892,11 +943,20 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // Per-concept classification (v0.5.1 Option X):
-  // - Hyphen/slash/colon identifiers keep strict delimiter isolation (`agent-worker` != `agent-worker-bridge`),
-  //   with `_` removed from the lookaround since FTS5 unicode61 splits on `_`.
-  // - Plain words and pure snake_case / dotted compounds split on `[^A-Za-z0-9]+`, matching FTS5 unicode61 100%.
-  const isIdentifier = /[-/:]/.test(trimmed);
+  // Per-concept 3-category identifier classification (v0.5.1 Option X + v0.9.7 Cycle-2):
+  // 1. Slash/path (`hasSlash`: `foo/bar`, `/baz/qux`, `api/v2/auth`, `repo:org/name`):
+  //    interior `/` matches `[/\uFF0F]`, interior `:` matches `[:\uFF1A]`,
+  //    boundaries block `[A-Za-z0-9:/\uFF0F-]` (`-` LAST so it is literal, never a range).
+  // 2. Colon-only (`hasColon && !hasSlash`: `redis:6380`, `service:order-db`):
+  //    interior `:` matches `[:\uFF1A]`,
+  //    boundaries block `[A-Za-z0-9:/-]` (NO `\uFF0F`, NO `\uFF1A` — prose labels split cleanly).
+  // 3. Pure hyphen (`!hasColon && !hasSlash && hasHyphen`: `order-db`, `agent-worker`):
+  //    boundaries block `[A-Za-z0-9-]`.
+  // Plain words & pure snake_case / dotted compounds split on `[^A-Za-z0-9]+`, matching FTS5 unicode61 100%.
+  const hasSlash = trimmed.includes("/");
+  const hasColon = trimmed.includes(":");
+  const hasHyphen = trimmed.includes("-");
+  const isIdentifier = hasSlash || hasColon || hasHyphen;
   const ftsTokens = trimmed
     .split(/[^A-Za-z0-9]+/)
     .map((t) => t.trim())
@@ -904,13 +964,58 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
   if (ftsTokens.length === 0) return null;
   const ftsPhrase = ftsTokens.join(" ");
 
+  const longestFtsToken = (): string => {
+    let longest = ftsTokens[0]!;
+    for (let i = 1; i < ftsTokens.length; i += 1) {
+      if (ftsTokens[i]!.length > longest.length) {
+        longest = ftsTokens[i]!;
+      }
+    }
+    return longest;
+  };
+
   let boundaryRe: RegExp;
+  let looseIdentRe: RegExp | undefined;
   let prefilterTerms: string[] | undefined;
   if (isIdentifier) {
-    boundaryRe = new RegExp(
-      `(?<![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])${escapeRegExp(trimmed)}(?![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])`,
-      "i",
-    );
+    // Always seed prefilterTerms with the longest ASCII alphanumeric subtoken so
+    // any indexOf prefilter covers fullwidth-delimiter variants (`foo／bar`, `redis：6379`).
+    prefilterTerms = [longestFtsToken()];
+    if (hasSlash) {
+      const identPattern = Array.from(trimmed)
+        .map((ch) =>
+          ch === ":"
+            ? "[:\\uFF1A]"
+            : ch === "/"
+              ? "[/\\uFF0F]"
+              : escapeRegExp(ch),
+        )
+        .join("");
+      looseIdentRe = new RegExp(identPattern, "i");
+      // Share delimiter classification with query normalization (`parseSearchQuery`):
+      // - Left boundary blocks `[A-Za-z0-9:/\uFF0F-]` (so both `prefix／api/v1` and leading root `目录：／baz／qux` stay distinct from relative `api/v1` / `baz/qux`, while `/baz/qux` still matches `目录：／baz／qux`).
+      // - Right boundary blocks `[A-Za-z0-9:/-]` and only treats trailing fullwidth `／` as a path continuation when followed by `[A-Za-z0-9_]` (so `api/v1／health` stays isolated while `发布说明：api/v1／上线记录` matches & highlights).
+      boundaryRe = new RegExp(
+        `(?<![${SLASH_IDENTIFIER_LEFT_BOUNDARY_CLASS}])${identPattern}(?![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])(?!\\uFF0F[A-Za-z0-9_])`,
+        "i",
+      );
+    } else if (hasColon) {
+      const identPattern = Array.from(trimmed)
+        .map((ch) => (ch === ":" ? "[:\\uFF1A]" : escapeRegExp(ch)))
+        .join("");
+      looseIdentRe = new RegExp(identPattern, "i");
+      boundaryRe = new RegExp(
+        `(?<![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])${identPattern}(?![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])`,
+        "i",
+      );
+    } else {
+      const identPattern = escapeRegExp(trimmed);
+      looseIdentRe = new RegExp(identPattern, "i");
+      boundaryRe = new RegExp(
+        `(?<![${HYPHEN_IDENTIFIER_BOUNDARY_CLASS}])${identPattern}(?![${HYPHEN_IDENTIFIER_BOUNDARY_CLASS}])`,
+        "i",
+      );
+    }
   } else if (ftsTokens.length === 1) {
     boundaryRe = new RegExp(
       `(?<![${ASCII_WORD_CLASS}])${escapeRegExp(ftsTokens[0]!)}(?![${ASCII_WORD_CLASS}])`,
@@ -927,24 +1032,23 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
     );
     // Longest subtoken is guaranteed present in any window matching the full multi-token phrase
     // (even when separators differ, e.g. MODEL_MANAGER_SERVER_ADDRESS vs model-manager-server-address).
-    let longest = ftsTokens[0]!;
-    for (let i = 1; i < ftsTokens.length; i += 1) {
-      if (ftsTokens[i]!.length > longest.length) {
-        longest = ftsTokens[i]!;
-      }
-    }
-    prefilterTerms = [longest];
+    prefilterTerms = [longestFtsToken()];
   }
 
   const testText = (text: string): boolean => {
     const candidate = /[^\x00-\x7f]/.test(text)
-      ? text
-          .normalize("NFD")
-          .replace(/(?![\u3099\u309A])\p{Mn}/gu, "")
-          .normalize("NFKC")
+      ? normalizePreservingFullwidthDelimiters(text, true)
       : text;
     return boundaryRe.test(candidate);
   };
+  const matchesUnbounded = looseIdentRe
+    ? (text: string): boolean => {
+        const candidate = /[^\x00-\x7f]/.test(text)
+          ? normalizePreservingFullwidthDelimiters(text, true)
+          : text;
+        return looseIdentRe.test(candidate);
+      }
+    : undefined;
   const evaluateText = (text: string): ConceptTextEvaluation => {
     const hit = testText(text);
     return { ratio: hit ? 1.0 : 0.0, covered: hit };
@@ -963,6 +1067,7 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
     scoreText,
     evaluateText,
     matchText: testText,
+    ...(matchesUnbounded ? { matchesUnbounded } : {}),
   };
 }
 
@@ -974,7 +1079,23 @@ export function parseSearchQuery(
   rawQuery: string,
   options?: { extractDates?: boolean },
 ): ParsedSearchQuery {
-  const normalizedRaw = rawQuery.normalize("NFKC");
+  // Resolve fullwidth slash/colon provenance on the query side BEFORE segmentation:
+  // 1. Interior `\uFF0F` (`foo／bar`, `org／name`) and leading root `\uFF0F` of a multi-segment path
+  //    (`目录：／baz／qux`, `路径／foo/bar`) fold to `/`; prose `\uFF0F` (`地址／redis:6380`) becomes space.
+  // 2. Interior `\uFF1A` folds to `:` only when bridging an ASCII segment to a trailing segment that
+  //    contains no subsequent colon (`repo：org／name` -> `repo:org/name`, `地址 redis：6379` -> `redis:6379`,
+  //    while `DBA：redis：6381` -> `DBA redis:6381` and `DBA：redis:6381` -> `DBA redis:6381`).
+  const normalizedRaw = normalizePreservingFullwidthDelimiters(rawQuery)
+    .replace(
+      /(?<=[A-Za-z0-9_])\uFF0F(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_:/-])\uFF0F(?=[A-Za-z0-9_]+(?:[-.][A-Za-z0-9_]+)*[/\uFF0F][A-Za-z0-9_])/g,
+      "/",
+    )
+    .replace(/\uFF0F/g, " ")
+    .replace(
+      /(?<=[A-Za-z0-9_])\uFF1A(?=[A-Za-z0-9_](?![A-Za-z0-9_./-]*[:\uFF1A]))/g,
+      ":",
+    )
+    .replace(/\uFF1A/g, " ");
   const wantDates = options?.extractDates === true;
   let queryForSegments = normalizedRaw;
   let dateConcepts: DateConcept[] = [];

@@ -184,7 +184,18 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
     "mind_changes",
     "[read] Read incremental visible change log after since seq. Optional in (/realm) or about (kind:name) filters in SQL.",
     {
-      since: z.number().int().nonnegative().optional(),
+      since: z
+        .number()
+        .int()
+        .nonnegative()
+        .max(Number.MAX_SAFE_INTEGER)
+        .optional(),
+      generation: z
+        .number()
+        .int()
+        .nonnegative()
+        .max(Number.MAX_SAFE_INTEGER)
+        .optional(),
       in: z.string().optional(),
       about: z.string().optional(),
       limit: z.number().int().positive().max(500).optional(),
@@ -195,6 +206,7 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
         return okResult(
           await surface.changes({
             sinceSeq: args.since ?? 0,
+            generation: args.generation,
             in: args.in,
             about: args.about,
             limit: args.limit ?? 50,

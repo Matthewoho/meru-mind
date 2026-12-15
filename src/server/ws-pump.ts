@@ -520,11 +520,14 @@ export function attachPumpWebSocketServer(
           clientGen = Math.floor(obj.generation);
         }
         helloReceived = true;
-        const welcomeTopoVer = options.db.getTopologyVersion();
+        const { welcomeTopoVer, welcomeGen } = options.db.readTransaction(() => ({
+          welcomeTopoVer: options.db.getTopologyVersion(),
+          welcomeGen: options.db.getChangeLogGeneration(),
+        }));
         lastSentTopologyVersion = welcomeTopoVer;
         void sendJsonFrame({
           type: "welcome",
-          generation: options.db.getChangeLogGeneration(),
+          generation: welcomeGen,
           topologyVersion: welcomeTopoVer,
           cursorSeq,
         }).then(() => scheduleDrain());

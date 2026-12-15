@@ -4,7 +4,13 @@ import {
   type DateConcept,
   type SearchConcept,
 } from "../adapters/sqlite-db.js";
-import { PASSAGE_SEAM_WORD_RE } from "../query/fts-query.js";
+import {
+  buildDiacriticFoldMap,
+  normalizePreservingFullwidthDelimiters,
+  PASSAGE_SEAM_WORD_RE,
+  type DiacriticFoldMap,
+} from "../query/fts-query.js";
+import { MERU_MIND_VERSION } from "../version.js";
 import { createInactiveBadgeResolver } from "../format/inactive-badges.js";
 import {
   buildCanonicalEntryContent,
@@ -362,6 +368,87 @@ export function normalizeExactTitle(s: string): string {
   return s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+interface TextSpan {
+  start: number;
+  end: number;
+}
+
+const DIACRITIC_FOLD_BODY_RE =
+  /(?![\u3099\u309a])\p{Mn}|[\u00c0-\u024f\u1e00-\u1eff]/u;
+
+function collectFullBodyIdentifierSpans(
+  bodyForScore: string,
+  matchRegex: RegExp,
+  foldMap?: DiacriticFoldMap | null,
+): TextSpan[] {
+  const globalFlags = matchRegex.flags.includes("g")
+    ? matchRegex.flags
+    : `${matchRegex.flags}g`;
+  const re = new RegExp(matchRegex.source, globalFlags);
+  const target = foldMap ? foldMap.folded : bodyForScore;
+  const spans: TextSpan[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(target)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    if (foldMap) {
+      const s = foldMap.startMap[m.index];
+      const e = foldMap.endMap[m.index + m[0].length - 1];
+      if (s !== undefined && e !== undefined) {
+        spans.push({ start: s, end: e });
+      }
+    } else {
+      spans.push({ start: m.index, end: m.index + m[0].length });
+    }
+  }
+  return spans;
+}
+
+function hasIdentifierSpanInWindow(
+  spans: readonly TextSpan[],
+  wStart: number,
+  wEnd: number,
+): boolean {
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (spans[mid]!.start < wStart) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < spans.length && spans[lo]!.end <= wEnd;
+}
+
+/**
+ * Pure request-parameter-only message for empty recall/search results (zero hidden-hit probing).
+ * Explicitly lists only opt-in request switches that were off for this call.
+ */
+function formatEmptyRecallMessage(params: {
+  includeSuperseded: boolean;
+  includeDescendantSeabed: boolean;
+  capped?: boolean;
+}): string {
+  const excluded: string[] = [];
+  if (!params.includeSuperseded) {
+    excluded.push("superseded history [--history]");
+  }
+  if (!params.includeDescendantSeabed) {
+    excluded.push("descendant raw seabed [--include-descendant-seabed]");
+  }
+  const prefix = params.capped
+    ? "No verified matches within the scanned candidates in searched scope"
+    : "No matching entries found in searched scope";
+  if (excluded.length === 0) {
+    return `${prefix}.`;
+  }
+  return `${prefix} (excluded by request flags: ${excluded.join(", ")}).`;
+}
+
 export function buildSiblingBucketKey(c: SearchRankingKeys): string {
   let key = "";
   for (let i = 0; i < SIBLING_BUCKET_KEYS.length; i += 1) {
@@ -514,6 +601,7 @@ export class SeaEngine {
     viewerRealmId: string;
     target?: string;
     budget?: BriefBudget;
+    includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
     excludeSensitivities?: Sensitivity[];
   }): BriefOutput {
@@ -529,12 +617,13 @@ export class SeaEngine {
     }
 
     const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
     const baseScope = resolveAccessScope({
       realms,
       mounts,
       viewerRealmId: viewerRealm.id,
       orgPolicy,
-      includeDescendantSeabed: false,
+      includeDescendantSeabed,
     });
     const scope = params.scopeCeiling
       ? intersectAccessScopes(baseScope, params.scopeCeiling)
@@ -559,7 +648,7 @@ export class SeaEngine {
               mounts,
               viewerRealmId: targetRealm.id,
               orgPolicy,
-              includeDescendantSeabed: false,
+              includeDescendantSeabed,
             }),
             scope,
           );
@@ -576,7 +665,7 @@ export class SeaEngine {
       scope,
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
-      includeDescendantSeabed: false,
+      includeDescendantSeabed,
       excludeSensitivities,
     });
 
@@ -1173,7 +1262,7 @@ export class SeaEngine {
         : {}),
       governanceStats: briefGovernanceStats,
       drilldownHint:
-        "Use recall / cat for exact inspection, ls/tree for browsing, replay <id> for timeline context, or recall <query> for FTS5+vector search.",
+        "Use show <id> for exact inspection, ls/tree for browsing, changes --since <seq> for updates, or search <query> for FTS5+vector search.",
     };
   }
 
@@ -1197,6 +1286,10 @@ export class SeaEngine {
       query.includeSuperseded || query.includeHistory,
     );
     const includeDescendantSeabed = Boolean(query.includeDescendantSeabed);
+    const emptyRecallMessage = formatEmptyRecallMessage({
+      includeSuperseded,
+      includeDescendantSeabed,
+    });
     const limit = Math.max(1, Math.min(query.limit ?? 20, 200));
     const offset = Math.max(0, query.offset ?? 0);
 
@@ -1858,7 +1951,7 @@ export class SeaEngine {
           message:
             items.length > 0
               ? `Resolved exact entry ${query.id}.`
-              : "No matching entries found within your visible realm scope.",
+              : emptyRecallMessage,
         },
         hasMore: false,
       };
@@ -1897,7 +1990,9 @@ export class SeaEngine {
           message:
             items.length > 0
               ? `Found ${res.total} ledger record(s) for thing ${query.thingId}.`
-              : "No matching entries found within your visible realm scope.",
+              : res.total > 0
+                ? "No more results at this cursor."
+                : emptyRecallMessage,
         },
         hasMore: items.length > 0 && offset + items.length < res.total,
       };
@@ -1979,7 +2074,9 @@ export class SeaEngine {
           message:
             page.length > 0
               ? `Returned ${page.length} of ${totalMatched} filtered entries.`
-              : "No matching entries found within your visible realm scope.",
+              : totalMatched > 0
+                ? "No more results at this cursor."
+                : emptyRecallMessage,
         },
         hasMore: page.length > 0 && offset + page.length < totalMatched,
       };
@@ -1994,7 +2091,7 @@ export class SeaEngine {
           totalMatched: 0,
           omittedCount: 0,
           vectorUsed: false,
-          message: "No matching entries found within your visible realm scope.",
+          message: emptyRecallMessage,
         },
         hasMore: false,
       };
@@ -2254,6 +2351,7 @@ export class SeaEngine {
     }
 
     let vectorUsed = false;
+    let vectorCapped = false;
     const vecMap = new Map<
       string,
       { sourceType: "record" | "seabed" | "distillation"; cosine: number }
@@ -2262,26 +2360,42 @@ export class SeaEngine {
       const qVec = await this.embedder.embed(query.query);
       if (qVec) {
         vectorUsed = true;
-        const ledgerVec =
+        const ledgerVecRaw =
           ledgerRealmIds.length > 0
             ? this.db.searchVectors({
                 embedding: qVec,
                 realmIds: ledgerRealmIds,
                 sourceTypes: ["record", "distillation"],
                 includeSuperseded,
-                limit: candidateLimit,
+                limit: candidateLimit + 1,
               })
             : [];
-        const seabedVec =
+        const seabedVecRaw =
           seabedRealmIds.length > 0
             ? this.db.searchVectors({
                 embedding: qVec,
                 realmIds: seabedRealmIds,
                 sourceTypes: ["seabed"],
                 includeSuperseded,
-                limit: candidateLimit,
+                limit: candidateLimit + 1,
               })
             : [];
+        const ledgerVec =
+          ledgerVecRaw.length > candidateLimit
+            ? ledgerVecRaw.slice(0, candidateLimit)
+            : ledgerVecRaw;
+        const seabedVec =
+          seabedVecRaw.length > candidateLimit
+            ? seabedVecRaw.slice(0, candidateLimit)
+            : seabedVecRaw;
+        if (
+          (ledgerVecRaw.length > candidateLimit &&
+            ledgerVecRaw[candidateLimit]!.distance <= 1.25) ||
+          (seabedVecRaw.length > candidateLimit &&
+            seabedVecRaw[candidateLimit]!.distance <= 1.25)
+        ) {
+          vectorCapped = true;
+        }
         for (const m of [...ledgerVec, ...seabedVec]) {
           // Filter out orthogonal/unrelated vectors (unit L2 distance >= 1.25 => cosine <= ~0.22)
           if (m.distance > 1.25) continue;
@@ -2391,10 +2505,16 @@ export class SeaEngine {
       const hasFts = Boolean(p1 || p2);
       const hasVector = Boolean(vec);
 
-      // Pre-compute NFKC-normalized & lowercased title & body ONCE per candidate so fullwidth
-      // Latin/digits/spaces align end-to-end with normalizeForFts, parseSearchQuery, and normalizeExactTitle.
-      const titleForScore = params.titleText.normalize("NFKC");
-      const bodyForScore = params.bodyText.normalize("NFKC");
+      // Pre-compute NFKC-normalized & lowercased title & body ONCE per candidate while preserving
+      // fullwidth delimiter provenance (`：` -> `\uFF1A`, `／` -> `\uFF0F`) so prose labels
+      // (`DBA：redis:6381`) never fuse with adjacent identifiers while interior/leading fullwidth
+      // identifiers (`redis：6379`, `目录：／baz／qux`) match and highlight identically to buildDiacriticFoldMap.
+      const titleForScore = normalizePreservingFullwidthDelimiters(
+        params.titleText,
+      );
+      const bodyForScore = normalizePreservingFullwidthDelimiters(
+        params.bodyText,
+      );
       const titleLower = titleForScore.toLowerCase();
       const bodyLower = bodyForScore.toLowerCase();
 
@@ -2412,12 +2532,15 @@ export class SeaEngine {
       }
 
       const dateTitleHits: boolean[] = [];
+      const dateTitleLiteralHits: boolean[] = [];
       let dateTitleAllSatisfied = hasDates;
       if (hasDates) {
         for (const dc of dateConcepts) {
           const occHit = dc.matchOccurredAt(params.occurredAt);
-          const titleHit = occHit || dc.matchLiteralText(titleForScore);
+          const litHit = dc.matchLiteralText(titleForScore);
+          const titleHit = occHit || litHit;
           dateTitleHits.push(titleHit);
+          dateTitleLiteralHits.push(litHit);
           if (!titleHit) {
             dateTitleAllSatisfied = false;
           }
@@ -2428,6 +2551,7 @@ export class SeaEngine {
       let scoreSum = 0;
       let dateSatisfiedCount = 0;
       let dateAllSatisfied = hasDates;
+      let dateLiteralSatisfied = dateTitleLiteralHits.some(Boolean);
       let bestPassage:
         | { text: string; start: number; end: number; totalLen: number }
         | undefined;
@@ -2450,8 +2574,12 @@ export class SeaEngine {
         if (hasDates) {
           for (let j = 0; j < dateConcepts.length; j += 1) {
             const dc = dateConcepts[j]!;
-            const fullHit =
-              dateTitleHits[j]! || dc.matchLiteralText(bodyForScore);
+            const litHit =
+              dateTitleLiteralHits[j]! || dc.matchLiteralText(bodyForScore);
+            if (litHit) {
+              dateLiteralSatisfied = true;
+            }
+            const fullHit = dateTitleHits[j]! || litHit;
             if (fullHit) {
               dateSatisfiedCount += 1;
             } else {
@@ -2463,15 +2591,28 @@ export class SeaEngine {
         // Fixed-stride overlapping local-passage evaluation (W=2000, stride=1000, threshold=W).
         // Pre-filter concepts absent from the entire body and reuse title scores to avoid redundant
         // per-window regex allocations on multi-hundred-KB documents (exact same mathematical result).
+        // For identifier concepts (`c.isIdentifier && c.matchRegex`), compute full-body verified match
+        // spans ONCE on `bodyForScore` (zero seam-padding fabrication) and reuse those spans both to
+        // seed candidate windows and to test window coverage.
         let baseTitleScoreSum = 0;
         let baseTitleCoveredCount = 0;
         let baseTitleLexAll = concepts.length > 0;
+        let bodyFoldMap: DiacriticFoldMap | null | undefined;
+        const getBodyFoldMap = (): DiacriticFoldMap | null => {
+          if (bodyFoldMap === undefined) {
+            bodyFoldMap = DIACRITIC_FOLD_BODY_RE.test(bodyForScore)
+              ? buildDiacriticFoldMap(bodyForScore)
+              : null;
+          }
+          return bodyFoldMap;
+        };
         const activeBodyConcepts: Array<{
           conceptIdx: number;
           concept: SearchConcept;
           titleScore: number;
           titleCovered: boolean;
           needsTitleUnion: boolean;
+          identifierSpans?: TextSpan[];
         }> = [];
         for (let i = 0; i < concepts.length; i += 1) {
           const c = concepts[i]!;
@@ -2484,9 +2625,26 @@ export class SeaEngine {
             matchedConceptFlags[i] = 1;
             continue;
           }
-          // When activeBodyDates is empty, the branch-and-bound indexOf pass below
-          // already discovers absent concepts in a single pass without scanning bodyLower twice.
-          if (hasDates && c.scoreText(bodyForScore, bodyLower) === 0) {
+          let identifierSpans: TextSpan[] | undefined;
+          if (c.isIdentifier && c.matchRegex) {
+            identifierSpans = collectFullBodyIdentifierSpans(
+              bodyForScore,
+              c.matchRegex,
+              getBodyFoldMap(),
+            );
+            if (identifierSpans.length === 0) {
+              baseTitleScoreSum += ts;
+              if (tc) {
+                baseTitleCoveredCount += 1;
+                matchedConceptFlags[i] = 1;
+              } else {
+                baseTitleLexAll = false;
+              }
+              continue;
+            }
+          } else if (hasDates && c.scoreText(bodyForScore, bodyLower) === 0) {
+            // When activeBodyDates is empty, the branch-and-bound indexOf pass below
+            // already discovers absent concepts in a single pass without scanning bodyLower twice.
             baseTitleScoreSum += ts;
             if (tc) {
               baseTitleCoveredCount += 1;
@@ -2502,6 +2660,7 @@ export class SeaEngine {
             titleScore: ts,
             titleCovered: tc,
             needsTitleUnion: ts > 0 && c.isCjk,
+            ...(identifierSpans ? { identifierSpans } : {}),
           });
         }
 
@@ -2546,27 +2705,32 @@ export class SeaEngine {
             const end = Math.min(bodyLen, start + PASSAGE_WINDOW_CHARS);
             const slice = bodyForScore.slice(start, end);
             const sliceLower = bodyLower.slice(start, end);
-            // P2-1 + R2-4: pad 1 word-character on left/right ONLY when both sides of the
-            // cut are word characters (e.g. "config|uration") so we never fabricate either a
-            // false word boundary OR a standalone 1-char token (e.g. "magix| ").
-            const leftWordPad =
-              start > 0 &&
-              slice.length > 0 &&
-              PASSAGE_SEAM_WORD_RE.test(slice[0]!) &&
-              PASSAGE_SEAM_WORD_RE.test(bodyForScore[start - 1]!)
-                ? bodyForScore[start - 1]!
-                : "";
-            const rightWordPad =
-              end < bodyLen &&
-              slice.length > 0 &&
-              PASSAGE_SEAM_WORD_RE.test(slice[slice.length - 1]!) &&
-              PASSAGE_SEAM_WORD_RE.test(bodyForScore[end]!)
-                ? bodyForScore[end]!
-                : "";
-            const boundarySlice =
-              leftWordPad || rightWordPad
-                ? `${leftWordPad}${slice}${rightWordPad}`
-                : slice;
+            let cachedBoundarySlice: string | undefined;
+            const getBoundarySlice = (): string => {
+              if (cachedBoundarySlice !== undefined) return cachedBoundarySlice;
+              // P2-1 + R2-4: pad 1 word-character on left/right ONLY when both sides of the
+              // cut are word characters (e.g. "config|uration") so we never fabricate either a
+              // false word boundary OR a standalone 1-char token (e.g. "magix| ").
+              const leftWordPad =
+                start > 0 &&
+                slice.length > 0 &&
+                PASSAGE_SEAM_WORD_RE.test(slice[0]!) &&
+                PASSAGE_SEAM_WORD_RE.test(bodyForScore[start - 1]!)
+                  ? bodyForScore[start - 1]!
+                  : "";
+              const rightWordPad =
+                end < bodyLen &&
+                slice.length > 0 &&
+                PASSAGE_SEAM_WORD_RE.test(slice[slice.length - 1]!) &&
+                PASSAGE_SEAM_WORD_RE.test(bodyForScore[end]!)
+                  ? bodyForScore[end]!
+                  : "";
+              cachedBoundarySlice =
+                leftWordPad || rightWordPad
+                  ? `${leftWordPad}${slice}${rightWordPad}`
+                  : slice;
+              return cachedBoundarySlice;
+            };
             const winText = needTitleUnion ? titlePrefix + slice : slice;
             const winLower = needTitleUnion ? titleLowerPrefix + sliceLower : sliceLower;
 
@@ -2577,14 +2741,22 @@ export class SeaEngine {
               const ac = activeBodyConcepts[k]!;
               let s: number;
               let covered: boolean;
-              if (ac.needsTitleUnion) {
+              if (ac.identifierSpans) {
+                const hit = hasIdentifierSpanInWindow(
+                  ac.identifierSpans,
+                  start,
+                  end,
+                );
+                s = hit ? 1.0 : ac.titleScore;
+                covered = ac.titleCovered || hit;
+              } else if (ac.needsTitleUnion) {
                 const ev = ac.concept.evaluateText(winText, winLower);
                 s = ev.ratio;
                 covered = ev.covered;
               } else {
                 const sliceEv = ac.concept.isCjk
                   ? ac.concept.evaluateText(slice, sliceLower)
-                  : ac.concept.evaluateText(boundarySlice);
+                  : ac.concept.evaluateText(getBoundarySlice());
                 s = Math.max(ac.titleScore, sliceEv.ratio);
                 covered = ac.titleCovered || sliceEv.covered;
               }
@@ -2601,9 +2773,9 @@ export class SeaEngine {
             let winDateCount = baseDateCount;
             let winDateAll = baseDateAll;
             if (activeBodyDates.length > 0) {
-              // P2-2 + R2-2: preserve ANY year-prefix token ("YYYY年", "YYYY-", "YYYY/", "YYYY.")
+              // P2-2 + R2-2 + R4-1: preserve ANY year-prefix token ("YYYY年", "YYYY-", "YYYY/", "YYYY／", "YYYY.")
               // that ends at or straddles `start` (all 5 CJK cut points: 2025年|, 2025|年, 202|5年,
-              // 20|25年, 2|025年, plus ISO cuts), without dragging a separate earlier date into `slice`.
+              // 20|25年, 2|025年, plus ASCII/fullwidth ISO cuts), without dragging a separate earlier date into `slice`.
               let dateSlice = slice;
               if (start > 0 && PASSAGE_DATE_LEFT_PAD > 0) {
                 const lookBack = bodyForScore.slice(
@@ -2612,7 +2784,7 @@ export class SeaEngine {
                 );
                 const lookAhead = slice.slice(0, PASSAGE_DATE_LEFT_PAD);
                 const seam = lookBack + lookAhead;
-                const seamRe = /(?<!\d)(\d{4}\s*(?:年\s*|[-/.]))/g;
+                const seamRe = /(?<!\d)(\d{4}\s*(?:年\s*|[-/\uFF0F.]))/g;
                 let match: RegExpExecArray | null;
                 while ((match = seamRe.exec(seam)) !== null) {
                   const mStart = match.index;
@@ -2670,10 +2842,9 @@ export class SeaEngine {
           };
 
           const hasDiacriticNonCjkBody =
-            activeBodyConcepts.some((a) => !a.concept.isCjk) &&
-            /(?![\u3099\u309a])\p{Mn}|[\u00c0-\u024f\u1e00-\u1eff]/u.test(
-              bodyLower,
-            );
+            activeBodyConcepts.some(
+              (a) => !a.concept.isCjk && !a.identifierSpans,
+            ) && DIACRITIC_FOLD_BODY_RE.test(bodyForScore);
           if (
             !needTitleUnion &&
             activeBodyDates.length === 0 &&
@@ -2681,15 +2852,39 @@ export class SeaEngine {
             !hasDiacriticNonCjkBody
           ) {
             // Exact branch-and-bound pre-filter: mark windows containing >=1 term per active concept
-            // via SIMD indexOf (jumping past already-marked blocks), then evaluate highest-hit buckets first.
+            // (using precomputed full-body spans for identifiers, or SIMD indexOf for other concepts),
+            // then evaluate highest-hit buckets first.
             const winHits = new Uint16Array(numWindows);
             const winSeen = new Int32Array(numWindows).fill(-1);
             let maxHits = 0;
             for (let k = 0; k < activeBodyConcepts.length; k += 1) {
-              const seamPad = activeBodyConcepts[k]!.concept.isCjk ? 0 : 1;
-              const terms =
-                activeBodyConcepts[k]!.concept.prefilterTerms ??
-                activeBodyConcepts[k]!.concept.terms;
+              const ac = activeBodyConcepts[k]!;
+              if (ac.identifierSpans) {
+                for (let si = 0; si < ac.identifierSpans.length; si += 1) {
+                  const span = ac.identifierSpans[si]!;
+                  const wMax = Math.min(
+                    numWindows - 1,
+                    Math.floor(span.start / PASSAGE_STRIDE_CHARS),
+                  );
+                  const wMin = Math.max(
+                    0,
+                    Math.ceil(
+                      (span.end - PASSAGE_WINDOW_CHARS) / PASSAGE_STRIDE_CHARS,
+                    ),
+                  );
+                  for (let w = wMin; w <= wMax; w += 1) {
+                    if (winSeen[w] !== k) {
+                      winSeen[w] = k;
+                      const nh = winHits[w]! + 1;
+                      winHits[w] = nh;
+                      if (nh > maxHits) maxHits = nh;
+                    }
+                  }
+                }
+                continue;
+              }
+              const seamPad = ac.concept.isCjk ? 0 : 1;
+              const terms = ac.concept.prefilterTerms ?? ac.concept.terms;
               for (let ti = 0; ti < terms.length; ti += 1) {
                 const needle = terms[ti]!.toLowerCase();
                 if (!needle) continue;
@@ -2783,16 +2978,25 @@ export class SeaEngine {
               totalLen: passageSource.length,
             };
           }
+          if (dateSatisfiedCount > baseDateCount) {
+            dateLiteralSatisfied = true;
+          }
+        }
+        if (!dateLiteralSatisfied && hasDates && hasFts && baseDateCount > 0) {
+          dateLiteralSatisfied = dateConcepts.some((dc) =>
+            dc.matchLiteralText(bodyForScore),
+          );
         }
       }
 
       const dateSatisfied = dateSatisfiedCount > 0;
       const hasFilterDate = inDateWindow && dateSatisfied;
-      const hasLexicalOrDate = hasFts || hasFilterDate;
+      const hasVerifiedFts = hasFts && (scoreSum > 0 || dateLiteralSatisfied);
+      const hasLexicalOrDate = hasVerifiedFts || hasFilterDate;
 
       const matchedBy: Array<"filter" | "fts" | "vector"> = [];
       if (hasFilterDate) matchedBy.push("filter");
-      if (hasFts) matchedBy.push("fts");
+      if (hasVerifiedFts) matchedBy.push("fts");
       if (hasVector) matchedBy.push("vector");
 
       const titleAllCovered =
@@ -2816,15 +3020,37 @@ export class SeaEngine {
           ? (scoreSum + dateSatisfiedCount) / totalConceptCount
           : 0;
 
-      // Reject FTS-only false positives where identifier, lexical, or date terms scored 0 in JS
+      // Reject FTS false positives where JS lexical, identifier, or literal-date verification failed
+      // (vector similarity or occurredAt-only overlap on mixed queries must never rescue an FTS-rejected mismatch).
       if (
         hasFts &&
-        !hasVector &&
+        !hasVerifiedFts &&
         !hasFilterDate &&
-        totalConceptCount > 0 &&
-        coverageRatio === 0
+        totalConceptCount > 0
       ) {
         ftsRejectedByJsCount += 1;
+        return null;
+      }
+
+      // Also reject vector-only hits (e.g. beyond the FTS scan cap) when the text contains a
+      // boundary-colliding super-identifier for any queried identifier (`agent-worker-bridge` for `agent-worker`).
+      if (
+        !hasFts &&
+        hasVector &&
+        !hasFilterDate &&
+        totalConceptCount > 0 &&
+        scoreSum === 0 &&
+        !dateLiteralSatisfied &&
+        parsedQuery.hasIdentifiers &&
+        concepts.some(
+          (c) =>
+            c.isIdentifier &&
+            Boolean(
+              c.matchesUnbounded?.(titleForScore) ||
+                c.matchesUnbounded?.(bodyForScore),
+            ),
+        )
+      ) {
         return null;
       }
 
@@ -2845,13 +3071,13 @@ export class SeaEngine {
       let matchSource: MatchSource = "vector";
       let rawRelevance = vec ? vec.cosine : 0;
 
-      const p1Magnitude = p1 ? Math.max(0, -p1.rank) : null;
-      const p2Magnitude = p2 ? Math.max(0, -p2.rank) : null;
+      const p1Magnitude = hasVerifiedFts && p1 ? Math.max(0, -p1.rank) : null;
+      const p2Magnitude = hasVerifiedFts && p2 ? Math.max(0, -p2.rank) : null;
 
       if (hasLexicalOrDate && exactTitleMatch) {
         coverageTier = 4;
         coverageRatioBand = 10;
-        lexicalMatchFlag = hasFts ? 1 : 0;
+        lexicalMatchFlag = hasVerifiedFts ? 1 : 0;
         titleAllCoveredFlag = 0;
         if (p1Magnitude !== null) {
           matchSource = "pass1";
@@ -2866,7 +3092,7 @@ export class SeaEngine {
       } else if (hasLexicalOrDate && (titleAllCovered || fullAllCovered)) {
         coverageTier = 3;
         coverageRatioBand = 10;
-        lexicalMatchFlag = hasFts ? 1 : 0;
+        lexicalMatchFlag = hasVerifiedFts ? 1 : 0;
         titleAllCoveredFlag = titleAllCovered ? 1 : 0;
         if (p1Magnitude !== null) {
           matchSource = "pass1";
@@ -2881,7 +3107,7 @@ export class SeaEngine {
       } else if (hasLexicalOrDate && coverageRatio >= 0.5) {
         coverageTier = 2;
         coverageRatioBand = Math.round(coverageRatio * 10);
-        lexicalMatchFlag = hasFts ? 1 : 0;
+        lexicalMatchFlag = hasVerifiedFts ? 1 : 0;
         if (p2Magnitude !== null) {
           matchSource = "pass2";
           rawRelevance = p2Magnitude;
@@ -2896,13 +3122,13 @@ export class SeaEngine {
         // High-confidence semantic hit (pure vector-only or weak-lexical hybrid) placed in Tier 2
         coverageTier = 2;
         coverageRatioBand = vec!.cosine >= 0.85 ? 10 : 8;
-        lexicalMatchFlag = hasFts && coverageRatio > 0 ? 1 : 0;
+        lexicalMatchFlag = hasVerifiedFts && coverageRatio > 0 ? 1 : 0;
         matchSource = "vector";
         rawRelevance = vec!.cosine;
       } else if (hasLexicalOrDate && coverageRatio > 0) {
         coverageTier = 1;
         coverageRatioBand = Math.round(coverageRatio * 10);
-        lexicalMatchFlag = hasFts ? 1 : 0;
+        lexicalMatchFlag = hasVerifiedFts ? 1 : 0;
         if (p2Magnitude !== null) {
           matchSource = "pass2";
           rawRelevance = p2Magnitude;
@@ -3318,17 +3544,16 @@ export class SeaEngine {
       return compareRecencyDesc(a, b);
     });
 
-    const hasJsPostFilter = Boolean(
-      query.thingId || query.authorId || ftsRejectedByJsCount > 0,
-    );
-    const totalMatched = !hasJsPostFilter
-      ? Math.max(candidates.length, sqlTotal + vectorOnlyHydratedCount)
-      : !ftsCapped
-        ? candidates.length
-        : Math.max(
-            candidates.length,
-            sqlTotal + vectorOnlyHydratedCount - ftsRejectedByJsCount,
-          );
+    // Always derive confirmed match & pagination counts strictly from JS-verified `candidates`
+    // (never treating unscanned SQL prefilter rows beyond the scan cap as verified matches);
+    // surface the unverified upper bound explicitly via `candidateBound` when capped.
+    const candidateBound = ftsCapped
+      ? Math.max(
+          candidates.length,
+          sqlTotal + vectorOnlyHydratedCount - ftsRejectedByJsCount,
+        )
+      : candidates.length;
+    const totalMatched = candidates.length;
 
     const pageCandidates = candidates.slice(offset, offset + limit);
 
@@ -3394,6 +3619,24 @@ export class SeaEngine {
       },
     );
 
+    const resultsCapped =
+      vectorCapped ||
+      candidates.length < totalMatched ||
+      candidates.length < candidateBound;
+
+    const message =
+      page.length > 0
+        ? `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
+        : totalMatched > 0
+          ? "No more results at this cursor."
+          : resultsCapped
+            ? formatEmptyRecallMessage({
+                includeSuperseded,
+                includeDescendantSeabed,
+                capped: true,
+              })
+            : emptyRecallMessage;
+
     return {
       result: {
         viewerRealmId: query.viewerRealmId,
@@ -3404,10 +3647,16 @@ export class SeaEngine {
         ...(hasDates
           ? { interpretedDates: dateConcepts.map((d) => d.label) }
           : {}),
-        message:
-          page.length > 0
-            ? `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
-            : "No matching entries found within your visible realm scope.",
+        ...(resultsCapped
+          ? {
+              resultsCapped: true,
+              walkableCount: candidates.length,
+              ...(!vectorCapped
+                ? { candidateBound: Math.max(candidates.length, candidateBound) }
+                : {}),
+            }
+          : {}),
+        message,
       },
       hasMore: page.length > 0 && offset + page.length < candidates.length,
       ...(annotatedObjIdsByEntry
@@ -4381,6 +4630,7 @@ export class SeaEngine {
         vis,
         verb: "ls",
         allowEmpty: true,
+        includeSuperseded: Boolean(params.history),
       });
       aboutEntryIdsFilter = aboutResolved.entryIds;
       aboutGuidanceTarget = {
@@ -4583,6 +4833,7 @@ export class SeaEngine {
             scope,
             vis,
             verb: "ls",
+            includeSuperseded: Boolean(params.history),
           });
           resolvedId = resolved.object?.id ?? resolved.canonicalRef;
           displayTarget = resolved.canonicalRef;
@@ -4716,6 +4967,7 @@ export class SeaEngine {
         scope,
         vis,
         verb: "ls",
+        includeSuperseded: Boolean(params.history),
       });
       resolvedId = resolved.object?.id ?? resolved.canonicalRef;
       displayTarget = resolved.canonicalRef;
@@ -5505,157 +5757,199 @@ export class SeaEngine {
     target?: string;
     about?: string;
     sinceSeq?: number;
+    generation?: number;
     limit?: number;
     includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
   }): ChangesResult {
-    const realms = this.db.listRealms();
-    const mounts = this.db.listMounts();
-    const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
-    if (!viewerRealm) {
-      throw new MindError("NOT_FOUND", OPAQUE_REALM_NOT_FOUND);
-    }
-    const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+    return this.db.readTransaction(() => {
+      const realms = this.db.listRealms();
+      const mounts = this.db.listMounts();
+      const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
+      if (!viewerRealm) {
+        throw new MindError("NOT_FOUND", OPAQUE_REALM_NOT_FOUND);
+      }
+      const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
 
-    const baseScope = resolveAccessScope({
-      realms,
-      mounts,
-      viewerRealmId: viewerRealm.id,
-      orgPolicy,
-      includeDescendantSeabed: Boolean(params.includeDescendantSeabed),
-    });
-    const scope = params.scopeCeiling
-      ? intersectAccessScopes(baseScope, params.scopeCeiling)
-      : baseScope;
-
-    let ledgerRealmIds = scope.readableLedgerIds;
-    let seabedRealmIds = scope.readableSeabedIds;
-    let driveRealmIds = scope.readableDriveIds;
-    let filterRealmIds: string[] | undefined;
-    let includeOrgLevel = true;
-    const realmFilterRef = (params.in ?? params.target)?.trim();
-    if (realmFilterRef) {
-      const targetRealm = resolveVisibleRealm({
+      const baseScope = resolveAccessScope({
         realms,
-        orgId: viewerRealm.orgId,
-        ref: realmFilterRef,
-        scope,
+        mounts,
+        viewerRealmId: viewerRealm.id,
+        orgPolicy,
+        includeDescendantSeabed: Boolean(params.includeDescendantSeabed),
       });
-      const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
-      const subtreeIds = [
-        targetRealm.id,
-        ...getDescendantIds(orgRealms, targetRealm.id),
-      ];
-      const subtreeSet = new Set<string>(subtreeIds);
-      filterRealmIds = subtreeIds;
-      ledgerRealmIds = scope.readableLedgerIds.filter((id) =>
-        subtreeSet.has(id),
-      );
-      seabedRealmIds = scope.readableSeabedIds.filter((id) =>
-        subtreeSet.has(id),
-      );
-      driveRealmIds = scope.readableDriveIds.filter((id) =>
-        subtreeSet.has(id),
-      );
-      includeOrgLevel = false;
-    }
+      const scope = params.scopeCeiling
+        ? intersectAccessScopes(baseScope, params.scopeCeiling)
+        : baseScope;
 
-    const sinceSeq = Math.max(0, params.sinceSeq ?? 0);
-    const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
+      const sinceSeq = Math.max(0, Math.floor(params.sinceSeq ?? 0));
+      const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
+      const currentGen = this.db.getChangeLogGeneration();
+      const topoVer = this.db.getTopologyVersion();
 
-    const vis = this.buildVisibilityHelpers({
-      realms,
-      mounts,
-      actor: params.actor,
-      viewerRealmId: viewerRealm.id,
-      scope,
-      ledgerRealmIds,
-      seabedRealmIds,
-      includeDescendantSeabed: Boolean(params.includeDescendantSeabed),
-    });
+      if (
+        params.generation !== undefined &&
+        params.generation !== currentGen
+      ) {
+        return {
+          generation: currentGen,
+          sinceSeq,
+          latestSeq: this.db.getLatestVisibleChangeLogSeq({
+            orgId: viewerRealm.orgId,
+            ledgerRealmIds: scope.readableLedgerIds,
+            seabedRealmIds: scope.readableSeabedIds,
+            includeSecret: false,
+          }),
+          topologyVersion: topoVer,
+          resetRequired: true,
+          entries: [],
+        };
+      }
 
-    let aboutFilter: ChangeLogAboutFilter | undefined;
-    if (params.about?.trim()) {
-      aboutFilter = resolveChangeAboutFilter({
-        db: this.db,
+      let ledgerRealmIds = scope.readableLedgerIds;
+      let seabedRealmIds = scope.readableSeabedIds;
+      let driveRealmIds = scope.readableDriveIds;
+      let filterRealmIds: string[] | undefined;
+      let includeOrgLevel = true;
+      const realmFilterRef = (params.in ?? params.target)?.trim();
+      if (realmFilterRef) {
+        const targetRealm = resolveVisibleRealm({
+          realms,
+          orgId: viewerRealm.orgId,
+          ref: realmFilterRef,
+          scope,
+        });
+        const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
+        const subtreeIds = [
+          targetRealm.id,
+          ...getDescendantIds(orgRealms, targetRealm.id),
+        ];
+        const subtreeSet = new Set<string>(subtreeIds);
+        filterRealmIds = subtreeIds;
+        ledgerRealmIds = scope.readableLedgerIds.filter((id) =>
+          subtreeSet.has(id),
+        );
+        seabedRealmIds = scope.readableSeabedIds.filter((id) =>
+          subtreeSet.has(id),
+        );
+        driveRealmIds = scope.readableDriveIds.filter((id) =>
+          subtreeSet.has(id),
+        );
+        includeOrgLevel = false;
+      }
+
+      const vis = this.buildVisibilityHelpers({
         realms,
-        orgId: viewerRealm.orgId,
-        aboutRef: params.about.trim(),
-        scope,
-        vis,
-      });
-      includeOrgLevel = false;
-    }
-
-    const initialBatchSize = Math.min(500, Math.max(limit * 2, 100));
-    const filtered: ChangeLogEntry[] = [];
-    let scanSeq = sinceSeq;
-    let generation = this.db.getChangeLogGeneration();
-    let batchIndex = 0;
-
-    while (filtered.length < limit) {
-      const batchSize = batchIndex === 0 ? initialBatchSize : 500;
-      batchIndex++;
-      const raw = this.db.listChangeLogForPump({
-        orgId: viewerRealm.orgId,
-        ledgerRealmIds: scope.readableLedgerIds,
-        seabedRealmIds: scope.readableSeabedIds,
-        driveRealmIds: scope.readableDriveIds,
-        sinceSeq: scanSeq,
-        limit: batchSize,
-        includeSecret: false,
-        filterRealmIds,
-        aboutFilter,
-      });
-      generation = raw.generation;
-      if (raw.frames.length === 0) break;
-
-      const remaining = limit - filtered.length;
-      const visibleBatch = filterVisibleChangeFrames({
-        db: this.db,
-        frames: raw.frames,
-        vis,
+        mounts,
+        actor: params.actor,
+        viewerRealmId: viewerRealm.id,
         scope,
         ledgerRealmIds,
         seabedRealmIds,
-        driveRealmIds,
-        includeOrgLevel,
-        includeSecret: false,
-        limit: remaining,
+        includeDescendantSeabed: Boolean(params.includeDescendantSeabed),
       });
-      for (const f of visibleBatch) {
-        filtered.push({
-          seq: f.seq,
-          generation: f.generation,
+
+      let aboutFilter: ChangeLogAboutFilter | undefined;
+      if (params.about?.trim()) {
+        aboutFilter = resolveChangeAboutFilter({
+          db: this.db,
+          realms,
           orgId: viewerRealm.orgId,
-          realmId: f.realmId,
-          entityType: f.entityType,
-          entityId: f.entityId,
-          op: f.op,
-          assetClass: f.assetClass,
-          actorId: f.actorId,
-          createdAt: f.createdAt,
+          aboutRef: params.about.trim(),
+          scope,
+          vis,
         });
+        includeOrgLevel = false;
       }
 
-      const lastRawSeq = raw.frames[raw.frames.length - 1]!.seq;
-      if (lastRawSeq <= scanSeq || raw.frames.length < batchSize) {
-        break;
+      const initialBatchSize = Math.min(500, Math.max(limit * 2, 100));
+      const filtered: ChangeLogEntry[] = [];
+      let scanSeq = sinceSeq;
+      let generation = currentGen;
+      let batchIndex = 0;
+
+      while (filtered.length < limit) {
+        const batchSize = batchIndex === 0 ? initialBatchSize : 500;
+        batchIndex++;
+        const raw = this.db.listChangeLogForPump({
+          orgId: viewerRealm.orgId,
+          ledgerRealmIds: scope.readableLedgerIds,
+          seabedRealmIds: scope.readableSeabedIds,
+          driveRealmIds: scope.readableDriveIds,
+          sinceSeq: scanSeq,
+          limit: batchSize,
+          includeSecret: false,
+          filterRealmIds,
+          aboutFilter,
+        });
+        if (
+          params.generation !== undefined &&
+          raw.generation !== params.generation
+        ) {
+          return {
+            generation: raw.generation,
+            sinceSeq,
+            latestSeq: this.db.getLatestVisibleChangeLogSeq({
+              orgId: viewerRealm.orgId,
+              ledgerRealmIds: scope.readableLedgerIds,
+              seabedRealmIds: scope.readableSeabedIds,
+              includeSecret: false,
+            }),
+            topologyVersion: raw.topologyVersion,
+            resetRequired: true,
+            entries: [],
+          };
+        }
+        generation = raw.generation;
+        if (raw.frames.length === 0) break;
+
+        const remaining = limit - filtered.length;
+        const visibleBatch = filterVisibleChangeFrames({
+          db: this.db,
+          frames: raw.frames,
+          vis,
+          scope,
+          ledgerRealmIds,
+          seabedRealmIds,
+          driveRealmIds,
+          includeOrgLevel,
+          includeSecret: false,
+          limit: remaining,
+        });
+        for (const f of visibleBatch) {
+          filtered.push({
+            seq: f.seq,
+            generation: f.generation,
+            orgId: viewerRealm.orgId,
+            realmId: f.realmId,
+            entityType: f.entityType,
+            entityId: f.entityId,
+            op: f.op,
+            assetClass: f.assetClass,
+            actorId: f.actorId,
+            createdAt: f.createdAt,
+          });
+        }
+
+        const lastRawSeq = raw.frames[raw.frames.length - 1]!.seq;
+        if (lastRawSeq <= scanSeq || raw.frames.length < batchSize) {
+          break;
+        }
+        scanSeq = lastRawSeq;
       }
-      scanSeq = lastRawSeq;
-    }
 
-    // Cursor semantics: advance strictly to the last visible frame returned
-    // (never advancing on hidden frames or jumping to org-wide maxSeq).
-    const latestSeq =
-      filtered.length > 0 ? filtered[filtered.length - 1]!.seq : sinceSeq;
+      // Cursor semantics: advance strictly to the last visible frame returned
+      // (never advancing on hidden frames or jumping to org-wide maxSeq).
+      const latestSeq =
+        filtered.length > 0 ? filtered[filtered.length - 1]!.seq : sinceSeq;
 
-    return {
-      generation,
-      sinceSeq,
-      latestSeq,
-      entries: filtered,
-    };
+      return {
+        generation,
+        sinceSeq,
+        latestSeq,
+        entries: filtered,
+      };
+    });
   }
 
   // ---- Everyday Surface Methods (whoami, show, search) ----
@@ -5827,7 +6121,7 @@ export class SeaEngine {
         files: filesCount,
       },
       latestSeq,
-      version: "0.2.0",
+      version: MERU_MIND_VERSION,
       schemaVersion,
       ...(inboxInfo ? { inbox: inboxInfo } : {}),
       next:
@@ -6088,6 +6382,7 @@ export class SeaEngine {
           actor: params.actor,
           viewerRealmId: viewerRealm.id,
           target: parsed.realmRef,
+          includeDescendantSeabed,
           scopeCeiling: scope,
           excludeSensitivities,
         });
@@ -6129,6 +6424,8 @@ export class SeaEngine {
         scope,
         vis,
         verb: "show",
+        includeSuperseded: Boolean(params.history),
+        excludeSensitivities,
       });
 
       const readableLedgerSet = new Set(scope.readableLedgerIds);
@@ -6159,6 +6456,7 @@ export class SeaEngine {
           scope,
           vis,
           verb: "show",
+          excludeSensitivities,
         });
         const normKey = wRes.object ? wRes.object.id : wRes.canonicalRef;
         if (seenWithKeys.has(normKey)) continue;
@@ -6446,7 +6744,7 @@ export class SeaEngine {
 
       const unifiedRes = this.db.lsEntriesByIdsUnified({
         orgId: viewerRealm.orgId,
-        entryIds: resolved.entryIds,
+        entryIds: resolved.cardEntryIds ?? resolved.entryIds,
         ledgerRealmIds: resolved.ledgerRealmIds,
         seabedRealmIds: resolved.seabedRealmIds,
         includeSuperseded: Boolean(params.history),
@@ -6627,6 +6925,12 @@ export class SeaEngine {
           viaObject: resolved.countsBySource.viaObject,
           viaTag: resolved.countsBySource.viaTag,
           viaThing: resolved.countsBySource.viaThing,
+          ...(resolved.countsBySource.raw > 0
+            ? {
+                records: resolved.countsBySource.records,
+                raw: resolved.countsBySource.raw,
+              }
+            : {}),
         },
         rules: mergedRules,
         methodologies: objectMethodologies,
@@ -7235,17 +7539,22 @@ export class SeaEngine {
     let effectiveScope = boundScope;
     let realmIdsFilter: string[] | undefined;
     let inDisplay: string | undefined;
+    let inSelector: string | undefined;
     let searchTargetRealm: Realm | undefined;
 
-    if (params.in?.trim()) {
+    const rawIn = params.in?.trim() || undefined;
+    if (rawIn) {
       const targetRealm = resolveVisibleRealm({
         realms,
         orgId: viewerRealm.orgId,
-        ref: params.in.trim(),
+        ref: rawIn,
         scope: boundScope,
       });
       searchTargetRealm = targetRealm;
       inDisplay = targetRealm.path;
+      if (rawIn !== inDisplay) {
+        inSelector = rawIn;
+      }
       const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
       const subtreeIds = [
         targetRealm.id,
@@ -7277,10 +7586,12 @@ export class SeaEngine {
 
     let allowedEntryIds: string[] | undefined;
     let aboutDisplay: string | undefined;
+    let aboutSelector: string | undefined;
     let searchAboutPrimaryObj: GuidanceObjectRefTarget | undefined;
     let searchAboutRealmId: string | undefined;
-    if (params.about?.trim()) {
-      const parsedAbout = parseRefSyntax(params.about.trim());
+    const rawAbout = params.about?.trim() || undefined;
+    if (rawAbout) {
+      const parsedAbout = parseRefSyntax(rawAbout);
       if (parsedAbout.kind !== "object") {
         throw new MindError(
           "INVALID_REF",
@@ -7297,9 +7608,13 @@ export class SeaEngine {
         vis,
         verb: "search",
         allowEmpty: true,
+        includeSuperseded: Boolean(params.history),
       });
-      allowedEntryIds = resolved.entryIds;
+      allowedEntryIds = resolved.eligibleEntryIds;
       aboutDisplay = resolved.canonicalRef;
+      if (rawAbout !== aboutDisplay) {
+        aboutSelector = rawAbout;
+      }
       searchAboutPrimaryObj = {
         object: resolved.object,
         objectKind: resolved.objectKind,
@@ -7340,6 +7655,9 @@ export class SeaEngine {
 
     const limit = Math.max(1, Math.min(params.limit ?? 10, 200));
     const offset = parseNumericCursor(params.cursor);
+    const kindDisplay = rawKinds.length > 0 ? rawKinds.join(",") : undefined;
+    const sinceDisplay = params.since?.trim() || undefined;
+    const untilDisplay = params.until?.trim() || undefined;
 
     const {
       result: recallRes,
@@ -7355,8 +7673,8 @@ export class SeaEngine {
       query: queryText,
       recordKinds: recordKinds.length > 0 ? recordKinds : undefined,
       seabedKinds: seabedKinds.length > 0 ? seabedKinds : undefined,
-      since: params.since,
-      until: params.until,
+      since: sinceDisplay,
+      until: untilDisplay,
       includeHistory: Boolean(params.history),
       includeDescendantSeabed,
       focusBoost: false,
@@ -7443,7 +7761,15 @@ export class SeaEngine {
       ...recallRes,
       query: queryText,
       ...(inDisplay ? { in: inDisplay } : {}),
+      ...(inSelector ? { inSelector } : {}),
       ...(aboutDisplay ? { about: aboutDisplay } : {}),
+      ...(aboutSelector ? { aboutSelector } : {}),
+      ...(kindDisplay ? { kind: kindDisplay } : {}),
+      ...(params.history ? { history: true } : {}),
+      ...(includeDescendantSeabed ? { includeDescendantSeabed: true } : {}),
+      ...(sinceDisplay ? { since: sinceDisplay } : {}),
+      ...(untilDisplay ? { until: untilDisplay } : {}),
+      ...(params.limit !== undefined ? { limit } : {}),
       ...(scopeSummary ? { scopeSummary } : {}),
       nextCursor: hasMore
         ? String(offset + recallRes.items.length)

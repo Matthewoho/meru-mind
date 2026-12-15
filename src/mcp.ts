@@ -470,7 +470,18 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
     "mind_changes",
     "[read] Read incremental visible change log after since seq. Optional in (/realm) or about (kind:name) filters in SQL.",
     {
-      since: z.number().int().nonnegative().optional(),
+      since: z
+        .number()
+        .int()
+        .nonnegative()
+        .max(Number.MAX_SAFE_INTEGER)
+        .optional(),
+      generation: z
+        .number()
+        .int()
+        .nonnegative()
+        .max(Number.MAX_SAFE_INTEGER)
+        .optional(),
       in: z.string().optional(),
       about: z.string().optional(),
       limit: z.number().int().positive().max(500).optional(),
@@ -480,13 +491,15 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
       try {
         const includeDescendantSeabed = Boolean(args.include_descendant_seabed);
         const ctx = resolveCallContext(includeDescendantSeabed);
+        const sinceSeq = args.since ?? 0;
         return okResult(
           engine.sea.changes({
             actor: boundActor,
             viewerRealmId: boundViewerRealmId,
             in: args.in,
             about: args.about,
-            sinceSeq: args.since ?? 0,
+            sinceSeq,
+            generation: args.generation,
             limit: args.limit ?? 50,
             includeDescendantSeabed,
             scopeCeiling: ctx.boundScope,

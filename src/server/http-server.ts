@@ -1818,11 +1818,30 @@ export async function startMindServer(
             }
 
             if (method === "GET" && pathname === "/v1/changes") {
+              const rawGen = sp.get("generation");
+              let generation: number | undefined;
+              if (rawGen !== null && rawGen.trim() !== "") {
+                const trimmedGen = rawGen.trim();
+                if (!/^\d+$/.test(trimmedGen)) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    `Invalid generation parameter: "${rawGen}" (must be a non-negative integer)`,
+                  );
+                }
+                const parsedGen = Number.parseInt(trimmedGen, 10);
+                if (!Number.isSafeInteger(parsedGen) || parsedGen < 0) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    `Invalid generation parameter: "${rawGen}" (must be a non-negative integer)`,
+                  );
+                }
+                generation = parsedGen;
+              }
               const ac = new AbortController();
               req.on("close", () => ac.abort());
               const out = await surface.changes({
                 sinceSeq: parseOptionalInt(sp.get("since")) ?? 0,
-                generation: parseOptionalInt(sp.get("generation")),
+                generation,
                 in: sp.get("in") ?? undefined,
                 about: sp.get("about") ?? undefined,
                 limit: parseOptionalInt(sp.get("limit")) ?? 50,
@@ -1980,6 +1999,25 @@ export async function startMindServer(
 
             if (method === "POST" && pathname === "/v1/raw") {
               const raw = await readJsonBody(req);
+              if (
+                raw.about !== undefined &&
+                (!Array.isArray(raw.about) ||
+                  !raw.about.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "about" must be an array of strings',
+                );
+              }
+              if (
+                raw.strictAbout !== undefined &&
+                typeof raw.strictAbout !== "boolean"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "strictAbout" must be a boolean',
+                );
+              }
               if (raw.attachments !== undefined && !Array.isArray(raw.attachments)) {
                 throw new MindError(
                   "INVALID_INPUT",

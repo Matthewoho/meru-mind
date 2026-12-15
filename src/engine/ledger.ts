@@ -1985,8 +1985,8 @@ export class LedgerEngine {
         ? normalizeRefValue(params.sourceRef) || null
         : null;
 
-    const payloadHash = idempotencyKey
-      ? computePayloadHash({
+    const basePayloadForHash = idempotencyKey
+      ? {
           targetTable: "seabed_entries",
           targetRealmId,
           kind: params.kind,
@@ -2008,6 +2008,14 @@ export class LedgerEngine {
           occurredAt: explicitOccurredAt,
           originSessionId: params.originSessionId ?? null,
           sensitivity,
+        }
+      : null;
+    const payloadHash = basePayloadForHash
+      ? computePayloadHash({
+          ...basePayloadForHash,
+          ...(hasExplicitNullOccurredAt
+            ? { occurredAtExplicitNull: true }
+            : {}),
         })
       : "";
 
@@ -2098,7 +2106,26 @@ export class LedgerEngine {
               "Entry not found in visible scope",
             );
           }
-          if (existingKey.payloadHash === payloadHash) {
+          const isLegacyOmittedCollisionOnExplicitNull =
+            !hasExplicitNullOccurredAt &&
+            explicitOccurredAt === null &&
+            existingEntry.occurredAt === null;
+          if (
+            existingKey.payloadHash === payloadHash &&
+            !isLegacyOmittedCollisionOnExplicitNull
+          ) {
+            if (internalCtx) internalCtx.idempotentHit = true;
+            return existingEntry;
+          }
+          // Backwards-compatibility fallback for pre-v0.9.7 explicit `occurredAt: null` writes:
+          // omitted `occurredAt` always persisted a non-null timestamp, so `existingEntry.occurredAt === null`
+          // plus a matching legacy hash (without `occurredAtExplicitNull`) proves an idempotent replay.
+          if (
+            hasExplicitNullOccurredAt &&
+            existingEntry.occurredAt === null &&
+            basePayloadForHash !== null &&
+            existingKey.payloadHash === computePayloadHash(basePayloadForHash)
+          ) {
             if (internalCtx) internalCtx.idempotentHit = true;
             return existingEntry;
           }
@@ -2592,8 +2619,8 @@ export class LedgerEngine {
       resourceTags.length === 0 &&
       !params.thingId;
 
-    const payloadHash = idempotencyKey
-      ? computePayloadHash({
+    const basePayloadForHash = idempotencyKey
+      ? {
           targetTable: "records",
           targetRealmId,
           thingId: params.thingId ?? null,
@@ -2622,6 +2649,14 @@ export class LedgerEngine {
           occurredAt: explicitOccurredAt,
           originSessionId: params.originSessionId ?? null,
           sensitivity,
+        }
+      : null;
+    const payloadHash = basePayloadForHash
+      ? computePayloadHash({
+          ...basePayloadForHash,
+          ...(hasExplicitNullOccurredAt
+            ? { occurredAtExplicitNull: true }
+            : {}),
         })
       : "";
 
@@ -2712,7 +2747,26 @@ export class LedgerEngine {
               "Entry not found in visible scope",
             );
           }
-          if (existingKey.payloadHash === payloadHash) {
+          const isLegacyOmittedCollisionOnExplicitNull =
+            !hasExplicitNullOccurredAt &&
+            explicitOccurredAt === null &&
+            existingRecord.occurredAt === null;
+          if (
+            existingKey.payloadHash === payloadHash &&
+            !isLegacyOmittedCollisionOnExplicitNull
+          ) {
+            if (internalCtx) internalCtx.idempotentHit = true;
+            return existingRecord;
+          }
+          // Backwards-compatibility fallback for pre-v0.9.7 explicit `occurredAt: null` writes:
+          // omitted `occurredAt` always persisted a non-null timestamp, so `existingRecord.occurredAt === null`
+          // plus a matching legacy hash (without `occurredAtExplicitNull`) proves an idempotent replay.
+          if (
+            hasExplicitNullOccurredAt &&
+            existingRecord.occurredAt === null &&
+            basePayloadForHash !== null &&
+            existingKey.payloadHash === computePayloadHash(basePayloadForHash)
+          ) {
             if (internalCtx) internalCtx.idempotentHit = true;
             return existingRecord;
           }

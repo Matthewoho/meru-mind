@@ -438,7 +438,9 @@ export function resolvePrincipalFromToken(params: {
     tokenRec.revokedAt !== null ||
     tokenRec.orgId !== params.expectedOrgId
   ) {
-    throw new MindError("ACCESS_DENIED", "Invalid or revoked token");
+    throw new MindError("ACCESS_DENIED", "Invalid or revoked token", {
+      try: "Check MERU_MIND_URL and MERU_MIND_TOKEN (or re-issue a token with 'meru-mind login' or 'meru-mind token create')",
+    });
   }
   if (isIsoExpired(tokenRec.expiresAt, nowMs)) {
     throw new MindError(

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import readline from "node:readline/promises";
+import { parseOccurredAtFlag } from "./engine/surface-write.js";
 import {
   prepareAttachmentOutputPath,
   prepareCliAttachments,
@@ -103,12 +104,29 @@ function multi(multiFlags: Record<string, string[]>, key: string): string[] {
 function intFlag(
   flags: Record<string, string | boolean>,
   key: string,
+  options?: { min?: number },
 ): number | undefined {
   const raw = str(flags, key);
   if (raw === undefined) return undefined;
-  const n = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(n)) {
-    throw new MindError("INVALID_INPUT", `Flag --${key} must be an integer`);
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --${key} must be an integer, got "${raw}"`,
+    );
+  }
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --${key} must be a finite safe integer, got "${raw}"`,
+    );
+  }
+  if (options?.min !== undefined && n < options.min) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --${key} must be >= ${options.min}, got ${n}`,
+    );
   }
   return n;
 }
@@ -297,25 +315,20 @@ export async function runRemoteCliCommand(
 
     if (cmd === "changes") {
       const res = await surface.changes({
-        sinceSeq: intFlag(flags, "since") ?? 0,
+        sinceSeq: intFlag(flags, "since", { min: 0 }) ?? 0,
+        generation: intFlag(flags, "generation", { min: 0 }),
         in: str(flags, "in") ?? sub,
         about: str(flags, "about"),
-        limit: intFlag(flags, "limit"),
+        limit: intFlag(flags, "limit", { min: 1 }),
         includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
-        waitSeconds: intFlag(flags, "wait"),
+        waitSeconds: intFlag(flags, "wait", { min: 0 }),
       });
       output(res, formatChangesMarkdown(res));
       return;
     }
 
     if (cmd === "write") {
-      const rawOcc = str(flags, "occurred-at");
-      const occurredAt =
-        rawOcc === undefined
-          ? undefined
-          : rawOcc === "none" || rawOcc === "null"
-            ? null
-            : rawOcc;
+      const occurredAt = parseOccurredAtFlag(str(flags, "occurred-at"));
       const hasExplicitAboutFlag = "about" in flags;
       let explicitAbout: string[] | undefined;
       if (hasExplicitAboutFlag) {
@@ -504,13 +517,7 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "rule" && sub === "add") {
-      const rawOcc = str(flags, "occurred-at");
-      const occurredAt =
-        rawOcc === undefined
-          ? undefined
-          : rawOcc === "none" || rawOcc === "null"
-            ? null
-            : rawOcc;
+      const occurredAt = parseOccurredAtFlag(str(flags, "occurred-at"));
       const isMethodology = bool(flags, "methodology");
       const reclassify = bool(flags, "reclassify");
       const res = await surface.addRule({
@@ -738,23 +745,22 @@ export async function runRemoteCliCommand(
         preparedAttachments.length > 0
           ? (str(flags, "text") ?? "")
           : reqStr(flags, "text", "raw add");
-      const rawOcc = str(flags, "occurred-at");
-      const occurredAt =
-        rawOcc === undefined
-          ? undefined
-          : rawOcc === "none" || rawOcc === "null"
-            ? null
-            : rawOcc;
+      const occurredAt = parseOccurredAtFlag(str(flags, "occurred-at"));
       const uploadedAttachments =
         preparedAttachments.length > 0
           ? await uploadCliAttachmentsRemote(surface, preparedAttachments)
           : [];
+      const explicitAbout = multi(multiFlags, "about");
+      const strictAbout =
+        "strict-about" in flags ? bool(flags, "strict-about") : undefined;
       const res = await surface.rawAdd({
         in: str(flags, "in"),
         kind: (str(flags, "kind") ?? "message") as SeabedKind,
         text: rawText,
         topicId: str(flags, "topic"),
         sourceRef: str(flags, "source-ref"),
+        ...(explicitAbout.length > 0 ? { about: explicitAbout } : {}),
+        ...(strictAbout !== undefined ? { strictAbout } : {}),
         occurredAt,
         sensitivity: rawSensitivity,
         idempotencyKey: str(flags, "idempotency-key"),

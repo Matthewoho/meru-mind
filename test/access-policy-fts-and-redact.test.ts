@@ -17,6 +17,11 @@ import {
   type MindEngine,
 } from "../src/index.js";
 import { createMindMcpServer } from "../src/mcp.js";
+import {
+  buildDiacriticFoldMap,
+  HYPHEN_IDENTIFIER_BOUNDARY_CLASS,
+  IDENTIFIER_STRICT_BOUNDARY_CLASS,
+} from "../src/query/fts-query.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const cliBin = path.join(repoRoot, "dist", "cli.js");
@@ -1245,7 +1250,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
     expect(stage2.totalMatched).toBe(525);
     expect(stage2.omittedCount).toBe(515);
 
-    // Stage 3 FTS recall MUST also report exact 525 via SQL COUNT(*)
+    // Stage 3 FTS recall reports verified walkable matches (500) + candidateBound (525) when capped
     const stage3 = await engine.sea.recall({
       actor: agentWorker,
       viewerRealmId: visRealm.id,
@@ -1253,8 +1258,11 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       limit: 10,
     });
     expect(stage3.items).toHaveLength(10);
-    expect(stage3.totalMatched).toBe(525);
-    expect(stage3.omittedCount).toBe(515);
+    expect(stage3.totalMatched).toBe(500);
+    expect(stage3.omittedCount).toBe(490);
+    expect(stage3.resultsCapped).toBe(true);
+    expect(stage3.walkableCount).toBe(500);
+    expect(stage3.candidateBound).toBe(525);
 
     // Brief pendingQuestions MUST report exact 210 (NOT truncated at 200, NOT counting 5 secret!)
     const bulkBrief = engine.sea.brief({
@@ -2031,5 +2039,316 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       },
     });
     expect(missingOut).toContain("PASSED");
+  });
+
+  it("9. Cycle-2 FTS 3-category delimiter provenance, 35+ short-text & highlight matrix, query-side segmentation, and 7 long-body full-text identifier span regressions", async () => {
+    // Hard invariants on exported boundary class constants
+    expect(IDENTIFIER_STRICT_BOUNDARY_CLASS).toBe("A-Za-z0-9:/-");
+    expect(HYPHEN_IDENTIFIER_BOUNDARY_CLASS).toBe("A-Za-z0-9-");
+
+    // 9a. 3-category short-text match + exact UTF-16 highlight offset matrix (50+ cases)
+    const extractHighlight = (query: string, text: string): string | null => {
+      const parsed = parseSearchQuery(query);
+      expect(parsed.concepts).toHaveLength(1);
+      const concept = parsed.concepts[0]!;
+      expect(concept.isIdentifier).toBe(true);
+      expect(concept.matchRegex).toBeDefined();
+      const fm = buildDiacriticFoldMap(text);
+      const m = concept.matchRegex!.exec(fm.folded);
+      if (!m) return null;
+      return text.slice(
+        fm.startMap[m.index]!,
+        fm.endMap[m.index + m[0].length - 1]!,
+      );
+    };
+
+    const shortCases: Array<{
+      query: string;
+      text: string;
+      expected: string | null;
+    }> = [
+      // Slash/path (`foo/bar`)
+      { query: "foo/bar", text: "路径foo/bar", expected: "foo/bar" },
+      { query: "foo/bar", text: "[foo/bar]", expected: "foo/bar" },
+      { query: "foo/bar", text: "(foo/bar)", expected: "foo/bar" },
+      { query: "foo/bar", text: "路径 foo／bar", expected: "foo／bar" },
+      { query: "foo/bar", text: "路径：foo/bar", expected: "foo/bar" },
+      { query: "foo/bar", text: "路径：foo／bar", expected: "foo／bar" },
+      { query: "foo/bar", text: "foo/bar", expected: "foo/bar" },
+      { query: "foo/bar", text: "foo／bar", expected: "foo／bar" },
+      { query: "foo/bar", text: "-foo/bar", expected: null },
+      { query: "foo/bar", text: "foo/bar-baz", expected: null },
+      { query: "foo/bar", text: "路径 foo／bar／baz", expected: null },
+      { query: "foo/bar", text: "路径 a／foo／bar", expected: null },
+      { query: "foo/bar", text: "路径／foo/bar", expected: null },
+      { query: "foo/bar", text: "目录：／baz／qux", expected: null },
+      { query: "foo/bar", text: "foo/bar/baz", expected: null },
+      { query: "foo/bar", text: "x/foo/bar", expected: null },
+      { query: "foo/bar", text: "a／目录／foo／bar", expected: null },
+      { query: "foo/bar", text: "根／目录／foo/bar", expected: null },
+      { query: "foo/bar", text: "/目录／foo/bar", expected: null },
+      // Leading slash (`/foo/bar`, `/baz/qux`, `baz/qux`)
+      { query: "/foo/bar", text: "路径／foo/bar", expected: "／foo/bar" },
+      { query: "/foo/bar", text: "路径：/foo/bar", expected: "/foo/bar" },
+      { query: "/foo/bar", text: "路径：／foo／bar", expected: "／foo／bar" },
+      { query: "/foo/bar", text: "路径：/foo/bar/baz", expected: null },
+      { query: "/foo/bar", text: "路径：／foo／bar／baz", expected: null },
+      { query: "/foo/bar", text: "x/foo/bar", expected: null },
+      { query: "/baz/qux", text: "目录：／baz／qux", expected: "／baz／qux" },
+      { query: "/baz/qux", text: "目录：/baz/qux", expected: "/baz/qux" },
+      { query: "/baz/qux", text: "目录：／baz／qux／deep", expected: null },
+      { query: "/baz/qux", text: "目录：/baz/qux/deep", expected: null },
+      { query: "baz/qux", text: "目录：／baz／qux", expected: null },
+      { query: "baz/qux", text: "目录：/baz/qux", expected: null },
+      // Mixed colon+slash (`repo:org/name`)
+      { query: "repo:org/name", text: "仓库：repo：org／name", expected: "repo：org／name" },
+      { query: "repo:org/name", text: "repo:org/name", expected: "repo:org/name" },
+      { query: "repo:org/name", text: "x:repo:org/name", expected: null },
+      { query: "repo:org/name", text: "repo:org/name/sub", expected: null },
+      // Colon-only (`redis:6380`, `foo:bar`, `bar:baz`, `service:order-db`)
+      { query: "redis:6380", text: "地址／redis:6380", expected: "redis:6380" },
+      { query: "redis:6380", text: "DBA：redis:6380 告警", expected: "redis:6380" },
+      { query: "redis:6380", text: "DBA：redis：6380", expected: "redis：6380" },
+      { query: "redis:6380", text: "地址 redis：6380", expected: "redis：6380" },
+      { query: "redis:6380", text: "地址 redis﹕6380", expected: "redis﹕6380" },
+      { query: "redis:6380", text: "地址 redis︓6380", expected: "redis︓6380" },
+      { query: "redis:6380", text: "[redis:6380]", expected: "redis:6380" },
+      { query: "redis:6380", text: "-redis:6380", expected: null },
+      { query: "redis:6380", text: "redis:6380-replica", expected: null },
+      { query: "redis:6380", text: "redis:63800", expected: null },
+      { query: "redis:6380", text: "host:redis:6380", expected: null },
+      { query: "redis:6380", text: "x/redis:6380", expected: null },
+      { query: "foo:bar", text: "foo：bar：baz", expected: "foo：bar" },
+      { query: "bar:baz", text: "foo：bar：baz", expected: "bar：baz" },
+      { query: "foo:bar", text: "foo:bar:baz", expected: null },
+      { query: "service:order-db", text: "告警：service:order-db 延迟", expected: "service:order-db" },
+      { query: "service:order-db", text: "路径／service:order-db", expected: "service:order-db" },
+      { query: "service:order-db", text: "xservice:order-db", expected: null },
+      { query: "service:order-db", text: "service:order-db-v2", expected: null },
+      // Pure hyphen (`order-db`, `agent-worker`)
+      { query: "order-db", text: "service:order-db", expected: "order-db" },
+      { query: "order-db", text: "路径／order-db", expected: "order-db" },
+      { query: "order-db", text: "告警：order-db", expected: "order-db" },
+      { query: "order-db", text: "order-db_backup", expected: "order-db" },
+      { query: "order-db", text: "-order-db", expected: null },
+      { query: "order-db", text: "order-db-v2", expected: null },
+      { query: "order-db", text: "xorder-db", expected: null },
+    ];
+
+    for (const tc of shortCases) {
+      const concept = parseSearchQuery(tc.query).concepts[0]!;
+      expect(
+        concept.matchText(tc.text),
+        `matchText("${tc.query}" vs "${tc.text}")`,
+      ).toBe(tc.expected !== null);
+      expect(
+        extractHighlight(tc.query, tc.text),
+        `highlight("${tc.query}" vs "${tc.text}")`,
+      ).toBe(tc.expected);
+    }
+
+    // 9b. Every identifier concept populates prefilterTerms with its longest ASCII alphanumeric subtoken
+    expect(parseSearchQuery("foo/bar").concepts[0]!.prefilterTerms).toEqual(["foo"]);
+    expect(parseSearchQuery("/baz/qux").concepts[0]!.prefilterTerms).toEqual(["baz"]);
+    expect(parseSearchQuery("redis:6380").concepts[0]!.prefilterTerms).toEqual(["redis"]);
+    expect(parseSearchQuery("order-db").concepts[0]!.prefilterTerms).toEqual(["order"]);
+    expect(parseSearchQuery("repo:org/name").concepts[0]!.prefilterTerms).toEqual(["repo"]);
+
+    // 9c. Query-side segmentation fixes (all 6 required queries + variants)
+    const segCases: Array<[string, string[]]> = [
+      ["repo：org／name", ["repo:org/name"]],
+      ["repo:org/name", ["repo:org/name"]],
+      ["地址／redis:6380", ["地址", "redis:6380"]],
+      ["地址／redis：6380", ["地址", "redis:6380"]],
+      ["DBA：redis：6381", ["DBA", "redis:6381"]],
+      ["DBA：redis:6381", ["DBA", "redis:6381"]],
+      ["目录：／baz／qux", ["目录", "/baz/qux"]],
+      ["路径 foo／bar", ["路径", "foo/bar"]],
+      ["地址 redis：6379", ["地址", "redis:6379"]],
+      ["路径／foo/bar", ["路径", "/foo/bar"]],
+      ["地址／repo:org/name", ["地址", "repo:org/name"]],
+      ["DBA：repo：org／name", ["DBA", "repo:org/name"]],
+    ];
+    for (const [q, expectedRaws] of segCases) {
+      expect(
+        parseSearchQuery(q).concepts.map((c) => c.raw),
+        `parseSearchQuery("${q}")`,
+      ).toEqual(expectedRaws);
+    }
+
+    // 9d. End-to-end SeaEngine tests: repo：org／name isolation, 地址／redis:6380, and ALL 7 long-body cases
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-mind-cycle2-fts-"),
+      enableVector: false,
+    });
+    engines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "Cycle2FtsOrg",
+      policy: "open",
+    });
+    const realm = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "fts",
+      name: "FTS",
+    });
+
+    // Query-side parity: repo：org／name MUST NOT match a record containing only `org/name`
+    const recOnlyOrgName = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Mirror path org/name without repo prefix",
+    });
+    const recRepoOrgName = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "仓库：repo：org／name 同步任务",
+    });
+    const qRepoFw = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realm.id,
+      query: "repo：org／name",
+    });
+    expect(qRepoFw.items.map((i) => i.id)).toEqual([recRepoOrgName.id]);
+    expect(qRepoFw.items.some((i) => i.id === recOnlyOrgName.id)).toBe(false);
+
+    // Sol Finding 4 E2E: `redis:6380` hits `地址／redis:6380`
+    const recSlashRedis = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "地址／redis:6380 连接池告警",
+    });
+    const qRedisSlash = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realm.id,
+      query: "redis:6380",
+    });
+    expect(qRedisSlash.items.map((i) => i.id)).toEqual([recSlashRedis.id]);
+
+    // 7 long-body full-text identifier span cases (>2000 / >6000 chars)
+    // Guarantee every prefix ends with a space so only the intended slash seam touches `foo/bar`.
+    const padSpaced = (len: number): string =>
+      len <= 0 ? "" : `${"x ".repeat(Math.ceil(len / 2)).slice(0, len - 1)} `;
+    const tail = ` ${padSpaced(1200)}`;
+
+    // 1) foo／bar at offset 6050 -> HIT
+    const recLongFwSlash = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long fullwidth slash doc",
+      payload: { body: `${padSpaced(6050)}foo／bar${tail}` },
+    });
+    // 2) redis：6379 at offset 6050 -> HIT
+    const recLongFwColon = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long fullwidth colon doc",
+      payload: { body: `${padSpaced(6050)}redis：6379${tail}` },
+    });
+    // 3) foo/bar／deep with foo/bar at offset 1993 (／ at exact 2000 right seam) -> REJECT
+    const recSeam1993 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long seam 1993 negative",
+      payload: { body: `${padSpaced(1993)}foo/bar／deep${tail}` },
+    });
+    // 4) foo/bar／deep with foo/bar at offset 1992 (／ at 1999, deep at 2000) -> REJECT
+    const recSeam1992 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long seam 1992 negative",
+      payload: { body: `${padSpaced(1992)}foo/bar／deep${tail}` },
+    });
+    // 5) a／foo/bar with foo/bar at offset 1000 (／ at 999 left seam) -> REJECT
+    const recSeam1000 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long seam 1000 negative",
+      payload: { body: `${padSpaced(998)}a／foo/bar${tail}` },
+    });
+    // 6a) ／foo/bar with ／ at offset 998 (foo/bar at 999) -> REJECT
+    const recSeam999 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long seam 999 negative",
+      payload: { body: `${padSpaced(998)}／foo/bar${tail}` },
+    });
+    // 6b) ／foo/bar with ／ at offset 999 (foo/bar at 1000) -> REJECT
+    const recSeam999b = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long seam 999b negative",
+      payload: { body: `${padSpaced(999)}／foo/bar${tail}` },
+    });
+    // 7) Valid controls: foo/bar at offset 1993 followed by space, and foo/bar at 6050 -> HIT
+    const recControl1993 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long valid control 1993",
+      payload: { body: `${padSpaced(1993)}foo/bar ${tail}` },
+    });
+    const recControl6050 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: realm.id,
+      kind: "finding",
+      title: "Long valid control 6050",
+      payload: { body: `${padSpaced(6050)}foo/bar ${tail}` },
+    });
+    // Also verify seabed long-body path seam rejection + 6000+ recall
+    const seaLongHit = await engine.ledger.captureSeabed({
+      actor: agentWorker,
+      viewerRealmId: realm.id,
+      kind: "evidence",
+      text: `${padSpaced(6100)}foo／bar${tail}`,
+    });
+    const seaSeamReject = await engine.ledger.captureSeabed({
+      actor: agentWorker,
+      viewerRealmId: realm.id,
+      kind: "evidence",
+      text: `${padSpaced(999)}／foo/bar${tail}`,
+    });
+
+    const longFooBar = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realm.id,
+      query: "foo/bar",
+      limit: 20,
+    });
+    const fooBarIds = new Set(longFooBar.items.map((i) => i.id));
+    expect(fooBarIds).toEqual(
+      new Set([
+        recLongFwSlash.id,
+        recControl1993.id,
+        recControl6050.id,
+        seaLongHit.id,
+      ]),
+    );
+    expect(fooBarIds.has(recSeam1993.id)).toBe(false);
+    expect(fooBarIds.has(recSeam1992.id)).toBe(false);
+    expect(fooBarIds.has(recSeam1000.id)).toBe(false);
+    expect(fooBarIds.has(recSeam999.id)).toBe(false);
+    expect(fooBarIds.has(recSeam999b.id)).toBe(false);
+    expect(fooBarIds.has(seaSeamReject.id)).toBe(false);
+
+    const longRedis = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: realm.id,
+      query: "redis:6379",
+      limit: 20,
+    });
+    expect(longRedis.items.map((i) => i.id)).toEqual([recLongFwColon.id]);
+    expect(longRedis.items[0]!.snippet).toContain("redis：6379");
   });
 });

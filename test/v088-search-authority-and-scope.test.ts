@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { DatabaseSync } from "node:sqlite";
+import { marked } from "marked";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createMindEngine,
@@ -13,6 +15,7 @@ import {
   LocalMindSurface,
   parseSearchQuery,
   type Actor,
+  type EmbedderPort,
   type MindEngine,
   type Principal,
 } from "../src/index.js";
@@ -759,7 +762,10 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       query: "发布检查",
       limit: 4,
     });
-    expect(res.totalMatched).toBe(521);
+    expect(res.totalMatched).toBe(501);
+    expect(res.resultsCapped).toBe(true);
+    expect(res.walkableCount).toBe(501);
+    expect(res.candidateBound).toBe(521);
     expect(res.items.length).toBe(4);
     expect(res.items[0]?.id).toBe(lowTfRule.id);
 
@@ -1425,14 +1431,17 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       occurredAt: "2026-11-29T10:00:00.000Z",
     });
 
-    // Page 1 verifies totalMatched=521 and rule #1
+    // Page 1 verifies verified walkable totalMatched=501, candidateBound=521, and rule #1
     const firstCapPage = await engineB.sea.search({
       actor: agentWorker,
       viewerRealmId: rootB.id,
       query: "边界分页",
       limit: 4,
     });
-    expect(firstCapPage.totalMatched).toBe(521);
+    expect(firstCapPage.totalMatched).toBe(501);
+    expect(firstCapPage.resultsCapped).toBe(true);
+    expect(firstCapPage.walkableCount).toBe(501);
+    expect(firstCapPage.candidateBound).toBe(521);
     expect(firstCapPage.items[0]?.id).toBe(lowTfRuleB.id);
     expect(firstCapPage.nextCursor).toBe("4");
 
@@ -1451,7 +1460,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
         limit: 10,
         cursor: bCursor,
       });
-      expect(p.totalMatched).toBe(521);
+      expect(p.totalMatched).toBe(501);
+      expect(p.candidateBound).toBe(521);
       boundaryIds.push(...p.items.map((it) => it.id));
       bLastCursor = p.nextCursor;
       if (p.nextCursor === null) break;
@@ -1472,7 +1482,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       limit: 10,
       cursor: "496",
     });
-    expect(finalJump.totalMatched).toBe(521);
+    expect(finalJump.totalMatched).toBe(501);
+    expect(finalJump.candidateBound).toBe(521);
     expect(finalJump.items).toHaveLength(5);
     expect(finalJump.nextCursor).toBeNull();
 
@@ -1484,7 +1495,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       limit: 10,
       cursor: "501",
     });
-    expect(pastCap.totalMatched).toBe(521);
+    expect(pastCap.totalMatched).toBe(501);
+    expect(pastCap.candidateBound).toBe(521);
     expect(pastCap.items).toHaveLength(0);
     expect(pastCap.nextCursor).toBeNull();
   }, 25_000);
@@ -1991,4 +2003,406 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       expect(Math.floor(it.score / 1000)).toBe(3);
     }
   });
+
+  it("18. Cycle-2 capped search 3-state honesty, vector Top-K cap without fabricated candidateBound, and lossless search replay via marked-rendered fenced sh block", async () => {
+    // 18a. 3-state empty/cursor honesty (uncapped empty vs capped empty vs cursor past end)
+    const engine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t18-"),
+      enableVector: false,
+    });
+    openEngines.push(engine);
+    const { org, rootRealm } = engine.ledger.createOrg({
+      name: "Cycle2HonestyOrg",
+      policy: "tree",
+    });
+    const capRealm = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "cap",
+      name: "Cap",
+    });
+
+    // State 1: uncapped empty
+    const emptyUncapped = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      query: "nonexistentneedle999",
+      in: "/cap",
+    });
+    expect(emptyUncapped.totalMatched).toBe(0);
+    expect(emptyUncapped.resultsCapped).toBeUndefined();
+    expect(emptyUncapped.message).toContain(
+      "No matching entries found in searched scope",
+    );
+    const emptyUncappedMd = formatSearchMarkdown(emptyUncapped);
+    expect(emptyUncappedMd).toContain("_(no matches)_");
+
+    // State 2: capped empty (500 JS-rejected `agent-worker-bridge` + 1 real `agent-worker`)
+    for (let i = 0; i < 500; i += 1) {
+      await engine.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: capRealm.id,
+        kind: "finding",
+        title: `Noise ${i} agent-worker-bridge`,
+      });
+    }
+    const realObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      kind: "service",
+      name: "real-worker",
+    });
+    await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      kind: "finding",
+      title: "Real agent-worker target beyond scan cap",
+      objectIds: [realObj.id],
+    });
+
+    const cappedEmpty = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      query: "agent-worker",
+      in: "/cap",
+    });
+    expect(cappedEmpty.totalMatched).toBe(0);
+    expect(cappedEmpty.resultsCapped).toBe(true);
+    expect(cappedEmpty.walkableCount).toBe(0);
+    expect(cappedEmpty.candidateBound).toBe(1);
+    expect(cappedEmpty.message).toContain(
+      "No verified matches within the scanned candidates in searched scope",
+    );
+    expect(cappedEmpty.message).not.toContain("No matching entries found");
+    const cappedEmptyMd = formatSearchMarkdown(cappedEmpty);
+    expect(cappedEmptyMd).toContain("_(no verified matches within scan cap)_");
+    expect(cappedEmptyMd).not.toContain("_(no matches)_");
+    expect(cappedEmptyMd).toContain("candidate bound: 1");
+
+    // Narrowing with --about finds the real entry, and cursor past end reports State 3
+    const narrowedHit = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      query: "agent-worker",
+      in: "/cap",
+      about: "service:real-worker",
+    });
+    expect(narrowedHit.totalMatched).toBe(1);
+    expect(narrowedHit.items).toHaveLength(1);
+
+    const pastCursor = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      query: "agent-worker",
+      in: "/cap",
+      about: "service:real-worker",
+      cursor: "5",
+    });
+    expect(pastCursor.totalMatched).toBe(1);
+    expect(pastCursor.items).toEqual([]);
+    expect(pastCursor.message).toBe("No more results at this cursor.");
+    const pastCursorMd = formatSearchMarkdown(pastCursor);
+    expect(pastCursorMd).toContain("_(no more results at this cursor)_");
+    expect(pastCursorMd).not.toContain("_(no matches)_");
+
+    // 18b. Vector Top-K capping (501 vectors) sets resultsCapped=true, OMITS candidateBound, and renders honest footer
+    const uniformEmbedder: EmbedderPort = {
+      dimensions: 4,
+      configured: true,
+      async embed(): Promise<Float32Array | null> {
+        return new Float32Array([1, 0, 0, 0]);
+      },
+      async embedBatch(texts: string[]): Promise<Array<Float32Array | null>> {
+        return texts.map(() => new Float32Array([1, 0, 0, 0]));
+      },
+    };
+    const vecEngine = await createMindEngine({
+      homeDir: makeTempDir("meru-v088-t18-vec-"),
+      embedder: uniformEmbedder,
+      vectorDimensions: 4,
+    });
+    openEngines.push(vecEngine);
+    const { rootRealm: vecRoot } = vecEngine.ledger.createOrg({
+      name: "VecCapOrg",
+      policy: "open",
+    });
+    for (let i = 0; i < 501; i += 1) {
+      await vecEngine.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: vecRoot.id,
+        kind: "finding",
+        title: `Semantic document number ${i}`,
+      });
+    }
+    let syncRes = await vecEngine.sea.syncEmbeddings({ batchSize: 200 });
+    while (syncRes.remaining > 0) {
+      syncRes = await vecEngine.sea.syncEmbeddings({ batchSize: 200 });
+    }
+    const vecRes = await vecEngine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: vecRoot.id,
+      query: "unrelatedsemanticprobe",
+      limit: 5,
+    });
+    expect(vecRes.vectorUsed).toBe(true);
+    expect(vecRes.totalMatched).toBe(500);
+    expect(vecRes.resultsCapped).toBe(true);
+    expect(vecRes.walkableCount).toBe(500);
+    expect(vecRes.candidateBound).toBeUndefined();
+    expect("candidateBound" in vecRes).toBe(false);
+    const vecMd = formatSearchMarkdown(vecRes);
+    expect(vecMd).toContain(
+      "Results capped at 500 walkable match(es) (additional unverified candidates may exist beyond scan cap); narrow with --in, --about, or --kind.",
+    );
+    expect(vecMd).not.toContain("candidate bound:");
+
+    // 18c. Lossless Search Replay: exact inSelector & aboutSelector, marked HTML rendering, dynamic fence, NUL/surrogate guard, bash + zsh replay
+    const replayRealm = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "replay",
+      name: "Replay",
+    });
+    const viewerMountRealm = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: rootRealm.id,
+      slug: "viewer-mnt",
+      name: "ViewerMnt",
+    });
+    engine.ledger.mountRealm({
+      actor: humanAlice,
+      viewerRealmId: viewerMountRealm.id,
+      targetRealmId: replayRealm.id,
+      scope: "all",
+    });
+
+    // Helper: render Markdown through real `marked` and decode the `<code class="language-sh">` command text
+    const extractMarkedShellCmd = (md: string): string => {
+      const html = marked.parse(md, { async: false }) as string;
+      const m = /<pre><code class="language-sh">([\s\S]*?)<\/code><\/pre>/.exec(html);
+      expect(m, `Expected fenced sh block in HTML:\n${html}`).not.toBeNull();
+      return m![1]!
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .trimEnd();
+    };
+
+    const parseShellArgv = (shell: "bash" | "zsh", cmd: string): string[] => {
+      const invoked = cmd.replace(
+        /^meru-mind\b/,
+        `node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' --`,
+      );
+      const run = spawnSync(shell, ["-c", invoked], { encoding: "utf8" });
+      expect(run.status, `${shell} failed on: ${cmd}\n${run.stderr}`).toBe(0);
+      return JSON.parse(run.stdout) as string[];
+    };
+
+    // Case 1 (Sol Finding 5): `thing:Billing` with sibling lowercase `thing:billing` object
+    const lowerObj = engine.objects.createObject({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "thing",
+      name: "billing",
+    });
+    expect(lowerObj.id).toBeTruthy();
+    const upperThing = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "thing",
+      title: "Upper Billing Anchor",
+      externalRef: "Billing",
+    });
+    const bill1 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "finding",
+      title: "needle a'b billing finding one",
+      thingId: upperThing.id,
+    });
+    const bill2 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "finding",
+      title: "needle a'b billing finding two",
+      thingId: upperThing.id,
+    });
+
+    const billPage1 = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      in: replayRealm.id,
+      about: "thing:Billing",
+      query: "needle a'b",
+      limit: 1,
+    });
+    expect(billPage1.totalMatched).toBe(2);
+    expect(billPage1.in).toBe("/replay");
+    expect(billPage1.inSelector).toBe(replayRealm.id);
+    expect(billPage1.about).toBe("thing:billing");
+    expect(billPage1.aboutSelector).toBe("thing:Billing");
+    expect(billPage1.nextCursor).toBe("1");
+
+    const billMd = formatSearchMarkdown(billPage1);
+    const billCmd = extractMarkedShellCmd(billMd);
+    expect(billCmd).toContain(`--in ${replayRealm.id}`);
+    expect(billCmd).toContain("--about thing:Billing");
+    expect(billCmd).toContain("-- 'needle a'\\''b'");
+
+    for (const sh of ["bash", "zsh"] as const) {
+      const argv = parseShellArgv(sh, billCmd);
+      expect(argv).toEqual([
+        "search",
+        "--in",
+        replayRealm.id,
+        "--about",
+        "thing:Billing",
+        "--limit",
+        "1",
+        "--cursor",
+        "1",
+        "--",
+        "needle a'b",
+      ]);
+      const page2 = await engine.sea.search({
+        actor: humanAlice,
+        viewerRealmId: replayRealm.id,
+        in: argv[2],
+        about: argv[4],
+        limit: Number(argv[6]),
+        cursor: argv[8],
+        query: argv[10]!,
+      });
+      expect(page2.totalMatched).toBe(2);
+      expect(page2.items).toHaveLength(1);
+      expect(page2.items[0]!.id).not.toBe(billPage1.items[0]!.id);
+      expect([bill1.id, bill2.id]).toContain(page2.items[0]!.id);
+    }
+
+    // Case 2: `@obj/<encoded-id>`, ZWSP tag `--about`, and hostile Markdown queries (`*demo*`, triple backticks)
+    const legacyObjId = "legacy/obj%id";
+    engine.db.rawDb
+      .prepare(
+        `INSERT INTO objects (id, org_id, parent_object_id, realm_id, kind, name, scope, created_at)
+         VALUES (?, ?, NULL, ?, 'service', 'legacy-enc', NULL, ?)`,
+      )
+      .run(legacyObjId, org.id, replayRealm.id, "2026-12-10T00:00:00.000Z");
+    const enc1 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "finding",
+      title: "First *demo* ```fence``` entry",
+      objectIds: [legacyObjId],
+    });
+    const enc2 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "finding",
+      title: "Second *demo* ```fence``` entry",
+      objectIds: [legacyObjId],
+    });
+    const encodedSelector = `@obj/${encodeURIComponent(legacyObjId)}`;
+    const encPage1 = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      about: encodedSelector,
+      query: "*demo* ```fence```",
+      limit: 1,
+    });
+    expect(encPage1.totalMatched).toBe(2);
+    expect(encPage1.aboutSelector).toBe(encodedSelector);
+    const encMd = formatSearchMarkdown(encPage1);
+    expect(encMd).toContain("````sh\n");
+    const encCmd = extractMarkedShellCmd(encMd);
+    for (const sh of ["bash", "zsh"] as const) {
+      const argv = parseShellArgv(sh, encCmd);
+      expect(argv).toEqual([
+        "search",
+        "--about",
+        encodedSelector,
+        "--limit",
+        "1",
+        "--cursor",
+        "1",
+        "--",
+        "*demo* ```fence```",
+      ]);
+      const page2 = await engine.sea.search({
+        actor: humanAlice,
+        viewerRealmId: replayRealm.id,
+        about: argv[2],
+        limit: Number(argv[4]),
+        cursor: argv[6],
+        query: argv[8]!,
+      });
+      expect(page2.totalMatched).toBe(2);
+      expect([enc1.id, enc2.id]).toContain(page2.items[0]!.id);
+      expect(page2.items[0]!.id).not.toBe(encPage1.items[0]!.id);
+    }
+
+    // Case 3: ZWSP in `--about` tag is preserved losslessly across marked + bash/zsh replay
+    const zwTag = "tag:Alpha\u200bWidget";
+    const zwRec1 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "finding",
+      title: "ZW tag replay item one",
+      resourceTags: [zwTag],
+    });
+    const zwRec2 = await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      kind: "finding",
+      title: "ZW tag replay item two",
+      resourceTags: [zwTag],
+    });
+    const zwTagPage1 = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: replayRealm.id,
+      about: zwTag,
+      query: "ZW tag replay",
+      limit: 1,
+    });
+    expect(zwTagPage1.totalMatched).toBe(2);
+    const zwTagCmd = extractMarkedShellCmd(formatSearchMarkdown(zwTagPage1));
+    expect(zwTagCmd).toContain("$'tag:Alpha\\xe2\\x80\\x8bWidget'");
+    for (const sh of ["bash", "zsh"] as const) {
+      const argv = parseShellArgv(sh, zwTagCmd);
+      expect(argv[2]).toBe(zwTag);
+      const page2 = await engine.sea.search({
+        actor: humanAlice,
+        viewerRealmId: replayRealm.id,
+        about: argv[2],
+        limit: Number(argv[4]),
+        cursor: argv[6],
+        query: argv[8]!,
+      });
+      expect(page2.totalMatched).toBe(2);
+      expect([zwRec1.id, zwRec2.id]).toContain(page2.items[0]!.id);
+      expect(page2.items[0]!.id).not.toBe(zwTagPage1.items[0]!.id);
+    }
+
+    // Case 4: Non-representable NUL or lone UTF-16 surrogate omits shell fence and emits explicit API/MCP note
+    for (const badInput of [
+      { label: "NUL query", patch: { query: "bad\u0000query" } },
+      { label: "lone high surrogate", patch: { query: "bad\uD800query" } },
+      { label: "lone low surrogate", patch: { aboutSelector: "tag:bad\uDC00tag" } },
+    ]) {
+      const unrepMd = formatSearchMarkdown({
+        ...billPage1,
+        ...badInput.patch,
+        omittedCount: 1,
+        nextCursor: "1",
+      });
+      expect(unrepMd, badInput.label).toContain(
+        "... and 1 more (next cursor: `1`; CLI replay unavailable for NUL or lone-surrogate input; pass cursor via API/MCP; inspect: `meru-mind show <id>`)",
+      );
+      expect(unrepMd, badInput.label).not.toContain("```sh");
+    }
+  }, 30_000);
 });

@@ -12,6 +12,11 @@ import {
 } from "../types.js";
 import type { MindPulseStore, PulseKeyInput } from "./pulse.js";
 import { sanitizeObservedActivity } from "./pulse.js";
+import {
+  containsPrivateAssetRef,
+  isCredentialLikeText,
+  stripPrivateAssetRefs,
+} from "./pulse-action.js";
 import { extractDeterministicKeysFromText } from "./pulse-keys.js";
 
 export interface LivePulseSessionContext {
@@ -50,6 +55,7 @@ export function withLivePulse(
     targetRef?: string | null;
     opaqueTargetId?: string | null;
     updateCursor?: boolean;
+    authorizedDescendantSeabed?: boolean;
   }): void => {
     if (ctx.principal.noPulse === true) return;
     try {
@@ -66,12 +72,21 @@ export function withLivePulse(
         targetRef: opts?.targetRef ?? null,
         opaqueTargetId: opts?.opaqueTargetId ?? null,
         updateCursor: opts?.updateCursor === true,
+        authorizedDescendantSeabed: opts?.authorizedDescendantSeabed === true,
         revalidating: ctx.pulseRevalidate === true,
         pulseNote: ctx.pulseNote ?? null,
       });
     } catch {
       // Never allow ephemeral telemetry failures to disrupt committed reads/writes
     }
+  };
+
+  const extractSafeLedgerKeysFromText = (text: string): string[] => {
+    if (!text) return [];
+    const scrubbed = stripPrivateAssetRefs(text);
+    return extractDeterministicKeysFromText(scrubbed).filter(
+      (k) => !containsPrivateAssetRef(k),
+    );
   };
 
   const isPublicOrInternal = (sensitivity?: string | null): boolean =>
@@ -260,7 +275,10 @@ export function withLivePulse(
           }
         }
         for (const tag of linkedTags) {
-          if (!blockedTags.has(tag.toLowerCase())) {
+          if (
+            !blockedTags.has(tag.toLowerCase()) &&
+            !containsPrivateAssetRef(tag)
+          ) {
             keys.push(tag);
           }
         }
@@ -270,7 +288,7 @@ export function withLivePulse(
     }
 
     if (sanitizeObservedActivity(record.title) !== null) {
-      keys.push(...extractDeterministicKeysFromText(record.title));
+      keys.push(...extractSafeLedgerKeysFromText(record.title));
     }
     return keys;
   };
@@ -359,15 +377,16 @@ export function withLivePulse(
         const entry = out.entry;
         if (entry.kind === "record") {
           const safe = isPublicOrInternal(entry.record.sensitivity);
+          const recordKeys =
+            safe && sanitizeObservedActivity(entry.record.title) !== null
+              ? extractSafeLedgerKeysFromText(entry.record.title)
+              : [];
           safeObserve({
             realmId: entry.record.realmId,
             action: safe
               ? { op: "read_entry", title: entry.record.title }
               : { op: "read_entry" },
-            keys:
-              safe && sanitizeObservedActivity(entry.record.title) !== null
-                ? extractDeterministicKeysFromText(entry.record.title)
-                : undefined,
+            keys: recordKeys.length > 0 ? recordKeys : undefined,
             targetRef: safe ? entry.record.id : undefined,
             opaqueTargetId: !safe ? entry.record.id : undefined,
             updateCursor: true,
@@ -382,6 +401,7 @@ export function withLivePulse(
             targetRef: safe ? entry.seabed.id : undefined,
             opaqueTargetId: !safe ? entry.seabed.id : undefined,
             updateCursor: true,
+            authorizedDescendantSeabed: true,
           });
         } else if (entry.kind === "distillation") {
           safeObserve({
@@ -457,7 +477,19 @@ export function withLivePulse(
       // search terms are NEVER published org-wide.
       const suppressQuery =
         isHuman || (org?.policy === "tree" && targetIsRoot);
+      const rawQuery = typeof params.query === "string" ? params.query : "";
       if (suppressQuery) {
+        safeObserve({
+          realmId: targetRealmId,
+          realmRef: targetRealmId ? null : targetRealmRef,
+          action: { op: "search" },
+        });
+      } else if (
+        !isCredentialLikeText(rawQuery) &&
+        containsPrivateAssetRef(rawQuery)
+      ) {
+        // Invariant P-3: suppress private seabed (`sea_*`) and drive (`file:*`) refs from
+        // ledger-visible search detail, summary, and keys while keeping the generic search event.
         safeObserve({
           realmId: targetRealmId,
           realmRef: targetRealmId ? null : targetRealmRef,
@@ -465,11 +497,14 @@ export function withLivePulse(
         });
       } else {
         const querySafe = sanitizeObservedActivity(params.query) !== null;
+        const searchKeys = querySafe
+          ? extractSafeLedgerKeysFromText(params.query)
+          : [];
         safeObserve({
           realmId: targetRealmId,
           realmRef: targetRealmId ? null : targetRealmRef,
           action: { op: "search", query: params.query },
-          keys: querySafe ? extractDeterministicKeysFromText(params.query) : undefined,
+          keys: searchKeys.length > 0 ? searchKeys : undefined,
         });
       }
       return out;

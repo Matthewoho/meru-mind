@@ -167,146 +167,170 @@ export class MindPump {
     about?: string;
     includeDescendantSeabed?: boolean;
   }): PumpPollResult {
-    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
-    const scope = this.refreshScopeIfNeeded(includeDescendantSeabed);
-    const currentGen = this.db.getChangeLogGeneration();
-    const topoVer = this.db.getTopologyVersion();
-    const sinceSeq = Math.max(0, Math.floor(params.sinceSeq));
-    const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
+    return this.db.readTransaction(() => {
+      const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
+      const scope = this.refreshScopeIfNeeded(includeDescendantSeabed);
+      const currentGen = this.db.getChangeLogGeneration();
+      const topoVer = this.db.getTopologyVersion();
+      const sinceSeq = Math.max(0, Math.floor(params.sinceSeq));
+      const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
 
-    if (params.generation !== undefined && params.generation !== currentGen) {
-      const latestSeq = this.db.getLatestVisibleChangeLogSeq({
-        orgId: this.principal.orgId,
-        ledgerRealmIds: scope.readableLedgerIds,
-        seabedRealmIds: scope.readableSeabedIds,
-        includeSecret: false,
-      });
-      return {
-        generation: currentGen,
-        topologyVersion: topoVer,
-        sinceSeq,
-        latestSeq,
-        resetRequired: true,
-        frames: [],
-      };
-    }
+      if (params.generation !== undefined && params.generation !== currentGen) {
+        const latestSeq = this.db.getLatestVisibleChangeLogSeq({
+          orgId: this.principal.orgId,
+          ledgerRealmIds: scope.readableLedgerIds,
+          seabedRealmIds: scope.readableSeabedIds,
+          includeSecret: false,
+        });
+        return {
+          generation: currentGen,
+          topologyVersion: topoVer,
+          sinceSeq,
+          latestSeq,
+          resetRequired: true,
+          frames: [],
+        };
+      }
 
-    const realms = this.db.listRealms();
-    const mounts = this.db.listMounts();
-    let filterRealmIds: string[] | undefined;
-    let effectiveLedgerIds = scope.readableLedgerIds;
-    let effectiveSeabedIds = scope.readableSeabedIds;
-    let effectiveDriveIds = scope.readableDriveIds;
-    let includeOrgLevel = true;
+      const realms = this.db.listRealms();
+      const mounts = this.db.listMounts();
+      let filterRealmIds: string[] | undefined;
+      let effectiveLedgerIds = scope.readableLedgerIds;
+      let effectiveSeabedIds = scope.readableSeabedIds;
+      let effectiveDriveIds = scope.readableDriveIds;
+      let includeOrgLevel = true;
 
-    if (params.realmRef?.trim()) {
-      const target = resolveVisibleRealm({
-        realms,
-        orgId: this.principal.orgId,
-        ref: params.realmRef.trim(),
-        scope,
-      });
-      const orgRealms = realms.filter((r) => r.orgId === this.principal.orgId);
-      const subtreeIds = [target.id, ...getDescendantIds(orgRealms, target.id)];
-      const subtreeSet = new Set(subtreeIds);
-      filterRealmIds = subtreeIds;
-      effectiveLedgerIds = scope.readableLedgerIds.filter((id) =>
-        subtreeSet.has(id),
-      );
-      effectiveSeabedIds = scope.readableSeabedIds.filter((id) =>
-        subtreeSet.has(id),
-      );
-      effectiveDriveIds = scope.readableDriveIds.filter((id) =>
-        subtreeSet.has(id),
-      );
-      includeOrgLevel = false;
-    }
+      if (params.realmRef?.trim()) {
+        const target = resolveVisibleRealm({
+          realms,
+          orgId: this.principal.orgId,
+          ref: params.realmRef.trim(),
+          scope,
+        });
+        const orgRealms = realms.filter((r) => r.orgId === this.principal.orgId);
+        const subtreeIds = [
+          target.id,
+          ...getDescendantIds(orgRealms, target.id),
+        ];
+        const subtreeSet = new Set(subtreeIds);
+        filterRealmIds = subtreeIds;
+        effectiveLedgerIds = scope.readableLedgerIds.filter((id) =>
+          subtreeSet.has(id),
+        );
+        effectiveSeabedIds = scope.readableSeabedIds.filter((id) =>
+          subtreeSet.has(id),
+        );
+        effectiveDriveIds = scope.readableDriveIds.filter((id) =>
+          subtreeSet.has(id),
+        );
+        includeOrgLevel = false;
+      }
 
-    const vis = createVisibilityHelpers({
-      db: this.db,
-      realms,
-      mounts,
-      actor: this.principal.actor,
-      viewerRealmId: this.principal.boundRealmId,
-      scope,
-      ledgerRealmIds: effectiveLedgerIds,
-      seabedRealmIds: effectiveSeabedIds,
-      includeDescendantSeabed,
-    });
-
-    let aboutFilter: ChangeLogAboutFilter | undefined;
-    if (params.about?.trim()) {
-      aboutFilter = resolveChangeAboutFilter({
+      const vis = createVisibilityHelpers({
         db: this.db,
         realms,
-        orgId: this.principal.orgId,
-        aboutRef: params.about.trim(),
-        scope,
-        vis,
-      });
-      includeOrgLevel = false;
-    }
-
-    const initialBatchSize = Math.min(500, Math.max(limit * 2, 100));
-    const collected: PumpChangeFrame[] = [];
-    let scanSeq = sinceSeq;
-    let resGen = currentGen;
-    let resTopoVer = topoVer;
-    let batchIndex = 0;
-
-    while (collected.length < limit) {
-      const batchSize = batchIndex === 0 ? initialBatchSize : 500;
-      batchIndex++;
-      const raw = this.db.listChangeLogForPump({
-        orgId: this.principal.orgId,
-        ledgerRealmIds: scope.readableLedgerIds,
-        seabedRealmIds: scope.readableSeabedIds,
-        driveRealmIds: scope.readableDriveIds,
-        sinceSeq: scanSeq,
-        limit: batchSize,
-        includeSecret: false,
-        filterRealmIds,
-        aboutFilter,
-      });
-      resGen = raw.generation;
-      resTopoVer = raw.topologyVersion;
-      if (raw.frames.length === 0) break;
-
-      const remaining = limit - collected.length;
-      const visibleBatch = filterVisibleChangeFrames({
-        db: this.db,
-        frames: raw.frames,
-        vis,
+        mounts,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
         scope,
         ledgerRealmIds: effectiveLedgerIds,
         seabedRealmIds: effectiveSeabedIds,
-        driveRealmIds: effectiveDriveIds,
-        includeOrgLevel,
-        includeSecret: false,
-        limit: remaining,
+        includeDescendantSeabed,
       });
-      collected.push(...visibleBatch);
 
-      const lastRawSeq = raw.frames[raw.frames.length - 1]!.seq;
-      if (lastRawSeq <= scanSeq || raw.frames.length < batchSize) {
-        break;
+      let aboutFilter: ChangeLogAboutFilter | undefined;
+      if (params.about?.trim()) {
+        aboutFilter = resolveChangeAboutFilter({
+          db: this.db,
+          realms,
+          orgId: this.principal.orgId,
+          aboutRef: params.about.trim(),
+          scope,
+          vis,
+        });
+        includeOrgLevel = false;
       }
-      scanSeq = lastRawSeq;
-    }
 
-    const latestSeq =
-      collected.length > 0
-        ? collected[collected.length - 1]!.seq
-        : sinceSeq;
+      const initialBatchSize = Math.min(500, Math.max(limit * 2, 100));
+      const collected: PumpChangeFrame[] = [];
+      let scanSeq = sinceSeq;
+      let resGen = currentGen;
+      let resTopoVer = topoVer;
+      let batchIndex = 0;
 
-    return {
-      generation: resGen,
-      topologyVersion: resTopoVer,
-      sinceSeq,
-      latestSeq: Math.max(latestSeq, sinceSeq),
-      resetRequired: false,
-      frames: collected,
-    };
+      while (collected.length < limit) {
+        const batchSize = batchIndex === 0 ? initialBatchSize : 500;
+        batchIndex++;
+        const raw = this.db.listChangeLogForPump({
+          orgId: this.principal.orgId,
+          ledgerRealmIds: scope.readableLedgerIds,
+          seabedRealmIds: scope.readableSeabedIds,
+          driveRealmIds: scope.readableDriveIds,
+          sinceSeq: scanSeq,
+          limit: batchSize,
+          includeSecret: false,
+          filterRealmIds,
+          aboutFilter,
+        });
+        if (
+          params.generation !== undefined &&
+          raw.generation !== params.generation
+        ) {
+          const latestSeq = this.db.getLatestVisibleChangeLogSeq({
+            orgId: this.principal.orgId,
+            ledgerRealmIds: scope.readableLedgerIds,
+            seabedRealmIds: scope.readableSeabedIds,
+            includeSecret: false,
+          });
+          return {
+            generation: raw.generation,
+            topologyVersion: raw.topologyVersion,
+            sinceSeq,
+            latestSeq,
+            resetRequired: true,
+            frames: [],
+          };
+        }
+        resGen = raw.generation;
+        resTopoVer = raw.topologyVersion;
+        if (raw.frames.length === 0) break;
+
+        const remaining = limit - collected.length;
+        const visibleBatch = filterVisibleChangeFrames({
+          db: this.db,
+          frames: raw.frames,
+          vis,
+          scope,
+          ledgerRealmIds: effectiveLedgerIds,
+          seabedRealmIds: effectiveSeabedIds,
+          driveRealmIds: effectiveDriveIds,
+          includeOrgLevel,
+          includeSecret: false,
+          limit: remaining,
+        });
+        collected.push(...visibleBatch);
+
+        const lastRawSeq = raw.frames[raw.frames.length - 1]!.seq;
+        if (lastRawSeq <= scanSeq || raw.frames.length < batchSize) {
+          break;
+        }
+        scanSeq = lastRawSeq;
+      }
+
+      const latestSeq =
+        collected.length > 0
+          ? collected[collected.length - 1]!.seq
+          : sinceSeq;
+
+      return {
+        generation: resGen,
+        topologyVersion: resTopoVer,
+        sinceSeq,
+        latestSeq: Math.max(latestSeq, sinceSeq),
+        resetRequired: false,
+        frames: collected,
+      };
+    });
   }
 
   /**

@@ -6,6 +6,7 @@ import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatLosslessShellArg,
   formatShellSafeArg,
   formatShellSafeObjectRef,
 } from "../engine/refs.js";
@@ -901,6 +902,15 @@ export function formatChangesMarkdown(res: ChangesResult): string {
     `# Changes (generation: ${res.generation}, sinceSeq: ${res.sinceSeq}, latestSeq: ${res.latestSeq})`,
     "",
   ];
+  if (res.resetRequired) {
+    lines.push(
+      `Reset required: requested generation/cursor is stale (current generation: ${res.generation}, latestSeq: ${res.latestSeq}). Re-read current state via show/ls before polling changes again.`,
+    );
+    if (res.entries.length === 0) {
+      return lines.join("\n");
+    }
+    lines.push("");
+  }
   if (res.entries.length === 0) {
     lines.push("_(no changes)_");
   } else {
@@ -924,7 +934,13 @@ export function formatRecallMarkdown(res: RecallResult): string {
     "",
   ];
   if (res.items.length === 0) {
-    lines.push("_(no matches)_");
+    lines.push(
+      res.totalMatched > 0
+        ? "_(no more results at this cursor)_"
+        : res.resultsCapped
+          ? "_(no verified matches within scan cap)_"
+          : "_(no matches)_",
+    );
   } else {
     for (const item of res.items) {
       const cls: BehaviorClass =
@@ -1567,8 +1583,12 @@ export function formatShowMarkdown(res: ShowResult): string {
     const metaParts: string[] = [`Kind: \`${c.kind}\``];
     if (c.object) metaParts.push(`ID: \`${c.object.id}\``);
     if (c.realmPath) metaParts.push(`Realm: \`${c.realmPath}\``);
+    const rawBreakdown =
+      c.counts.raw !== undefined && c.counts.raw > 0
+        ? `records=${c.counts.records ?? Math.max(0, c.counts.total - c.counts.raw)}, raw=${c.counts.raw}; `
+        : "";
     metaParts.push(
-      `Entries: total=${c.counts.total} (object=${c.counts.viaObject}, tag=${c.counts.viaTag}, thing=${c.counts.viaThing})`,
+      `Entries: total=${c.counts.total} (${rawBreakdown}object=${c.counts.viaObject}, tag=${c.counts.viaTag}, thing=${c.counts.viaThing})`,
     );
     const safeShellRef = formatShellSafeObjectRef(c.ref, c.object?.id);
     if (c.unfiledMentionsCount && c.unfiledMentionsCount > 0) {
@@ -1726,6 +1746,76 @@ export function formatShowMarkdown(res: ShowResult): string {
   return sections.join("\n");
 }
 
+const NON_REPRESENTABLE_SHELL_CHAR_RE =
+  /\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function hasNonRepresentableShellChar(value: string): boolean {
+  return NON_REPRESENTABLE_SHELL_CHAR_RE.test(value);
+}
+
+function buildSearchNextPageCommand(
+  res: SearchResult,
+  nextCursor: string,
+): string | null {
+  const inArg = res.inSelector ?? res.in;
+  const aboutArg = res.aboutSelector ?? res.about;
+  const dynamicArgs = [
+    inArg,
+    aboutArg,
+    res.kind,
+    res.since,
+    res.until,
+    res.query,
+    nextCursor,
+  ];
+  for (const arg of dynamicArgs) {
+    if (arg !== undefined && hasNonRepresentableShellChar(arg)) {
+      return null;
+    }
+  }
+  const parts: string[] = ["meru-mind", "search"];
+  if (inArg) {
+    parts.push("--in", formatLosslessShellArg(inArg));
+  }
+  if (aboutArg) {
+    parts.push("--about", formatLosslessShellArg(aboutArg));
+  }
+  if (res.kind) {
+    parts.push("--kind", formatLosslessShellArg(res.kind));
+  }
+  if (res.since) {
+    parts.push("--since", formatLosslessShellArg(res.since));
+  }
+  if (res.until) {
+    parts.push("--until", formatLosslessShellArg(res.until));
+  }
+  if (res.history) {
+    parts.push("--history");
+  }
+  if (res.includeDescendantSeabed) {
+    parts.push("--include-descendant-seabed");
+  }
+  if (res.limit !== undefined) {
+    parts.push("--limit", formatLosslessShellArg(String(res.limit)));
+  }
+  parts.push("--cursor", formatLosslessShellArg(nextCursor));
+  parts.push("--", formatLosslessShellArg(res.query));
+  return parts.join(" ");
+}
+
+function formatCappedSearchFooter(res: SearchResult, fallbackWalkable: number): string {
+  const walkable = res.walkableCount ?? fallbackWalkable;
+  if (res.candidateBound === undefined) {
+    return `Results capped at ${walkable} walkable match(es) (additional unverified candidates may exist beyond scan cap); narrow with --in, --about, or --kind.`;
+  }
+  const bound = Math.max(walkable, res.candidateBound);
+  const unverified = Math.max(0, bound - walkable);
+  if (unverified > 0) {
+    return `Results capped at ${walkable} walkable match(es) (up to ${unverified} unverified candidate(s) beyond scan cap; candidate bound: ${bound}); narrow with --in, --about, or --kind.`;
+  }
+  return `Results capped at ${walkable} walkable match(es) (candidate bound: ${bound}); narrow with --in, --about, or --kind.`;
+}
+
 export function formatSearchMarkdown(res: SearchResult): string {
   const scopeParts: string[] = [];
   if (res.in) scopeParts.push(`in=\`${res.in}\``);
@@ -1756,7 +1846,19 @@ export function formatSearchMarkdown(res: SearchResult): string {
   }
   let anyTruncated = false;
   if (res.items.length === 0) {
-    lines.push("_(no matches)_");
+    lines.push(
+      res.totalMatched > 0
+        ? "_(no more results at this cursor)_"
+        : res.resultsCapped
+          ? "_(no verified matches within scan cap)_"
+          : "_(no matches)_",
+    );
+    if (res.message) {
+      lines.push("", res.message);
+    }
+    if (res.resultsCapped && !res.nextCursor) {
+      lines.push("", formatCappedSearchFooter(res, 0));
+    }
   } else {
     for (const item of res.items) {
       const cls: BehaviorClass =
@@ -1815,12 +1917,34 @@ export function formatSearchMarkdown(res: SearchResult): string {
         lines.push(matchedAttLine);
       }
     }
+    let emittedNextCodeFence = false;
     if (res.omittedCount > 0 && res.nextCursor) {
-      lines.push(
-        `... and ${res.omittedCount} more (next page: meru-mind search "${res.query}" --cursor ${res.nextCursor}; inspect: meru-mind show <id>)`,
-      );
+      const nextCmd = buildSearchNextPageCommand(res, res.nextCursor);
+      if (nextCmd === null) {
+        lines.push(
+          `... and ${res.omittedCount} more (next cursor: \`${res.nextCursor}\`; CLI replay unavailable for NUL or lone-surrogate input; pass cursor via API/MCP; inspect: \`meru-mind show <id>\`)`,
+        );
+      } else {
+        lines.push(
+          `... and ${res.omittedCount} more (next page below; inspect: \`meru-mind show <id>\`)`,
+          "",
+          formatSafeMarkdownCodeFence(nextCmd, "sh"),
+        );
+        emittedNextCodeFence = true;
+      }
+    }
+    if (res.resultsCapped) {
+      if (emittedNextCodeFence) {
+        lines.push("");
+        emittedNextCodeFence = false;
+      }
+      lines.push(formatCappedSearchFooter(res, res.items.length));
     }
     if (anyTruncated) {
+      if (emittedNextCodeFence) {
+        lines.push("");
+        emittedNextCodeFence = false;
+      }
       lines.push(
         `Hits marked [shown/total chars] are excerpts. Inspect full entry: meru-mind show <id> --around "<query>"`,
       );

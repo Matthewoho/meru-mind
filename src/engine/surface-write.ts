@@ -164,6 +164,27 @@ export function parseStrictAboutEnv(
 }
 
 /**
+ * Shared CLI parser for `--occurred-at` across local (`src/cli.ts`) and remote (`src/cli-remote.ts`) CLIs.
+ * - Omitted (`undefined`) -> `undefined` (ledger defaults to current timestamp)
+ * - Empty/whitespace, `"none"`, or `"null"` (trimmed, case-insensitive) -> `null` (explicitly undated)
+ * - Any other non-empty value -> trimmed string (validated downstream as ISO timestamp)
+ */
+export function parseOccurredAtFlag(
+  raw: string | undefined,
+): string | null | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.toLowerCase() === "none" ||
+    trimmed.toLowerCase() === "null"
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
  * Pre-routing zero-side-effect strict `--about` validator (v0.8.2 C7 / v0.8.13).
  * MUST be invoked strictly BEFORE `resolveWriteTargetRealm` (so `open`-mode Tier 4 never lazily
  * creates `/inbox`), BEFORE idempotency checks, and BEFORE any DB write!
@@ -187,7 +208,7 @@ export function assertStrictAboutResolved(params: {
   strictAbout?: boolean;
   /** Optional explicit `--in <realm>` resolved by caller (NEVER populated from bound/fallback realm). */
   explicitInRealm?: ExplicitInRealm | null;
-  /** Originating write surface command (`"write"` or `"rule"`). */
+  /** Originating write surface command (`"write"`, `"rule"`, or `"raw"`). */
   command?: AboutWriteCommand;
   /** Full write request intent preserved in repair retry hints (`kind`, `sensitivity`, `supersedes`, `because`, `occurredAt`, `about`). */
   retryContext?: WriteRetryContext;

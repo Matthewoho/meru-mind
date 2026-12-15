@@ -1688,7 +1688,7 @@ describe("v0.9.5 Slice 1a — Dual-Predicate Refactor & Static Anti-Leak Gate", 
       fs.readFileSync(path.join(sliceOut, "self", "methodologies.json"), "utf8"),
     ) as Array<{ id: string }>;
     const exportedBriefMd = fs.readFileSync(
-      path.join(sliceOut, "brief.md"),
+      path.join(sliceOut, "BRIEF.md"),
       "utf8",
     );
     expect(exportedRules.map((r) => r.id)).toContain(bindingApi.id);

@@ -175,6 +175,9 @@ export interface SurfaceRawAddInput {
   text: string;
   topicId?: string;
   sourceRef?: string;
+  /** Explicit object refs (`<kind>:<name>`, `/<realm>/<kind>:<name>`, `obj_...`). Never inherits default about; exempt from require_about; honors token strict_about. */
+  about?: string[];
+  strictAbout?: boolean;
   occurredAt?: string | null;
   sensitivity?: Sensitivity;
   idempotencyKey?: string;

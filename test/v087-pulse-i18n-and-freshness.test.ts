@@ -20,11 +20,16 @@ import {
   stripLoneSurrogates,
   truncateSurrogateSafe,
   type MindServerHandle,
+  type Principal,
   type PulseActionDetail,
   type PulseActionOp,
   type PulseEntry,
   type PulseListResult,
 } from "../src/index.js";
+import {
+  containsPrivateAssetRef,
+  mergePulseAssetClass,
+} from "../src/server/pulse-action.js";
 
 const tempDirs: string[] = [];
 const openServers: MindServerHandle[] = [];
@@ -301,7 +306,7 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
       detail: PulseActionDetail;
       expectedEn: string;
       expectedKind: string;
-      expectedAssetClass: "ledger" | "drive";
+      expectedAssetClass: "ledger" | "drive" | "seabed";
       expectedMode?: "working";
     }> = [
       {
@@ -326,13 +331,13 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
         detail: { op: "read_raw", rawKind: "evidence" },
         expectedEn: "reading raw (evidence)",
         expectedKind: "read",
-        expectedAssetClass: "ledger",
+        expectedAssetClass: "seabed",
       },
       {
         detail: { op: "read_raw" },
         expectedEn: "reading raw entry",
         expectedKind: "read",
-        expectedAssetClass: "ledger",
+        expectedAssetClass: "seabed",
       },
       {
         detail: { op: "read_distillation", periodKey: "2026-12-01" },
@@ -383,14 +388,14 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
         detail: { op: "add_raw", rawKind: "signal" },
         expectedEn: "added raw (signal)",
         expectedKind: "raw",
-        expectedAssetClass: "ledger",
+        expectedAssetClass: "seabed",
         expectedMode: "working",
       },
       {
         detail: { op: "add_raw" },
         expectedEn: "added raw entry",
         expectedKind: "raw",
-        expectedAssetClass: "ledger",
+        expectedAssetClass: "seabed",
         expectedMode: "working",
       },
       {
@@ -2829,5 +2834,1639 @@ describe("v0.8.7 — Structured MindPulse Kernel, N9 Security, Snapshot v3 & Stu
     expect(viewerPulse.pulses[0]!.trail.map((t) => t.summary)).toEqual([
       "inspecting service:visible",
     ]);
+  });
+
+  it("13. v0.9.7 Phase 0: seabed PulseAssetClass isolates sea_* from ledger-only @mount & non-diving parent in live Pulse, activePeers, Cookie cursor & legacy v5 snapshot restore", async () => {
+    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
+    expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
+
+    const homeDir = makeTempDir("meru-v097-seabed-pulse-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "parent-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+      sessionId: "sess-parent",
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    const teamA = await admin.createRealm({
+      parentRef: "/",
+      slug: "team-a",
+      name: "Team A",
+      scope: "Team A.",
+    });
+    await admin.createRealm({
+      parentRef: "/team-a",
+      slug: "sub",
+      name: "Team A Sub",
+      scope: "Team A descendant.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "team-b",
+      name: "Team B",
+      scope: "Ledger-only mounted peer.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "team-c",
+      name: "Team C",
+      scope: "All-scope mounted peer.",
+    });
+
+    // Ledger-only @mount: /team-b can read /team-a ledger, NEVER seabed or drive
+    await admin.mountRealm({
+      viewerRef: "/team-b",
+      targetRef: "/team-a",
+      scope: "ledger",
+    });
+    // All-scope @mount: /team-c can read /team-a ledger + seabed + drive
+    await admin.mountRealm({
+      viewerRef: "/team-c",
+      targetRef: "/team-a",
+      scope: "all",
+    });
+
+    const botATok = await admin.createToken({
+      actorId: "bot-a",
+      actorKind: "agent",
+      boundRealmRef: "/team-a",
+    });
+    const peerATok = await admin.createToken({
+      actorId: "peer-a",
+      actorKind: "agent",
+      boundRealmRef: "/team-a",
+    });
+    const subATok = await admin.createToken({
+      actorId: "sub-a",
+      actorKind: "agent",
+      boundRealmRef: "/team-a/sub",
+    });
+    const botBTok = await admin.createToken({
+      actorId: "bot-b",
+      actorKind: "agent",
+      boundRealmRef: "/team-b",
+    });
+    const botCTok = await admin.createToken({
+      actorId: "bot-c",
+      actorKind: "agent",
+      boundRealmRef: "/team-c",
+    });
+
+    const botA = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-bot-a",
+    });
+    // 1. Write & read a visible ledger record first
+    const visibleRec = await botA.write({
+      in: "/team-a",
+      kind: "finding",
+      title: "Visible ledger baseline",
+      body: "Ledger finding that seabed traffic must never evict.",
+    });
+    await botA.show({ ref: visibleRec.record.id });
+
+    // 2. Emit 6 seabed writes (> MAX_TRAIL_ITEMS=5) + 1 seabed read (updates cursor to sea_*)
+    const seaIds: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const sea = await botA.rawAdd({
+        in: "/team-a",
+        kind: i % 2 === 0 ? "signal" : "evidence",
+        text: `Private seabed payload ${i}`,
+      });
+      seaIds.push(sea.id);
+    }
+    const latestSeaId = seaIds[seaIds.length - 1]!;
+    await botA.show({ ref: latestSeaId });
+
+    // 3. Separate session: turn_start(observing) -> add_raw -> bare heartbeat
+    //    Verifies seabed write does NOT leak mode="working" via homeRealm declaredMode!
+    const botA2Tok = await admin.createToken({
+      actorId: "bot-a2",
+      actorKind: "agent",
+      boundRealmRef: "/team-a",
+    });
+    const startResp = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botA2Tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "sess-ni-raw",
+        realmRef: "/team-a",
+        event: "turn_start",
+        mode: "observing",
+      }),
+    });
+    expect(startResp.status).toBe(200);
+    const botA2 = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botA2Tok.token,
+      sessionId: "sess-ni-raw",
+    });
+    const niSea = await botA2.rawAdd({
+      in: "/team-a",
+      kind: "evidence",
+      text: "Seabed non-interference probe",
+    });
+    const hbResp = await fetch(`${srv.url}/v1/pulse`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${botA2Tok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "sess-ni-raw",
+        realmRef: "/team-a",
+        event: "heartbeat",
+      }),
+    });
+    expect(hbResp.status).toBe(200);
+
+    // Helper to fetch GET /v1/pulse as a token
+    const fetchPulse = async (token: string): Promise<PulseListResult> => {
+      const res = await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as PulseListResult;
+    };
+
+    // Helper to read `show /team-a` activePeers via RemoteMindSurface
+    const showTeamAPeers = async (token: string, sid: string) => {
+      const client = await RemoteMindSurface.connect({
+        baseUrl: srv.url,
+        token,
+        sessionId: sid,
+      });
+      const shown = await client.show({ ref: "/team-a" });
+      await client.close();
+      expect(shown.refType).toBe("realm");
+      return shown.refType === "realm" ? (shown.activePeers ?? []) : [];
+    };
+
+    // A) Same-realm peer (/team-a) DOES see sea_* in GET /v1/pulse AND show /team-a activePeers
+    const peerAPulse = await fetchPulse(peerATok.token);
+    expect(JSON.stringify(peerAPulse)).not.toContain('"assetClass"');
+    const peerABotA = peerAPulse.pulses.find((p) => p.actorId === "bot-a")!;
+    expect(peerABotA).toBeDefined();
+    expect(peerABotA.cursor?.targetRef).toBe(latestSeaId);
+    expect(peerABotA.lastWrite?.detail?.op).toBe("add_raw");
+    expect(peerABotA.lastWrite?.targetRef).toBe(latestSeaId);
+    expect(peerABotA.trail.some((t) => t.detail?.op === "read_raw" && t.targetRef === latestSeaId)).toBe(true);
+    expect(peerABotA.trail.some((t) => t.detail?.op === "add_raw")).toBe(true);
+    const peerABotA2 = peerAPulse.pulses.find((p) => p.actorId === "bot-a2")!;
+    expect(peerABotA2.mode).toBe("working");
+    expect(peerABotA2.lastWrite?.targetRef).toBe(niSea.id);
+
+    const peerAPeers = await showTeamAPeers(peerATok.token, "sess-peer-a-show");
+    const peerABotAPeer = peerAPeers.find((p) => p.actorId === "bot-a")!;
+    expect(peerABotAPeer).toBeDefined();
+    expect(peerABotAPeer.cursor?.targetRef).toBe(latestSeaId);
+    expect(peerABotAPeer.trail.some((t) => t.targetRef === latestSeaId)).toBe(true);
+
+    // B) All-scope @mount (/team-c) and descendant (/team-a/sub) DO see /team-a seabed
+    for (const allowedTok of [botCTok.token, subATok.token]) {
+      const pList = await fetchPulse(allowedTok);
+      const seenBotA = pList.pulses.find((p) => p.actorId === "bot-a")!;
+      expect(seenBotA).toBeDefined();
+      expect(seenBotA.cursor?.targetRef).toBe(latestSeaId);
+      expect(seenBotA.lastWrite?.targetRef).toBe(latestSeaId);
+    }
+
+    // C) Ledger-only @mount (/team-b) NEVER sees sea_* in GET /v1/pulse OR show /team-a activePeers,
+    //    AND visible ledger entries are NOT evicted by 6 seabed writes!
+    const botBPulse = await fetchPulse(botBTok.token);
+    const botBRaw = JSON.stringify(botBPulse);
+    expect(botBRaw).not.toContain("sea_");
+    expect(botBRaw).not.toContain("add_raw");
+    expect(botBRaw).not.toContain("read_raw");
+    const botBBotA = botBPulse.pulses.find((p) => p.actorId === "bot-a")!;
+    expect(botBBotA).toBeDefined();
+    expect(botBBotA.trail.map((t) => t.detail)).toEqual([
+      { op: "read_entry", title: "Visible ledger baseline" },
+      { op: "write_entry", recordKind: "finding", title: "Visible ledger baseline" },
+    ]);
+    expect(botBBotA.lastWrite?.detail).toEqual({
+      op: "write_entry",
+      recordKind: "finding",
+      title: "Visible ledger baseline",
+    });
+    expect(botBBotA.lastWrite?.targetRef).toBe(visibleRec.record.id);
+    expect(botBBotA.cursor).toBeNull();
+    expect(botBBotA.activity).toBe('reading "Visible ledger baseline"');
+    const botBBotA2 = botBPulse.pulses.find((p) => p.actorId === "bot-a2")!;
+    expect(botBBotA2).toBeDefined();
+    expect(botBBotA2.mode).toBe("observing");
+    expect(botBBotA2.lastWrite).toBeNull();
+    expect(botBBotA2.trail).toEqual([]);
+
+    const botBPeers = await showTeamAPeers(botBTok.token, "sess-bot-b-show");
+    expect(JSON.stringify(botBPeers)).not.toContain("sea_");
+    expect(JSON.stringify(botBPeers)).not.toContain("add_raw");
+    expect(JSON.stringify(botBPeers)).not.toContain("read_raw");
+    const botBPeerA = botBPeers.find((p) => p.actorId === "bot-a")!;
+    expect(botBPeerA).toBeDefined();
+    expect(botBPeerA.lastWrite?.targetRef).toBe(visibleRec.record.id);
+    expect(botBPeerA.cursor).toBeNull();
+
+    // D) Default non-diving parent realm (/) NEVER sees child /team-a sea_* in GET /v1/pulse OR show /team-a activePeers!
+    const parentPulse = await fetchPulse(adminTok.token);
+    const parentRaw = JSON.stringify(parentPulse);
+    expect(parentRaw).not.toContain("sea_");
+    expect(parentRaw).not.toContain("add_raw");
+    expect(parentRaw).not.toContain("read_raw");
+    const parentBotA = parentPulse.pulses.find((p) => p.actorId === "bot-a")!;
+    expect(parentBotA).toBeDefined();
+    expect(parentBotA.trail.map((t) => t.detail)).toEqual([
+      { op: "read_entry", title: "Visible ledger baseline" },
+      { op: "write_entry", recordKind: "finding", title: "Visible ledger baseline" },
+    ]);
+    expect(parentBotA.lastWrite?.targetRef).toBe(visibleRec.record.id);
+    expect(parentBotA.cursor).toBeNull();
+    expect(parentBotA.activity).toBe('reading "Visible ledger baseline"');
+    const parentBotA2 = parentPulse.pulses.find((p) => p.actorId === "bot-a2")!;
+    expect(parentBotA2).toBeDefined();
+    expect(parentBotA2.mode).toBe("observing");
+    expect(parentBotA2.lastWrite).toBeNull();
+
+    const parentPeers = await showTeamAPeers(adminTok.token, "sess-parent-show");
+    expect(JSON.stringify(parentPeers)).not.toContain("sea_");
+    expect(JSON.stringify(parentPeers)).not.toContain("add_raw");
+    expect(JSON.stringify(parentPeers)).not.toContain("read_raw");
+    const parentPeerA = parentPeers.find((p) => p.actorId === "bot-a")!;
+    expect(parentPeerA).toBeDefined();
+    expect(parentPeerA.lastWrite?.targetRef).toBe(visibleRec.record.id);
+    expect(parentPeerA.cursor).toBeNull();
+
+    // E) Cookie cursor declaration guard: parent (/) and ledger-only mount (/team-b)
+    //    silently downgrade sea_* cursorRef to realm-only (zero oracle), while same-realm keeps it!
+    const cookieStore = new MindPulseStore();
+    const tCookie = Date.now();
+    const makeCookiePrincipal = (
+      tokenId: string,
+      actorId: string,
+      boundRealmId: string,
+    ): Principal => ({
+      tokenId,
+      orgId: org.id,
+      actor: { id: actorId, kind: "human" },
+      boundRealmId,
+      boundSource: "token",
+      authKind: "cookie",
+    });
+
+    const parentCookieDecl = cookieStore.declare({
+      db: srv.engine.db,
+      principal: makeCookiePrincipal(adminTok.record.id, "parent-admin", rootRealm.id),
+      sessionId: "cookie-parent",
+      realmRef: "/team-a",
+      cursorRef: latestSeaId,
+      nowMs: tCookie,
+    });
+    expect(parentCookieDecl.cursor?.realmId).toBe(teamA.id);
+    expect(parentCookieDecl.cursor?.targetRef).toBeUndefined();
+
+    const teamBCookieDecl = cookieStore.declare({
+      db: srv.engine.db,
+      principal: makeCookiePrincipal(botBTok.record.id, "bot-b", srv.engine.db.getRealmByPath(org.id, "/team-b")!.id),
+      sessionId: "cookie-b",
+      realmRef: "/team-a",
+      cursorRef: latestSeaId,
+      nowMs: tCookie,
+    });
+    expect(teamBCookieDecl.cursor?.realmId).toBe(teamA.id);
+    expect(teamBCookieDecl.cursor?.targetRef).toBeUndefined();
+
+    const teamACookieDecl = cookieStore.declare({
+      db: srv.engine.db,
+      principal: makeCookiePrincipal(peerATok.record.id, "peer-a", teamA.id),
+      sessionId: "cookie-a",
+      realmRef: "/team-a",
+      cursorRef: latestSeaId,
+      nowMs: tCookie,
+    });
+    expect(teamACookieDecl.cursor?.realmId).toBe(teamA.id);
+    expect(teamACookieDecl.cursor?.targetRef).toBe(latestSeaId);
+
+    // F) Legacy v5 snapshot restore: pre-v0.9.7 snapshot storing sea_* with assetClass="ledger"
+    //    reclassifies cleanly to "seabed" & re-keys buckets while keeping PULSE_SNAPSHOT_VERSION = 5!
+    const nowMs = Date.now();
+    const legacySnapPath = path.join(homeDir, "legacy-v5-seabed.json");
+    const legacyV5Snap = {
+      version: 5,
+      savedAt: new Date(nowMs).toISOString(),
+      entries: [
+        {
+          compositeKey: `${org.id}\0bot-a\0${botATok.record.id}\0bearer\0legacy-s1`,
+          principalNamespace: `${org.id}\0bot-a\0${botATok.record.id}\0bearer`,
+          sessionTag: "legacy-s1",
+          parentSessionTag: null,
+          orgId: org.id,
+          boundRealmId: teamA.id,
+          authKind: "bearer",
+          homeRealmId: teamA.id,
+          cursor: {
+            realmId: teamA.id,
+            assetClass: "ledger", // legacy v5 cursor pointing at sea_* -> MUST reclassify to "seabed"!
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            targetRef: latestSeaId,
+            inWriteScope: true,
+          },
+          lastCursorSeq: 0,
+          actorId: "bot-a",
+          actorDisplayName: "Bot A",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: [],
+          declaredKeys: [],
+          note: null,
+          declaredMs: null,
+          intentSeenMs: null,
+          declaredMode: "observing",
+          trailBuckets: {
+            [`${teamA.id}\0ledger\0w`]: [
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // legacy v5 add_raw
+                atMs: nowMs - 200,
+                kind: "raw",
+                summary: "added raw (signal)",
+                detail: { op: "add_raw", rawKind: "signal" },
+                keys: [],
+                targetRef: latestSeaId,
+                inWriteScope: true,
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // legacy detail-less confidential raw (no targetRef, kind="raw")
+                atMs: nowMs - 250,
+                kind: "raw",
+                summary: "added raw entry",
+                keys: [],
+                inWriteScope: true,
+              },
+            ],
+            [`${teamA.id}\0ledger\0r`]: [
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // legacy v5 read_raw
+                atMs: nowMs - 150,
+                kind: "read",
+                summary: "reading raw (evidence)",
+                detail: { op: "read_raw", rawKind: "evidence" },
+                keys: [],
+                targetRef: latestSeaId,
+                inWriteScope: true,
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // legacy detail-less row with sea_* targetRef
+                atMs: nowMs - 300,
+                kind: "read",
+                summary: "legacy seabed read",
+                keys: [],
+                targetRef: seaIds[0],
+                inWriteScope: true,
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // unknown future op with sea_* targetRef
+                atMs: nowMs - 350,
+                kind: "read",
+                summary: "future seabed inspect",
+                detail: { op: "future_seabed_op" },
+                keys: [],
+                targetRef: seaIds[1],
+                inWriteScope: true,
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // tampered contradictory drive + seabed row -> MUST be dropped!
+                atMs: nowMs - 375,
+                kind: "read",
+                summary: "reading file:evil.md",
+                targetRef: seaIds[2],
+                keys: [],
+                inWriteScope: true,
+              },
+              {
+                realmId: teamA.id,
+                assetClass: "ledger", // legitimate ledger item -> MUST remain visible to everyone!
+                atMs: nowMs - 400,
+                kind: "read",
+                summary: "inspecting service:alpha",
+                detail: { op: "inspect_object", target: "service:alpha" },
+                keys: [],
+                inWriteScope: true,
+              },
+            ],
+          },
+          lastWriteBuckets: {
+            [`${teamA.id}\0ledger`]: {
+              realmId: teamA.id,
+              assetClass: "ledger", // legacy v5 add_raw lastWrite -> MUST re-key into seabed bucket!
+              atMs: nowMs - 200,
+              kind: "raw",
+              summary: "added raw (signal)",
+              detail: { op: "add_raw", rawKind: "signal" },
+              keys: [],
+              targetRef: latestSeaId,
+              inWriteScope: true,
+            },
+          },
+          source: "observed",
+          turnPhase: "none",
+          turnEndedMs: null,
+          heartbeat: false,
+          lastSeenMs: nowMs - 100,
+        },
+      ],
+    };
+    fs.writeFileSync(legacySnapPath, JSON.stringify(legacyV5Snap), "utf8");
+
+    const peerAPrincipal: Principal = {
+      tokenId: peerATok.record.id,
+      orgId: org.id,
+      actor: { id: "peer-a", kind: "agent" },
+      boundRealmId: teamA.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+    const botBPrincipal: Principal = {
+      tokenId: botBTok.record.id,
+      orgId: org.id,
+      actor: { id: "bot-b", kind: "agent" },
+      boundRealmId: srv.engine.db.getRealmByPath(org.id, "/team-b")!.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+    const parentPrincipal: Principal = {
+      tokenId: adminTok.record.id,
+      orgId: org.id,
+      actor: { id: "parent-admin", kind: "human", role: "admin" },
+      boundRealmId: rootRealm.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+
+    for (const withDb of [true, false]) {
+      const restoredStore = new MindPulseStore();
+      const loaded = withDb
+        ? restoredStore.loadSnapshot(legacySnapPath, { db: srv.engine.db, nowMs })
+        : restoredStore.loadSnapshot(legacySnapPath, nowMs);
+      expect(loaded).toBe(1);
+
+      // Same-realm peer sees reclassified seabed trail + lastWrite + cursor (contradictory row dropped)
+      const sameView = restoredStore.listVisible({
+        db: srv.engine.db,
+        principal: peerAPrincipal,
+        nowMs,
+      })[0]!;
+      expect(sameView).toBeDefined();
+      expect(sameView.cursor?.targetRef).toBe(latestSeaId);
+      expect(sameView.lastWrite?.detail).toEqual({ op: "add_raw", rawKind: "signal" });
+      expect(sameView.lastWrite?.targetRef).toBe(latestSeaId);
+      expect(sameView.trail.some((t) => t.targetRef === latestSeaId && t.detail?.op === "read_raw")).toBe(true);
+      expect(sameView.trail.some((t) => t.summary === "legacy seabed read")).toBe(true);
+      expect(JSON.stringify(sameView)).not.toContain("evil.md");
+
+      // Ledger-only @mount AND non-diving parent NEVER see ANY seabed trail, lastWrite, or cursor!
+      for (const restrictedPrincipal of [botBPrincipal, parentPrincipal]) {
+        const restrictedView = restoredStore.listVisible({
+          db: srv.engine.db,
+          principal: restrictedPrincipal,
+          nowMs,
+        })[0]!;
+        expect(restrictedView).toBeDefined();
+        const raw = JSON.stringify(restrictedView);
+        expect(raw).not.toContain("sea_");
+        expect(raw).not.toContain("add_raw");
+        expect(raw).not.toContain("read_raw");
+        expect(raw).not.toContain("legacy seabed read");
+        expect(raw).not.toContain("future seabed inspect");
+        expect(raw).not.toContain("added raw");
+        expect(raw).not.toContain("evil.md");
+        expect(restrictedView.cursor).toBeNull();
+        expect(restrictedView.lastWrite).toBeNull();
+        expect(restrictedView.trail.map((t) => t.summary)).toEqual([
+          "inspecting service:alpha",
+        ]);
+      }
+
+      if (withDb) {
+        // Re-saved snapshot writes canonical v5 seabed bucket keys and cursor.assetClass="seabed"
+        const resavedPath = path.join(homeDir, "resaved-v5-seabed.json");
+        restoredStore.saveSnapshot(resavedPath, nowMs);
+        const resaved = JSON.parse(fs.readFileSync(resavedPath, "utf8")) as {
+          version: number;
+          entries: Array<{
+            cursor: { assetClass: string; targetRef?: string } | null;
+            trailBuckets: Record<string, Array<{ assetClass: string }>>;
+            lastWriteBuckets: Record<string, { assetClass: string }>;
+          }>;
+        };
+        expect(resaved.version).toBe(5);
+        expect((resaved as { seabedIsolated?: boolean }).seabedIsolated).toBe(true);
+        const e0 = resaved.entries[0]!;
+        expect(e0.cursor?.assetClass).toBe("seabed");
+        expect(e0.cursor?.targetRef).toBe(latestSeaId);
+        expect(e0.trailBuckets[`${teamA.id}\0seabed\0w`]?.length).toBe(2);
+        expect(e0.trailBuckets[`${teamA.id}\0seabed\0r`]?.length).toBe(3);
+        expect(e0.trailBuckets[`${teamA.id}\0ledger\0r`]?.length).toBe(1);
+        expect(e0.lastWriteBuckets[`${teamA.id}\0seabed`]?.assetClass).toBe("seabed");
+        expect(e0.lastWriteBuckets[`${teamA.id}\0ledger`]).toBeUndefined();
+      }
+    }
+
+    // G. R1 regression: (1) legacy v0.9.6 confidential raw read targetless cursor discarded,
+    //    (2) legacy v0.9.6 raw write + neutral heartbeat declaredMode="working" does NOT leak
+    //    to ledger-only mount / default parent, (3) v0.9.7 seabed cursor after offline redaction
+    //    preserves assetClass="seabed" (never downgrades to "ledger"), and (4) v0.9.7 explicit
+    //    mode="working" still restores cleanly!
+    const legacyConfSnapPath = path.join(homeDir, "legacy-v096-conf-and-heartbeat.json");
+    const legacyConfSnap = {
+      version: PULSE_SNAPSHOT_VERSION,
+      savedAt: new Date(nowMs).toISOString(),
+      entries: [
+        {
+          // Confidential raw read in v0.9.6: targetless cursor tagged "ledger" + read_raw trail
+          compositeKey: `${org.id}\0bot-a\0${botATok.record.id}\0bearer\0conf-read-sess`,
+          principalNamespace: `${org.id}\0bot-a\0${botATok.record.id}\0bearer`,
+          sessionTag: "conf-read-sess",
+          parentSessionTag: null,
+          orgId: org.id,
+          boundRealmId: teamA.id,
+          authKind: "bearer",
+          homeRealmId: teamA.id,
+          cursor: {
+            realmId: teamA.id,
+            assetClass: "ledger",
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            inWriteScope: true,
+          },
+          lastCursorSeq: 0,
+          actorId: "bot-a",
+          actorDisplayName: "Bot A",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: [],
+          declaredKeys: [],
+          note: null,
+          declaredMs: null,
+          intentSeenMs: null,
+          declaredMode: "observing",
+          trailBuckets: {
+            [`${teamA.id}\0ledger\0r`]: [
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 100,
+                kind: "read",
+                summary: "reading raw (evidence)",
+                detail: { op: "read_raw", rawKind: "evidence" },
+                keys: [],
+                inWriteScope: true,
+              },
+            ],
+          },
+          lastWriteBuckets: {},
+          source: "observed",
+          turnPhase: "none",
+          turnEndedMs: null,
+          heartbeat: false,
+          lastSeenMs: nowMs - 100,
+        },
+        {
+          // Raw write + neutral heartbeat in v0.9.6: promoted declaredMode="working" from raw lastWrite
+          compositeKey: `${org.id}\0bot-a\0${botATok.record.id}\0bearer\0raw-hb-sess`,
+          principalNamespace: `${org.id}\0bot-a\0${botATok.record.id}\0bearer`,
+          sessionTag: "raw-hb-sess",
+          parentSessionTag: null,
+          orgId: org.id,
+          boundRealmId: teamA.id,
+          authKind: "bearer",
+          homeRealmId: teamA.id,
+          cursor: null,
+          lastCursorSeq: 0,
+          actorId: "bot-a",
+          actorDisplayName: "Bot A",
+          actorKind: "agent",
+          clientHint: "codex",
+          focus: [],
+          declaredKeys: [],
+          note: null,
+          declaredMs: nowMs - 50,
+          intentSeenMs: nowMs - 50,
+          declaredMode: "working",
+          trailBuckets: {
+            [`${teamA.id}\0ledger\0w`]: [
+              {
+                realmId: teamA.id,
+                assetClass: "ledger",
+                atMs: nowMs - 80,
+                kind: "raw",
+                summary: "added raw (signal)",
+                detail: { op: "add_raw", rawKind: "signal" },
+                keys: [],
+                targetRef: latestSeaId,
+                inWriteScope: true,
+              },
+            ],
+          },
+          lastWriteBuckets: {
+            [`${teamA.id}\0ledger`]: {
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 80,
+              kind: "raw",
+              summary: "added raw (signal)",
+              detail: { op: "add_raw", rawKind: "signal" },
+              keys: [],
+              targetRef: latestSeaId,
+              inWriteScope: true,
+            },
+          },
+          source: "hook",
+          turnPhase: "in_turn",
+          turnEndedMs: null,
+          heartbeat: true,
+          lastSeenMs: nowMs - 50,
+        },
+      ],
+    };
+    fs.writeFileSync(legacyConfSnapPath, JSON.stringify(legacyConfSnap), "utf8");
+
+    const legacyRestored = new MindPulseStore();
+    expect(legacyRestored.loadSnapshot(legacyConfSnapPath, { db: srv.engine.db, nowMs })).toBe(2);
+
+    // Same-realm peer still sees mode="working" via visible seabed lastWrite on raw-hb-sess
+    const samePeerLegacy = legacyRestored.listVisible({
+      db: srv.engine.db,
+      principal: peerAPrincipal,
+      nowMs,
+    });
+    expect(samePeerLegacy.find((p) => p.sessionTag === "raw-hb-sess")?.mode).toBe("working");
+
+    // Ledger-only mount AND default parent NEVER see conf-read-sess cursor/realm OR raw-hb-sess working mode
+    for (const restrictedPrincipal of [botBPrincipal, parentPrincipal]) {
+      const restrictedList = legacyRestored.listVisible({
+        db: srv.engine.db,
+        principal: restrictedPrincipal,
+        nowMs,
+      });
+      expect(restrictedList.find((p) => p.sessionTag === "conf-read-sess")).toBeUndefined();
+      const hbView = restrictedList.find((p) => p.sessionTag === "raw-hb-sess");
+      if (hbView) {
+        expect(hbView.mode).toBe("observing");
+        expect(hbView.cursor).toBeNull();
+        expect(hbView.lastWrite).toBeNull();
+      }
+    }
+
+    // Offline redaction of sea_* in a v0.9.7 snapshot MUST preserve seabed assetClass (no downgrade to ledger)
+    const redactSnapPath = path.join(homeDir, "v097-redacted-seabed-cursor.json");
+    const v097Store = new MindPulseStore();
+    v097Store.observe({
+      db: srv.engine.db,
+      principal: {
+        tokenId: botATok.record.id,
+        orgId: org.id,
+        actor: { id: "bot-a", kind: "agent" },
+        boundRealmId: teamA.id,
+        boundSource: "token",
+        authKind: "bearer",
+      },
+      sessionTag: "redacted-sea-sess",
+      realmId: teamA.id,
+      actionKind: "read",
+      assetClass: "seabed",
+      action: { op: "read_raw", rawKind: "signal" },
+      targetRef: latestSeaId,
+      updateCursor: true,
+      nowMs: nowMs - 20,
+    });
+    v097Store.declare({
+      db: srv.engine.db,
+      principal: {
+        tokenId: botATok.record.id,
+        orgId: org.id,
+        actor: { id: "bot-a", kind: "agent" },
+        boundRealmId: teamA.id,
+        boundSource: "token",
+        authKind: "bearer",
+      },
+      sessionId: "explicit-work-sess",
+      mode: "working",
+      note: "Explicit work declaration",
+      nowMs: nowMs - 10,
+    });
+    v097Store.saveSnapshot(redactSnapPath, nowMs);
+
+    // Redact the seabed entry offline before restoring the v0.9.7 snapshot
+    await admin.redact({ entryId: latestSeaId, reason: "offline-redaction-test" });
+
+    const afterRedactStore = new MindPulseStore();
+    expect(afterRedactStore.loadSnapshot(redactSnapPath, { db: srv.engine.db, nowMs })).toBe(2);
+
+    // Explicit mode="working" from v0.9.7 snapshot restores cleanly
+    const explicitRestored = afterRedactStore.listVisible({
+      db: srv.engine.db,
+      principal: botBPrincipal,
+      nowMs,
+    });
+    expect(explicitRestored.find((p) => p.sessionTag === "explicit-work-sess")?.mode).toBe("working");
+
+    // Redacted seabed cursor MUST NOT leak to ledger-only mount or default parent
+    for (const restrictedPrincipal of [botBPrincipal, parentPrincipal]) {
+      const list = afterRedactStore.listVisible({
+        db: srv.engine.db,
+        principal: restrictedPrincipal,
+        nowMs,
+      });
+      expect(list.find((p) => p.sessionTag === "redacted-sea-sess")).toBeUndefined();
+    }
+
+    await botA2.close();
+    await botA.close();
+    await admin.close();
+  });
+
+  it("15. v0.9.7 Cycle-2 P-1 — 4-value asset-class merge lattice drops contradictory snapshot trail/cursor rows while preserving legitimate free-text ledger titles", async () => {
+    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
+    expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
+
+    // Exhaustive 3x3 lattice truth table
+    expect(mergePulseAssetClass("ledger", "ledger")).toBe("ledger");
+    expect(mergePulseAssetClass("ledger", "seabed")).toBe("seabed");
+    expect(mergePulseAssetClass("ledger", "drive")).toBe("drive");
+    expect(mergePulseAssetClass("seabed", "ledger")).toBe("seabed");
+    expect(mergePulseAssetClass("seabed", "seabed")).toBe("seabed");
+    expect(mergePulseAssetClass("seabed", "drive")).toBe("DROP");
+    expect(mergePulseAssetClass("drive", "ledger")).toBe("drive");
+    expect(mergePulseAssetClass("drive", "seabed")).toBe("DROP");
+    expect(mergePulseAssetClass("drive", "drive")).toBe("drive");
+
+    const homeDir = makeTempDir("meru-v097-c2-p1-lattice-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "p1-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    const teamA = await admin.createRealm({
+      parentRef: "/",
+      slug: "team-a",
+      name: "Team A",
+      scope: "Team A.",
+    });
+    const teamB = await admin.createRealm({
+      parentRef: "/",
+      slug: "team-b",
+      name: "Team B",
+      scope: "Ledger-only mounted viewer.",
+    });
+    await admin.mountRealm({
+      viewerRef: "/team-b",
+      targetRef: "/team-a",
+      scope: "ledger",
+    });
+
+    const botATok = await admin.createToken({
+      actorId: "p1-bot-a",
+      actorKind: "agent",
+      boundRealmRef: "/team-a",
+    });
+    const botBTok = await admin.createToken({
+      actorId: "p1-bot-b",
+      actorKind: "agent",
+      boundRealmRef: "/team-b",
+    });
+    const botA = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "p1-seed",
+    });
+    const ledgerRec = await botA.write({
+      in: "/team-a",
+      kind: "finding",
+      title: "Document file:config.yaml and sea_notes format",
+      body: "Ordinary ledger record mentioning keywords in prose.",
+    });
+    const rawSea = await botA.rawAdd({
+      in: "/team-a",
+      kind: "evidence",
+      text: "Seabed evidence for cursor contradiction tests",
+    });
+    await botA.close();
+
+    const nowMs = Date.now();
+    const snapPath = path.join(homeDir, "p1-tampered-v5.json");
+    const makeEntry = (
+      tag: string,
+      cursor: Record<string, unknown> | null,
+      trailItems: Array<Record<string, unknown>>,
+    ) => ({
+      compositeKey: `${org.id}\0p1-bot-a\0${botATok.record.id}\0bearer\0${tag}`,
+      principalNamespace: `${org.id}\0p1-bot-a\0${botATok.record.id}\0bearer`,
+      sessionTag: tag,
+      parentSessionTag: null,
+      orgId: org.id,
+      boundRealmId: teamA.id,
+      authKind: "bearer",
+      homeRealmId: teamA.id,
+      cursor,
+      lastCursorSeq: 0,
+      actorId: "p1-bot-a",
+      actorDisplayName: "P1 Bot A",
+      actorKind: "agent",
+      clientHint: "codex",
+      focus: [],
+      declaredKeys: [],
+      note: null,
+      declaredMs: null,
+      intentSeenMs: null,
+      declaredMode: "observing",
+      trailBuckets: {
+        [`${teamA.id}\0ledger\0r`]: trailItems,
+      },
+      lastWriteBuckets: {},
+      source: "observed",
+      turnPhase: "none",
+      turnEndedMs: null,
+      heartbeat: false,
+      lastSeenMs: nowMs - 50,
+    });
+
+    const tamperedSnap = {
+      version: PULSE_SNAPSHOT_VERSION,
+      seabedIsolated: true,
+      savedAt: new Date(nowMs).toISOString(),
+      entries: [
+        makeEntry(
+          "trail-contradictions",
+          {
+            // Tampered cursor: assetClass="seabed" with rec_* targetRef -> MUST DROP!
+            realmId: teamA.id,
+            assetClass: "seabed",
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            targetRef: ledgerRec.record.id,
+            inWriteScope: true,
+          },
+          [
+            {
+              // R3 #2: assetClass="seabed" + conflicting read_entry detail -> MUST DROP (never downgrade to ledger!)
+              realmId: teamA.id,
+              assetClass: "seabed",
+              atMs: nowMs - 100,
+              kind: "read",
+              summary: 'reading "SEABED_DOWNGRADE_MARKER"',
+              detail: { op: "read_entry", title: "SEABED_DOWNGRADE_MARKER" },
+              keys: [],
+              inWriteScope: true,
+            },
+            {
+              // assetClass="drive" + conflicting read_entry detail -> MUST DROP
+              realmId: teamA.id,
+              assetClass: "drive",
+              atMs: nowMs - 110,
+              kind: "read",
+              summary: 'reading "DRIVE_DOWNGRADE_MARKER"',
+              detail: { op: "read_entry", title: "DRIVE_DOWNGRADE_MARKER" },
+              keys: [],
+              inWriteScope: true,
+            },
+            {
+              // storedKind="raw" + conflicting read_entry detail -> MUST DROP
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 120,
+              kind: "raw",
+              summary: 'reading "RAW_KIND_CONFLICT_MARKER"',
+              detail: { op: "read_entry", title: "RAW_KIND_CONFLICT_MARKER" },
+              keys: [],
+              inWriteScope: true,
+            },
+            {
+              // Unknown/invalid assetClass -> MUST DROP
+              realmId: teamA.id,
+              assetClass: "invalid_asset_class",
+              atMs: nowMs - 130,
+              kind: "read",
+              summary: 'reading "INVALID_CLASS_MARKER"',
+              detail: { op: "read_entry", title: "INVALID_CLASS_MARKER" },
+              keys: [],
+              inWriteScope: true,
+            },
+            {
+              // Contradictory seabed + drive op -> MUST DROP
+              realmId: teamA.id,
+              assetClass: "seabed",
+              atMs: nowMs - 140,
+              kind: "read",
+              summary: "reading file:contradiction.md",
+              detail: { op: "read_file", target: "contradiction.md" },
+              keys: [],
+              inWriteScope: true,
+            },
+            {
+              // Legitimate ledger finding whose free-text title mentions file: and sea_ -> stays "ledger"!
+              realmId: teamA.id,
+              assetClass: "ledger",
+              atMs: nowMs - 150,
+              kind: "write",
+              summary: 'wrote finding: "Document file:config.yaml and sea_notes format"',
+              detail: {
+                op: "write_entry",
+                recordKind: "finding",
+                title: "Document file:config.yaml and sea_notes format",
+              },
+              targetRef: ledgerRec.record.id,
+              keys: [],
+              inWriteScope: true,
+            },
+          ],
+        ),
+        makeEntry(
+          "cursor-bad-drive-rec",
+          {
+            realmId: teamA.id,
+            assetClass: "drive",
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            targetRef: ledgerRec.record.id,
+            inWriteScope: true,
+          },
+          [],
+        ),
+        makeEntry(
+          "cursor-bad-seabed-file",
+          {
+            realmId: teamA.id,
+            assetClass: "seabed",
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            targetRef: "file:evil.md",
+            inWriteScope: true,
+          },
+          [],
+        ),
+        makeEntry(
+          "cursor-bad-drive-sea",
+          {
+            realmId: teamA.id,
+            assetClass: "drive",
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            targetRef: rawSea.id,
+            inWriteScope: true,
+          },
+          [],
+        ),
+        makeEntry(
+          "cursor-bad-unknown-class",
+          {
+            realmId: teamA.id,
+            assetClass: "bogus",
+            atMs: nowMs - 100,
+            seenMs: nowMs - 100,
+            targetRef: ledgerRec.record.id,
+            inWriteScope: true,
+          },
+          [],
+        ),
+      ],
+    };
+    fs.writeFileSync(snapPath, JSON.stringify(tamperedSnap), "utf8");
+
+    const botAPrincipal: Principal = {
+      tokenId: botATok.record.id,
+      orgId: org.id,
+      actor: { id: "p1-bot-a", kind: "agent" },
+      boundRealmId: teamA.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+    const botBPrincipal: Principal = {
+      tokenId: botBTok.record.id,
+      orgId: org.id,
+      actor: { id: "p1-bot-b", kind: "agent" },
+      boundRealmId: teamB.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+
+    for (const withDb of [true, false]) {
+      const store = new MindPulseStore();
+      const loaded = withDb
+        ? store.loadSnapshot(snapPath, { db: srv.engine.db, nowMs })
+        : store.loadSnapshot(snapPath, nowMs);
+      expect(loaded).toBe(5);
+
+      for (const viewer of [botAPrincipal, botBPrincipal]) {
+        const visible = store.listVisible({ db: srv.engine.db, principal: viewer, nowMs });
+        const raw = JSON.stringify(visible);
+        expect(raw).not.toContain('"assetClass"');
+        expect(raw).not.toContain('"declaredModeExplicit"');
+        expect(raw).not.toContain("SEABED_DOWNGRADE_MARKER");
+        expect(raw).not.toContain("DRIVE_DOWNGRADE_MARKER");
+        expect(raw).not.toContain("RAW_KIND_CONFLICT_MARKER");
+        expect(raw).not.toContain("INVALID_CLASS_MARKER");
+        expect(raw).not.toContain("contradiction.md");
+        expect(raw).not.toContain("evil.md");
+        // All 4 bad-cursor-only sessions must produce zero visible rows
+        expect(visible.length).toBe(1);
+        expect(visible[0]!.sessionTag).toBe("trail-contradictions");
+        expect(visible[0]!.cursor).toBeNull();
+        // Free-text ledger finding mentioning file: and sea_ stays ledger and remains visible even to ledger-only mount!
+        expect(visible[0]!.trail.length).toBe(1);
+        expect(visible[0]!.trail[0]!.detail).toEqual({
+          op: "write_entry",
+          recordKind: "finding",
+          title: "Document file:config.yaml and sea_notes format",
+        });
+      }
+    }
+
+    await admin.close();
+  });
+
+  it("16. v0.9.7 Cycle-2 P-2 — subtree writer rawAdd + explicit dive show sea_* are visible to child observer live & after snapshot reload, hidden from ledger-only mount and non-diving parent", async () => {
+    const homeDir = makeTempDir("meru-v097-c2-p2-subtree-");
+    const srv1 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
+    });
+    openServers.push(srv1);
+
+    const org = srv1.engine.db.listOrgs()[0]!;
+    const rootRealm = srv1.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv1.createToken({
+      actorId: "p2-root-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv1.url,
+      token: adminTok.token,
+      sessionId: "p2-admin",
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    const eng = await admin.createRealm({
+      parentRef: "/",
+      slug: "eng",
+      name: "Engineering",
+      scope: "Engineering parent.",
+    });
+    const child = await admin.createRealm({
+      parentRef: "/eng",
+      slug: "child",
+      name: "Engineering Child",
+      scope: "Child team.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "ledger-mount",
+      name: "Ledger Mount",
+      scope: "Ledger-only mounted observer.",
+    });
+    await admin.mountRealm({
+      viewerRef: "/ledger-mount",
+      targetRef: "/eng/child",
+      scope: "ledger",
+    });
+
+    const subtreeWriterTok = await admin.createToken({
+      actorId: "eng-subtree-writer",
+      actorKind: "agent",
+      boundRealmRef: "/eng",
+      writeScope: "subtree",
+    });
+    const engSelfTok = await admin.createToken({
+      actorId: "eng-parent-observer",
+      actorKind: "agent",
+      boundRealmRef: "/eng",
+    });
+    const childObserverTok = await admin.createToken({
+      actorId: "child-observer",
+      actorKind: "agent",
+      boundRealmRef: "/eng/child",
+    });
+    const mountObserverTok = await admin.createToken({
+      actorId: "mount-ledger-observer",
+      actorKind: "agent",
+      boundRealmRef: "/ledger-mount",
+    });
+
+    // Subtree writer posts raw evidence into /eng/child AND explicitly dives into it via `show sea_*`
+    const subtreeWriter = await RemoteMindSurface.connect({
+      baseUrl: srv1.url,
+      token: subtreeWriterTok.token,
+      sessionId: "sess-subtree-raw",
+    });
+    const childSea = await subtreeWriter.rawAdd({
+      in: "/eng/child",
+      kind: "evidence",
+      text: "Subtree writer child seabed payload",
+    });
+    const shownSea = await subtreeWriter.show({
+      ref: childSea.id,
+      includeDescendantSeabed: true,
+    });
+    expect(shownSea.refType).toBe("entry");
+
+    const fetchPulse = async (baseUrl: string, token: string): Promise<PulseListResult> => {
+      const res = await fetch(`${baseUrl}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as PulseListResult;
+    };
+
+    const assertLiveOrRestoredViews = async (baseUrl: string) => {
+      // 1. Child-bound observer sees add_raw, read_raw, lastWrite, exact child cursor, and activePeers!
+      const childPulse = await fetchPulse(baseUrl, childObserverTok.token);
+      const childRaw = JSON.stringify(childPulse);
+      expect(childRaw).not.toContain('"assetClass"');
+      expect(childRaw).not.toContain('"declaredModeExplicit"');
+      const writerInChild = childPulse.pulses.find(
+        (p) => p.actorId === "eng-subtree-writer",
+      );
+      expect(writerInChild).toBeDefined();
+      expect(writerInChild!.realmId).toBe(child.id);
+      expect(writerInChild!.mode).toBe("working");
+      expect(writerInChild!.lastWrite?.detail).toEqual({
+        op: "add_raw",
+        rawKind: "evidence",
+      });
+      expect(writerInChild!.lastWrite?.targetRef).toBe(childSea.id);
+      expect(writerInChild!.cursor?.realmId).toBe(child.id);
+      expect(writerInChild!.cursor?.targetRef).toBe(childSea.id);
+      expect(
+        writerInChild!.trail.some(
+          (t) => t.detail?.op === "add_raw" && t.targetRef === childSea.id,
+        ),
+      ).toBe(true);
+      expect(
+        writerInChild!.trail.some(
+          (t) => t.detail?.op === "read_raw" && t.targetRef === childSea.id,
+        ),
+      ).toBe(true);
+
+      const childClient = await RemoteMindSurface.connect({
+        baseUrl,
+        token: childObserverTok.token,
+        sessionId: "sess-child-show",
+      });
+      const childBrief = await childClient.show({ ref: "/eng/child" });
+      await childClient.close();
+      expect(childBrief.refType).toBe("realm");
+      const activePeer =
+        childBrief.refType === "realm"
+          ? (childBrief.activePeers ?? []).find(
+              (p) => p.actorId === "eng-subtree-writer",
+            )
+          : undefined;
+      expect(activePeer).toBeDefined();
+      expect(activePeer!.cursor?.targetRef).toBe(childSea.id);
+      expect(activePeer!.lastWrite?.targetRef).toBe(childSea.id);
+
+      // 2. Ledger-only @mount, non-diving root parent (/), AND non-diving /eng observer NEVER see child sea_*!
+      for (const restrictedTok of [
+        mountObserverTok.token,
+        adminTok.token,
+        engSelfTok.token,
+      ]) {
+        const restrictedPulse = await fetchPulse(baseUrl, restrictedTok);
+        const raw = JSON.stringify(restrictedPulse);
+        expect(raw).not.toContain(childSea.id);
+        expect(raw).not.toContain("add_raw");
+        expect(raw).not.toContain("read_raw");
+        expect(
+          restrictedPulse.pulses.find((p) => p.actorId === "eng-subtree-writer"),
+        ).toBeUndefined();
+      }
+    };
+
+    // Verify LIVE before restart
+    await assertLiveOrRestoredViews(srv1.url);
+
+    // Close srv1 -> saveSnapshot -> restart srv2 -> loadSnapshot({ db })
+    await subtreeWriter.close();
+    await admin.close();
+    const closedSrv1 = openServers.pop()!;
+    await closedSrv1.close();
+
+    // Inspect saved snapshot directly to verify seabed buckets & cursor survived with exact targetRef
+    const snapRaw = fs.readFileSync(path.join(homeDir, "pulse-snapshot.json"), "utf8");
+    const snapJson = JSON.parse(snapRaw) as {
+      version: number;
+      entries: Array<{
+        actorId: string;
+        cursor: { realmId: string; assetClass: string; targetRef?: string } | null;
+        trailBuckets: Record<string, Array<{ assetClass: string }>>;
+        lastWriteBuckets: Record<string, { assetClass: string; targetRef?: string }>;
+      }>;
+    };
+    expect(snapJson.version).toBe(5);
+    const savedWriter = snapJson.entries.find(
+      (e) => e.actorId === "eng-subtree-writer",
+    )!;
+    expect(savedWriter).toBeDefined();
+    expect(savedWriter.cursor?.realmId).toBe(child.id);
+    expect(savedWriter.cursor?.assetClass).toBe("seabed");
+    expect(savedWriter.cursor?.targetRef).toBe(childSea.id);
+    expect(savedWriter.trailBuckets[`${child.id}\0seabed\0w`]?.length).toBe(1);
+    expect(savedWriter.trailBuckets[`${child.id}\0seabed\0r`]?.length).toBe(1);
+    expect(savedWriter.lastWriteBuckets[`${child.id}\0seabed`]?.targetRef).toBe(
+      childSea.id,
+    );
+
+    const srv2 = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+      drive: new LocalFsDriveAdapter(path.join(homeDir, "drive")),
+    });
+    openServers.push(srv2);
+
+    // Verify AFTER saveSnapshot -> loadSnapshot round-trip (including exact cursor.targetRef!)
+    await assertLiveOrRestoredViews(srv2.url);
+
+    // Also verify forged self-only /eng add_raw in /eng/child & forged Cookie descendant seabed cursor are rejected on loadSnapshot
+    const nowMs = Date.now();
+    const forgedPath = path.join(homeDir, "forged-p2-auth.json");
+    fs.writeFileSync(
+      forgedPath,
+      JSON.stringify({
+        version: 5,
+        seabedIsolated: true,
+        savedAt: new Date(nowMs).toISOString(),
+        entries: [
+          {
+            compositeKey: `${org.id}\0eng-parent-observer\0${engSelfTok.record.id}\0bearer\0forged-self-raw`,
+            principalNamespace: `${org.id}\0eng-parent-observer\0${engSelfTok.record.id}\0bearer`,
+            sessionTag: "forged-self-raw",
+            parentSessionTag: null,
+            orgId: org.id,
+            boundRealmId: eng.id,
+            authKind: "bearer",
+            homeRealmId: eng.id,
+            cursor: null,
+            lastCursorSeq: 0,
+            actorId: "eng-parent-observer",
+            actorDisplayName: "Eng Parent",
+            actorKind: "agent",
+            clientHint: "codex",
+            focus: [],
+            declaredKeys: [],
+            note: null,
+            declaredMs: null,
+            intentSeenMs: null,
+            declaredMode: "observing",
+            trailBuckets: {
+              [`${child.id}\0seabed\0w`]: [
+                {
+                  realmId: child.id,
+                  assetClass: "seabed",
+                  atMs: nowMs - 100,
+                  kind: "raw",
+                  summary: "added raw (evidence)",
+                  detail: { op: "add_raw", rawKind: "evidence" },
+                  targetRef: childSea.id,
+                  keys: [],
+                  inWriteScope: true,
+                },
+              ],
+            },
+            lastWriteBuckets: {
+              [`${child.id}\0seabed`]: {
+                realmId: child.id,
+                assetClass: "seabed",
+                atMs: nowMs - 100,
+                kind: "raw",
+                summary: "added raw (evidence)",
+                detail: { op: "add_raw", rawKind: "evidence" },
+                targetRef: childSea.id,
+                keys: [],
+                inWriteScope: true,
+              },
+            },
+            source: "observed",
+            turnPhase: "none",
+            turnEndedMs: null,
+            heartbeat: false,
+            lastSeenMs: nowMs - 50,
+          },
+          {
+            compositeKey: `${org.id}\0eng-parent-observer\0${engSelfTok.record.id}\0cookie\0forged-cookie-dive`,
+            principalNamespace: `${org.id}\0eng-parent-observer\0${engSelfTok.record.id}\0cookie`,
+            sessionTag: "forged-cookie-dive",
+            parentSessionTag: null,
+            orgId: org.id,
+            boundRealmId: eng.id,
+            authKind: "cookie",
+            homeRealmId: eng.id,
+            cursor: {
+              realmId: child.id,
+              assetClass: "seabed",
+              atMs: nowMs - 100,
+              seenMs: nowMs - 100,
+              targetRef: childSea.id,
+              inWriteScope: false,
+            },
+            lastCursorSeq: 1,
+            actorId: "eng-parent-observer",
+            actorDisplayName: "Eng Parent",
+            actorKind: "agent",
+            clientHint: "browser",
+            focus: [],
+            declaredKeys: [],
+            note: null,
+            declaredMs: null,
+            intentSeenMs: null,
+            declaredMode: "observing",
+            trailBuckets: {},
+            lastWriteBuckets: {},
+            source: "declared",
+            turnPhase: "none",
+            turnEndedMs: null,
+            heartbeat: true,
+            lastSeenMs: nowMs - 50,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const forgedStore = new MindPulseStore();
+    forgedStore.loadSnapshot(forgedPath, { db: srv2.engine.db, nowMs });
+    const childPrincipal: Principal = {
+      tokenId: childObserverTok.record.id,
+      orgId: org.id,
+      actor: { id: "child-observer", kind: "agent" },
+      boundRealmId: child.id,
+      boundSource: "token",
+      authKind: "bearer",
+    };
+    const forgedVisible = forgedStore.listVisible({
+      db: srv2.engine.db,
+      principal: childPrincipal,
+      nowMs,
+    });
+    expect(forgedVisible).toEqual([]);
+  });
+
+  it("17. v0.9.7 Cycle-2 P-3 — search suppresses sea_* and file:* into generic search with zero leaked keys while preserving credential search full-drop", async () => {
+    // 17a. Unit assertions on containsPrivateAssetRef and settlePulseAction
+    expect(containsPrivateAssetRef("sea_01abcdef1234")).toBe(true);
+    expect(containsPrivateAssetRef("find sea_01abc-99 in logs")).toBe(true);
+    expect(containsPrivateAssetRef("sea\u200b_01abcdef1234")).toBe(true);
+    expect(containsPrivateAssetRef("file:secret-roadmap.md")).toBe(true);
+    expect(containsPrivateAssetRef("check fi\u200ble:/eng/secret.md now")).toBe(true);
+    expect(containsPrivateAssetRef("seaside oversea_ops profile:admin rec_1234")).toBe(
+      false,
+    );
+
+    const seaSearch = settlePulseAction({
+      op: "search",
+      query: "sea_01abcdef1234 ENG-42",
+    });
+    expect(seaSearch).toEqual({
+      detail: { op: "search" },
+      summary: "searching",
+      actionKind: "search",
+      assetClass: "ledger",
+    });
+
+    const fileSearch = settlePulseAction({
+      op: "search",
+      query: "check file:ENG-99.md",
+    });
+    expect(fileSearch).toEqual({
+      detail: { op: "search" },
+      summary: "searching",
+      actionKind: "search",
+      assetClass: "ledger",
+    });
+
+    // Credential-like search STILL drops completely even when combined with sea_* or file:*
+    const credWithSea = [
+      "sea_01abcdef1234",
+      ["sk", "proj", "PrivateSearchCred123456789"].join("-"),
+    ].join(" ");
+    expect(settlePulseAction({ op: "search", query: credWithSea })).toBeNull();
+
+    // 17b. Live HTTP end-to-end test reproducing R3 #1
+    const homeDir = makeTempDir("meru-v097-c2-p3-search-min-");
+    const srv = await startMindServer({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      enableVector: false,
+      accessLog: false,
+    });
+    openServers.push(srv);
+
+    const org = srv.engine.db.listOrgs()[0]!;
+    const rootRealm = srv.engine.db.getRealmByPath(org.id, "/")!;
+    const adminTok = srv.createToken({
+      actorId: "p3-parent-admin",
+      actorKind: "human",
+      actorRole: "admin",
+      boundRealmId: rootRealm.id,
+    });
+    const admin = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: adminTok.token,
+    });
+    await admin.setOrgPolicy({ policy: "tree" });
+
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "team-a",
+      name: "Team A",
+      scope: "Team A.",
+    });
+    await admin.createRealm({
+      parentRef: "/",
+      slug: "team-b",
+      name: "Team B",
+      scope: "Ledger-only mounted peer.",
+    });
+    await admin.mountRealm({
+      viewerRef: "/team-b",
+      targetRef: "/team-a",
+      scope: "ledger",
+    });
+
+    const botATok = await admin.createToken({
+      actorId: "p3-bot-a",
+      actorKind: "agent",
+      boundRealmRef: "/team-a",
+    });
+    const botBTok = await admin.createToken({
+      actorId: "p3-bot-b",
+      actorKind: "agent",
+      boundRealmRef: "/team-b",
+    });
+
+    const seaSearcher = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-search-sea",
+    });
+    const ownSea = await seaSearcher.rawAdd({
+      in: "/team-a",
+      kind: "signal",
+      text: "Private raw fixture payload",
+    });
+    // Search for its own sea_* ID alongside an issue key
+    await seaSearcher.search({
+      in: "/team-a",
+      query: `${ownSea.id} ENG-42`,
+    });
+
+    // Separate session searches for a file:* ref containing an issue key
+    const fileSearcher = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-search-file",
+    });
+    await fileSearcher.search({
+      in: "/team-a",
+      query: "file:ENG-99.md",
+    });
+
+    // Separate session searches with a credential + sea_* -> MUST be fully dropped (no ghost session)
+    const credSearcher = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-search-cred",
+    });
+    const liveSecret = ["ghp", "1234567890abcdefghij123456"].join("_");
+    await credSearcher.search({
+      in: "/team-a",
+      query: `${ownSea.id} ${liveSecret}`,
+    });
+
+    // Separate session writes & reads a ledger finding whose title embeds file:ENG-77.md and service:sea_deadbeef
+    // -> neither ENG-77 nor service:sea_deadbeef should leak via derived keys
+    const ledgerWriter = await RemoteMindSurface.connect({
+      baseUrl: srv.url,
+      token: botATok.token,
+      sessionId: "sess-ledger-keys",
+    });
+    const ledRec = await ledgerWriter.write({
+      in: "/team-a",
+      kind: "finding",
+      title: "Audit file:ENG-77.md service:sea_deadbeef and PROJ-88",
+      body: "Derived keys check.",
+    });
+    await ledgerWriter.show({ ref: ledRec.record.id });
+
+    // Check Pulse from ALL viewers: ledger-only @mount (/team-b), non-diving parent (/), and same-realm (/team-a)
+    for (const [label, tok] of [
+      ["ledger-mount", botBTok.token],
+      ["non-diving-parent", adminTok.token],
+      ["same-realm", botATok.token],
+    ] as const) {
+      const res = await fetch(`${srv.url}/v1/pulse`, {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      expect(res.status, label).toBe(200);
+      const list = (await res.json()) as PulseListResult;
+
+      // 1. sea_* search -> generic { op: "search" }, summary "searching", zero leaked keys!
+      const seaRow = list.pulses.find((p) => p.sessionTag === "sess-search-sea");
+      expect(seaRow, label).toBeDefined();
+      const seaSearchTrail = seaRow!.trail.find((t) => t.kind === "search");
+      expect(seaSearchTrail, label).toBeDefined();
+      expect(seaSearchTrail!.detail).toEqual({ op: "search" });
+      expect(seaSearchTrail!.summary).toBe("searching");
+      expect(seaSearchTrail!.keys).toEqual([]);
+      expect(JSON.stringify(seaSearchTrail)).not.toContain(ownSea.id);
+      expect(JSON.stringify(seaSearchTrail)).not.toContain("ENG-42");
+
+      // 2. file:* search -> generic { op: "search" }, summary "searching", zero leaked keys!
+      const fileRow = list.pulses.find((p) => p.sessionTag === "sess-search-file");
+      expect(fileRow, label).toBeDefined();
+      expect(fileRow!.trail.length).toBe(1);
+      expect(fileRow!.trail[0]!.detail).toEqual({ op: "search" });
+      expect(fileRow!.trail[0]!.summary).toBe("searching");
+      expect(fileRow!.trail[0]!.keys).toEqual([]);
+      expect(fileRow!.keys).toEqual([]);
+      expect(JSON.stringify(fileRow)).not.toContain("file:");
+      expect(JSON.stringify(fileRow)).not.toContain("ENG-99");
+
+      // 3. Credential search -> STILL fully dropped (zero ghost row)!
+      expect(
+        list.pulses.find((p) => p.sessionTag === "sess-search-cred"),
+        label,
+      ).toBeUndefined();
+
+      // 4. Ledger write/show derived keys exclude file:ENG-77.md and service:sea_deadbeef while keeping PROJ-88!
+      const keyRow = list.pulses.find((p) => p.sessionTag === "sess-ledger-keys");
+      expect(keyRow, label).toBeDefined();
+      expect(keyRow!.keys).toEqual(["work:linear:PROJ-88"]);
+
+      // 5. Ledger-only mount and non-diving parent see ZERO sea_* anywhere in Pulse!
+      if (label !== "same-realm") {
+        expect(JSON.stringify(list)).not.toContain(ownSea.id);
+      }
+    }
+
+    await ledgerWriter.close();
+    await credSearcher.close();
+    await fileSearcher.close();
+    await seaSearcher.close();
+    await admin.close();
   });
 });

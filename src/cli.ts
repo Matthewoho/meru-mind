@@ -100,6 +100,7 @@ import {
   uploadCliAttachmentsLocal,
 } from "./cli-attachments.js";
 import { runRemoteCliCommand } from "./cli-remote.js";
+import { parseOccurredAtFlag } from "./engine/surface-write.js";
 import { createVisibilityHelpers } from "./engine/visibility.js";
 
 // Handle broken stdout pipes cleanly (e.g. `meru-mind tree | head -n 5`)
@@ -380,6 +381,12 @@ function parseIntFlag(
     );
   }
   const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --${key} must be a finite safe integer, got "${raw}"`,
+    );
+  }
   if (options?.min !== undefined && parsed < options.min) {
     throw new MindError(
       "INVALID_INPUT",
@@ -415,22 +422,6 @@ function parseCsvFlag(
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-}
-
-function parseOccurredAtFlag(
-  flags: Record<string, string | boolean>,
-): string | null | undefined {
-  const raw = flagStr(flags, "occurred-at");
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    trimmed.toLowerCase() === "none" ||
-    trimmed.toLowerCase() === "null"
-  ) {
-    return null;
-  }
-  return trimmed;
 }
 
 function loadMappingFile(mapPath: string): ImportMappingConfig {
@@ -563,15 +554,16 @@ Examples:
 `,
   changes: `Risk: read
 When to use: Poll incremental visible change log entries after a sequence number.
-Usage: meru-mind changes [--since <seq>] [--in <realm>] [--about <objRef>] [--limit <n>] [--include-descendant-seabed]
+Usage: meru-mind changes [--since <seq>] [--generation <n>] [--in <realm>] [--about <objRef>] [--limit <n>] [--include-descendant-seabed]
 Flags:
   --since <seq>          Return changes with seq > value (default: 0)
+  --generation <n>       Expected change-log generation (returns resetRequired if mismatched)
   --in <realm>           SQL-pushed realm subtree filter
   --about <objRef>       SQL-pushed unified object filter (catches link/unlink & card_object)
   --limit <n>            Max entries per page (default: 50, max: 500)
 Examples:
   meru-mind changes --since 0
-  meru-mind changes --since 42 --in /ops --about service:api --limit 20
+  meru-mind changes --since 42 --generation 1 --in /ops --about service:api --limit 20
 `,
   write: `Risk: write
 When to use: Record a conclusion (finding, decision, claim, proposal, verdict). Rules require 'meru-mind rule add --as-human'.
@@ -664,7 +656,7 @@ Examples:
   raw: `Risk: write [experimental]
 When to use: Append immutable raw seabed entries (messages, artifacts, evidence, signals) from scripts/collectors (experimental).
 Usage:
-  meru-mind raw add --in <realm> --kind <message|artifact|evidence|signal> --text <T> [--topic <id>] [--attach <path> --attach-caption <text>]... [--file <localPath> (legacy)] [--source-ref <ref>] [--about <obj>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
+  meru-mind raw add --in <realm> --kind <message|artifact|evidence|signal> --text <T> [--topic <id>] [--attach <path> --attach-caption <text>]... [--file <localPath> (legacy)] [--source-ref <ref>] [--about <obj>]... [--strict-about] [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
 Examples:
   meru-mind raw add --in /ops --kind message --text "Deploy started"
   meru-mind raw add --in /ops --kind evidence --text "Benchmark log" --about service:api
@@ -1924,13 +1916,23 @@ async function main(): Promise<void> {
     if (cmd === "changes") {
       assertAllowedFlags(
         flags,
-        ["since", "in", "about", "limit", "include-descendant-seabed"],
+        [
+          "since",
+          "generation",
+          "in",
+          "about",
+          "limit",
+          "include-descendant-seabed",
+        ],
         "changes",
       );
       const includeDescendantSeabed = flagBool(
         flags,
         "include-descendant-seabed",
       );
+      const sinceSeq = parseIntFlag(flags, "since", { min: 0 }) ?? 0;
+      const generation = parseIntFlag(flags, "generation", { min: 0 });
+      const limit = parseIntFlag(flags, "limit", { min: 1 });
       const ctx = resolveSessionContext({
         engine,
         flags,
@@ -1941,8 +1943,9 @@ async function main(): Promise<void> {
         viewerRealmId: ctx.boundViewerRealmId,
         in: flagStr(flags, "in") ?? sub,
         about: flagStr(flags, "about"),
-        sinceSeq: parseIntFlag(flags, "since", { min: 0 }) ?? 0,
-        limit: parseIntFlag(flags, "limit", { min: 1 }),
+        sinceSeq,
+        generation,
+        limit,
         includeDescendantSeabed,
         scopeCeiling: ctx.boundScope,
       });
@@ -2037,7 +2040,7 @@ async function main(): Promise<void> {
           : undefined;
       const writeSupersedes = flagMulti(multiFlags, "supersedes");
       const writeBecause = flagMulti(multiFlags, "because");
-      const writeOccurredAt = parseOccurredAtFlag(flags);
+      const writeOccurredAt = parseOccurredAtFlag(flagStr(flags, "occurred-at"));
       const writeKind = flagStr(flags, "kind");
       const writeSensitivity = flagStr(flags, "sensitivity") as
         | Sensitivity
@@ -2184,7 +2187,7 @@ async function main(): Promise<void> {
         aboutExplicitNone,
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
-        occurredAt: parseOccurredAtFlag(flags),
+        occurredAt: writeOccurredAt,
         sensitivity: writeSensitivity,
         explicitIdempotencyKey: flagStr(flags, "idempotency-key"),
         allowRedactedReingest: flagBool(flags, "as-human"),
@@ -3771,7 +3774,7 @@ async function main(): Promise<void> {
                 : undefined,
             supersedes: flagMulti(multiFlags, "supersedes"),
             because: flagMulti(multiFlags, "because"),
-            occurredAt: parseOccurredAtFlag(flags),
+            occurredAt: parseOccurredAtFlag(flagStr(flags, "occurred-at")),
             sensitivity: flagStr(flags, "sensitivity") as
               | Sensitivity
               | undefined,
@@ -3998,6 +4001,7 @@ async function main(): Promise<void> {
             "attach-caption",
             "source-ref",
             "about",
+            "strict-about",
             "occurred-at",
             "sensitivity",
             "idempotency-key",
@@ -4008,6 +4012,7 @@ async function main(): Promise<void> {
         const mounts = engine.db.listMounts();
         const explicitIn = flagStr(flags, "in");
         const isExplicitlyBound = ctx.boundSource === "MERU_MIND_VIEWER_REALM_ID";
+        let explicitInRealm: ExplicitInRealm | null = null;
         if (explicitIn?.trim()) {
           let resolvedIn: Realm | null = null;
           try {
@@ -4032,6 +4037,7 @@ async function main(): Promise<void> {
               writeScope: "self",
               category: "content",
             });
+            explicitInRealm = { id: resolvedIn.id, path: resolvedIn.path };
           }
         }
         const rawIdemKey = flagStr(flags, "idempotency-key");
@@ -4061,6 +4067,71 @@ async function main(): Promise<void> {
           commandLabel: "raw add",
         });
         const aboutRefs = flagMulti(multiFlags, "about");
+        const hasExplicitStrictAbout = "strict-about" in flags;
+        const strictAbout = hasExplicitStrictAbout
+          ? flagBool(flags, "strict-about")
+          : parseStrictAboutEnv();
+        const rawRetryStrictAbout: boolean | undefined = hasExplicitStrictAbout
+          ? strictAbout
+          : strictAbout
+            ? true
+            : undefined;
+        const rawOccurredAt = parseOccurredAtFlag(flagStr(flags, "occurred-at"));
+        const rawActorFlag = flagStr(flags, "actor");
+        const rawActorKindFlag = flagStr(flags, "actor-kind");
+        const rawFamilyFlag = flagStr(flags, "family");
+        const rawOrgFlag = flagStr(flags, "org")?.trim();
+        const rawHomeFlag = flagStr(flags, "home");
+        const rawLocalActorRetry: LocalActorRetryFlags | undefined =
+          flagBool(flags, "as-human") ||
+          rawActorFlag ||
+          rawActorKindFlag ||
+          rawFamilyFlag ||
+          rawOrgFlag ||
+          (rawHomeFlag !== undefined && rawHomeFlag.length > 0)
+            ? {
+                ...(flagBool(flags, "as-human") ? { asHuman: true } : {}),
+                ...(rawActorFlag ? { actorId: rawActorFlag } : {}),
+                ...(!flagBool(flags, "as-human") &&
+                (rawActorKindFlag === "agent" || rawActorKindFlag === "system")
+                  ? { actorKind: rawActorKindFlag as "agent" | "system" }
+                  : {}),
+                ...(rawFamilyFlag ? { actorFamily: rawFamilyFlag } : {}),
+                ...(rawOrgFlag ? { orgId: rawOrgFlag } : {}),
+                ...(rawHomeFlag !== undefined && rawHomeFlag.length > 0
+                  ? { home: rawHomeFlag }
+                  : {}),
+              }
+            : undefined;
+        const rawRetryContext = {
+          command: "raw" as const,
+          kind: flagStr(flags, "kind"),
+          sensitivity: rawSensitivity,
+          topicId: flagStr(flags, "topic")?.trim() || undefined,
+          sourceRef: flagStr(flags, "source-ref")?.trim() || undefined,
+          occurredAt: rawOccurredAt,
+          idempotencyKey: rawIdemKey?.trim() || undefined,
+          strictAbout: rawRetryStrictAbout,
+          localActor: rawLocalActorRetry,
+          about: aboutRefs,
+        };
+        if (strictAbout && aboutRefs.length > 0) {
+          assertStrictAboutResolved({
+            db: engine.db,
+            realms: ctx.realms,
+            mounts,
+            scope: ctx.boundScope,
+            orgId: ctx.org.id,
+            actor,
+            viewerRealmId: ctx.boundViewerRealmId,
+            about: aboutRefs,
+            allowAliasResolution: true,
+            strictAbout: true,
+            explicitInRealm,
+            command: "raw",
+            retryContext: rawRetryContext,
+          });
+        }
         const routed = resolveWriteTargetRealm({
           db: engine.db,
           ledger: engine.ledger,
@@ -4075,6 +4146,7 @@ async function main(): Promise<void> {
           explicitIn,
           workspaceMarkerRef,
           about: aboutRefs,
+          retryContext: rawRetryContext,
           deferArchiveCheck: true,
         });
         const effectiveScope =
@@ -4102,6 +4174,9 @@ async function main(): Promise<void> {
           about: aboutRefs,
           scope: effectiveScope,
           vis,
+          explicitInRealm,
+          command: "raw",
+          retryContext: rawRetryContext,
         });
         const rawKind = requireFlag(flags, "kind", "raw add") as SeabedKind;
         let uploadedAttachments: Array<{ uploadId: string; caption: string }> =
@@ -4142,7 +4217,7 @@ async function main(): Promise<void> {
           sourceRef: flagStr(flags, "source-ref"),
           objectIds: resolvedAbout.objectIds,
           resourceTags: resolvedAbout.resourceTags,
-          occurredAt: parseOccurredAtFlag(flags),
+          occurredAt: rawOccurredAt,
           sensitivity: rawSensitivity,
           idempotencyKey: flagStr(flags, "idempotency-key"),
           allowRedactedReingest: flagBool(flags, "as-human"),

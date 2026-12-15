@@ -20,11 +20,56 @@ export const UNICODE_CTRL_AND_BIDI_RE =
 export const CREDENTIAL_LIKE_RE =
   /(?:mm_live_|tok_[a-z0-9]{8,}|sk-[a-z0-9_-]{10,}|gh[pousr]_[a-z0-9_]{10,}|github_pat_[a-z0-9_]{10,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[a-z0-9-]+|lin_api_[a-z0-9]{10,}|Bearer\s+[a-z0-9._+/=-]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b[sr]k_live_[A-Za-z0-9]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bAIza[0-9A-Za-z_-]{20,}|\bpassword\s*[:=]|\bapi[_-]?key\s*[:=]|https?:\/\/[^/\s:@]+:[^/\s@]+@|(?:MERU_MIND_TOKEN|AWS_SECRET_ACCESS_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|LINEAR_API_KEY)\s*=\s*\S+|-----BEGIN\s+[A-Z ]+KEY-----)/i;
 
+export const PRIVATE_ASSET_REF_RE =
+  /(?:(?<![A-Za-z0-9_])sea_[A-Za-z0-9_-]+|(?<![A-Za-z0-9_])file:[^\s]+)/i;
+
+const PRIVATE_ASSET_REF_GLOBAL_RE =
+  /(?:(?<![A-Za-z0-9_])sea_[A-Za-z0-9_-]+|(?<![A-Za-z0-9_])file:[^\s]+)/gi;
+
+export type PulseAssetClassMergeResult = PulseAssetClass | "DROP";
+
+/**
+ * Explicit 4-value monotonic asset-class merge lattice (`ledger`, `seabed`, `drive`, `DROP`):
+ * - `ledger + X -> X`
+ * - `seabed + seabed -> seabed`
+ * - `drive + drive -> drive`
+ * - `seabed + drive -> "DROP"` (contradictory provenance, fail-closed internal drop)
+ */
+export function mergePulseAssetClass(
+  a: PulseAssetClass,
+  b: PulseAssetClass,
+): PulseAssetClassMergeResult {
+  if (a === b) return a;
+  if (a === "ledger") return b;
+  if (b === "ledger") return a;
+  return "DROP";
+}
+
 export function stripLoneSurrogates(text: string): string {
   return text.replace(
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
     "",
   );
+}
+
+export function containsPrivateAssetRef(text: string): boolean {
+  if (PRIVATE_ASSET_REF_RE.test(text)) {
+    return true;
+  }
+  const stripped = stripLoneSurrogates(text)
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+    .replace(/\uFFFD/g, "");
+  if (stripped !== text) {
+    return PRIVATE_ASSET_REF_RE.test(stripped);
+  }
+  return false;
+}
+
+export function stripPrivateAssetRefs(text: string): string {
+  const cleaned = stripLoneSurrogates(text)
+    .replace(UNICODE_CTRL_AND_BIDI_RE, "")
+    .replace(/\uFFFD/g, "");
+  return cleaned.replace(PRIVATE_ASSET_REF_GLOBAL_RE, " ");
 }
 
 export function isCredentialLikeText(text: string): boolean {
@@ -103,12 +148,12 @@ export interface PulseActionOpMeta {
 export const PULSE_ACTION_OP_META: Record<PulseActionOp, PulseActionOpMeta> = {
   inspect_object: { actionKind: "read", assetClass: "ledger" },
   read_entry: { actionKind: "read", assetClass: "ledger" },
-  read_raw: { actionKind: "read", assetClass: "ledger" },
+  read_raw: { actionKind: "read", assetClass: "seabed" },
   read_distillation: { actionKind: "read", assetClass: "ledger" },
   read_file: { actionKind: "read", assetClass: "drive" },
   search: { actionKind: "search", assetClass: "ledger" },
   write_entry: { actionKind: "write", mode: "working", assetClass: "ledger" },
-  add_raw: { actionKind: "raw", mode: "working", assetClass: "ledger" },
+  add_raw: { actionKind: "raw", mode: "working", assetClass: "seabed" },
   settle: { actionKind: "settle", mode: "working", assetClass: "ledger" },
   move_entries: { actionKind: "move", mode: "working", assetClass: "ledger" },
   add_rule: { actionKind: "write", mode: "working", assetClass: "ledger" },
@@ -449,6 +494,14 @@ export function settlePulseAction(input: unknown): SettledPulseAction | null {
         return null;
       }
       if (queryRes.status === "ok" && queryRes.value) {
+        // Invariant P-3: suppress private seabed (`sea_*`) and drive (`file:*`) refs from
+        // ledger-visible search detail/summary while retaining the generic `{ op: "search" }` event.
+        if (
+          containsPrivateAssetRef(rec.query as string) ||
+          containsPrivateAssetRef(queryRes.value)
+        ) {
+          return finalizeCandidates(meta, { op });
+        }
         // No degraded fallback for search: if defense-in-depth rejects the assembled string, drop!
         return finalizeCandidates(meta, { op, query: queryRes.value });
       }

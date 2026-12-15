@@ -901,6 +901,7 @@ export class LocalMindSurface implements MindSurface {
 
   async rawAdd(params: SurfaceRawAddInput): Promise<SeabedEntry> {
     const ctx = this.resolveScopeContext(false);
+    let explicitInRealm: ExplicitInRealm | null = null;
     if (params.in?.trim()) {
       let resolvedIn: Realm | null = null;
       try {
@@ -925,6 +926,7 @@ export class LocalMindSurface implements MindSurface {
           writeScope: this.effectiveWriteScope(),
           category: "content",
         });
+        explicitInRealm = { id: resolvedIn.id, path: resolvedIn.path };
       }
     }
     if (params.idempotencyKey !== undefined && !params.idempotencyKey.trim()) {
@@ -954,6 +956,73 @@ export class LocalMindSurface implements MindSurface {
         'Remove the credential value or re-run with --sensitivity secret',
     });
 
+    if (
+      params.about !== undefined &&
+      (!Array.isArray(params.about) ||
+        !params.about.every((item) => typeof item === "string"))
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Field "about" must be an array of strings',
+      );
+    }
+    if (
+      params.strictAbout !== undefined &&
+      typeof params.strictAbout !== "boolean"
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Field "strictAbout" must be a boolean',
+      );
+    }
+
+    // Only honor explicit `params.about` (trimmed, non-empty).
+    // Never inherit `.meru-mind-about` / `MERU_MIND_DEFAULT_ABOUT`, and stay exempt from `require_about`.
+    const explicitAbout = (params.about ?? [])
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    // Token-level `strictAbout` is a strict floor: client flags can tighten but never disable it.
+    const effectiveStrictAbout =
+      params.strictAbout === true || this.principal.strictAbout === true;
+    const retryStrictAbout: boolean | undefined =
+      params.strictAbout === true
+        ? true
+        : params.strictAbout === false && this.principal.strictAbout !== true
+          ? false
+          : undefined;
+    const rawRetryContext: WriteRetryContext = {
+      command: "raw",
+      kind: params.kind ?? "message",
+      sensitivity: params.sensitivity,
+      topicId: params.topicId?.trim() || undefined,
+      sourceRef: params.sourceRef?.trim() || undefined,
+      occurredAt: params.occurredAt,
+      idempotencyKey: params.idempotencyKey?.trim() || undefined,
+      strictAbout: retryStrictAbout,
+      about: explicitAbout,
+    };
+
+    // Pre-routing zero-side-effect strict `--about` validation (runs strictly before resolveWriteTargetRealm
+    // so rejected requests never lazily create `/inbox` in open mode).
+    if (effectiveStrictAbout && explicitAbout.length > 0) {
+      assertStrictAboutResolved({
+        db: this.engine.db,
+        realms: ctx.realms,
+        mounts: ctx.mounts,
+        scope: ctx.scope,
+        orgId: ctx.org.id,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        about: explicitAbout,
+        allowAliasResolution: true,
+        strictAbout: true,
+        explicitInRealm,
+        command: "raw",
+        retryContext: rawRetryContext,
+      });
+    }
+
     const isExplicitlyBound =
       ctx.org.policy === "tree" ||
       (this.principal.boundSource !== "open-default:/" &&
@@ -971,8 +1040,49 @@ export class LocalMindSurface implements MindSurface {
       isExplicitlyBound,
       explicitIn: params.in,
       workspaceMarkerRef: params.workspaceHint ?? this.defaultWorkspaceHint,
+      about: explicitAbout,
+      allowAliasResolution: true,
+      retryContext: rawRetryContext,
       deferArchiveCheck: true,
     });
+
+    const effectiveScope =
+      routed.realms !== ctx.realms
+        ? resolveAccessScope({
+            realms: routed.realms,
+            mounts: ctx.mounts,
+            viewerRealmId: this.principal.boundRealmId,
+            orgPolicy: ctx.org.policy,
+            includeDescendantSeabed: false,
+          })
+        : ctx.scope;
+
+    let objectIds: string[] | undefined;
+    let resourceTags: string[] | undefined;
+    if (explicitAbout.length > 0) {
+      const vis = createVisibilityHelpers({
+        db: this.engine.db,
+        realms: routed.realms,
+        mounts: ctx.mounts,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        scope: effectiveScope,
+      });
+      const resolvedAbout = resolveAboutRefsForWrite({
+        db: this.engine.db,
+        realms: routed.realms,
+        orgId: ctx.org.id,
+        about: explicitAbout,
+        scope: effectiveScope,
+        vis,
+        allowAliasResolution: true,
+        explicitInRealm,
+        command: "raw",
+        retryContext: rawRetryContext,
+      });
+      objectIds = resolvedAbout.objectIds;
+      resourceTags = resolvedAbout.resourceTags;
+    }
 
     return this.engine.ledger.captureSeabed({
       actor: this.principal.actor,
@@ -982,6 +1092,8 @@ export class LocalMindSurface implements MindSurface {
       text,
       topicId: params.topicId,
       sourceRef: params.sourceRef,
+      ...(objectIds && objectIds.length > 0 ? { objectIds } : {}),
+      ...(resourceTags && resourceTags.length > 0 ? { resourceTags } : {}),
       occurredAt: params.occurredAt,
       sensitivity: params.sensitivity,
       idempotencyKey: params.idempotencyKey,

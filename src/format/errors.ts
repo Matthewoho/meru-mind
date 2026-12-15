@@ -1,11 +1,11 @@
 import {
   MindError,
   type MindErrorCode,
+  type SurfaceErrorCode,
   type SurfaceErrorPayload,
-  type WireErrorCode,
 } from "../types.js";
 
-const ENGINE_TO_WIRE_CODE: Record<MindErrorCode, WireErrorCode> = {
+const ENGINE_TO_WIRE_CODE: Record<MindErrorCode, SurfaceErrorCode> = {
   NOT_FOUND: "not_found",
   ACCESS_DENIED: "forbidden",
   RULE_REQUIRES_HUMAN: "forbidden",
@@ -22,9 +22,10 @@ const ENGINE_TO_WIRE_CODE: Record<MindErrorCode, WireErrorCode> = {
   AMBIGUOUS_REF: "ambiguous_ref",
   NOT_LISTABLE: "not_listable",
   NOT_BOUND: "not_bound",
+  UNAVAILABLE: "unavailable",
 };
 
-export function mapMindErrorCodeToWire(code: MindErrorCode): WireErrorCode {
+export function mapMindErrorCodeToWire(code: MindErrorCode): SurfaceErrorCode {
   return ENGINE_TO_WIRE_CODE[code] ?? "invalid_input";
 }
 

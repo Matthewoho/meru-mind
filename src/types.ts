@@ -14,7 +14,8 @@ export type MindErrorCode =
   | "INVALID_REF"
   | "AMBIGUOUS_REF"
   | "NOT_LISTABLE"
-  | "NOT_BOUND";
+  | "NOT_BOUND"
+  | "UNAVAILABLE";
 
 export type WireErrorCode =
   | "unknown_command"
@@ -29,8 +30,10 @@ export type WireErrorCode =
   | "idempotency_mismatch"
   | "invalid_input";
 
+export type SurfaceErrorCode = WireErrorCode | "unavailable";
+
 export interface SurfaceErrorPayload {
-  error: WireErrorCode;
+  error: SurfaceErrorCode;
   message: string;
   candidates?: string[];
   try?: string;
@@ -687,6 +690,12 @@ export interface RecallResult {
   omittedCount: number;
   vectorUsed: boolean;
   interpretedDates?: string[];
+  /** True when the candidate scoring/FTS pool capped matching results before full traversal; omitted when uncapped. */
+  resultsCapped?: boolean;
+  /** Number of verified ranked candidates walkable via cursor pagination when resultsCapped is true; omitted otherwise. */
+  walkableCount?: number;
+  /** Upper bound on total candidates including unverified entries beyond the scan cap when resultsCapped is true and an upper bound is known; omitted when uncapped or when vector Top-K capping leaves the upper bound unknown. */
+  candidateBound?: number;
   message: string;
 }
 
@@ -1339,6 +1348,9 @@ export interface ObjectCard {
     viaObject: number;
     viaTag: number;
     viaThing: number;
+    /** Optional ledger-record vs raw-seabed breakdown of `total` when raw seabed entries are included. */
+    records?: number;
+    raw?: number;
   };
   rules: ObjectBriefRule[];
   /** Applicable methodology trigger lines (NEVER body!) for this object & its governing realms / --with objects. */
@@ -1372,7 +1384,7 @@ export type PulseMode = "observing" | "working";
 export type PulseSource = "observed" | "hook" | "host" | "declared";
 export type PulseEventKind = "turn_start" | "heartbeat" | "turn_end" | "session_end";
 export type PulseSessionState = "working" | "turn_ended" | "silent" | "active" | "quiet";
-export type PulseAssetClass = "ledger" | "drive";
+export type PulseAssetClass = "ledger" | "drive" | "seabed";
 export type PulseVisibility = "scoped" | "private";
 
 export interface PulseCursor {
@@ -1514,7 +1526,17 @@ export interface SearchScopeSummary {
 export interface SearchResult extends RecallResult {
   query: string;
   in?: string;
+  /** Exact replay `--in` selector when distinct from display `in` (e.g. `realm_...`, `@mounted/...`, or unnormalized input). */
+  inSelector?: string;
   about?: string;
+  /** Exact replay `--about` selector when distinct from display `about` (e.g. `obj_...`, `@obj/<encoded-id>`, `thing:Billing`, or raw tag). */
+  aboutSelector?: string;
+  kind?: string;
+  history?: boolean;
+  includeDescendantSeabed?: boolean;
+  since?: string;
+  until?: string;
+  limit?: number;
   scopeSummary?: SearchScopeSummary;
   nextCursor: string | null;
   /** Unified stateless applicable guidance across query scope + current page hits; omitted when complete & empty. */

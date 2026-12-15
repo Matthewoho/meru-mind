@@ -2822,12 +2822,15 @@ export class SqliteDb implements DbPort {
     externalRef: string,
     realmIds?: string[],
     excludeSensitivities: Sensitivity[] = ["secret"],
+    options?: { includeSuperseded?: boolean },
   ): LedgerRecord[] {
     if (realmIds && realmIds.length === 0) return [];
     const where: string[] = [
       `org_id = ?`,
       `external_ref = ?`,
-      `status = 'active'`,
+      options?.includeSuperseded
+        ? `status IN ('active', 'superseded')`
+        : `status = 'active'`,
       `redacted_at IS NULL`,
     ];
     const params: SQLInputValue[] = [orgId, externalRef];
