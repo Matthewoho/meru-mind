@@ -193,6 +193,8 @@ export interface SeabedEntry {
   metadata: Record<string, unknown>;
   occurredAt: string | null;
   originSessionId: string | null;
+  /** Opaque org-scoped comparable session pseudonym (`sh_<32hex>`); omitted when absent. */
+  originSessionHash?: string;
   sensitivity: Sensitivity;
   redactedAt: string | null;
   redactedBy: string | null;
@@ -368,12 +370,43 @@ export interface LedgerRecord {
   sourceRef: string | null;
   occurredAt: string | null;
   originSessionId: string | null;
+  /** Opaque org-scoped comparable session pseudonym (`sh_<32hex>`); omitted when absent. */
+  originSessionHash?: string;
   sensitivity: Sensitivity;
   redactedAt: string | null;
   redactedBy: string | null;
   redactedReason: string | null;
   createdAt: string;
 }
+
+/** Pure-fact lifecycle status of a visible cited entry (non-active visible targets only). */
+export type RefStatus =
+  | {
+      id: string;
+      targetType: "record";
+      status: "superseded" | "retracted" | "redacted";
+      currentHeadId: string | null;
+      orphanSuperseded?: true;
+    }
+  | {
+      id: string;
+      targetType: "seabed";
+      status: "redacted";
+    };
+
+/** Compact summary of a visible ledger record citing a target entry. */
+export interface ReferencingRecord {
+  id: string;
+  kind: RecordKind;
+  extKind?: string;
+  title: string;
+  status: "active" | "superseded";
+  realmPath: string;
+  occurredAt: string | null;
+}
+
+/** Pure scope-derived disclosure when descendant seabed is excluded by default on a dive-eligible realm. */
+export type SeabedScopeHint = "descendant_dive_available";
 
 export type DistillationLayer =
   | "slice_shift"
@@ -422,6 +455,8 @@ export interface LedgerRecordSummary {
   createdAt: string;
   authorId: string;
   authorKind: ActorKind;
+  /** Opaque org-scoped session pseudonym (`sh_<32hex>`); omitted when unavailable or redacted. */
+  originSessionHash?: string;
   sensitivity: Sensitivity;
   supersedesId: string | null;
   supersedesIds: string[];
@@ -653,6 +688,8 @@ export interface RecallItem {
   shownChars: number;
   truncated: boolean;
   authorId: string;
+  /** Opaque per-org session provenance pseudonym (`sh_<32hex>`); omitted when absent. */
+  originSessionHash?: string;
   createdAt: string;
   occurredAt: string | null;
   sourceRefs: string[];
@@ -956,6 +993,12 @@ export interface RedactInput {
   reason?: string;
   viewerRealmId?: string;
   visibleDriveRealmIds?: ReadonlySet<string>;
+  /** Trusted internal caller-visible ledger realm set for P1-2 visible citing-record echo (omitted when no reliable viewer scope exists). */
+  visibleLedgerRealmIds?: ReadonlySet<string>;
+  /** Trusted internal visibility filter for P1-2 citing-record echo. */
+  canSeeRecord?: (rec: LedgerRecord) => boolean;
+  /** Trusted internal realm path sanitizer for P1-2 citing-record echo. */
+  resolveRealmPath?: (realmId: string) => string;
 }
 
 export interface RedactResult {
@@ -973,6 +1016,8 @@ export interface RedactResult {
   walCheckpoint: WalCheckpointResult;
   residualLocations: string[];
   pendingDeleteAttachmentKeys?: Array<{ attId: string; storageKey: string }>;
+  /** Visible active/superseded records citing the redacted entry (caller-scoped, zero hidden count; omitted when unavailable or empty). */
+  referencingRecords?: ReferencingRecord[];
 }
 
 export interface ObjectTreeNode {
@@ -1042,6 +1087,8 @@ export interface LsEntry {
   title: string;
   snippet: string;
   authorId: string;
+  /** Opaque per-org session provenance pseudonym (`sh_<32hex>`); omitted when absent. */
+  originSessionHash?: string;
   confirmedByHuman: boolean;
   occurredAt: string | null;
   createdAt: string;
@@ -1377,6 +1424,8 @@ export interface ObjectCard {
   unfiledMentionsApproximate?: boolean;
   latestSeq: number;
   recentEntries: LsEntry[];
+  /** Pure-fact non-active visible citation statuses keyed by citing entry ID already emitted in primary card sections; omitted when empty. */
+  citedStatusAlerts?: Record<string, RefStatus[]>;
   try: string;
 }
 
@@ -1557,6 +1606,10 @@ export type CatResult =
       attachments?: AttachmentCard[];
       currentHeadId: string | null;
       orphanSuperseded: boolean;
+      /** Pure-fact lifecycle status for non-active visible cited entries (initial page only; omitted when empty or secret). */
+      refStatuses?: RefStatus[];
+      /** Pure scope-derived disclosure when descendant seabed is excluded by default on a dive-eligible realm (never inspects refs). */
+      seabedScopeHint?: SeabedScopeHint;
     }
   | {
       kind: "seabed";
@@ -1567,6 +1620,10 @@ export type CatResult =
       objectRefs?: EntryLinkedObjectRef[];
       resourceTags: string[];
       attachments?: AttachmentCard[];
+      /** Visible ledger records citing this seabed entry (initial page only; active by default, +superseded with --history; cap 20). */
+      referencedBy?: ReferencingRecord[];
+      /** Total count of permitted matching referencing records when > 0. */
+      referencedByTotal?: number;
     }
   | {
       kind: "distillation";

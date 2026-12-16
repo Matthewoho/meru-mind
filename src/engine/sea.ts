@@ -92,9 +92,12 @@ import {
   type RebuildResult,
   type RecentProposalsBriefSection,
   type RecordKind,
+  type ReferencingRecord,
+  type RefStatus,
   type ReplayResult,
   type SeabedEntry,
   type SeabedKind,
+  type SeabedScopeHint,
   type SearchResult,
   type SearchScopeSummary,
   type Sensitivity,
@@ -1360,6 +1363,7 @@ export class SeaEngine {
       conceptDf?: Int32Array,
     ): RecallItem => {
       const clean = vis.sanitizeRecord(rec);
+      const originSessionHash = vis.projectEntryOriginSessionHash(clean);
       const isSuperseded = rec.status === "superseded";
       const currentHeadId = isSuperseded
         ? vis.resolveCurrentHeadId(rec)
@@ -1423,6 +1427,7 @@ export class SeaEngine {
         shownChars: finalShownChars,
         truncated: finalTruncated,
         authorId: clean.authorId,
+        ...(originSessionHash ? { originSessionHash } : {}),
         createdAt: clean.createdAt,
         occurredAt: clean.occurredAt,
         sourceRefs: clean.refs,
@@ -1446,6 +1451,7 @@ export class SeaEngine {
       conceptDf?: Int32Array,
     ): RecallItem => {
       const clean = vis.sanitizeSeabed(sea);
+      const originSessionHash = vis.projectEntryOriginSessionHash(clean);
       const reservedEdgeChars = passage
         ? (passage.start > 0 ? 3 : 0) + (passage.end < passage.totalLen ? 3 : 0)
         : 0;
@@ -1478,6 +1484,7 @@ export class SeaEngine {
         shownChars: snippet.length,
         truncated: snippetMeta.truncated || Boolean(passage),
         authorId: clean.authorId,
+        ...(originSessionHash ? { originSessionHash } : {}),
         createdAt: clean.createdAt,
         occurredAt: clean.occurredAt,
         sourceRefs: clean.sourceRef
@@ -3740,6 +3747,7 @@ export class SeaEngine {
     attachmentCount?: number;
   }): LsEntry {
     const clean = params.vis.sanitizeRecord(params.rec);
+    const originSessionHash = params.vis.projectEntryOriginSessionHash(clean);
     const guidanceKind = getRuleGuidanceKind(clean);
     const isMeth = isMethodologyRule(clean);
     const bodySnippet = isMeth
@@ -3775,6 +3783,7 @@ export class SeaEngine {
       title: clean.title,
       snippet,
       authorId: clean.authorId,
+      ...(originSessionHash ? { originSessionHash } : {}),
       confirmedByHuman: clean.confirmedByHuman,
       occurredAt: clean.occurredAt,
       createdAt: clean.createdAt,
@@ -3803,6 +3812,7 @@ export class SeaEngine {
     attachmentCount?: number;
   }): LsEntry {
     const clean = params.vis.sanitizeSeabed(params.sea);
+    const originSessionHash = params.vis.projectEntryOriginSessionHash(clean);
     const canonicalSourceRef = formatStoredSourceRef(
       clean.sourceRef,
       params.vis.getSanitizedRealmPath,
@@ -3829,6 +3839,7 @@ export class SeaEngine {
       title,
       snippet,
       authorId: clean.authorId,
+      ...(originSessionHash ? { originSessionHash } : {}),
       confirmedByHuman: clean.authorKind === "human",
       occurredAt: clean.occurredAt,
       createdAt: clean.createdAt,
@@ -5202,8 +5213,11 @@ export class SeaEngine {
     viewerRealmId: string;
     target: string;
     targetRealmRef?: string;
+    history?: boolean;
+    includeEnrichment?: boolean;
     includeDescendantSeabed?: boolean;
     scopeCeiling?: AccessScope;
+    diveScopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
     markdownPreviewAllowed?: boolean;
     excludeSensitivities?: Sensitivity[];
@@ -5334,6 +5348,48 @@ export class SeaEngine {
             )
         : [];
       const guidanceKind = getRuleGuidanceKind(clean);
+      const allowEnrichment =
+        params.includeEnrichment !== false && rec.sensitivity !== "secret";
+      const refStatuses = allowEnrichment
+        ? vis.resolveRefStatuses(rec.refs)
+        : [];
+      let seabedScopeHint: SeabedScopeHint | undefined;
+      if (
+        allowEnrichment &&
+        !params.includeDescendantSeabed &&
+        orgPolicy === "tree" &&
+        readableLedgerSet.has(rec.realmId) &&
+        !baseScope.readableSeabedIds.includes(rec.realmId) &&
+        !scope.readableSeabedIds.includes(rec.realmId)
+      ) {
+        const diveBaseScope = resolveAccessScope({
+          realms,
+          mounts,
+          viewerRealmId: viewerRealm.id,
+          orgPolicy,
+          includeDescendantSeabed: true,
+        });
+        const effectiveDiveScope = params.diveScopeCeiling
+          ? intersectAccessScopes(diveBaseScope, params.diveScopeCeiling)
+          : params.scopeCeiling
+            ? intersectAccessScopes(diveBaseScope, params.scopeCeiling)
+            : diveBaseScope;
+        if (
+          effectiveDiveScope.readableSeabedIds.includes(rec.realmId) &&
+          resolveAccess({
+            realms,
+            mounts,
+            actor: params.actor,
+            viewerRealmId: viewerRealm.id,
+            targetRealmId: rec.realmId,
+            assetKind: "seabed",
+            explicitDescendantDive: true,
+            orgPolicy,
+          }) !== "none"
+        ) {
+          seabedScopeHint = "descendant_dive_available";
+        }
+      }
       return {
         kind: "record",
         behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
@@ -5348,6 +5404,8 @@ export class SeaEngine {
           : {}),
         currentHeadId: vis.resolveCurrentHeadId(rec),
         orphanSuperseded: vis.isOrphanSuperseded(rec),
+        ...(refStatuses.length > 0 ? { refStatuses } : {}),
+        ...(seabedScopeHint ? { seabedScopeHint } : {}),
       };
     }
 
@@ -5428,6 +5486,44 @@ export class SeaEngine {
               ),
             )
         : [];
+      let referencedBy: ReferencingRecord[] | undefined;
+      let referencedByTotal: number | undefined;
+      if (params.includeEnrichment !== false && sea.sensitivity !== "secret") {
+        const refExcludeSensitivities: Sensitivity[] = Array.from(
+          new Set<Sensitivity>([
+            "secret",
+            ...(params.excludeSensitivities ?? []),
+          ]),
+        );
+        const refExcludeSet = new Set<Sensitivity>(refExcludeSensitivities);
+        const rawReferencing = this.db.findRecordsReferencingEntry({
+          orgId: viewerRealm.orgId,
+          targetId: sea.id,
+          ledgerRealmIds: scope.readableLedgerIds,
+          includeSuperseded: Boolean(params.history),
+          excludeSensitivities: refExcludeSensitivities,
+        });
+        const visibleRefs = rawReferencing.filter(
+          (r) =>
+            r.orgId === viewerRealm.orgId &&
+            r.redactedAt === null &&
+            !refExcludeSet.has(r.sensitivity) &&
+            vis.canSeeRecord(r),
+        );
+        const total = visibleRefs.length;
+        if (total > 0) {
+          referencedBy = visibleRefs.slice(0, 20).map((r) => ({
+            id: r.id,
+            kind: r.kind,
+            ...(r.extKind ? { extKind: r.extKind } : {}),
+            title: r.title,
+            status: r.status === "superseded" ? "superseded" : "active",
+            realmPath: vis.getSanitizedRealmPath(r.realmId),
+            occurredAt: r.occurredAt,
+          }));
+          referencedByTotal = total;
+        }
+      }
       return {
         kind: "seabed",
         behaviorClass: "raw",
@@ -5438,6 +5534,9 @@ export class SeaEngine {
         resourceTags: this.db.listResourceTagsForEntry(clean.id, clean.orgId),
         ...(seabedAttachments.length > 0
           ? { attachments: seabedAttachments }
+          : {}),
+        ...(referencedBy && referencedBy.length > 0
+          ? { referencedBy, referencedByTotal }
           : {}),
       };
     }
@@ -6258,6 +6357,7 @@ export class SeaEngine {
     includeDescendantSeabed?: boolean;
     includeStaleNarrative?: boolean;
     scopeCeiling?: AccessScope;
+    diveScopeCeiling?: AccessScope;
     sandboxAllowed?: boolean;
     markdownPreviewAllowed?: boolean;
     excludeSensitivities?: Sensitivity[];
@@ -6909,6 +7009,31 @@ export class SeaEngine {
         ? objApplicableGuidance
         : undefined;
 
+      const emittedPrimaryCardRecords: LedgerRecord[] = [
+        ...activeDecisionSlice,
+        ...recentProposalSlice,
+        ...recentFindingSlice,
+      ];
+      const cardCitationRefs: string[] = [];
+      for (const r of emittedPrimaryCardRecords) {
+        for (const ref of r.refs) {
+          cardCitationRefs.push(ref);
+        }
+      }
+      if (cardCitationRefs.length > 0) {
+        vis.preloadRefs(cardCitationRefs);
+      }
+      const citedStatusAlerts: Record<string, RefStatus[]> = {};
+      const seenCitedRecordIds = new Set<string>();
+      for (const r of emittedPrimaryCardRecords) {
+        if (seenCitedRecordIds.has(r.id)) continue;
+        seenCitedRecordIds.add(r.id);
+        const statuses = vis.resolveRefStatuses(r.refs);
+        if (statuses.length > 0) {
+          citedStatusAlerts[r.id] = statuses;
+        }
+      }
+
       const card: ObjectCard = {
         ref: resolved.canonicalRef,
         kind: resolved.objectKind,
@@ -6968,6 +7093,9 @@ export class SeaEngine {
           : {}),
         latestSeq,
         recentEntries,
+        ...(Object.keys(citedStatusAlerts).length > 0
+          ? { citedStatusAlerts }
+          : {}),
         try: `meru-mind ls ${safeSelfRef}`,
       };
       return {
@@ -7149,12 +7277,18 @@ export class SeaEngine {
       }
     }
 
+    const hasPositiveCursor =
+      entryCursorOffset !== undefined && entryCursorOffset > 0;
+
     const catRes = await this.cat({
       actor: params.actor,
       viewerRealmId: viewerRealm.id,
       target: parsed.entryId,
+      history: params.history,
+      includeEnrichment: !hasPositiveCursor,
       includeDescendantSeabed,
       scopeCeiling: params.scopeCeiling,
+      diveScopeCeiling: params.diveScopeCeiling,
       sandboxAllowed: params.sandboxAllowed,
       markdownPreviewAllowed: params.markdownPreviewAllowed,
       excludeSensitivities: explicitExcludeSensitivities,
@@ -7243,13 +7377,34 @@ export class SeaEngine {
       };
     }
 
-    const isContinuation = params.cursor !== undefined && showWindow.start > 0;
+    const isContinuation =
+      hasPositiveCursor || (params.cursor !== undefined && showWindow.start > 0);
+    if (isContinuation) {
+      if (boundedEntry.kind === "record") {
+        const {
+          refStatuses: _omittedRefStatuses,
+          seabedScopeHint: _omittedSeabedScopeHint,
+          attachments: _omittedAttachments,
+          ...rest
+        } = boundedEntry;
+        boundedEntry = rest;
+      } else if (boundedEntry.kind === "seabed") {
+        const {
+          referencedBy: _omittedReferencedBy,
+          referencedByTotal: _omittedReferencedByTotal,
+          attachments: _omittedAttachments,
+          ...rest
+        } = boundedEntry;
+        boundedEntry = rest;
+      }
+    }
     const toRecordSummary = (
       r: LedgerRecord,
       attachmentCounts?: ReadonlyMap<string, number>,
     ): LedgerRecordSummary => {
       const cnt = attachmentCounts?.get(r.id);
       const guidanceKind = getRuleGuidanceKind(r);
+      const originSessionHash = vis.projectEntryOriginSessionHash(r);
       return {
         id: r.id,
         realmId: r.realmId,
@@ -7260,6 +7415,7 @@ export class SeaEngine {
         createdAt: r.createdAt,
         authorId: r.authorId,
         authorKind: r.authorKind,
+        ...(originSessionHash ? { originSessionHash } : {}),
         sensitivity: r.sensitivity,
         supersedesId: r.supersedesId,
         supersedesIds: r.supersedesIds,

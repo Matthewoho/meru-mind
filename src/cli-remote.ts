@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import readline from "node:readline/promises";
 import { parseOccurredAtFlag } from "./engine/surface-write.js";
+import { resolvePrivateOriginSessionId } from "./harness-session.js";
 import {
   prepareAttachmentOutputPath,
   prepareCliAttachments,
@@ -164,6 +165,7 @@ export async function runRemoteCliCommand(
     baseUrl,
     token,
     workspaceHint,
+    originSessionId: resolvePrivateOriginSessionId(process.env),
   });
 
   try {
@@ -402,6 +404,7 @@ export async function runRemoteCliCommand(
       output(
         {
           ...res.record,
+          ...(res.realmPath ? { realmPath: res.realmPath } : {}),
           routedBy: res.routedBy,
           aboutSource: res.aboutSource,
           ...(res.ignoredDefaultAbout

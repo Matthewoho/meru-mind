@@ -102,6 +102,8 @@ import {
 import { runRemoteCliCommand } from "./cli-remote.js";
 import { parseOccurredAtFlag } from "./engine/surface-write.js";
 import { createVisibilityHelpers } from "./engine/visibility.js";
+import { resolvePrivateOriginSessionId } from "./harness-session.js";
+import type { RedactInput } from "./types.js";
 
 // Handle broken stdout pipes cleanly (e.g. `meru-mind tree | head -n 5`)
 process.stdout.on("error", (err: NodeJS.ErrnoException) => {
@@ -1843,6 +1845,13 @@ async function main(): Promise<void> {
         return;
       }
       const rawWith = multiFlags["with"];
+      const diveCtx = !includeDescendantSeabed
+        ? resolveSessionContext({
+            engine,
+            flags,
+            includeDescendantSeabed: true,
+          })
+        : null;
       const res = await engine.sea.show({
         actor,
         viewerRealmId: ctx.boundViewerRealmId,
@@ -1856,6 +1865,7 @@ async function main(): Promise<void> {
         context: parseIntFlag(flags, "context", { min: 0 }),
         includeDescendantSeabed,
         scopeCeiling: ctx.boundScope,
+        ...(diveCtx ? { diveScopeCeiling: diveCtx.boundScope } : {}),
       });
       output(res, formatShowMarkdown(res));
       return;
@@ -2188,6 +2198,7 @@ async function main(): Promise<void> {
         supersedes: flagMulti(multiFlags, "supersedes"),
         because: flagMulti(multiFlags, "because"),
         occurredAt: writeOccurredAt,
+        originSessionId: resolvePrivateOriginSessionId(process.env),
         sensitivity: writeSensitivity,
         explicitIdempotencyKey: flagStr(flags, "idempotency-key"),
         allowRedactedReingest: flagBool(flags, "as-human"),
@@ -3775,6 +3786,7 @@ async function main(): Promise<void> {
             supersedes: flagMulti(multiFlags, "supersedes"),
             because: flagMulti(multiFlags, "because"),
             occurredAt: parseOccurredAtFlag(flagStr(flags, "occurred-at")),
+            originSessionId: resolvePrivateOriginSessionId(process.env),
             sensitivity: flagStr(flags, "sensitivity") as
               | Sensitivity
               | undefined,
@@ -3888,6 +3900,7 @@ async function main(): Promise<void> {
             supersedes: flagMulti(multiFlags, "supersedes"),
             ...(reclassify ? { reclassify: true } : {}),
             ...(expectedHead !== undefined ? { expectedHead } : {}),
+            originSessionId: resolvePrivateOriginSessionId(process.env),
             retryLocalActor: ruleLocalActorRetry,
           };
 
@@ -3973,7 +3986,11 @@ async function main(): Promise<void> {
           ownsEngine: false,
         });
         try {
-          const res = await surface.rejectRule({ proposalId, reason });
+          const res = await surface.rejectRule({
+            proposalId,
+            reason,
+            originSessionId: resolvePrivateOriginSessionId(process.env),
+          });
           output(res, formatRuleRejectMarkdown(res));
           return;
         } finally {
@@ -4218,6 +4235,7 @@ async function main(): Promise<void> {
           objectIds: resolvedAbout.objectIds,
           resourceTags: resolvedAbout.resourceTags,
           occurredAt: rawOccurredAt,
+          originSessionId: resolvePrivateOriginSessionId(process.env),
           sensitivity: rawSensitivity,
           idempotencyKey: flagStr(flags, "idempotency-key"),
           allowRedactedReingest: flagBool(flags, "as-human"),
@@ -4256,13 +4274,55 @@ async function main(): Promise<void> {
         );
       }
       const envViewer = process.env.MERU_MIND_VIEWER_REALM_ID?.trim();
+      const viewerRealmId = envViewer
+        ? resolveAdminRealmId(engine, envViewer, orgFlag)
+        : undefined;
+      let redactScopeFields:
+        | Pick<
+            RedactInput,
+            | "visibleDriveRealmIds"
+            | "visibleLedgerRealmIds"
+            | "canSeeRecord"
+            | "resolveRealmPath"
+          >
+        | undefined;
+      if (viewerRealmId) {
+        const viewerRealm = engine.db.getRealm(viewerRealmId);
+        if (viewerRealm) {
+          const realms = engine.db.listRealms();
+          const mounts = engine.db.listMounts();
+          const orgPolicy =
+            engine.db.getOrg(viewerRealm.orgId)?.policy ?? "tree";
+          const scope = resolveAccessScope({
+            realms,
+            mounts,
+            viewerRealmId: viewerRealm.id,
+            orgPolicy,
+            includeDescendantSeabed: false,
+          });
+          const redactVis = createVisibilityHelpers({
+            db: engine.db,
+            realms,
+            mounts,
+            actor,
+            viewerRealmId: viewerRealm.id,
+            scope,
+            includeDescendantSeabed: false,
+          });
+          redactScopeFields = {
+            visibleDriveRealmIds: new Set(scope.readableDriveIds),
+            visibleLedgerRealmIds: new Set(scope.readableLedgerIds),
+            canSeeRecord: redactVis.canSeeRecord,
+            resolveRealmPath: redactVis.getSanitizedRealmPath,
+          };
+        }
+      }
       const rawRes = engine.ledger.redact({
         actor,
         entryId: sub.trim(),
         reason: flagStr(flags, "reason"),
-        viewerRealmId: envViewer
-          ? resolveAdminRealmId(engine, envViewer, orgFlag)
-          : undefined,
+        viewerRealmId,
+        ...redactScopeFields,
       });
       const res = await finalizeRedactedAttachments(engine, rawRes);
       output(res, formatGenericMarkdown("Redacted", res));

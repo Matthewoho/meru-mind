@@ -726,6 +726,8 @@ export interface SurfaceWriteParams {
   supersedes?: string[];
   because?: string[];
   occurredAt?: string | null;
+  /** Optional private origin session identifier (HMAC-hashed lazily inside committed insert only). */
+  originSessionId?: string | null;
   sensitivity?: Sensitivity;
   explicitIdempotencyKey?: string;
   writeScope?: TokenWriteScope;
@@ -993,6 +995,7 @@ export async function writeEverydayConclusion(
     retryLocalActor: params.retryLocalActor,
     supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
     occurredAt: params.occurredAt,
+    originSessionId: params.originSessionId,
     sensitivity,
     idempotencyKey,
     writeScope: params.writeScope,

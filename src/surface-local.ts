@@ -4,6 +4,7 @@ import {
   assertWritePermission,
   effectiveWriteScope as resolveEffectiveWriteScope,
   getDescendantIds,
+  intersectAccessScopes,
   resolveAccessScope,
 } from "./policy.js";
 import type { MindEngine } from "./index.js";
@@ -500,6 +501,22 @@ export class LocalMindSurface implements MindSurface {
   async show(params: SurfaceShowParams): Promise<ShowResult> {
     const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
     const ctx = this.resolveScopeContext(includeDescendantSeabed);
+    const effectiveScopeCeiling = params.scopeCeiling
+      ? intersectAccessScopes(ctx.scope, params.scopeCeiling)
+      : ctx.scope;
+    let effectiveDiveScopeCeiling: AccessScope | undefined;
+    if (!includeDescendantSeabed) {
+      let diveCeiling = this.resolveScopeContext(true).scope;
+      if (params.diveScopeCeiling) {
+        diveCeiling = intersectAccessScopes(
+          diveCeiling,
+          params.diveScopeCeiling,
+        );
+      } else if (params.scopeCeiling) {
+        diveCeiling = intersectAccessScopes(diveCeiling, params.scopeCeiling);
+      }
+      effectiveDiveScopeCeiling = diveCeiling;
+    }
     const res = await this.engine.sea.show({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
@@ -513,11 +530,14 @@ export class LocalMindSurface implements MindSurface {
       context: params.context,
       includeDescendantSeabed,
       includeStaleNarrative: params.includeStaleNarrative,
-      scopeCeiling: ctx.scope,
+      scopeCeiling: effectiveScopeCeiling,
+      ...(effectiveDiveScopeCeiling
+        ? { diveScopeCeiling: effectiveDiveScopeCeiling }
+        : {}),
       sandboxAllowed: this.sandboxAllowed,
       markdownPreviewAllowed: this.markdownPreviewAllowed,
     });
-    this.updateLastReadSeq(ctx.scope);
+    this.updateLastReadSeq(effectiveScopeCeiling);
     return res;
   }
 
@@ -840,6 +860,7 @@ export class LocalMindSurface implements MindSurface {
       supersedes: params.supersedes,
       because: params.because,
       occurredAt: params.occurredAt,
+      originSessionId: params.originSessionId,
       sensitivity: params.sensitivity,
       explicitIdempotencyKey: params.idempotencyKey,
       attachments: params.attachments,
@@ -870,6 +891,7 @@ export class LocalMindSurface implements MindSurface {
 
     return {
       record,
+      realmPath: collisionVis.getSanitizedRealmPath(routed.realm.id),
       routedBy: routed.routedBy,
       aboutSource: aboutRes.aboutSource,
       ...(aboutRes.ignoredDefaultAbout.length > 0
@@ -1095,6 +1117,7 @@ export class LocalMindSurface implements MindSurface {
       ...(objectIds && objectIds.length > 0 ? { objectIds } : {}),
       ...(resourceTags && resourceTags.length > 0 ? { resourceTags } : {}),
       occurredAt: params.occurredAt,
+      originSessionId: params.originSessionId,
       sensitivity: params.sensitivity,
       idempotencyKey: params.idempotencyKey,
       writeScope: this.effectiveWriteScope(),
@@ -1261,6 +1284,7 @@ export class LocalMindSurface implements MindSurface {
     return {
       nodes: chain.nodes.map((r) => {
         const cnt = attachmentCounts.get(r.id);
+        const originSessionHash = vis.projectEntryOriginSessionHash(r);
         return {
           id: r.id,
           realmId: r.realmId,
@@ -1271,6 +1295,7 @@ export class LocalMindSurface implements MindSurface {
           createdAt: r.createdAt,
           authorId: r.authorId,
           authorKind: r.authorKind,
+          ...(originSessionHash ? { originSessionHash } : {}),
           sensitivity: r.sensitivity,
           supersedesId: r.supersedesId,
           supersedesIds: r.supersedesIds,
@@ -1449,6 +1474,7 @@ export class LocalMindSurface implements MindSurface {
       supersedesIds: supersedesList.length > 0 ? supersedesList : undefined,
       reclassify,
       occurredAt: params.occurredAt,
+      originSessionId: params.originSessionId,
       sensitivity: params.sensitivity,
       idempotencyKey: params.idempotencyKey,
       writeScope: this.effectiveWriteScope(),
@@ -1522,6 +1548,7 @@ export class LocalMindSurface implements MindSurface {
       reviewSha: params.reviewSha,
       expectedHead: params.expectedHead,
       verdictBody: params.verdictBody,
+      originSessionId: params.originSessionId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
       allowRedactedReingest:
@@ -1550,6 +1577,7 @@ export class LocalMindSurface implements MindSurface {
       viewerRealmId: this.principal.boundRealmId,
       proposalId: rawProposalId,
       reason: params.reason,
+      originSessionId: params.originSessionId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
       allowRedactedReingest:
@@ -1582,6 +1610,14 @@ export class LocalMindSurface implements MindSurface {
     this.assertNotWeakenedCookie("redact", cliCmd);
     this.assertHuman("redact entries", cliCmd);
     const ctx = this.resolveScopeContext(true);
+    const redactVis = createVisibilityHelpers({
+      db: this.engine.db,
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      scope: ctx.scope,
+    });
     if (ctx.org.policy === "tree" && !this.isOrgRootPrincipal(ctx.realms)) {
       const rec = this.engine.db.getRecord(entryId);
       const sea = rec ? null : this.engine.db.getSeabedEntry(entryId);
@@ -1597,14 +1633,6 @@ export class LocalMindSurface implements MindSurface {
       }
       const boundSubtree = this.getBoundSubtreeRealmIds(ctx.realms);
       if (!boundSubtree.has(entryRealmId)) {
-        const redactVis = createVisibilityHelpers({
-          db: this.engine.db,
-          realms: ctx.realms,
-          mounts: ctx.mounts,
-          actor: this.principal.actor,
-          viewerRealmId: this.principal.boundRealmId,
-          scope: ctx.scope,
-        });
         const safePath = redactVis.getSanitizedRealmPath(entryRealmId);
         throw new MindError(
           "ACCESS_DENIED",
@@ -1618,6 +1646,9 @@ export class LocalMindSurface implements MindSurface {
       reason,
       viewerRealmId: this.principal.boundRealmId,
       visibleDriveRealmIds: new Set(ctx.scope.readableDriveIds),
+      visibleLedgerRealmIds: new Set(ctx.scope.readableLedgerIds),
+      canSeeRecord: redactVis.canSeeRecord,
+      resolveRealmPath: redactVis.getSanitizedRealmPath,
     });
     return finalizeRedactedAttachments(this.engine, res);
   }

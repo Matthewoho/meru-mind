@@ -30,6 +30,11 @@ import {
   type Realm,
   type RealmMount,
 } from "./index.js";
+import {
+  sanitizePublicOriginSession,
+  validateRawOriginSessionInput,
+} from "./engine/session-provenance.js";
+import { resolvePrivateOriginSessionId } from "./harness-session.js";
 import { MERU_MIND_VERSION } from "./version.js";
 
 function okResult(data: unknown) {
@@ -59,6 +64,8 @@ export interface MindMcpServerOptions {
   viewerRealmId?: string;
   actorId?: string;
   actorFamily?: string;
+  /** Optional explicit private origin session identifier; defaults to `resolvePrivateOriginSessionId(process.env)` */
+  originSessionId?: string | null;
   /** Optional validated workspace marker ref discovered strictly at stdio process entry */
   workspaceMarkerRef?: string | null;
   /** Optional marker discovery error deferred to routed writes (reads unaffected) */
@@ -402,6 +409,9 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
       try {
         const includeDescendantSeabed = Boolean(args.include_descendant_seabed);
         const ctx = resolveCallContext(includeDescendantSeabed);
+        const diveCtx = !includeDescendantSeabed
+          ? resolveCallContext(true)
+          : null;
         return okResult(
           await engine.sea.show({
             actor: boundActor,
@@ -416,6 +426,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             context: args.context,
             includeDescendantSeabed,
             scopeCeiling: ctx.boundScope,
+            ...(diveCtx ? { diveScopeCeiling: diveCtx.boundScope } : {}),
           }),
         );
       } catch (err) {
@@ -644,6 +655,10 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           aboutRes.aboutSource === "explicit_none" &&
           UNFILED_RECORD_KINDS_SET.has(effectiveKind);
 
+        const originSessionId =
+          options?.originSessionId !== undefined
+            ? validateRawOriginSessionInput(options.originSessionId)
+            : resolvePrivateOriginSessionId(process.env);
         const rec = await writeEverydayConclusion({
           db: engine.db,
           ledger: engine.ledger,
@@ -665,6 +680,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           supersedes: args.supersedes,
           because: args.because,
           occurredAt: args.occurred_at,
+          originSessionId,
           sensitivity: args.sensitivity,
           explicitIdempotencyKey: args.idempotency_key,
           allowRedactedReingest: false,
@@ -680,8 +696,9 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           newRecord: rec,
           about: aboutRes.effectiveAbout,
         });
+        const projectedRec = sanitizePublicOriginSession(rec);
         return okResult({
-          ...rec,
+          ...projectedRec,
           realmPath: targetRealmPath,
           routedBy,
           aboutSource: aboutRes.aboutSource,

@@ -10,10 +10,15 @@ import {
   MindObject,
   Realm,
   RealmMount,
+  type RefStatus,
   SeabedEntry,
   Sensitivity,
   SupersedeChainResult,
 } from "../types.js";
+import {
+  getOriginSessionHmacKey,
+  sanitizePublicOriginSession,
+} from "./session-provenance.js";
 
 const DRIVE_SOURCE_REF_RE = /^drive:\/\/([^/]+)\/(.+?)(?:@v\d+)?$/;
 export const RECORD_PAYLOAD_REF_KEYS = [
@@ -203,6 +208,14 @@ export interface VisibilityHelpers {
   sanitizeRecord(rec: LedgerRecord): LedgerRecord;
   sanitizeSeabed(sea: SeabedEntry): SeabedEntry;
   sanitizeDistillation(dist: Distillation): Distillation;
+  projectEntryOriginSessionHash(entry: {
+    id: string;
+    orgId: string;
+    originSessionId: string | null;
+    originSessionHash?: string;
+    redactedAt?: string | null;
+  }): string | undefined;
+  resolveRefStatuses(refs: readonly string[]): RefStatus[];
   isOrphanSuperseded(rec: LedgerRecord): boolean;
   resolveCurrentHeadId(rec: LedgerRecord): string | null;
   traverseSupersedeDag(start: LedgerRecord): SupersedeChainResult;
@@ -251,8 +264,25 @@ export function createVisibilityHelpers(params: {
   const seabedSet = new Set(seabedRealmIds);
   const driveSet = new Set(scope.readableDriveIds);
   const realmIdSet = new Set(realms.map((r) => r.id));
+  const viewerOrgId =
+    realms.find((r) => r.id === viewerRealmId)?.orgId ??
+    realms[0]?.orgId ??
+    scope.orgId;
 
   const sanitizedRealmsMap = sanitizeRealmsForScope(realms, scope);
+
+  // Per-call read-only cache for org HMAC keys (NEVER creates keys on read paths)
+  const hmacKeyCache = new Map<string, string | null>();
+  const getHmacKey = (orgId: string | undefined): string | null => {
+    const resolvedOrgId = orgId || viewerOrgId;
+    if (!resolvedOrgId) return null;
+    if (hmacKeyCache.has(resolvedOrgId)) {
+      return hmacKeyCache.get(resolvedOrgId)!;
+    }
+    const key = getOriginSessionHmacKey(db, resolvedOrgId);
+    hmacKeyCache.set(resolvedOrgId, key);
+    return key;
+  };
 
   // Per-call caches populated by preloadRefs() to keep ref sanitization strictly O(1) SQL queries
   const recordCache = new Map<string, LedgerRecord | null>();
@@ -576,6 +606,29 @@ export function createVisibilityHelpers(params: {
     return sanitizeObjects([obj])[0]!;
   };
 
+  const projectEntryOriginSessionHash = (entry: {
+    id: string;
+    orgId: string;
+    originSessionId: string | null;
+    originSessionHash?: string;
+    redactedAt?: string | null;
+  }): string | undefined => {
+    if (entry.redactedAt !== null && entry.redactedAt !== undefined) {
+      return undefined;
+    }
+    const projected = sanitizePublicOriginSession(
+      {
+        id: entry.id,
+        originSessionId: entry.originSessionId,
+        ...(entry.originSessionHash !== undefined
+          ? { originSessionHash: entry.originSessionHash }
+          : {}),
+      },
+      getHmacKey(entry.orgId),
+    );
+    return projected.originSessionHash;
+  };
+
   const sanitizeRecord = (rec: LedgerRecord): LedgerRecord => {
     const rawSupersedesIds =
       rec.supersedesIds && rec.supersedesIds.length > 0
@@ -598,7 +651,7 @@ export function createVisibilityHelpers(params: {
         }
       }
     }
-    return {
+    const baseRecord: LedgerRecord = {
       ...rec,
       thingId: rec.thingId && isRefVisible(rec.thingId) ? rec.thingId : null,
       sourceRef:
@@ -612,13 +665,27 @@ export function createVisibilityHelpers(params: {
           ? rec.supersededById
           : null,
     };
+    if (rec.redactedAt !== null) {
+      const redactedOut: LedgerRecord = { ...baseRecord, originSessionId: null };
+      delete redactedOut.originSessionHash;
+      return redactedOut;
+    }
+    return sanitizePublicOriginSession(baseRecord, getHmacKey(rec.orgId));
   };
 
-  const sanitizeSeabed = (sea: SeabedEntry): SeabedEntry => ({
-    ...sea,
-    sourceRef:
-      sea.sourceRef && isRefVisible(sea.sourceRef) ? sea.sourceRef : null,
-  });
+  const sanitizeSeabed = (sea: SeabedEntry): SeabedEntry => {
+    const baseSeabed: SeabedEntry = {
+      ...sea,
+      sourceRef:
+        sea.sourceRef && isRefVisible(sea.sourceRef) ? sea.sourceRef : null,
+    };
+    if (sea.redactedAt !== null) {
+      const redactedOut: SeabedEntry = { ...baseSeabed, originSessionId: null };
+      delete redactedOut.originSessionHash;
+      return redactedOut;
+    }
+    return sanitizePublicOriginSession(baseSeabed, getHmacKey(sea.orgId));
+  };
 
   const sanitizeDistillation = (dist: Distillation): Distillation => {
     const cleanHardFacts = { ...dist.hardFacts };
@@ -642,22 +709,188 @@ export function createVisibilityHelpers(params: {
   const isOrphanSuperseded = (rec: LedgerRecord): boolean =>
     rec.status === "superseded" && rec.supersededById === null;
 
-  const resolveCurrentHeadId = (rec: LedgerRecord): string | null => {
-    if (rec.status !== "superseded") return null;
-    if (rec.supersededById === null) return null;
-    let cur: LedgerRecord | null = rec;
-    const visited = new Set<string>([rec.id]);
-    while (cur && cur.supersededById && !visited.has(cur.supersededById)) {
-      visited.add(cur.supersededById);
-      cur = getCachedRecord(cur.supersededById);
+  const isRecordLifecycleConsistent = (rec: LedgerRecord): boolean => {
+    if (rec.status === "active") {
+      return rec.supersededById === null && rec.redactedAt === null;
     }
-    if (!cur || cur.id === rec.id) return null;
-    // Redacted chain head means there is NO active current version
-    if (cur.status !== "active" || cur.redactedAt !== null) return null;
-    if (refExcludedSet.has(cur.sensitivity)) return null;
-    if (!canSeeRecord(cur)) return null;
-    return cur.id;
+    if (rec.status === "superseded") {
+      return rec.redactedAt === null;
+    }
+    return rec.status === "retracted";
   };
+
+  const isVisibleSupersedeNeighbor = (rec: LedgerRecord): boolean =>
+    Boolean(viewerOrgId) &&
+    rec.orgId === viewerOrgId &&
+    !refExcludedSet.has(rec.sensitivity) &&
+    canSeeRecord(rec);
+
+  const isValidActiveHead = (rec: LedgerRecord): boolean =>
+    isVisibleSupersedeNeighbor(rec) &&
+    rec.status === "active" &&
+    rec.supersededById === null &&
+    rec.redactedAt === null;
+
+  /**
+   * Shared directed supersede-edge validator (`from` validly superseded by `to`).
+   * Enforces exact stored `supersededById` equality (no whitespace trimming),
+   * same-org scope, and consistent lifecycle states on both endpoints.
+   * Forward head resolution requires `from.status === "superseded"`; backward
+   * DAG traversal may optionally include a redacted predecessor whose
+   * `supersededById` still points to `to.id`.
+   */
+  const isValidSupersedeEdge = (
+    from: LedgerRecord,
+    to: LedgerRecord,
+    opts?: { allowRedactedPredecessor?: boolean },
+  ): boolean => {
+    if (!viewerOrgId) return false;
+    if (from.id === to.id) return false;
+    if (from.orgId !== viewerOrgId || to.orgId !== viewerOrgId) return false;
+    if (from.supersededById !== to.id) return false;
+    const toPreds =
+      to.supersedesIds && to.supersedesIds.length > 0
+        ? to.supersedesIds
+        : to.supersedesId !== null
+          ? [to.supersedesId]
+          : [];
+    if (!toPreds.includes(from.id)) return false;
+    if (!isRecordLifecycleConsistent(from) || !isRecordLifecycleConsistent(to)) {
+      return false;
+    }
+    return (
+      from.status === "superseded" ||
+      (opts?.allowRedactedPredecessor === true && from.redactedAt !== null)
+    );
+  };
+
+  /**
+   * Hop-by-hop visible chain-head resolver shared across `refStatuses`,
+   * `entry.currentHeadId`, and `history.currentHeadId`.
+   * Stops immediately (returns `null`) at any missing, malformed, inconsistent,
+   * cross-org, secret/excluded, or otherwise invisible intermediate — NEVER
+   * jumps through an inaccessible or malformed node.
+   */
+  const resolveVisibleChainHeadId = (target: LedgerRecord): string | null => {
+    if (
+      !viewerOrgId ||
+      target.orgId !== viewerOrgId ||
+      target.status !== "superseded" ||
+      target.redactedAt !== null ||
+      target.supersededById === null
+    ) {
+      return null;
+    }
+    let cur: LedgerRecord = target;
+    const visited = new Set<string>([target.id]);
+    while (
+      cur.status === "superseded" &&
+      cur.redactedAt === null &&
+      cur.supersededById !== null
+    ) {
+      const nextId = cur.supersededById;
+      if (visited.has(nextId)) {
+        return null;
+      }
+      visited.add(nextId);
+      const next =
+        nextId === normalizeRefValue(nextId)
+          ? getCachedRecord(nextId)
+          : db.getRecord(nextId);
+      if (
+        !next ||
+        !isVisibleSupersedeNeighbor(next) ||
+        !isValidSupersedeEdge(cur, next)
+      ) {
+        return null;
+      }
+      cur = next;
+    }
+    if (cur.id === target.id) return null;
+    return isValidActiveHead(cur) ? cur.id : null;
+  };
+
+  /**
+   * Pure-fact lifecycle status for non-active visible cited records and seabed entries.
+   * Fail-closed on dangling, drive, realm, cross-org, secret/excluded, and invisible targets.
+   */
+  const resolveRefStatuses = (refs: readonly string[]): RefStatus[] => {
+    if (!viewerOrgId || refs.length === 0) return [];
+    const seen = new Set<string>();
+    const normalizedRefs: string[] = [];
+    for (const rawRef of refs) {
+      if (!rawRef) continue;
+      const ref = normalizeRefValue(rawRef);
+      if (!ref || seen.has(ref)) continue;
+      seen.add(ref);
+      if (parseDriveSourceRef(ref) || realmIdSet.has(ref)) continue;
+      normalizedRefs.push(ref);
+    }
+    if (normalizedRefs.length === 0) return [];
+
+    preloadRefs(normalizedRefs);
+
+    const statuses: RefStatus[] = [];
+    for (const ref of normalizedRefs) {
+      const rec = getCachedRecord(ref);
+      if (rec) {
+        if (
+          rec.orgId !== viewerOrgId ||
+          refExcludedSet.has(rec.sensitivity) ||
+          !canSeeRecord(rec)
+        ) {
+          continue;
+        }
+        // Precedence: redactedAt !== null overrides status === "retracted"
+        if (rec.redactedAt !== null) {
+          statuses.push({
+            id: rec.id,
+            targetType: "record",
+            status: "redacted",
+            currentHeadId: null,
+          });
+        } else if (rec.status === "retracted") {
+          statuses.push({
+            id: rec.id,
+            targetType: "record",
+            status: "retracted",
+            currentHeadId: null,
+          });
+        } else if (rec.status === "superseded") {
+          statuses.push({
+            id: rec.id,
+            targetType: "record",
+            status: "superseded",
+            currentHeadId: resolveVisibleChainHeadId(rec),
+            ...(isOrphanSuperseded(rec) ? { orphanSuperseded: true } : {}),
+          });
+        }
+        continue;
+      }
+
+      const sea = getCachedSeabed(ref);
+      if (sea) {
+        if (
+          sea.orgId !== viewerOrgId ||
+          refExcludedSet.has(sea.sensitivity) ||
+          !canSeeSeabed(sea)
+        ) {
+          continue;
+        }
+        if (sea.redactedAt !== null) {
+          statuses.push({
+            id: sea.id,
+            targetType: "seabed",
+            status: "redacted",
+          });
+        }
+      }
+    }
+    return statuses;
+  };
+
+  const resolveCurrentHeadId = (rec: LedgerRecord): string | null =>
+    resolveVisibleChainHeadId(rec);
 
   const traverseSupersedeDag = (start: LedgerRecord): SupersedeChainResult => {
     const visited = new Set<string>([start.id]);
@@ -669,7 +902,7 @@ export function createVisibilityHelpers(params: {
       const node = queue.shift()!;
       collected.push(node);
 
-      const neighborIds: string[] = [];
+      const candidatePredIds: string[] = [];
       const preds =
         node.supersedesIds && node.supersedesIds.length > 0
           ? node.supersedesIds
@@ -677,14 +910,23 @@ export function createVisibilityHelpers(params: {
             ? [node.supersedesId]
             : [];
       for (const pid of preds) {
-        if (!visited.has(pid)) neighborIds.push(pid);
+        if (!visited.has(pid)) candidatePredIds.push(pid);
       }
-      if (node.supersededById && !visited.has(node.supersededById)) {
-        neighborIds.push(node.supersededById);
+      const forwardId =
+        node.status === "superseded" &&
+        node.redactedAt === null &&
+        node.supersededById !== null &&
+        !visited.has(node.supersededById)
+          ? node.supersededById
+          : null;
+
+      const idsToFetch: string[] = [...candidatePredIds];
+      if (forwardId && !idsToFetch.includes(forwardId)) {
+        idsToFetch.push(forwardId);
       }
 
-      if (neighborIds.length > 0) {
-        const uncached = neighborIds.filter((id) => !recordCache.has(id));
+      if (idsToFetch.length > 0) {
+        const uncached = idsToFetch.filter((id) => !recordCache.has(id));
         if (uncached.length > 0) {
           const fetched = db.getRecordsByIds(uncached);
           const fetchedSet = new Set<string>();
@@ -696,11 +938,30 @@ export function createVisibilityHelpers(params: {
             if (!fetchedSet.has(id)) recordCache.set(id, null);
           }
         }
-        for (const nid of neighborIds) {
-          if (visited.has(nid)) continue;
-          visited.add(nid);
-          const next = recordCache.get(nid);
-          if (next) queue.push(next);
+        for (const pid of candidatePredIds) {
+          if (visited.has(pid)) continue;
+          const pred = recordCache.get(pid);
+          if (
+            pred &&
+            isVisibleSupersedeNeighbor(pred) &&
+            isValidSupersedeEdge(pred, node, {
+              allowRedactedPredecessor: true,
+            })
+          ) {
+            visited.add(pid);
+            queue.push(pred);
+          }
+        }
+        if (forwardId && !visited.has(forwardId)) {
+          const succ = recordCache.get(forwardId);
+          if (
+            succ &&
+            isVisibleSupersedeNeighbor(succ) &&
+            isValidSupersedeEdge(node, succ)
+          ) {
+            visited.add(forwardId);
+            queue.push(succ);
+          }
         }
       }
     }
@@ -732,7 +993,16 @@ export function createVisibilityHelpers(params: {
     }
     const addEdge = (fromId: string, toId: string): void => {
       if (fromId === toId) return;
-      if (!visibleMap.has(fromId) || !visibleMap.has(toId)) return;
+      const fromNode = visibleMap.get(fromId);
+      const toNode = visibleMap.get(toId);
+      if (!fromNode || !toNode) return;
+      if (
+        !isValidSupersedeEdge(fromNode, toNode, {
+          allowRedactedPredecessor: true,
+        })
+      ) {
+        return;
+      }
       const deps = dependents.get(fromId)!;
       if (!deps.has(toId)) {
         deps.add(toId);
@@ -787,18 +1057,15 @@ export function createVisibilityHelpers(params: {
     const orphanSuperseded = isOrphanSuperseded(start);
     let currentHeadId: string | null = null;
     if (!orphanSuperseded) {
-      const activeHeads = collected.filter(
-        (n) =>
-          n.status === "active" &&
-          n.supersededById === null &&
-          n.redactedAt === null &&
-          !refExcludedSet.has(n.sensitivity) &&
-          canSeeRecord(n),
-      );
-      if (activeHeads.length === 1) {
-        currentHeadId = activeHeads[0]!.id;
-      } else {
-        currentHeadId = null;
+      if (isValidActiveHead(start)) {
+        currentHeadId = start.id;
+      } else if (
+        isVisibleSupersedeNeighbor(start) &&
+        start.status === "superseded" &&
+        start.redactedAt === null &&
+        start.supersededById !== null
+      ) {
+        currentHeadId = resolveVisibleChainHeadId(start);
       }
     }
 
@@ -842,6 +1109,8 @@ export function createVisibilityHelpers(params: {
     sanitizeRecord,
     sanitizeSeabed,
     sanitizeDistillation,
+    projectEntryOriginSessionHash,
+    resolveRefStatuses,
     isOrphanSuperseded,
     resolveCurrentHeadId,
     traverseSupersedeDag,

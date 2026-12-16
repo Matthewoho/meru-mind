@@ -18,6 +18,7 @@ import {
   runRealmDoctor,
 } from "../engine/doctor.js";
 import { sweepAttachments } from "../engine/ledger.js";
+import { decodeOriginSessionHeaderValue } from "../engine/session-provenance.js";
 import { resolveAccessScope } from "../policy.js";
 import { parseOptionalRuleSubtype } from "../engine/rule-validation.js";
 import { toSurfaceError } from "../format/errors.js";
@@ -883,6 +884,17 @@ export async function startMindServer(
       );
     };
 
+    const touchTokenIfNeeded = (principal: Principal): void => {
+      if (principal.authKind !== "bearer" || !principal.tokenId) return;
+      const nowMs = Date.now();
+      if (touchThrottle.shouldTouch(principal.tokenId, nowMs)) {
+        engine!.db.touchTokenLastUsed(
+          principal.tokenId,
+          new Date(nowMs).toISOString(),
+        );
+      }
+    };
+
     const enableMcpSessionHeader =
       options.mcpSessionHeader ??
       !["false", "0", "off", "no"].includes(
@@ -976,6 +988,55 @@ export async function startMindServer(
         pulseNote,
         pulseRevalidate,
       };
+    };
+
+    const extractPrivateOriginSessionId = (
+      req: IncomingMessage,
+    ): string | null => {
+      let rawHeaderCount = 0;
+      if (Array.isArray(req.rawHeaders)) {
+        for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          if (req.rawHeaders[i]?.toLowerCase() === "x-meru-origin-session-id") {
+            rawHeaderCount += 1;
+            if (rawHeaderCount > 1) {
+              throw new MindError(
+                "INVALID_INPUT",
+                "Invalid X-Meru-Origin-Session-Id header: duplicate headers are not allowed",
+              );
+            }
+          }
+        }
+      }
+      const rawHeader = req.headers["x-meru-origin-session-id"];
+      if (rawHeader === undefined) {
+        if (rawHeaderCount > 0) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "Invalid X-Meru-Origin-Session-Id header",
+          );
+        }
+        return null;
+      }
+      if (Array.isArray(rawHeader)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Invalid X-Meru-Origin-Session-Id header: multiple header values are not allowed",
+        );
+      }
+      if (typeof rawHeader !== "string") {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Invalid X-Meru-Origin-Session-Id header",
+        );
+      }
+      const decoded = decodeOriginSessionHeaderValue(rawHeader);
+      if (!decoded) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Invalid X-Meru-Origin-Session-Id header",
+        );
+      }
+      return decoded;
     };
 
     const createSurface = (
@@ -1569,9 +1630,51 @@ export async function startMindServer(
             );
             return;
           }
-          const principal = authenticate(req, { allowCookie: false });
+          const principal = authenticate(req, {
+            allowCookie: false,
+            skipTouchLastUsed: true,
+          });
           actorId = principal.actor.id;
           const parsedBody = await readJsonBody(req);
+          let originSessionId: string | null;
+          try {
+            originSessionId = extractPrivateOriginSessionId(req);
+          } catch (err) {
+            const isNotification =
+              typeof parsedBody.method === "string" &&
+              !Object.prototype.hasOwnProperty.call(parsedBody, "id");
+            if (isNotification) {
+              if (!res.writableEnded) {
+                res.writeHead(400, {
+                  "Cache-Control": "no-store",
+                  "X-Content-Type-Options": "nosniff",
+                });
+                res.end();
+              }
+              return;
+            }
+            const rawId = Object.prototype.hasOwnProperty.call(parsedBody, "id")
+              ? parsedBody.id
+              : null;
+            const rpcId =
+              typeof rawId === "string" ||
+              (typeof rawId === "number" && Number.isFinite(rawId))
+                ? rawId
+                : null;
+            sendJson(res, 400, {
+              jsonrpc: "2.0",
+              id: rpcId,
+              error: {
+                code: -32600,
+                message:
+                  err instanceof MindError
+                    ? err.message
+                    : "Invalid X-Meru-Origin-Session-Id header",
+              },
+            });
+            return;
+          }
+          touchTokenIfNeeded(principal);
           const incomingMcpSession =
             typeof req.headers["mcp-session-id"] === "string"
               ? req.headers["mcp-session-id"].trim()
@@ -1585,12 +1688,14 @@ export async function startMindServer(
           const surface = createSurface(principal, req, {
             fallbackSessionId: issuedMcpSessionId,
           });
-          const mcpServer = createSurfaceMcpServer(surface);
+          const mcpServer = createSurfaceMcpServer(surface, {
+            originSessionId,
+          });
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
           });
-          await mcpServer.connect(transport);
           try {
+            await mcpServer.connect(transport);
             await transport.handleRequest(req, res, parsedBody);
           } finally {
             await transport.close();
@@ -1605,9 +1710,16 @@ export async function startMindServer(
           const isSilentReadRoute =
             pathname === "/v1/pulse" ||
             (method === "GET" && pathname === "/v1/actors/activity");
+          const isProvenanceWriteRoute =
+            method === "POST" &&
+            (pathname === "/v1/write" ||
+              pathname === "/v1/raw" ||
+              pathname === "/v1/rules" ||
+              pathname === "/v1/rules/approve" ||
+              pathname === "/v1/rules/reject");
           const principal = authenticate(req, {
             allowCookie: true,
-            skipTouchLastUsed: isSilentReadRoute,
+            skipTouchLastUsed: isSilentReadRoute || isProvenanceWriteRoute,
           });
           actorId = principal.actor.id;
           // P0 #3: Enforce JSON Content-Type and same-Origin CSRF boundary on Cookie writes
@@ -1617,6 +1729,11 @@ export async function startMindServer(
             principal,
             allowedOrigins: options.allowedOrigins,
           });
+          let validatedOriginSessionId: string | null = null;
+          if (isProvenanceWriteRoute) {
+            validatedOriginSessionId = extractPrivateOriginSessionId(req);
+            touchTokenIfNeeded(principal);
+          }
           const surface = createSurface(principal, req);
           try {
             const sp = parsedUrl.searchParams;
@@ -1982,15 +2099,17 @@ export async function startMindServer(
                 );
               }
               const body = raw as unknown as SurfaceWriteInput;
+              const { originSessionId: _ignoredBodyOrigin, ...safeBody } = body;
               const lastSeqHeader = req.headers["x-meru-last-read-seq"];
               const parsedHeaderSeq =
                 typeof lastSeqHeader === "string"
                   ? Number.parseInt(lastSeqHeader, 10)
                   : undefined;
               const out = await surface.write({
-                ...body,
+                ...safeBody,
+                originSessionId: validatedOriginSessionId,
                 lastReadSeq:
-                  body.lastReadSeq ??
+                  safeBody.lastReadSeq ??
                   (Number.isFinite(parsedHeaderSeq) ? parsedHeaderSeq : undefined),
               });
               sendJson(res, 200, out);
@@ -2025,7 +2144,11 @@ export async function startMindServer(
                 );
               }
               const body = raw as unknown as SurfaceRawAddInput;
-              const out = await surface.rawAdd(body);
+              const { originSessionId: _ignoredBodyOrigin, ...safeBody } = body;
+              const out = await surface.rawAdd({
+                ...safeBody,
+                originSessionId: validatedOriginSessionId,
+              });
               sendJson(res, 200, out);
               return;
             }
@@ -2194,6 +2317,7 @@ export async function startMindServer(
                   typeof raw.idempotencyKey === "string"
                     ? raw.idempotencyKey
                     : undefined,
+                originSessionId: validatedOriginSessionId,
               };
               const out = await surface.addRule(body);
               sendJson(res, 200, out);
@@ -2349,6 +2473,7 @@ export async function startMindServer(
                 ...(typeof raw.verdictBody === "string"
                   ? { verdictBody: raw.verdictBody }
                   : {}),
+                originSessionId: validatedOriginSessionId,
               };
               const out = await surface.approveRule(body);
               sendJson(res, 200, out);
@@ -2383,6 +2508,7 @@ export async function startMindServer(
               const body: SurfaceRejectRuleInput = {
                 proposalId: raw.proposalId.trim(),
                 reason: raw.reason,
+                originSessionId: validatedOriginSessionId,
               };
               const out = await surface.rejectRule(body);
               sendJson(res, 200, out);

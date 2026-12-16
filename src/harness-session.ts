@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  ORIGIN_SESSION_ENV,
+  validateRawOriginSessionInput,
+} from "./engine/session-provenance.js";
 
 export const MAX_HARNESS_SESSION_CHARS = 64;
 export const MAX_HARNESS_CLIENT_CHARS = 32;
@@ -262,4 +266,17 @@ export function resolveHarnessSessionContext(
     parentSessionTag,
     clientHint,
   };
+}
+
+/**
+ * Resolves a private origin session identifier strictly separate from public MindPulse
+ * (`MERU_MIND_SESSION_ID` / `X-Meru-Session-Id`) and native coding-harness env vars.
+ * Reads STRICTLY `MERU_MIND_ORIGIN_SESSION_ID` ONLY and validates raw values BEFORE
+ * any lossy sanitizer, guaranteeing zero dual-header broadcasting of native harness IDs.
+ */
+export function resolvePrivateOriginSessionId(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const explicit = env[ORIGIN_SESSION_ENV];
+  return validateRawOriginSessionInput(explicit);
 }

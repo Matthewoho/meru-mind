@@ -2429,6 +2429,17 @@ export class SqliteDb implements DbPort {
   }
 
   private mapSeabed(row: Record<string, unknown>): SeabedEntry {
+    let metadata: Record<string, unknown> = {};
+    if (row.metadata_json) {
+      try {
+        const parsed = JSON.parse(String(row.metadata_json)) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          metadata = parsed as Record<string, unknown>;
+        }
+      } catch {
+        metadata = {};
+      }
+    }
     return {
       id: String(row.id),
       orgId: String(row.org_id ?? ""),
@@ -2441,15 +2452,16 @@ export class SqliteDb implements DbPort {
       text: String(row.text),
       blobSha256: row.blob_sha256 ? String(row.blob_sha256) : null,
       sourceRef: row.source_ref ? String(row.source_ref) : null,
-      metadata: JSON.parse(String(row.metadata_json)) as Record<string, unknown>,
+      metadata,
       occurredAt: row.occurred_at == null ? null : String(row.occurred_at),
-      originSessionId: row.origin_session_id
-        ? String(row.origin_session_id)
-        : null,
+      originSessionId:
+        typeof row.origin_session_id === "string"
+          ? row.origin_session_id
+          : null,
       sensitivity: (row.sensitivity
         ? String(row.sensitivity)
         : "internal") as Sensitivity,
-      redactedAt: row.redacted_at ? String(row.redacted_at) : null,
+      redactedAt: row.redacted_at != null ? String(row.redacted_at) : null,
       redactedBy: row.redacted_by ? String(row.redacted_by) : null,
       redactedReason: row.redacted_reason ? String(row.redacted_reason) : null,
       createdAt: String(row.created_at),
@@ -4152,6 +4164,7 @@ export class SqliteDb implements DbPort {
              payload_json = '{}',
              external_ref = NULL,
              source_ref = NULL,
+             origin_session_id = NULL,
              redacted_at = ?,
              redacted_by = ?,
              redacted_reason = ?
@@ -4178,6 +4191,7 @@ export class SqliteDb implements DbPort {
          SET text = '[REDACTED]',
              metadata_json = '{}',
              blob_sha256 = NULL,
+             origin_session_id = NULL,
              redacted_at = ?,
              redacted_by = ?,
              redacted_reason = ?
@@ -4215,6 +4229,58 @@ export class SqliteDb implements DbPort {
       )
       .all(sourceId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapDistillation(r));
+  }
+
+  findRecordsReferencingEntry(input: {
+    orgId: string;
+    targetId: string;
+    ledgerRealmIds: string[];
+    includeSuperseded: boolean;
+    excludeSensitivities: Sensitivity[];
+  }): LedgerRecord[] {
+    if (!input.targetId || input.ledgerRealmIds.length === 0) return [];
+    const where: string[] = [
+      `r.org_id = ?`,
+      `r.realm_id IN (${placeholders(input.ledgerRealmIds.length)})`,
+      `r.redacted_at IS NULL`,
+      input.includeSuperseded
+        ? `r.status IN ('active', 'superseded')`
+        : `r.status = 'active'`,
+      `r.refs_json <> '[]'`,
+      `CASE WHEN json_valid(r.refs_json) = 1 THEN json_type(r.refs_json) END = 'array'`,
+      `EXISTS (
+         SELECT 1
+         FROM json_each(
+           CASE
+             WHEN json_valid(r.refs_json) = 1 THEN
+               CASE WHEN json_type(r.refs_json) = 'array' THEN r.refs_json ELSE '[]' END
+             ELSE '[]'
+           END
+         ) AS j
+         WHERE j.type = 'text'
+           AND j.value = ? COLLATE BINARY
+       )`,
+    ];
+    const params: SQLInputValue[] = [
+      input.orgId,
+      ...input.ledgerRealmIds,
+      input.targetId,
+    ];
+    if (input.excludeSensitivities.length > 0) {
+      where.push(
+        `r.sensitivity NOT IN (${placeholders(input.excludeSensitivities.length)})`,
+      );
+      params.push(...input.excludeSensitivities);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT r.*
+         FROM records r
+         WHERE ${where.join(" AND ")}
+         ORDER BY COALESCE(r.occurred_at, r.created_at) DESC, r.created_at DESC, r.id DESC`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRecord(r));
   }
 
   redactDistillationRow(params: {
@@ -4345,6 +4411,29 @@ export class SqliteDb implements DbPort {
       supersedesIds = [supersedesId];
     }
 
+    let payload: Record<string, unknown> = {};
+    if (row.payload_json) {
+      try {
+        const parsed = JSON.parse(String(row.payload_json)) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+    }
+    let refs: string[] = [];
+    if (row.refs_json) {
+      try {
+        const parsed = JSON.parse(String(row.refs_json)) as unknown;
+        if (Array.isArray(parsed)) {
+          refs = parsed.filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        refs = [];
+      }
+    }
+
     return {
       id: String(row.id),
       orgId: String(row.org_id ?? ""),
@@ -4355,9 +4444,8 @@ export class SqliteDb implements DbPort {
       status: String(row.status) as LedgerRecord["status"],
       supersedesId,
       supersedesIds,
-      supersededById: row.superseded_by_id
-        ? String(row.superseded_by_id)
-        : null,
+      supersededById:
+        row.superseded_by_id != null ? String(row.superseded_by_id) : null,
       authorId: String(row.author_id),
       authorKind: String(row.author_kind) as LedgerRecord["authorKind"],
       authorFamily: row.author_family ? String(row.author_family) : null,
@@ -4366,18 +4454,19 @@ export class SqliteDb implements DbPort {
         ? { aboutExplicitNone: true }
         : {}),
       title: String(row.title),
-      payload: JSON.parse(String(row.payload_json)) as Record<string, unknown>,
-      refs: JSON.parse(String(row.refs_json)) as string[],
+      payload,
+      refs,
       externalRef: row.external_ref ? String(row.external_ref) : null,
       sourceRef: row.source_ref ? String(row.source_ref) : null,
       occurredAt: row.occurred_at == null ? null : String(row.occurred_at),
-      originSessionId: row.origin_session_id
-        ? String(row.origin_session_id)
-        : null,
+      originSessionId:
+        typeof row.origin_session_id === "string"
+          ? row.origin_session_id
+          : null,
       sensitivity: (row.sensitivity
         ? String(row.sensitivity)
         : "internal") as Sensitivity,
-      redactedAt: row.redacted_at ? String(row.redacted_at) : null,
+      redactedAt: row.redacted_at != null ? String(row.redacted_at) : null,
       redactedBy: row.redacted_by ? String(row.redacted_by) : null,
       redactedReason: row.redacted_reason ? String(row.redacted_reason) : null,
       createdAt: String(row.created_at),

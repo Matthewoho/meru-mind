@@ -47,6 +47,7 @@ import {
   type RecordKind,
   type RedactInput,
   type RedactResult,
+  type ReferencingRecord,
   type RejectRuleResult,
   type RuleBudgetSummary,
   type RuleSubtype,
@@ -94,6 +95,12 @@ import {
 } from "./rule-validation.js";
 import { assertNoAccidentalSecret } from "./secret-guard.js";
 import { normalizeScopeText } from "./scope-text.js";
+import {
+  getOriginSessionHmacKey,
+  isVerifiedStoredOriginSessionHash,
+  resolveStoredOriginSession,
+  sanitizePublicOriginSession,
+} from "./session-provenance.js";
 import { UNFILED_RECORD_KINDS_SET } from "./unfiled.js";
 import {
   createVisibilityHelpers,
@@ -1873,6 +1880,20 @@ export class LedgerEngine {
 
   // ---- Seabed (Truth Source 1) ----
 
+  private projectPublicSeabed(entry: SeabedEntry): SeabedEntry {
+    return sanitizePublicOriginSession(
+      entry,
+      getOriginSessionHmacKey(this.db, entry.orgId),
+    );
+  }
+
+  private projectPublicRecord(record: LedgerRecord): LedgerRecord {
+    return sanitizePublicOriginSession(
+      record,
+      getOriginSessionHmacKey(this.db, record.orgId),
+    );
+  }
+
   captureSeabedSync(params: {
     actor: Actor;
     viewerRealmId: string;
@@ -2006,7 +2027,7 @@ export class LedgerEngine {
               }
             : {}),
           occurredAt: explicitOccurredAt,
-          originSessionId: params.originSessionId ?? null,
+          originSessionId: null,
           sensitivity,
         }
       : null;
@@ -2115,7 +2136,7 @@ export class LedgerEngine {
             !isLegacyOmittedCollisionOnExplicitNull
           ) {
             if (internalCtx) internalCtx.idempotentHit = true;
-            return existingEntry;
+            return this.projectPublicSeabed(existingEntry);
           }
           // Backwards-compatibility fallback for pre-v0.9.7 explicit `occurredAt: null` writes:
           // omitted `occurredAt` always persisted a non-null timestamp, so `existingEntry.occurredAt === null`
@@ -2127,7 +2148,41 @@ export class LedgerEngine {
             existingKey.payloadHash === computePayloadHash(basePayloadForHash)
           ) {
             if (internalCtx) internalCtx.idempotentHit = true;
-            return existingEntry;
+            return this.projectPublicSeabed(existingEntry);
+          }
+          // Backwards-compatibility fallback for pre-v0.9.8 writes that hashed a raw non-null
+          // `originSessionId` into `idempotency_keys.payload_hash`.
+          if (
+            basePayloadForHash !== null &&
+            existingEntry.redactedAt === null &&
+            existingEntry.originSessionId !== null &&
+            !isVerifiedStoredOriginSessionHash(
+              existingEntry.originSessionId,
+              existingEntry.id,
+              getOriginSessionHmacKey(this.db, existingEntry.orgId),
+            )
+          ) {
+            const legacyBasePayload = {
+              ...basePayloadForHash,
+              originSessionId: existingEntry.originSessionId,
+            };
+            const legacyPayloadHash = computePayloadHash({
+              ...legacyBasePayload,
+              ...(hasExplicitNullOccurredAt
+                ? { occurredAtExplicitNull: true }
+                : {}),
+            });
+            if (
+              (existingKey.payloadHash === legacyPayloadHash &&
+                !isLegacyOmittedCollisionOnExplicitNull) ||
+              (hasExplicitNullOccurredAt &&
+                existingEntry.occurredAt === null &&
+                existingKey.payloadHash ===
+                  computePayloadHash(legacyBasePayload))
+            ) {
+              if (internalCtx) internalCtx.idempotentHit = true;
+              return this.projectPublicSeabed(existingEntry);
+            }
           }
           if (
             normalizedAttachments.length > 0 &&
@@ -2160,8 +2215,6 @@ export class LedgerEngine {
               existingTags.length === resourceTags.length &&
               existingTags.every((t, idx) => t === resourceTags[idx]) &&
               occurredAtMatches &&
-              (existingEntry.originSessionId ?? null) ===
-                (params.originSessionId ?? null) &&
               existingEntry.sensitivity === sensitivity;
             const matchedPending = fieldsMatch
               ? this.matchPendingAttachmentsSemantic({
@@ -2178,7 +2231,7 @@ export class LedgerEngine {
                 internalCtx.idempotentHit = true;
                 internalCtx.semanticRetryPendingRows = matchedPending;
               }
-              return existingEntry;
+              return this.projectPublicSeabed(existingEntry);
             }
           }
           throw new MindError(
@@ -2269,9 +2322,16 @@ export class LedgerEngine {
         blobSha256 = this.blobs.put(params.blobContent).sha256;
       }
 
+      const id = makeId("sea");
       const now = new Date().toISOString();
+      const storedOriginSessionHash = resolveStoredOriginSession(
+        this.db,
+        targetRealm.orgId,
+        params.originSessionId,
+        id,
+      );
       const entry: SeabedEntry = {
-        id: makeId("sea"),
+        id,
         orgId: targetRealm.orgId,
         realmId: targetRealmId,
         topicId: params.topicId ?? null,
@@ -2286,7 +2346,7 @@ export class LedgerEngine {
         occurredAt: hasExplicitNullOccurredAt
           ? null
           : (explicitOccurredAt ?? now),
-        originSessionId: params.originSessionId ?? null,
+        originSessionId: storedOriginSessionHash,
         sensitivity,
         redactedAt: null,
         redactedBy: null,
@@ -2361,7 +2421,7 @@ export class LedgerEngine {
         createdAt: now,
       });
 
-      return entry;
+      return this.projectPublicSeabed(entry);
     });
   }
 
@@ -2647,7 +2707,7 @@ export class LedgerEngine {
           ...(params.reclassify ? { reclassify: true } : {}),
           ...(initialStatus !== "active" ? { initialStatus } : {}),
           occurredAt: explicitOccurredAt,
-          originSessionId: params.originSessionId ?? null,
+          originSessionId: null,
           sensitivity,
         }
       : null;
@@ -2756,7 +2816,7 @@ export class LedgerEngine {
             !isLegacyOmittedCollisionOnExplicitNull
           ) {
             if (internalCtx) internalCtx.idempotentHit = true;
-            return existingRecord;
+            return this.projectPublicRecord(existingRecord);
           }
           // Backwards-compatibility fallback for pre-v0.9.7 explicit `occurredAt: null` writes:
           // omitted `occurredAt` always persisted a non-null timestamp, so `existingRecord.occurredAt === null`
@@ -2768,7 +2828,41 @@ export class LedgerEngine {
             existingKey.payloadHash === computePayloadHash(basePayloadForHash)
           ) {
             if (internalCtx) internalCtx.idempotentHit = true;
-            return existingRecord;
+            return this.projectPublicRecord(existingRecord);
+          }
+          // Backwards-compatibility fallback for pre-v0.9.8 writes that hashed a raw non-null
+          // `originSessionId` into `idempotency_keys.payload_hash`.
+          if (
+            basePayloadForHash !== null &&
+            existingRecord.redactedAt === null &&
+            existingRecord.originSessionId !== null &&
+            !isVerifiedStoredOriginSessionHash(
+              existingRecord.originSessionId,
+              existingRecord.id,
+              getOriginSessionHmacKey(this.db, existingRecord.orgId),
+            )
+          ) {
+            const legacyBasePayload = {
+              ...basePayloadForHash,
+              originSessionId: existingRecord.originSessionId,
+            };
+            const legacyPayloadHash = computePayloadHash({
+              ...legacyBasePayload,
+              ...(hasExplicitNullOccurredAt
+                ? { occurredAtExplicitNull: true }
+                : {}),
+            });
+            if (
+              (existingKey.payloadHash === legacyPayloadHash &&
+                !isLegacyOmittedCollisionOnExplicitNull) ||
+              (hasExplicitNullOccurredAt &&
+                existingRecord.occurredAt === null &&
+                existingKey.payloadHash ===
+                  computePayloadHash(legacyBasePayload))
+            ) {
+              if (internalCtx) internalCtx.idempotentHit = true;
+              return this.projectPublicRecord(existingRecord);
+            }
           }
           if (
             normalizedAttachments.length > 0 &&
@@ -2832,8 +2926,6 @@ export class LedgerEngine {
                 ) &&
                 existingInitialStatus === initialStatus &&
                 occurredAtMatches &&
-                (existingRecord.originSessionId ?? null) ===
-                  (params.originSessionId ?? null) &&
                 existingRecord.sensitivity === sensitivity;
               const matchedPending = fieldsMatch
                 ? this.matchPendingAttachmentsSemantic({
@@ -2850,7 +2942,7 @@ export class LedgerEngine {
                   internalCtx.idempotentHit = true;
                   internalCtx.semanticRetryPendingRows = matchedPending;
                 }
-                return existingRecord;
+                return this.projectPublicRecord(existingRecord);
               }
             }
           }
@@ -3227,6 +3319,12 @@ export class LedgerEngine {
           ? (params.thingId ?? id)
           : (params.thingId ?? null);
       const now = new Date().toISOString();
+      const storedOriginSessionHash = resolveStoredOriginSession(
+        this.db,
+        targetRealm.orgId,
+        params.originSessionId,
+        id,
+      );
 
       const record: LedgerRecord = {
         id,
@@ -3252,7 +3350,7 @@ export class LedgerEngine {
         occurredAt: hasExplicitNullOccurredAt
           ? null
           : (explicitOccurredAt ?? now),
-        originSessionId: params.originSessionId ?? null,
+        originSessionId: storedOriginSessionHash,
         sensitivity,
         redactedAt: null,
         redactedBy: null,
@@ -3350,7 +3448,7 @@ export class LedgerEngine {
         createdAt: now,
       });
 
-      return record;
+      return this.projectPublicRecord(record);
     });
   }
 
@@ -3521,6 +3619,7 @@ export class LedgerEngine {
     reviewSha?: string;
     expectedHead?: string | null;
     verdictBody?: string;
+    originSessionId?: string | null;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
     allowRedactedReingest?: boolean;
@@ -3985,8 +4084,8 @@ export class LedgerEngine {
                 closureId: existingVerdict.id,
                 reviewSha: matchedReplaySha,
                 replayed: true,
-                rule: existingRule,
-                closure: existingVerdict,
+                rule: this.projectPublicRecord(existingRule),
+                closure: this.projectPublicRecord(existingVerdict),
                 ...(budgetWarnings.length > 0 ? { budgetWarnings } : {}),
                 ...(budgetInfo ? { ruleBudget: budgetInfo.ruleBudget } : {}),
               };
@@ -4195,6 +4294,7 @@ export class LedgerEngine {
           resourceTags: proposalResourceTags,
           supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
           reclassify,
+          originSessionId: params.originSessionId,
           sensitivity,
           writeScope: params.writeScope,
           allowRedactedReingest: params.allowRedactedReingest,
@@ -4234,6 +4334,7 @@ export class LedgerEngine {
           resourceTags: proposalResourceTags,
           aboutExplicitNone: verdictHasNoBindings,
           supersedesIds: [proposal.id],
+          originSessionId: params.originSessionId,
           sensitivity: verdictSensitivity,
           writeScope: params.writeScope,
           allowRedactedReingest: params.allowRedactedReingest,
@@ -4278,6 +4379,7 @@ export class LedgerEngine {
     viewerRealmId: string;
     proposalId: string;
     reason: string;
+    originSessionId?: string | null;
     writeScope?: TokenWriteScope;
     scopeCeiling?: AccessScope;
     allowRedactedReingest?: boolean;
@@ -4436,7 +4538,7 @@ export class LedgerEngine {
             proposalId: proposal.id,
             closureId: existingVerdict.id,
             replayed: true,
-            closure: existingVerdict,
+            closure: this.projectPublicRecord(existingVerdict),
           };
         }
         throw new MindError(
@@ -4497,6 +4599,7 @@ export class LedgerEngine {
           resourceTags: proposalResourceTags,
           aboutExplicitNone: verdictHasNoBindings,
           supersedesIds: [proposal.id],
+          originSessionId: params.originSessionId,
           sensitivity: proposal.sensitivity,
           writeScope: params.writeScope,
           allowRedactedReingest: params.allowRedactedReingest,
@@ -4610,7 +4713,7 @@ export class LedgerEngine {
         r.redactedAt === null &&
         vis.canSeeRecord(r),
     );
-    return found ? vis.sanitizeRecord(found) : null;
+    return found ? this.projectPublicRecord(vis.sanitizeRecord(found)) : null;
   }
 
   listThings(params: {
@@ -4681,7 +4784,7 @@ export class LedgerEngine {
     return {
       items: res.items
         .filter((r) => r.sensitivity !== "secret" && vis.canSeeRecord(r))
-        .map((r) => vis.sanitizeRecord(r)),
+        .map((r) => this.projectPublicRecord(vis.sanitizeRecord(r))),
       total: res.total,
     };
   }
@@ -4733,7 +4836,11 @@ export class LedgerEngine {
       );
     }
 
-    return vis.traverseSupersedeDag(start);
+    const dag = vis.traverseSupersedeDag(start);
+    return {
+      ...dag,
+      nodes: dag.nodes.map((n) => this.projectPublicRecord(n)),
+    };
   }
 
   // ---- Full-Chain Redact (Human-Only Withdrawal + Blob Refcount + FTS Optimize + WAL Checkpoint) ----
@@ -4768,6 +4875,36 @@ export class LedgerEngine {
         const viewerRealm = this.db.getRealm(params.viewerRealmId);
         if (!viewerRealm || viewerRealm.orgId !== orgId) {
           throw new MindError("NOT_FOUND", `Entry not found: ${entryId}`);
+        }
+      }
+
+      // P1-2: Caller-scoped visible citing-record echo (strictly before wiping target row;
+      // omitted completely unless caller supplied all three trusted visibility fields; zero hidden count).
+      const referencingRecords: ReferencingRecord[] = [];
+      if (
+        params.visibleLedgerRealmIds &&
+        params.canSeeRecord &&
+        params.resolveRealmPath
+      ) {
+        const candidates = this.db.findRecordsReferencingEntry({
+          orgId,
+          targetId: entryId,
+          ledgerRealmIds: Array.from(params.visibleLedgerRealmIds),
+          includeSuperseded: true,
+          excludeSensitivities: ["secret"],
+        });
+        for (const citing of candidates) {
+          if (citing.id === entryId) continue;
+          if (!params.canSeeRecord(citing)) continue;
+          referencingRecords.push({
+            id: citing.id,
+            kind: citing.kind,
+            ...(citing.extKind ? { extKind: citing.extKind } : {}),
+            title: citing.title,
+            status: citing.status === "superseded" ? "superseded" : "active",
+            realmPath: params.resolveRealmPath(citing.realmId),
+            occurredAt: citing.occurredAt,
+          });
         }
       }
 
@@ -4985,6 +5122,7 @@ export class LedgerEngine {
         ...(pendingDeleteAttachmentKeys.length > 0
           ? { pendingDeleteAttachmentKeys }
           : {}),
+        ...(referencingRecords.length > 0 ? { referencingRecords } : {}),
       };
     });
 

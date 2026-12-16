@@ -41,6 +41,8 @@ import {
   type RealmTreeCounts,
   type RealmTreeNode,
   type RecallResult,
+  type ReferencingRecord,
+  type RefStatus,
   type RejectRuleResult,
   type ReplayResult,
   type ResourceTagSummary,
@@ -209,6 +211,89 @@ function formatAttachmentMarkdownLines(
       return `- \`${a.id}\` ${safeName} (${size})${captionPart}`;
     }),
   ];
+}
+
+const DESCENDANT_SEABED_SCOPE_HINT_MD =
+  "> Descendant seabed is excluded by default. Use `--include-descendant-seabed` to inspect additional permitted evidence.";
+
+function formatRefStatusDetail(st: RefStatus): string {
+  if (st.targetType === "seabed") {
+    return `\`${st.id}\` (seabed, status: \`${st.status}\`)`;
+  }
+  const parts: string[] = ["record", `status: \`${st.status}\``];
+  if (st.status === "superseded") {
+    if (st.currentHeadId) {
+      parts.push(`current head: \`${st.currentHeadId}\``);
+    } else if (st.orphanSuperseded) {
+      parts.push("orphan superseded");
+    }
+  }
+  return `\`${st.id}\` (${parts.join(", ")})`;
+}
+
+function formatRefStatusesSectionLines(
+  refStatuses: readonly RefStatus[] | undefined,
+): string[] {
+  if (!refStatuses || refStatuses.length === 0) return [];
+  return [
+    "",
+    "### Citation Statuses",
+    ...refStatuses.map((st) => `- ${formatRefStatusDetail(st)}`),
+  ];
+}
+
+function formatReferencedBySectionLines(
+  referencedBy: readonly ReferencingRecord[] | undefined,
+  referencedByTotal: number | undefined,
+): string[] {
+  if (!referencedBy || referencedBy.length === 0) return [];
+  const total = referencedByTotal ?? referencedBy.length;
+  const truncNote =
+    total > referencedBy.length
+      ? ` (showing ${referencedBy.length} of ${total})`
+      : "";
+  return [
+    "",
+    `### Referenced By (${total})${truncNote}`,
+    ...referencedBy.map((refRec) => {
+      const kindLabel = refRec.extKind
+        ? `${refRec.kind}/${refRec.extKind}`
+        : refRec.kind;
+      return `- [${kindLabel}] \`${refRec.id}\` (${refRec.status}, \`${refRec.realmPath}\`, @ ${formatDateLabel(refRec.occurredAt)}) **${refRec.title}**`;
+    }),
+  ];
+}
+
+function isReferencingRecordLike(item: unknown): item is ReferencingRecord {
+  if (!item || typeof item !== "object") return false;
+  const r = item as Record<string, unknown>;
+  return (
+    typeof r.id === "string" &&
+    typeof r.kind === "string" &&
+    typeof r.title === "string" &&
+    (r.status === "active" || r.status === "superseded") &&
+    typeof r.realmPath === "string"
+  );
+}
+
+function isRedactResultLike(data: unknown): data is Record<string, unknown> {
+  if (!data || typeof data !== "object") return false;
+  const obj = data as Record<string, unknown>;
+  return (
+    typeof obj.entryId === "string" &&
+    (obj.entityType === "record" || obj.entityType === "seabed") &&
+    typeof obj.redactedAt === "string"
+  );
+}
+
+function extractRedactReferencingRecords(
+  data: unknown,
+): ReferencingRecord[] | null {
+  if (!isRedactResultLike(data) || !Array.isArray(data.referencingRecords)) {
+    return null;
+  }
+  const records = data.referencingRecords.filter(isReferencingRecordLike);
+  return records.length > 0 ? records : null;
 }
 
 function formatCountsTag(counts: RealmTreeCounts, collapsedChildren: number): string {
@@ -471,7 +556,7 @@ export function formatCatMarkdown(res: CatResult): string {
       `- **ID**: \`${r.id}\``,
       `- **Realm**: \`${res.realmPath}\` (\`${r.realmId}\`)`,
       `- **Status**: \`${r.status}\`${res.orphanSuperseded ? " _(orphan superseded)_" : ""}`,
-      `- **Author**: \`${r.authorId}\` (${r.authorKind}, confirmedByHuman: ${r.confirmedByHuman})`,
+      `- **Author**: \`${r.authorId}\` (${r.authorKind}, written by human: ${r.confirmedByHuman}${r.originSessionHash ? `, session: \`${r.originSessionHash}\`` : ""})`,
       `- **Occurred**: ${formatDateLabel(r.occurredAt)}`,
       `- **Sensitivity**: \`${r.sensitivity}\``,
     ];
@@ -498,8 +583,17 @@ export function formatCatMarkdown(res: CatResult): string {
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,
       );
-    if (r.refs.length > 0)
+    if (r.refs.length > 0) {
       lines.push(`- **Refs**: ${r.refs.map((ref) => `\`${ref}\``).join(", ")}`);
+    } else {
+      lines.push("- **Refs**: No visible refs in scope");
+    }
+    if (res.refStatuses && res.refStatuses.length > 0) {
+      lines.push(...formatRefStatusesSectionLines(res.refStatuses));
+    }
+    if (res.seabedScopeHint === "descendant_dive_available") {
+      lines.push("", DESCENDANT_SEABED_SCOPE_HINT_MD);
+    }
 
     if (res.attachments && res.attachments.length > 0) {
       lines.push(...formatAttachmentMarkdownLines(res.attachments));
@@ -535,7 +629,7 @@ export function formatCatMarkdown(res: CatResult): string {
       "",
       `- **ID**: \`${s.id}\``,
       `- **Realm**: \`${res.realmPath}\` (\`${s.realmId}\`)`,
-      `- **Author**: \`${s.authorId}\` (${s.authorKind})`,
+      `- **Author**: \`${s.authorId}\` (${s.authorKind}${s.originSessionHash ? `, session: \`${s.originSessionHash}\`` : ""})`,
       `- **Occurred**: ${formatDateLabel(s.occurredAt)}`,
       `- **Sensitivity**: \`${s.sensitivity}\``,
     ];
@@ -548,6 +642,14 @@ export function formatCatMarkdown(res: CatResult): string {
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,
       );
+    if (res.referencedBy && res.referencedBy.length > 0) {
+      lines.push(
+        ...formatReferencedBySectionLines(
+          res.referencedBy,
+          res.referencedByTotal,
+        ),
+      );
+    }
     if (res.attachments && res.attachments.length > 0) {
       lines.push(...formatAttachmentMarkdownLines(res.attachments));
     }
@@ -1170,9 +1272,34 @@ export function formatImportVerifyMarkdown(
 }
 
 export function formatGenericMarkdown(title: string, data: unknown): string {
-  return [`# ${title}`, "", "```json", JSON.stringify(data, null, 2), "```"].join(
-    "\n",
-  );
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    "```json",
+    JSON.stringify(data, null, 2),
+    "```",
+  ];
+  if (isRedactResultLike(data)) {
+    const referencingRecords = extractRedactReferencingRecords(data);
+    if (referencingRecords) {
+      lines.push(
+        "",
+        "Visible records citing this entry (inspect manually for any copied/transcribed material; citations do not establish transcription):",
+        ...referencingRecords.map((refRec) => {
+          const kindLabel = refRec.extKind
+            ? `${refRec.kind}/${refRec.extKind}`
+            : refRec.kind;
+          return `- [${kindLabel}] \`${refRec.id}\` (${refRec.status}, \`${refRec.realmPath}\`) **${refRec.title}**`;
+        }),
+      );
+    } else {
+      lines.push(
+        "",
+        "Manual inspection guidance: inspect any records that may have copied or transcribed material from this entry; redacting an entry does not automatically redact citing records, and citations do not establish transcription.",
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 export function formatTokenListMarkdown(tokens: AuthTokenPublic[]): string {
@@ -1244,7 +1371,7 @@ function formatEntryHeaderLines(res: CatResult): string[] {
       `- **ID**: \`${r.id}\``,
       `- **Realm**: \`${res.realmPath}\` (\`${r.realmId}\`)`,
       `- **Status**: \`${r.status}\`${res.orphanSuperseded ? " _(orphan superseded)_" : ""}`,
-      `- **Author**: \`${r.authorId}\` (${r.authorKind}, confirmedByHuman: ${r.confirmedByHuman})`,
+      `- **Author**: \`${r.authorId}\` (${r.authorKind}, written by human: ${r.confirmedByHuman}${r.originSessionHash ? `, session: \`${r.originSessionHash}\`` : ""})`,
       `- **Occurred**: ${formatDateLabel(r.occurredAt)}`,
       `- **Sensitivity**: \`${r.sensitivity}\``,
     ];
@@ -1271,8 +1398,17 @@ function formatEntryHeaderLines(res: CatResult): string[] {
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,
       );
-    if (r.refs.length > 0)
+    if (r.refs.length > 0) {
       lines.push(`- **Refs**: ${r.refs.map((ref) => `\`${ref}\``).join(", ")}`);
+    } else {
+      lines.push("- **Refs**: No visible refs in scope");
+    }
+    if (res.refStatuses && res.refStatuses.length > 0) {
+      lines.push(...formatRefStatusesSectionLines(res.refStatuses));
+    }
+    if (res.seabedScopeHint === "descendant_dive_available") {
+      lines.push("", DESCENDANT_SEABED_SCOPE_HINT_MD);
+    }
     return lines;
   }
 
@@ -1284,7 +1420,7 @@ function formatEntryHeaderLines(res: CatResult): string[] {
       "",
       `- **ID**: \`${s.id}\``,
       `- **Realm**: \`${res.realmPath}\` (\`${s.realmId}\`)`,
-      `- **Author**: \`${s.authorId}\` (${s.authorKind})`,
+      `- **Author**: \`${s.authorId}\` (${s.authorKind}${s.originSessionHash ? `, session: \`${s.originSessionHash}\`` : ""})`,
       `- **Occurred**: ${formatDateLabel(s.occurredAt)}`,
       `- **Sensitivity**: \`${s.sensitivity}\``,
     ];
@@ -1297,6 +1433,14 @@ function formatEntryHeaderLines(res: CatResult): string[] {
       lines.push(
         `- **Tags**: ${res.resourceTags.map((t) => `\`${t}\``).join(", ")}`,
       );
+    if (res.referencedBy && res.referencedBy.length > 0) {
+      lines.push(
+        ...formatReferencedBySectionLines(
+          res.referencedBy,
+          res.referencedByTotal,
+        ),
+      );
+    }
     return lines;
   }
 
@@ -1525,6 +1669,17 @@ export function formatShowMarkdown(res: ShowResult): string {
         lines.push(
           `- [finding] \`${f.id}\` **${f.title}** (${f.realmPath} @ ${formatDateLabel(f.occurredAt)})${formatAttachmentCountBadge(f.attachmentCount)}`,
         );
+      }
+    }
+
+    const citedAlertEntries = c.citedStatusAlerts
+      ? Object.entries(c.citedStatusAlerts).filter(([, list]) => list.length > 0)
+      : [];
+    if (citedAlertEntries.length > 0) {
+      lines.push("", "### Cited Status Alerts");
+      for (const [citingId, statuses] of citedAlertEntries) {
+        const rendered = statuses.map(formatRefStatusDetail).join("; ");
+        lines.push(`- \`${citingId}\` cites ${rendered}`);
       }
     }
 

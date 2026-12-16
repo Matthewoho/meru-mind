@@ -21,6 +21,11 @@ import type { LedgerEngine } from "./ledger.js";
 import { RECENT_PROPOSAL_WINDOW_DAYS } from "./proposals.js";
 import type { SeaEngine } from "./sea.js";
 import {
+  getOriginSessionHmacKey,
+  isOriginSessionMetaKey,
+  sanitizePublicOriginSession,
+} from "./session-provenance.js";
+import {
   collectRecordRefsForPreload,
   createVisibilityHelpers,
 } from "./visibility.js";
@@ -50,6 +55,63 @@ function isForbiddenSqliteArtifact(relPath: string, content: string | Buffer): b
     return true;
   }
   return false;
+}
+
+function sanitizeBriefForExport(
+  brief: BriefOutput,
+  hmacKeyHex: string | null,
+): BriefOutput {
+  const projectList = <
+    T extends {
+      id: string;
+      originSessionId: string | null;
+      originSessionHash?: string;
+      redactedAt?: string | null;
+    },
+  >(
+    items: T[],
+  ): T[] => items.map((item) => sanitizePublicOriginSession(item, hmacKeyHex));
+  return {
+    ...brief,
+    recentConclusions: {
+      ...brief.recentConclusions,
+      items: projectList(brief.recentConclusions.items),
+    },
+    surface: {
+      ...brief.surface,
+      recentMessages: {
+        ...brief.surface.recentMessages,
+        items: projectList(brief.surface.recentMessages.items),
+      },
+    },
+    upperLedger: {
+      ...brief.upperLedger,
+      recentProposals: {
+        ...brief.upperLedger.recentProposals,
+        items: projectList(brief.upperLedger.recentProposals.items),
+      },
+      pendingQuestions: {
+        ...brief.upperLedger.pendingQuestions,
+        items: projectList(brief.upperLedger.pendingQuestions.items),
+      },
+      activeThings: {
+        ...brief.upperLedger.activeThings,
+        items: projectList(brief.upperLedger.activeThings.items),
+      },
+      activeDecisions: {
+        ...brief.upperLedger.activeDecisions,
+        items: projectList(brief.upperLedger.activeDecisions.items),
+      },
+      ...(brief.upperLedger.recentFindings
+        ? {
+            recentFindings: {
+              ...brief.upperLedger.recentFindings,
+              items: projectList(brief.upperLedger.recentFindings.items),
+            },
+          }
+        : {}),
+    },
+  };
 }
 
 export function restoreWritablePermissions(dir: string): void {
@@ -322,6 +384,15 @@ export class SliceExporter {
           `Database file "${relPath}" is forbidden from entering a sandbox slice`,
         );
       }
+      if (
+        isOriginSessionMetaKey(relPath) ||
+        isOriginSessionMetaKey(path.basename(relPath))
+      ) {
+        throw new MindError(
+          "SLICE_VIOLATION",
+          `Private provenance key "${relPath}" is forbidden from entering a sandbox slice`,
+        );
+      }
       files[relPath] = content;
     };
 
@@ -347,12 +418,17 @@ export class SliceExporter {
         includeDescendantSeabed: false,
       });
 
-      const brief = this.sea.brief({
+      const orgHmacKey = viewerRealm
+        ? getOriginSessionHmacKey(this.db, viewerRealm.orgId)
+        : null;
+
+      const rawBrief = this.sea.brief({
         actor: params.actor,
         viewerRealmId: params.viewerRealmId,
         budget: params.budget,
         excludeSensitivities: exportExcludedSensitivities,
       });
+      const brief = sanitizeBriefForExport(rawBrief, orgHmacKey);
 
       put("BRIEF.md", renderBriefMarkdown(brief));
       put("brief.json", JSON.stringify(brief, null, 2));
@@ -385,7 +461,10 @@ export class SliceExporter {
               : new Map<string, EntryAttachmentRecord[]>();
           sliceVis.preloadRefs(collectRecordRefsForPreload(visibleItems));
           return visibleItems.map((r) => {
-            const clean = sliceVis.sanitizeRecord(r);
+            const clean = sanitizePublicOriginSession(
+              sliceVis.sanitizeRecord(r),
+              orgHmacKey,
+            );
             const attachments = (attMap.get(clean.id) ?? []).map((b) =>
               toAttachmentCard(b, false),
             );

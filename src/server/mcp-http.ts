@@ -1,8 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import {
+  sanitizePublicOriginSession,
+  validateRawOriginSessionInput,
+} from "../engine/session-provenance.js";
 import { toSurfaceError } from "../format/errors.js";
 import type { MindSurface } from "../surface.js";
 import { MERU_MIND_VERSION } from "../version.js";
+
+export interface SurfaceMcpServerOptions {
+  /** Optional private origin session identifier extracted strictly from HTTP header `X-Meru-Origin-Session-Id`. */
+  originSessionId?: string | null;
+}
 
 function okResult(data: unknown) {
   return {
@@ -23,7 +32,10 @@ function errResult(err: unknown) {
  * Used by Streamable HTTP MCP (`/mcp` in `meru-mind serve`) so HTTP MCP and CLI/REST
  * share the exact same `MindSurface` + `Principal` choke point with zero behavior drift.
  */
-export function createSurfaceMcpServer(surface: MindSurface): McpServer {
+export function createSurfaceMcpServer(
+  surface: MindSurface,
+  options?: SurfaceMcpServerOptions,
+): McpServer {
   const server = new McpServer({
     name: "meru-mind",
     version: MERU_MIND_VERSION,
@@ -238,6 +250,11 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
     },
     async (args) => {
       try {
+        const hasOriginOption =
+          options !== undefined && "originSessionId" in options;
+        const originSessionId = hasOriginOption
+          ? validateRawOriginSessionInput(options.originSessionId)
+          : undefined;
         const res = await surface.write({
           in: args.in,
           title: args.title,
@@ -249,9 +266,12 @@ export function createSurfaceMcpServer(surface: MindSurface): McpServer {
           occurredAt: args.occurred_at,
           sensitivity: args.sensitivity,
           idempotencyKey: args.idempotency_key,
+          ...(hasOriginOption ? { originSessionId } : {}),
         });
+        const projectedRecord = sanitizePublicOriginSession(res.record);
         return okResult({
-          ...res.record,
+          ...projectedRecord,
+          ...(res.realmPath ? { realmPath: res.realmPath } : {}),
           routedBy: res.routedBy,
           aboutSource: res.aboutSource,
           ...(res.ignoredDefaultAbout

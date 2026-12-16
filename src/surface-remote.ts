@@ -1,5 +1,13 @@
+import {
+  encodeOriginSessionHeaderValue,
+  ORIGIN_SESSION_HEADER,
+  validateRawOriginSessionInput,
+} from "./engine/session-provenance.js";
 import { parseStrictAboutEnv } from "./engine/surface-write.js";
-import { resolveHarnessSessionContext } from "./harness-session.js";
+import {
+  resolveHarnessSessionContext,
+  resolvePrivateOriginSessionId,
+} from "./harness-session.js";
 import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
@@ -168,6 +176,8 @@ export interface RemoteMindSurfaceOptions {
   clientHint?: string | null;
   /** Optional session intent note for MindPulse (`X-Meru-Pulse-Note`, percent-encoded UTF-8); defaults to `MERU_MIND_PULSE_NOTE` env */
   pulseNote?: string | null;
+  /** Optional private origin session ID sent via `X-Meru-Origin-Session-Id` on write requests (strictly separate from MindPulse `sessionId`); defaults to `resolvePrivateOriginSessionId()` */
+  originSessionId?: string | null;
   /** Optional default strict `--about` mode for `write()`; defaults to `MERU_MIND_STRICT_ABOUT` env when omitted */
   strictAbout?: boolean;
   fetchImpl?: typeof fetch;
@@ -187,6 +197,7 @@ export class RemoteMindSurface implements MindSurface {
   private readonly parentSessionId: string | null;
   private readonly clientHint: string | null;
   private readonly encodedPulseNote: string | null;
+  private readonly originSessionId: string | null;
   private readonly defaultStrictAbout: boolean | undefined;
   private readonly fetchImpl: typeof fetch;
   private lastReadSeq = 0;
@@ -220,6 +231,10 @@ export class RemoteMindSurface implements MindSurface {
         ? options.pulseNote
         : (process.env.MERU_MIND_PULSE_NOTE ?? null);
     this.encodedPulseNote = encodePulseNoteHeader(rawPulseNote);
+    this.originSessionId =
+      options.originSessionId !== undefined
+        ? validateRawOriginSessionInput(options.originSessionId)
+        : resolvePrivateOriginSessionId();
     this.defaultStrictAbout = options.strictAbout;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this._principal = initialPrincipal;
@@ -550,6 +565,15 @@ export class RemoteMindSurface implements MindSurface {
     return res;
   }
 
+  private resolveOriginSessionHeaders(
+    override?: string | null,
+  ): Record<string, string> | undefined {
+    const effective =
+      override !== undefined ? override : this.originSessionId;
+    const encoded = encodeOriginSessionHeaderValue(effective);
+    return encoded ? { [ORIGIN_SESSION_HEADER]: encoded } : undefined;
+  }
+
   async write(params: SurfaceWriteInput): Promise<SurfaceWriteResult> {
     const lastReadSeq =
       params.lastReadSeq !== undefined ? params.lastReadSeq : this.lastReadSeq;
@@ -559,13 +583,18 @@ export class RemoteMindSurface implements MindSurface {
         : this.defaultStrictAbout !== undefined
           ? this.defaultStrictAbout
           : parseStrictAboutEnv();
-    const { strictAbout: _omitStrict, ...rest } = params;
+    const {
+      strictAbout: _omitStrict,
+      originSessionId,
+      ...rest
+    } = params;
     return this.request<SurfaceWriteResult>("POST", "/v1/write", {
       body: {
         ...rest,
         ...(effectiveStrictAbout ? { strictAbout: true } : {}),
         ...(lastReadSeq > 0 ? { lastReadSeq } : {}),
       },
+      extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
       validate: (v) =>
         isPlainObject(v) &&
         isPlainObject(v.record) &&
@@ -580,12 +609,17 @@ export class RemoteMindSurface implements MindSurface {
         : this.defaultStrictAbout !== undefined
           ? this.defaultStrictAbout
           : parseStrictAboutEnv();
-    const { strictAbout: _omitStrict, ...rest } = params;
+    const {
+      strictAbout: _omitStrict,
+      originSessionId,
+      ...rest
+    } = params;
     return this.request<SeabedEntry>("POST", "/v1/raw", {
       body: {
         ...rest,
         ...(effectiveStrictAbout ? { strictAbout: true } : {}),
       },
+      extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
       validate: (v) => isPlainObject(v) && typeof v.id === "string",
     });
   }
@@ -621,15 +655,19 @@ export class RemoteMindSurface implements MindSurface {
   }
 
   async addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult> {
+    const { originSessionId, ...rest } = params;
     return this.request<SurfaceAddRuleResult>("POST", "/v1/rules", {
-      body: params,
+      body: rest,
+      extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
       validate: (v) => isPlainObject(v) && typeof v.id === "string",
     });
   }
 
   async approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult> {
+    const { originSessionId, ...rest } = params;
     return this.request<ApproveRuleResult>("POST", "/v1/rules/approve", {
-      body: params,
+      body: rest,
+      extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
       validate: (v) =>
         isPlainObject(v) &&
         typeof v.preview === "boolean" &&
@@ -638,8 +676,10 @@ export class RemoteMindSurface implements MindSurface {
   }
 
   async rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult> {
+    const { originSessionId, ...rest } = params;
     return this.request<RejectRuleResult>("POST", "/v1/rules/reject", {
-      body: params,
+      body: rest,
+      extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
       validate: (v) =>
         isPlainObject(v) &&
         typeof v.proposalId === "string" &&

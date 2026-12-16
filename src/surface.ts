@@ -13,6 +13,7 @@ import type { DefaultAboutHint } from "./engine/workspace-marker.js";
 import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
+  AccessScope,
   ActorRole,
   AddRuleResult,
   ApplicableGuidance,
@@ -99,6 +100,10 @@ export interface SurfaceShowParams {
   includeDescendantSeabed?: boolean;
   /** Human-only Studio UI opt-in to view collapsed historic text on hard_stale card_object */
   includeStaleNarrative?: boolean;
+  /** Optional internal/SDK narrowing ceiling (intersected with principal scope; never widens) */
+  scopeCeiling?: AccessScope;
+  /** Optional internal/SDK narrowing ceiling for descendant-dive hint evaluation (intersected with principal dive scope; never widens) */
+  diveScopeCeiling?: AccessScope;
 }
 
 export interface SurfaceSearchParams {
@@ -146,12 +151,16 @@ export interface SurfaceWriteInput {
   defaultAboutHint?: DefaultAboutHint | null;
   /** Optional last sequence observed by this session for write-time collision hints */
   lastReadSeq?: number;
+  /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
+  originSessionId?: string | null;
   /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
   attachments?: AttachmentInput[];
 }
 
 export interface SurfaceWriteResult {
   record: LedgerRecord;
+  /** Sanitized realm path where the record was written (omitted only by legacy mocks/servers). */
+  realmPath?: string;
   routedBy: WriteRouteSource;
   aboutSource: WriteAboutSource;
   ignoredDefaultAbout?: IgnoredDefaultAboutEntry[];
@@ -182,6 +191,8 @@ export interface SurfaceRawAddInput {
   sensitivity?: Sensitivity;
   idempotencyKey?: string;
   workspaceHint?: string | null;
+  /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
+  originSessionId?: string | null;
   /** Optional pre-uploaded immutable attachments (`uploadId` + required `caption`) */
   attachments?: AttachmentInput[];
 }
@@ -223,6 +234,8 @@ export interface SurfaceAddRuleInput {
   occurredAt?: string | null;
   sensitivity?: Sensitivity;
   idempotencyKey?: string;
+  /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
+  originSessionId?: string | null;
   /** Local CLI explicit `--strict-about` / `--strict-about=false` flag for retries; never set on remote HTTP/MCP. */
   retryStrictAbout?: boolean;
   /** Local CLI explicit actor/scope flags (`--home`, `--org`, `--as-human`, `--actor`, `--family`); never set on remote HTTP/MCP. */
@@ -244,6 +257,8 @@ export interface SurfaceApproveRuleInput {
   reviewSha?: string;
   expectedHead?: string | null;
   verdictBody?: string;
+  /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
+  originSessionId?: string | null;
   /** Local CLI explicit actor/scope flags for preview confirmCommand; never set on remote HTTP/MCP. */
   retryLocalActor?: LocalActorRetryFlags;
 }
@@ -251,6 +266,8 @@ export interface SurfaceApproveRuleInput {
 export interface SurfaceRejectRuleInput {
   proposalId: string;
   reason: string;
+  /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
+  originSessionId?: string | null;
 }
 
 export interface SurfaceRedactInput {

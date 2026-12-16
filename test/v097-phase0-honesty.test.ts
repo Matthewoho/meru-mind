@@ -59,7 +59,7 @@ afterEach(async () => {
 });
 
 describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
-  it("1. whoami reports MERU_MIND_VERSION (0.9.7) and brief.drilldownHint uses active verbs only", async () => {
+  it("1. whoami reports MERU_MIND_VERSION (0.9.8) and brief.drilldownHint uses active verbs only", async () => {
     const homeDir = makeTempDir("meru-v097-whoami-");
     const engine = await createMindEngine({ homeDir, enableVector: false });
     openEngines.push(engine);
@@ -75,7 +75,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
 
     const who = engine.sea.whoami({ actor: human, viewerRealmId: team.id });
     expect(who.version).toBe(MERU_MIND_VERSION);
-    expect(who.version).toBe("0.9.7");
+    expect(who.version).toBe("0.9.8");
     expect(who.version).not.toBe("0.2.0");
 
     const brief = engine.sea.brief({ actor: human, viewerRealmId: team.id });
@@ -665,7 +665,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
     // 6c. Remote raw add --about (links object, exempt from require_about, honors token strict_about with zero oracle)
     const remoteSurface = await RemoteMindSurface.connect({ baseUrl: srv.url, token: teamTok.token });
     const whoRemote = await remoteSurface.whoami();
-    expect(whoRemote.version).toBe("0.9.7");
+    expect(whoRemote.version).toBe("0.9.8");
 
     // Exempt from require_about even though token has requireAbout=true
     const rawUnlinked = await remoteSurface.rawAdd({ in: "/team", kind: "evidence", text: "Unlinked raw evidence" });
@@ -793,8 +793,8 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
 
   it("7. Hard architectural invariants (Schema v18, 0-diff policy.ts & ui-assets.ts & SKILL.md, Pulse 5/20, TOP_LEVEL_HELP <= 30, OSS hygiene)", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { version: string };
-    expect(pkg.version).toBe("0.9.7");
-    expect(MERU_MIND_VERSION).toBe("0.9.7");
+    expect(pkg.version).toBe("0.9.8");
+    expect(MERU_MIND_VERSION).toBe("0.9.8");
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
     expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
     const helpRes = spawnSync("node", ["dist/cli.js", "--help"], { encoding: "utf8" });

@@ -573,6 +573,13 @@ export interface DbPort {
   }): boolean;
   redactChangeLogForEntry(entryId: string): number;
   findDistillationsBySourceId(sourceId: string): Distillation[];
+  findRecordsReferencingEntry(input: {
+    orgId: string;
+    targetId: string;
+    ledgerRealmIds: string[];
+    includeSuperseded: boolean;
+    excludeSensitivities: Sensitivity[];
+  }): LedgerRecord[];
   redactDistillationRow(params: {
     id: string;
     hardFacts: Record<string, unknown>;
