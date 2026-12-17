@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { assertSafeIdentifier } from "../adapters/local-drive.js";
 import { buildRecordFtsBody } from "../format/snippet.js";
+import { validateStrictOccurredAt } from "../query/params.js";
 import {
   assertAccess,
   assertWriteAccess,
@@ -1797,8 +1798,11 @@ export class LedgerEngine {
       }
 
       const now = new Date().toISOString();
+      const existingMount = this.db
+        .listMounts(viewer.id)
+        .find((m) => m.targetRealmId === target.id);
       const mount: RealmMount = {
-        id: makeId("mnt"),
+        id: existingMount?.id ?? makeId("mnt"),
         viewerRealmId: viewer.id,
         targetRealmId: target.id,
         scope,
@@ -1997,10 +2001,9 @@ export class LedgerEngine {
         ? sha256Bytes(params.blobContent)
         : null;
     const hasExplicitNullOccurredAt = params.occurredAt === null;
+    const validatedOccurredAt = validateStrictOccurredAt(params.occurredAt);
     const explicitOccurredAt =
-      typeof params.occurredAt === "string"
-        ? params.occurredAt.trim() || null
-        : null;
+      typeof validatedOccurredAt === "string" ? validatedOccurredAt : null;
     const sourceRef =
       typeof params.sourceRef === "string"
         ? normalizeRefValue(params.sourceRef) || null
@@ -2668,10 +2671,9 @@ export class LedgerEngine {
       ),
     );
     const hasExplicitNullOccurredAt = params.occurredAt === null;
+    const validatedOccurredAt = validateStrictOccurredAt(params.occurredAt);
     const explicitOccurredAt =
-      typeof params.occurredAt === "string"
-        ? params.occurredAt.trim() || null
-        : null;
+      typeof validatedOccurredAt === "string" ? validatedOccurredAt : null;
     const aboutExplicitNone =
       params.aboutExplicitNone === true &&
       UNFILED_RECORD_KINDS_SET.has(params.kind) &&

@@ -3,7 +3,10 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import * as sqliteVec from "sqlite-vec";
 import { normalizeAlias } from "../format/inactive-badges.js";
-import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
+import {
+  parseStrictSqlCompatibleIsoMs,
+  RECENT_PROPOSAL_WINDOW_DAYS,
+} from "../engine/proposals.js";
 import { isStandardObjectIdRef } from "../engine/refs.js";
 import { buildRecordFtsBody } from "../format/snippet.js";
 import {
@@ -26,6 +29,9 @@ import type {
   DateWindowSpec,
   DbPort,
   FtsMatch,
+  FtsRecentMatch,
+  FtsRecentSearchParams,
+  FtsRecentSearchResult,
   PendingVectorItem,
   RealmRecordCountRow,
   UnifiedEntryRef,
@@ -113,9 +119,52 @@ export function strictIsoUnixEpochSql(col: string): string {
   const t = `trim(${col}, ' ' || char(9, 10, 11, 12, 13))`;
   return `CASE WHEN ${t} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND date(substr(${t}, 1, 10)) = substr(${t}, 1, 10) AND (length(${t}) = 10 OR (substr(${t}, 11, 1) IN ('T', ' ') AND substr(${t}, 12, 2) GLOB '[0-2][0-9]' AND substr(${t}, 12, 2) < '24')) THEN unixepoch(${t}, 'subsec') ELSE NULL END`;
 }
-const OCCURRED_TS_SQL = strictIsoUnixEpochSql("p.occurred_at");
-const CREATED_TS_SQL = strictIsoUnixEpochSql("p.created_at");
-/** Monotonic proposal window timestamp matching `resolveProposalTimestampMs`: min(occurred_at, created_at). */
+
+export function registerMeruIsoMsFunction(rawDb: DatabaseSync): void {
+  // Register deterministic strict ISO-8601 -> integer epoch ms parser matching TS
+  // `parseStrictSqlCompatibleIsoMs` (query-time only; never used in schema DDL/indexes/triggers/views).
+  rawDb.function(
+    "meru_iso_ms",
+    { deterministic: true },
+    (v: SQLInputValue) =>
+      typeof v === "string" ? parseStrictSqlCompatibleIsoMs(v) : null,
+  );
+}
+
+function parseSqlBoundEpochMs(name: "since" | "until", raw: string): number {
+  const ms = parseStrictSqlCompatibleIsoMs(raw);
+  if (ms === null) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `${name} must be a valid ISO-8601 date or timestamp (e.g. 2026-12-17 or 2026-12-17T00:00:00Z), got "${raw}"`,
+    );
+  }
+  return ms;
+}
+
+function appendOccurredAtRangeFilter(
+  where: string[],
+  params: SQLInputValue[],
+  col: string,
+  since?: string,
+  until?: string,
+): void {
+  if (since === undefined && until === undefined) return;
+  const msExpr = `meru_iso_ms(${col})`;
+  if (since !== undefined) {
+    const sinceMs = parseSqlBoundEpochMs("since", since);
+    where.push(`${col} IS NOT NULL AND ${msExpr} >= ?`);
+    params.push(sinceMs);
+  }
+  if (until !== undefined) {
+    const untilMs = parseSqlBoundEpochMs("until", until);
+    where.push(`${col} IS NOT NULL AND ${msExpr} <= ?`);
+    params.push(untilMs);
+  }
+}
+const OCCURRED_TS_SQL = "meru_iso_ms(p.occurred_at)";
+const CREATED_TS_SQL = "meru_iso_ms(p.created_at)";
+/** Monotonic proposal window timestamp (integer epoch ms) matching `resolveProposalTimestampMs`: min(occurred_at, created_at). */
 const PROPOSAL_TS_SQL = `MIN(COALESCE(${OCCURRED_TS_SQL}, ${CREATED_TS_SQL}), ${CREATED_TS_SQL})`;
 /**
  * Unified legacy-settlement SQL predicate matching `isLegacyHumanSettlingVerdictForProposal`:
@@ -241,6 +290,7 @@ export class SqliteDb implements DbPort {
       (v: SQLInputValue) =>
         v == null ? null : String(v).trim().normalize("NFC").toLowerCase(),
     );
+    registerMeruIsoMsFunction(this.rawDb);
     const self = this;
     this.db = {
       prepare(sql: string) {
@@ -1823,6 +1873,20 @@ export class SqliteDb implements DbPort {
       if (this.vecEnabled && !this.tableExists("vec_items")) {
         this.createVecItemsTable();
       }
+
+      const currentGen = this.getChangeLogGeneration();
+      const headSeq = this.getGlobalChangeLogHeadSeq();
+      const indexedGen = this.getMeta(SqliteDb.TOPO_IDX_META_KEY);
+      const coveredSeq = this.parseCoveredSeqMeta();
+      if (
+        indexedGen !== String(currentGen) ||
+        coveredSeq === null ||
+        coveredSeq > headSeq
+      ) {
+        this.rebuildTopologyMetaIndex(currentGen);
+      } else if (headSeq > coveredSeq) {
+        this.catchUpTopologyMetaIndex(currentGen, coveredSeq, headSeq);
+      }
     });
     if (reclaimedVecPendingText && this.dbPath !== ":memory:") {
       try {
@@ -2059,6 +2123,393 @@ export class SqliteDb implements DbPort {
     const raw = this.getMeta("topology_version");
     const parsed = raw ? Number.parseInt(raw, 10) : 1;
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  }
+
+  private static readonly TOPO_IDX_META_KEY = "topo_idx_v1_gen";
+  private static readonly TOPO_IDX_COVERED_SEQ_KEY = "topo_idx_v1_covered_seq";
+  private static readonly TOPO_EV_PREFIX = "topo_ev:";
+  private static readonly TOPO_EV_END = "topo_ev;";
+
+  private getGlobalChangeLogHeadSeq(): number {
+    const row = this.db
+      .prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM change_log`)
+      .get() as { s: number } | undefined;
+    return Number(row?.s ?? 0);
+  }
+
+  private parseCoveredSeqMeta(): number | null {
+    const raw = this.getMeta(SqliteDb.TOPO_IDX_COVERED_SEQ_KEY);
+    if (raw === null || !/^\d+$/.test(raw)) return null;
+    const n = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+
+  private static safeDecodeKeySegment(raw: string): string | null {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  private buildTopologyMetaKey(params: {
+    generation: number;
+    orgId: string;
+    realmId: string;
+    entityType: string;
+    entityId: string;
+    op: string;
+  }): string | null {
+    const orgKey = encodeURIComponent(params.orgId);
+    const base = `${SqliteDb.TOPO_EV_PREFIX}${params.generation}:${orgKey}:`;
+    if (params.entityType === "org") {
+      return `${base}o:${params.realmId}`;
+    }
+    if (params.entityType === "realm") {
+      return `${base}r:${params.realmId}`;
+    }
+    if (params.entityType === "mount") {
+      if (params.op === "mount_realm") {
+        return `${base}m:${encodeURIComponent(params.realmId)}:${params.entityId}`;
+      }
+      if (params.op === "unmount_realm") {
+        const prefix = `${params.realmId}->`;
+        if (
+          params.entityId.startsWith(prefix) &&
+          params.entityId.length > prefix.length
+        ) {
+          const targetId = params.entityId.slice(prefix.length);
+          return `${base}u:${encodeURIComponent(params.realmId)}:${targetId}`;
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
+  private upsertTopologyMetaSeq(key: string, seq: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = CASE
+           WHEN CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER) THEN excluded.value
+           ELSE meta.value
+         END`,
+      )
+      .run(key, String(seq));
+  }
+
+  private rebuildTopologyMetaIndex(generation: number): void {
+    this.transaction(() => {
+      const headSeq = this.getGlobalChangeLogHeadSeq();
+      this.db
+        .prepare(`DELETE FROM meta WHERE key >= ? AND key < ?`)
+        .run(SqliteDb.TOPO_EV_PREFIX, SqliteDb.TOPO_EV_END);
+      const rows = this.db
+        .prepare(
+          `SELECT org_id, realm_id, entity_type, entity_id, op, MAX(seq) AS max_seq
+           FROM change_log
+           WHERE generation = ?
+             AND seq <= ?
+             AND entity_type IN ('org', 'realm', 'mount')
+           GROUP BY org_id, realm_id, entity_type, entity_id, op`,
+        )
+        .all(generation, headSeq) as Array<{
+        org_id: string;
+        realm_id: string;
+        entity_type: string;
+        entity_id: string;
+        op: string;
+        max_seq: number;
+      }>;
+      const upsertStmt = this.db.prepare(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = CASE
+           WHEN CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER) THEN excluded.value
+           ELSE meta.value
+         END`,
+      );
+      for (const row of rows) {
+        const key = this.buildTopologyMetaKey({
+          generation,
+          orgId: String(row.org_id),
+          realmId: String(row.realm_id),
+          entityType: String(row.entity_type),
+          entityId: String(row.entity_id),
+          op: String(row.op),
+        });
+        if (key !== null) {
+          upsertStmt.run(key, String(Number(row.max_seq)));
+        }
+      }
+      this.setMeta(SqliteDb.TOPO_IDX_META_KEY, String(generation));
+      this.setMeta(SqliteDb.TOPO_IDX_COVERED_SEQ_KEY, String(headSeq));
+    });
+  }
+
+  private catchUpTopologyMetaIndex(
+    generation: number,
+    fromSeq: number,
+    toSeq: number,
+  ): void {
+    if (toSeq <= fromSeq) return;
+    this.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT org_id, realm_id, entity_type, entity_id, op, MAX(seq) AS max_seq
+           FROM change_log
+           WHERE generation = ?
+             AND seq > ?
+             AND seq <= ?
+             AND entity_type IN ('org', 'realm', 'mount')
+           GROUP BY org_id, realm_id, entity_type, entity_id, op`,
+        )
+        .all(generation, fromSeq, toSeq) as Array<{
+        org_id: string;
+        realm_id: string;
+        entity_type: string;
+        entity_id: string;
+        op: string;
+        max_seq: number;
+      }>;
+      const upsertStmt = this.db.prepare(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = CASE
+           WHEN CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER) THEN excluded.value
+           ELSE meta.value
+         END`,
+      );
+      for (const row of rows) {
+        const key = this.buildTopologyMetaKey({
+          generation,
+          orgId: String(row.org_id),
+          realmId: String(row.realm_id),
+          entityType: String(row.entity_type),
+          entityId: String(row.entity_id),
+          op: String(row.op),
+        });
+        if (key !== null) {
+          upsertStmt.run(key, String(Number(row.max_seq)));
+        }
+      }
+      this.setMeta(SqliteDb.TOPO_IDX_COVERED_SEQ_KEY, String(toSeq));
+    });
+  }
+
+  private queryVisibleTopologySeqFromChangeLog(params: {
+    orgId: string;
+    generation: number;
+    ledgerRealmIds: string[];
+    visibleRealmIds: string[];
+    afterSeq?: number;
+  }): number {
+    const branches: string[] = [
+      `(topo.realm_id = '__org__' AND topo.entity_type = 'org')`,
+    ];
+    const sqlParams: SQLInputValue[] = [params.orgId, params.generation];
+    const seqFilter =
+      params.afterSeq !== undefined ? ` AND topo.seq > ?` : "";
+    if (params.afterSeq !== undefined) {
+      sqlParams.push(params.afterSeq);
+    }
+
+    if (params.ledgerRealmIds.length > 0) {
+      const ledgerPh = placeholders(params.ledgerRealmIds.length);
+      branches.push(
+        `(topo.entity_type = 'org' AND topo.realm_id IN (${ledgerPh}))`,
+      );
+      sqlParams.push(...params.ledgerRealmIds);
+    }
+    if (params.visibleRealmIds.length > 0) {
+      const visPh = placeholders(params.visibleRealmIds.length);
+      branches.push(
+        `(topo.entity_type = 'realm' AND topo.realm_id IN (${visPh}))`,
+      );
+      sqlParams.push(...params.visibleRealmIds);
+    }
+    if (params.ledgerRealmIds.length > 0 && params.visibleRealmIds.length > 0) {
+      const ledgerPh = placeholders(params.ledgerRealmIds.length);
+      const visPh = placeholders(params.visibleRealmIds.length);
+      branches.push(`(
+        topo.entity_type = 'mount'
+        AND topo.realm_id IN (${ledgerPh})
+        AND (
+          (
+            topo.op = 'mount_realm'
+            AND EXISTS (
+              SELECT 1 FROM realm_mounts rm
+              WHERE rm.id = topo.entity_id
+                AND rm.viewer_realm_id = topo.realm_id
+                AND rm.target_realm_id IN (${visPh})
+            )
+          )
+          OR (
+            topo.op = 'unmount_realm'
+            AND substr(topo.entity_id, 1, length(topo.realm_id) + 2) = (topo.realm_id || '->')
+            AND substr(topo.entity_id, length(topo.realm_id) + 3) IN (${visPh})
+          )
+        )
+      )`);
+      sqlParams.push(
+        ...params.ledgerRealmIds,
+        ...params.visibleRealmIds,
+        ...params.visibleRealmIds,
+      );
+    }
+
+    const seqRow = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(topo.seq), 0) AS s
+         FROM change_log topo
+         WHERE topo.org_id = ?
+           AND topo.generation = ?${seqFilter}
+           AND (${branches.join(" OR ")})`,
+      )
+      .get(...sqlParams) as { s: number };
+    return Number(seqRow.s ?? 0);
+  }
+
+  getVisibleTopologyVersion(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    driveRealmIds: string[];
+  }): number {
+    const generation = this.getChangeLogGeneration();
+    const visibleRealmIds = Array.from(
+      new Set([
+        ...params.ledgerRealmIds,
+        ...params.seabedRealmIds,
+        ...params.driveRealmIds,
+      ]),
+    );
+
+    let visibleMountCount = 0;
+    const visibleMountViewerById = new Map<string, string>();
+    if (params.ledgerRealmIds.length > 0 && visibleRealmIds.length > 0) {
+      const ledgerPh = placeholders(params.ledgerRealmIds.length);
+      const visPh = placeholders(visibleRealmIds.length);
+      const mRows = this.db
+        .prepare(
+          `SELECT rm.id, rm.viewer_realm_id
+           FROM realm_mounts rm
+           WHERE rm.viewer_realm_id IN (${ledgerPh})
+             AND rm.target_realm_id IN (${visPh})`,
+        )
+        .all(...params.ledgerRealmIds, ...visibleRealmIds) as Array<{
+        id: string;
+        viewer_realm_id: string;
+      }>;
+      visibleMountCount = mRows.length;
+      for (const r of mRows) {
+        visibleMountViewerById.set(String(r.id), String(r.viewer_realm_id));
+      }
+    }
+
+    const genStr = String(generation);
+    const headSeq = this.getGlobalChangeLogHeadSeq();
+    let coveredSeq = this.parseCoveredSeqMeta();
+    let indexReady =
+      this.getMeta(SqliteDb.TOPO_IDX_META_KEY) === genStr &&
+      coveredSeq !== null &&
+      coveredSeq <= headSeq;
+
+    if (!indexReady && !this.inReadTransaction) {
+      try {
+        this.rebuildTopologyMetaIndex(generation);
+        indexReady = true;
+        coveredSeq = headSeq;
+      } catch {
+        indexReady = false;
+      }
+    } else if (
+      indexReady &&
+      coveredSeq !== null &&
+      headSeq > coveredSeq &&
+      !this.inReadTransaction
+    ) {
+      try {
+        this.catchUpTopologyMetaIndex(generation, coveredSeq, headSeq);
+        coveredSeq = headSeq;
+      } catch {
+        // Read-only DB: merge bounded tail delta below without mutating meta
+      }
+    }
+
+    let maxTopoSeq = 0;
+    if (indexReady) {
+      const ledgerSet = new Set(params.ledgerRealmIds);
+      const visibleSet = new Set(visibleRealmIds);
+      const orgKey = encodeURIComponent(params.orgId);
+      const prefix = `${SqliteDb.TOPO_EV_PREFIX}${generation}:${orgKey}:`;
+      const upperBound = `${SqliteDb.TOPO_EV_PREFIX}${generation}:${orgKey};`;
+      const topoRows = this.db
+        .prepare(`SELECT key, value FROM meta WHERE key >= ? AND key < ?`)
+        .all(prefix, upperBound) as Array<{ key: string; value: string }>;
+
+      for (const row of topoRows) {
+        const seq = Number(row.value);
+        if (!Number.isSafeInteger(seq) || seq <= maxTopoSeq) continue;
+        const rest = String(row.key).slice(prefix.length);
+        const tag = rest.slice(0, 2);
+        const payload = rest.slice(2);
+        if (tag === "o:") {
+          if (payload === "__org__" || ledgerSet.has(payload)) {
+            maxTopoSeq = seq;
+          }
+        } else if (tag === "r:") {
+          if (visibleSet.has(payload)) {
+            maxTopoSeq = seq;
+          }
+        } else if (tag === "m:") {
+          const sep = payload.indexOf(":");
+          if (sep === -1) continue;
+          const viewerId = SqliteDb.safeDecodeKeySegment(payload.slice(0, sep));
+          const mountId = payload.slice(sep + 1);
+          if (
+            viewerId !== null &&
+            ledgerSet.has(viewerId) &&
+            visibleMountViewerById.get(mountId) === viewerId
+          ) {
+            maxTopoSeq = seq;
+          }
+        } else if (tag === "u:") {
+          const sep = payload.indexOf(":");
+          if (sep === -1) continue;
+          const viewerId = SqliteDb.safeDecodeKeySegment(payload.slice(0, sep));
+          const targetId = payload.slice(sep + 1);
+          if (
+            viewerId !== null &&
+            ledgerSet.has(viewerId) &&
+            visibleSet.has(targetId)
+          ) {
+            maxTopoSeq = seq;
+          }
+        }
+      }
+      if (coveredSeq !== null && headSeq > coveredSeq) {
+        const tailMax = this.queryVisibleTopologySeqFromChangeLog({
+          orgId: params.orgId,
+          generation,
+          ledgerRealmIds: params.ledgerRealmIds,
+          visibleRealmIds,
+          afterSeq: coveredSeq,
+        });
+        if (tailMax > maxTopoSeq) {
+          maxTopoSeq = tailMax;
+        }
+      }
+    } else {
+      maxTopoSeq = this.queryVisibleTopologySeqFromChangeLog({
+        orgId: params.orgId,
+        generation,
+        ledgerRealmIds: params.ledgerRealmIds,
+        visibleRealmIds,
+      });
+    }
+
+    const minor = Math.min(999_999, visibleRealmIds.length + visibleMountCount);
+    return maxTopoSeq * 1_000_000 + minor;
   }
 
   bumpTopologyVersion(orgId?: string): number {
@@ -2371,14 +2822,13 @@ export class SqliteDb implements DbPort {
       where.push(`topic_id = ?`);
       params.push(filter.topicId);
     }
-    if (filter.since) {
-      where.push(`occurred_at IS NOT NULL AND occurred_at >= ?`);
-      params.push(filter.since);
-    }
-    if (filter.until) {
-      where.push(`occurred_at IS NOT NULL AND occurred_at <= ?`);
-      params.push(filter.until);
-    }
+    appendOccurredAtRangeFilter(
+      where,
+      params,
+      "occurred_at",
+      filter.since,
+      filter.until,
+    );
 
     const whereSql = where.join(" AND ");
     if (filter.limit === null && !filter.offset) {
@@ -2903,14 +3353,13 @@ export class SqliteDb implements DbPort {
       where.push(`external_ref = ?`);
       params.push(filter.externalRef);
     }
-    if (filter.since) {
-      where.push(`occurred_at IS NOT NULL AND occurred_at >= ?`);
-      params.push(filter.since);
-    }
-    if (filter.until) {
-      where.push(`occurred_at IS NOT NULL AND occurred_at <= ?`);
-      params.push(filter.until);
-    }
+    appendOccurredAtRangeFilter(
+      where,
+      params,
+      "occurred_at",
+      filter.since,
+      filter.until,
+    );
 
     const whereSql = where.join(" AND ");
     if (filter.limit === null && !filter.offset) {
@@ -3153,7 +3602,7 @@ export class SqliteDb implements DbPort {
     }
     const excludeSens = filter.excludeSensitivities ?? ["secret"];
     const nowMs = filter.nowMs ?? Date.now();
-    const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
+    const cutoffMs = nowMs - windowDays * 24 * 60 * 60 * 1000;
     const where: string[] = [
       `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
       `p.kind = 'proposal'`,
@@ -3174,7 +3623,7 @@ export class SqliteDb implements DbPort {
          FROM records p
          WHERE ${whereSql}`,
       )
-      .get(cutoffSec, cutoffSec, ...params) as {
+      .get(cutoffMs, cutoffMs, ...params) as {
       recent_c: number;
       older_c: number;
     };
@@ -3186,7 +3635,7 @@ export class SqliteDb implements DbPort {
          ORDER BY ${PROPOSAL_TS_SQL} DESC, p.created_at DESC, p.id DESC
          LIMIT ?`,
       )
-      .all(...params, cutoffSec, limit) as Array<Record<string, unknown>>;
+      .all(...params, cutoffMs, limit) as Array<Record<string, unknown>>;
     return {
       items: rows.map((r) => this.mapRecord(r)),
       total: Number(countsRow.recent_c),
@@ -3212,7 +3661,7 @@ export class SqliteDb implements DbPort {
     }
     const excludeSens = filter.excludeSensitivities ?? ["secret"];
     const nowMs = filter.nowMs ?? Date.now();
-    const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
+    const cutoffMs = nowMs - windowDays * 24 * 60 * 60 * 1000;
     const where: string[] = [
       `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
       `p.kind = 'proposal'`,
@@ -3224,7 +3673,7 @@ export class SqliteDb implements DbPort {
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
     where.push(`NOT ${LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL}`);
     where.push(`(${PROPOSAL_TS_SQL} IS NULL OR ${PROPOSAL_TS_SQL} < ?)`);
-    params.push(cutoffSec);
+    params.push(cutoffMs);
 
     const whereSql = where.join(" AND ");
     const countRow = this.db
@@ -3430,7 +3879,7 @@ export class SqliteDb implements DbPort {
     const excludeSens = filter.excludeSensitivities ?? ["secret"];
     const windowDays = filter.windowDays ?? RECENT_PROPOSAL_WINDOW_DAYS;
     const nowMs = filter.nowMs ?? Date.now();
-    const cutoffSec = (nowMs - windowDays * 24 * 60 * 60 * 1000) / 1000;
+    const cutoffMs = nowMs - windowDays * 24 * 60 * 60 * 1000;
     const where: string[] = [
       `p.realm_id IN (${placeholders(filter.realmIds.length)})`,
       `p.kind = 'proposal'`,
@@ -3439,7 +3888,7 @@ export class SqliteDb implements DbPort {
       `p.redacted_at IS NULL`,
       `${PROPOSAL_TS_SQL} >= ?`,
     ];
-    const params: SQLInputValue[] = [...filter.realmIds, cutoffSec];
+    const params: SQLInputValue[] = [...filter.realmIds, cutoffMs];
     appendSensitivityExclusion(where, params, "p.sensitivity", excludeSens);
     where.push(`NOT ${LEGACY_HUMAN_VERDICT_SETTLED_EXISTS_SQL}`);
     const rows = this.db
@@ -3606,14 +4055,13 @@ export class SqliteDb implements DbPort {
         );
         bParams.push(params.tag);
       }
-      if (params.since) {
-        where.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
-        bParams.push(params.since);
-      }
-      if (params.until) {
-        where.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
-        bParams.push(params.until);
-      }
+      appendOccurredAtRangeFilter(
+        where,
+        bParams,
+        "r.occurred_at",
+        params.since,
+        params.until,
+      );
       if (params.entryIdsFilter && params.entryIdsFilter.length > 0) {
         where.push(`r.id IN (${placeholders(params.entryIdsFilter.length)})`);
         bParams.push(...params.entryIdsFilter);
@@ -3655,14 +4103,13 @@ export class SqliteDb implements DbPort {
         );
         bParams.push(params.tag);
       }
-      if (params.since) {
-        where.push(`s.occurred_at IS NOT NULL AND s.occurred_at >= ?`);
-        bParams.push(params.since);
-      }
-      if (params.until) {
-        where.push(`s.occurred_at IS NOT NULL AND s.occurred_at <= ?`);
-        bParams.push(params.until);
-      }
+      appendOccurredAtRangeFilter(
+        where,
+        bParams,
+        "s.occurred_at",
+        params.since,
+        params.until,
+      );
       if (params.entryIdsFilter && params.entryIdsFilter.length > 0) {
         where.push(`s.id IN (${placeholders(params.entryIdsFilter.length)})`);
         bParams.push(...params.entryIdsFilter);
@@ -3805,14 +4252,13 @@ export class SqliteDb implements DbPort {
         );
         bParams.push(params.tag);
       }
-      if (params.since) {
-        where.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
-        bParams.push(params.since);
-      }
-      if (params.until) {
-        where.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
-        bParams.push(params.until);
-      }
+      appendOccurredAtRangeFilter(
+        where,
+        bParams,
+        "r.occurred_at",
+        params.since,
+        params.until,
+      );
       branches.push(
         `SELECT r.id AS id, 'record' AS source_type, r.occurred_at AS occurred_at, r.created_at AS created_at FROM records r WHERE ${where.join(" AND ")}`,
       );
@@ -3845,14 +4291,13 @@ export class SqliteDb implements DbPort {
         );
         bParams.push(params.tag);
       }
-      if (params.since) {
-        where.push(`s.occurred_at IS NOT NULL AND s.occurred_at >= ?`);
-        bParams.push(params.since);
-      }
-      if (params.until) {
-        where.push(`s.occurred_at IS NOT NULL AND s.occurred_at <= ?`);
-        bParams.push(params.until);
-      }
+      appendOccurredAtRangeFilter(
+        where,
+        bParams,
+        "s.occurred_at",
+        params.since,
+        params.until,
+      );
       branches.push(
         `SELECT s.id AS id, 'seabed' AS source_type, s.occurred_at AS occurred_at, s.created_at AS created_at FROM seabed_entries s WHERE ${where.join(" AND ")}`,
       );
@@ -3976,14 +4421,13 @@ export class SqliteDb implements DbPort {
       extraWhere.push(`r.kind IN (${placeholders(params.kinds.length)})`);
       extraParams.push(...params.kinds);
     }
-    if (params.since) {
-      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
-      extraParams.push(params.since);
-    }
-    if (params.until) {
-      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
-      extraParams.push(params.until);
-    }
+    appendOccurredAtRangeFilter(
+      extraWhere,
+      extraParams,
+      "r.occurred_at",
+      params.since,
+      params.until,
+    );
 
     const { ctePrefix, whereClause, sqlParams } =
       this.buildUnfiledVisibleObjectsCteAndPredicates({
@@ -4044,14 +4488,13 @@ export class SqliteDb implements DbPort {
       extraWhere.push(`r.kind IN (${placeholders(params.kinds.length)})`);
       extraParams.push(...params.kinds);
     }
-    if (params.since) {
-      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at >= ?`);
-      extraParams.push(params.since);
-    }
-    if (params.until) {
-      extraWhere.push(`r.occurred_at IS NOT NULL AND r.occurred_at <= ?`);
-      extraParams.push(params.until);
-    }
+    appendOccurredAtRangeFilter(
+      extraWhere,
+      extraParams,
+      "r.occurred_at",
+      params.since,
+      params.until,
+    );
 
     const { ctePrefix, whereClause, sqlParams } =
       this.buildUnfiledVisibleObjectsCteAndPredicates({
@@ -5652,43 +6095,62 @@ export class SqliteDb implements DbPort {
     return Number(row.s ?? 0);
   }
 
-  getLatestVisibleChangeLogSeq(params: {
-    orgId: string;
+  private appendVisibleMountGuard(
+    where: string[],
+    sqlParams: SQLInputValue[],
+    alias: string,
+    visibleRealmIds: string[],
+  ): void {
+    if (visibleRealmIds.length === 0) {
+      where.push(`NOT (${alias}.entity_type = 'mount')`);
+      return;
+    }
+    const visPh = placeholders(visibleRealmIds.length);
+    where.push(`NOT (
+      ${alias}.entity_type = 'mount'
+      AND NOT (
+        (
+          ${alias}.op = 'mount_realm'
+          AND EXISTS (
+            SELECT 1 FROM realm_mounts rm
+            WHERE rm.id = ${alias}.entity_id
+              AND rm.viewer_realm_id = ${alias}.realm_id
+              AND rm.target_realm_id IN (${visPh})
+          )
+        )
+        OR (
+          ${alias}.op = 'unmount_realm'
+          AND substr(${alias}.entity_id, 1, length(${alias}.realm_id) + 2) = (${alias}.realm_id || '->')
+          AND substr(${alias}.entity_id, length(${alias}.realm_id) + 3) IN (${visPh})
+        )
+      )
+    )`);
+    sqlParams.push(...visibleRealmIds, ...visibleRealmIds);
+  }
+
+  private appendVisibleChangeLogGuards(params: {
+    where: string[];
+    sqlParams: SQLInputValue[];
     ledgerRealmIds: string[];
     seabedRealmIds: string[];
-    includeSecret?: boolean;
-  }): number {
-    const visClauses: string[] = [`cl.realm_id = '__org__'`];
-    const sqlParams: SQLInputValue[] = [params.orgId];
+    driveRealmIds: string[];
+    includeSecret: boolean;
+  }): void {
+    const { where, sqlParams, ledgerRealmIds, seabedRealmIds, driveRealmIds } =
+      params;
+    where.push(`cl.entity_type != 'token'`);
 
-    if (params.ledgerRealmIds.length > 0) {
-      visClauses.push(
-        `(cl.entity_type != 'seabed' AND cl.realm_id IN (${placeholders(params.ledgerRealmIds.length)}))`,
-      );
-      sqlParams.push(...params.ledgerRealmIds);
-    }
-    if (params.seabedRealmIds.length > 0) {
-      visClauses.push(
-        `(cl.entity_type = 'seabed' AND cl.realm_id IN (${placeholders(params.seabedRealmIds.length)}))`,
-      );
-      sqlParams.push(...params.seabedRealmIds);
-    }
-
-    const where: string[] = [
-      `cl.org_id = ?`,
-      `(${visClauses.join(" OR ")})`,
-    ];
     // Exclude entry_object/resource_tag frames targeting seabed entries outside seabedRealmIds
-    if (params.seabedRealmIds.length > 0) {
+    if (seabedRealmIds.length > 0) {
       where.push(`NOT (
         cl.entity_type IN ('entry_object', 'resource_tag')
         AND EXISTS (
           SELECT 1 FROM seabed_entries s
           WHERE s.id = CASE WHEN instr(cl.entity_id, ':') > 0 THEN substr(cl.entity_id, 1, instr(cl.entity_id, ':') - 1) ELSE cl.entity_id END
-            AND s.realm_id NOT IN (${placeholders(params.seabedRealmIds.length)})
+            AND s.realm_id NOT IN (${placeholders(seabedRealmIds.length)})
         )
       )`);
-      sqlParams.push(...params.seabedRealmIds);
+      sqlParams.push(...seabedRealmIds);
     } else {
       where.push(`NOT (
         cl.entity_type IN ('entry_object', 'resource_tag')
@@ -5698,21 +6160,31 @@ export class SqliteDb implements DbPort {
         )
       )`);
     }
+
     // Exclude entry_object frames targeting objects outside ledgerRealmIds
-    if (params.ledgerRealmIds.length > 0) {
+    if (ledgerRealmIds.length > 0) {
       where.push(`NOT (
         cl.entity_type = 'entry_object'
         AND instr(cl.entity_id, ':') > 0
         AND EXISTS (
           SELECT 1 FROM objects o
           WHERE o.id = substr(cl.entity_id, instr(cl.entity_id, ':') + 1)
-            AND o.realm_id NOT IN (${placeholders(params.ledgerRealmIds.length)})
+            AND o.realm_id NOT IN (${placeholders(ledgerRealmIds.length)})
         )
       )`);
-      sqlParams.push(...params.ledgerRealmIds);
+      sqlParams.push(...ledgerRealmIds);
     } else {
-      where.push(`NOT (cl.entity_type = 'entry_object' AND instr(cl.entity_id, ':') > 0)`);
+      where.push(
+        `NOT (cl.entity_type = 'entry_object' AND instr(cl.entity_id, ':') > 0)`,
+      );
     }
+
+    // Fail-closed visibility predicate for mount & unmount frames
+    const visibleMountTargetIds = Array.from(
+      new Set([...ledgerRealmIds, ...seabedRealmIds, ...driveRealmIds]),
+    );
+    this.appendVisibleMountGuard(where, sqlParams, "cl", visibleMountTargetIds);
+
     if (!params.includeSecret) {
       where.push(`NOT (
         cl.entity_type = 'record'
@@ -5744,6 +6216,56 @@ export class SqliteDb implements DbPort {
         )
       )`);
     }
+  }
+
+  getLatestVisibleChangeLogSeq(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    driveRealmIds?: string[];
+    includeSecret?: boolean;
+  }): number {
+    const driveRealmIds = params.driveRealmIds ?? [];
+    const visClauses: string[] = [
+      `(cl.realm_id = '__org__' AND cl.entity_type = 'org')`,
+    ];
+    const sqlParams: SQLInputValue[] = [params.orgId];
+
+    if (params.ledgerRealmIds.length > 0) {
+      visClauses.push(
+        `(COALESCE(cl.asset_class, CASE WHEN cl.entity_type = 'seabed' THEN 'seabed' WHEN cl.entity_type = 'drive' THEN 'drive' WHEN cl.entity_type = 'org' THEN 'org' ELSE 'ledger' END) IN ('rule', 'ledger') AND cl.realm_id IN (${placeholders(params.ledgerRealmIds.length)}))`,
+      );
+      sqlParams.push(...params.ledgerRealmIds);
+      visClauses.push(
+        `(cl.entity_type = 'org' AND cl.realm_id IN (${placeholders(params.ledgerRealmIds.length)}))`,
+      );
+      sqlParams.push(...params.ledgerRealmIds);
+    }
+    if (params.seabedRealmIds.length > 0) {
+      visClauses.push(
+        `(COALESCE(cl.asset_class, CASE WHEN cl.entity_type = 'seabed' THEN 'seabed' ELSE 'ledger' END) = 'seabed' AND cl.realm_id IN (${placeholders(params.seabedRealmIds.length)}))`,
+      );
+      sqlParams.push(...params.seabedRealmIds);
+    }
+    if (driveRealmIds.length > 0) {
+      visClauses.push(
+        `(COALESCE(cl.asset_class, CASE WHEN cl.entity_type = 'drive' THEN 'drive' ELSE 'ledger' END) = 'drive' AND cl.realm_id IN (${placeholders(driveRealmIds.length)}))`,
+      );
+      sqlParams.push(...driveRealmIds);
+    }
+
+    const where: string[] = [
+      `cl.org_id = ?`,
+      `(${visClauses.join(" OR ")})`,
+    ];
+    this.appendVisibleChangeLogGuards({
+      where,
+      sqlParams,
+      ledgerRealmIds: params.ledgerRealmIds,
+      seabedRealmIds: params.seabedRealmIds,
+      driveRealmIds,
+      includeSecret: Boolean(params.includeSecret),
+    });
 
     const row = this.db
       .prepare(
@@ -5812,54 +6334,67 @@ export class SqliteDb implements DbPort {
   countChangeLogSince(params: {
     orgId: string;
     realmIds: string[];
+    ledgerRealmIds?: string[];
+    seabedRealmIds?: string[];
+    driveRealmIds?: string[];
     sinceSeq: number;
     generation: number;
     includeSecret?: boolean;
   }): number {
     if (params.realmIds.length === 0) return 0;
-    const where: string[] = [
-      `cl.org_id = ?`,
-      `cl.generation = ?`,
-      `cl.seq > ?`,
-      `cl.realm_id IN (${placeholders(params.realmIds.length)})`,
-    ];
+    const targetSet = new Set(params.realmIds);
+    const fullLedgerIds = params.ledgerRealmIds ?? params.realmIds;
+    const fullSeabedIds = params.seabedRealmIds ?? params.realmIds;
+    const fullDriveIds = params.driveRealmIds ?? params.realmIds;
+    const effLedgerIds = fullLedgerIds.filter((id) => targetSet.has(id));
+    const effSeabedIds = fullSeabedIds.filter((id) => targetSet.has(id));
+    const effDriveIds = fullDriveIds.filter((id) => targetSet.has(id));
+
+    const branches: string[] = [];
     const sqlParams: SQLInputValue[] = [
       params.orgId,
       params.generation,
       params.sinceSeq,
-      ...params.realmIds,
     ];
-    if (!params.includeSecret) {
-      where.push(`NOT (
-        cl.entity_type = 'record'
-        AND EXISTS (
-          SELECT 1 FROM records r
-          WHERE r.id = cl.entity_id AND r.sensitivity = 'secret'
-        )
-      )`);
-      where.push(`NOT (
-        cl.entity_type = 'seabed'
-        AND EXISTS (
-          SELECT 1 FROM seabed_entries s
-          WHERE s.id = cl.entity_id AND s.sensitivity = 'secret'
-        )
-      )`);
-      where.push(`NOT (
-        cl.entity_type IN ('entry_object', 'resource_tag')
-        AND (
-          EXISTS (
-            SELECT 1 FROM records r
-            WHERE r.id = CASE WHEN instr(cl.entity_id, ':') > 0 THEN substr(cl.entity_id, 1, instr(cl.entity_id, ':') - 1) ELSE cl.entity_id END
-              AND r.sensitivity = 'secret'
-          )
-          OR EXISTS (
-            SELECT 1 FROM seabed_entries s
-            WHERE s.id = CASE WHEN instr(cl.entity_id, ':') > 0 THEN substr(cl.entity_id, 1, instr(cl.entity_id, ':') - 1) ELSE cl.entity_id END
-              AND s.sensitivity = 'secret'
-          )
-        )
-      )`);
+    if (effLedgerIds.length > 0) {
+      branches.push(
+        `(COALESCE(cl.asset_class, CASE WHEN cl.entity_type = 'seabed' THEN 'seabed' WHEN cl.entity_type = 'drive' THEN 'drive' WHEN cl.entity_type = 'org' THEN 'org' ELSE 'ledger' END) IN ('rule', 'ledger') AND cl.realm_id IN (${placeholders(effLedgerIds.length)}))`,
+      );
+      sqlParams.push(...effLedgerIds);
+      branches.push(
+        `(cl.entity_type = 'org' AND cl.realm_id IN (${placeholders(effLedgerIds.length)}))`,
+      );
+      sqlParams.push(...effLedgerIds);
     }
+    if (effSeabedIds.length > 0) {
+      branches.push(
+        `(COALESCE(cl.asset_class, CASE WHEN cl.entity_type = 'seabed' THEN 'seabed' ELSE 'ledger' END) = 'seabed' AND cl.realm_id IN (${placeholders(effSeabedIds.length)}))`,
+      );
+      sqlParams.push(...effSeabedIds);
+    }
+    if (effDriveIds.length > 0) {
+      branches.push(
+        `(COALESCE(cl.asset_class, CASE WHEN cl.entity_type = 'drive' THEN 'drive' ELSE 'ledger' END) = 'drive' AND cl.realm_id IN (${placeholders(effDriveIds.length)}))`,
+      );
+      sqlParams.push(...effDriveIds);
+    }
+    if (branches.length === 0) return 0;
+
+    const where: string[] = [
+      `cl.org_id = ?`,
+      `cl.generation = ?`,
+      `cl.seq > ?`,
+      `(${branches.join(" OR ")})`,
+    ];
+    this.appendVisibleChangeLogGuards({
+      where,
+      sqlParams,
+      ledgerRealmIds: fullLedgerIds,
+      seabedRealmIds: fullSeabedIds,
+      driveRealmIds: fullDriveIds,
+      includeSecret: Boolean(params.includeSecret),
+    });
+
     const row = this.db
       .prepare(`SELECT COUNT(*) AS c FROM change_log cl WHERE ${where.join(" AND ")}`)
       .get(...sqlParams) as { c: number };
@@ -5927,6 +6462,32 @@ export class SqliteDb implements DbPort {
         entry.createdAt,
       );
     const seq = Number(res.lastInsertRowid);
+    if (
+      entry.entityType === "org" ||
+      entry.entityType === "realm" ||
+      entry.entityType === "mount"
+    ) {
+      const topoKey = this.buildTopologyMetaKey({
+        generation,
+        orgId: entry.orgId,
+        realmId: entry.realmId,
+        entityType: entry.entityType,
+        entityId: entry.entityId,
+        op: entry.op,
+      });
+      if (topoKey !== null) {
+        this.upsertTopologyMetaSeq(topoKey, seq);
+      }
+    }
+    if (this.getMeta(SqliteDb.TOPO_IDX_META_KEY) === String(generation)) {
+      const prevCovered = this.parseCoveredSeqMeta();
+      if (prevCovered !== null && prevCovered < seq) {
+        if (seq > prevCovered + 1) {
+          this.catchUpTopologyMetaIndex(generation, prevCovered, seq - 1);
+        }
+        this.setMeta(SqliteDb.TOPO_IDX_COVERED_SEQ_KEY, String(seq));
+      }
+    }
     this.recordCommittedEvent({
       orgId: entry.orgId,
       realmId: entry.realmId,
@@ -6055,9 +6616,17 @@ export class SqliteDb implements DbPort {
     includeSecret?: boolean;
     filterRealmIds?: string[];
     aboutFilter?: ChangeLogAboutFilter;
+    topologyVersion?: number;
   }): { generation: number; topologyVersion: number; frames: PumpChangeFrame[] } {
     const generation = this.getChangeLogGeneration();
-    const topologyVersion = this.getTopologyVersion();
+    const topologyVersion =
+      params.topologyVersion ??
+      this.getVisibleTopologyVersion({
+        orgId: params.orgId,
+        ledgerRealmIds: params.ledgerRealmIds,
+        seabedRealmIds: params.seabedRealmIds,
+        driveRealmIds: params.driveRealmIds,
+      });
 
     const filterSet = params.filterRealmIds
       ? new Set(params.filterRealmIds)
@@ -6078,6 +6647,12 @@ export class SqliteDb implements DbPort {
     // Org-level events are only ever visible when entity_type = 'org' (unless caller narrowed to specific realms or --about)
     if (!filterSet && !params.aboutFilter) {
       branches.push(`(cl.realm_id = '__org__' AND cl.entity_type = 'org')`);
+      if (ledgerIds.length > 0) {
+        branches.push(
+          `(cl.entity_type = 'org' AND cl.realm_id IN (${placeholders(ledgerIds.length)}))`,
+        );
+        sqlParams.push(...ledgerIds);
+      }
     }
     if (ledgerIds.length > 0) {
       branches.push(
@@ -6165,6 +6740,15 @@ export class SqliteDb implements DbPort {
         return { generation, topologyVersion, frames: [] };
       }
       where.push(`(${aboutClauses.join(" OR ")})`);
+    } else {
+      const visibleMountTargetIds = Array.from(
+        new Set([
+          ...params.ledgerRealmIds,
+          ...params.seabedRealmIds,
+          ...params.driveRealmIds,
+        ]),
+      );
+      this.appendVisibleMountGuard(where, sqlParams, "cl", visibleMountTargetIds);
     }
 
     if (!params.includeSecret) {
@@ -6246,8 +6830,13 @@ export class SqliteDb implements DbPort {
         .prepare(`SELECT COUNT(*) AS c FROM change_log`)
         .get() as { c: number };
       this.db.exec(`DELETE FROM change_log;`);
+      this.db
+        .prepare(`DELETE FROM meta WHERE key >= ? AND key < ?`)
+        .run(SqliteDb.TOPO_EV_PREFIX, SqliteDb.TOPO_EV_END);
       const nextGen = this.getChangeLogGeneration() + 1;
       this.setMeta("change_log_generation", String(nextGen));
+      this.setMeta(SqliteDb.TOPO_IDX_META_KEY, String(nextGen));
+      this.setMeta(SqliteDb.TOPO_IDX_COVERED_SEQ_KEY, "0");
       return {
         generation: nextGen,
         clearedCount: Number(countRow.c),
@@ -7696,14 +8285,13 @@ export class SqliteDb implements DbPort {
       sqlParams.push(...params.seabedKinds!);
     }
 
-    if (params.since) {
-      where.push(`d.occurred_at IS NOT NULL AND d.occurred_at >= ?`);
-      sqlParams.push(params.since);
-    }
-    if (params.until) {
-      where.push(`d.occurred_at IS NOT NULL AND d.occurred_at <= ?`);
-      sqlParams.push(params.until);
-    }
+    appendOccurredAtRangeFilter(
+      where,
+      sqlParams,
+      "d.occurred_at",
+      params.since,
+      params.until,
+    );
     if (params.dateWindows && params.dateWindows.length > 0) {
       const dateOrClauses: string[] = [];
       for (const w of params.dateWindows) {
@@ -7778,6 +8366,278 @@ export class SqliteDb implements DbPort {
     });
 
     return { rows, total, ledgerCount, seabedCount };
+  }
+
+  searchFtsRecent(params: FtsRecentSearchParams): FtsRecentSearchResult {
+    const empty: FtsRecentSearchResult = { rows: [], total: 0 };
+    if (params.limit <= 0) {
+      return empty;
+    }
+    const hasFtsExpr = Boolean(
+      params.ftsExpression && params.ftsExpression.trim(),
+    );
+    const hasDateWindows = Boolean(
+      params.dateWindows && params.dateWindows.length > 0,
+    );
+    if (!hasFtsExpr && !hasDateWindows) {
+      return empty;
+    }
+    if (
+      params.ledgerRealmIds.length === 0 &&
+      params.seabedRealmIds.length === 0
+    ) {
+      return empty;
+    }
+    if (
+      params.allowedEntryIds !== undefined &&
+      params.allowedEntryIds.length === 0
+    ) {
+      return empty;
+    }
+
+    const hasRecKinds = Boolean(
+      params.recordKinds && params.recordKinds.length > 0,
+    );
+    const hasSeaKinds = Boolean(
+      params.seabedKinds && params.seabedKinds.length > 0,
+    );
+    if (hasRecKinds && !hasSeaKinds && params.ledgerRealmIds.length === 0) {
+      return empty;
+    }
+    if (hasSeaKinds && !hasRecKinds && params.seabedRealmIds.length === 0) {
+      return empty;
+    }
+
+    const where: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+    let fromSql: string;
+    let rankSelectSql: string;
+
+    if (hasFtsExpr) {
+      fromSql = `fts_index CROSS JOIN fts_docs d ON d.docid = fts_index.rowid`;
+      // Recent mode never reads global FTS5 bm25() so cross-org corpus mutations cannot leak into display scores
+      rankSelectSql = `0 AS rank`;
+      where.push(`fts_index MATCH ?`);
+      sqlParams.push(params.ftsExpression!);
+    } else {
+      fromSql = `fts_docs d`;
+      rankSelectSql = `0 AS rank`;
+    }
+
+    // Strict ledger vs seabed realm scope isolation (matching searchFtsUnified)
+    if (
+      params.ledgerRealmIds.length > 0 &&
+      params.seabedRealmIds.length > 0
+    ) {
+      where.push(
+        `((d.source_type IN ('record', 'distillation') AND d.realm_id IN (${placeholders(params.ledgerRealmIds.length)})) OR (d.source_type = 'seabed' AND d.realm_id IN (${placeholders(params.seabedRealmIds.length)})))`,
+      );
+      sqlParams.push(...params.ledgerRealmIds, ...params.seabedRealmIds);
+    } else if (params.ledgerRealmIds.length > 0) {
+      where.push(
+        `d.source_type IN ('record', 'distillation') AND d.realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
+      );
+      sqlParams.push(...params.ledgerRealmIds);
+    } else {
+      where.push(
+        `d.source_type = 'seabed' AND d.realm_id IN (${placeholders(params.seabedRealmIds.length)})`,
+      );
+      sqlParams.push(...params.seabedRealmIds);
+    }
+
+    if (!params.includeSuperseded) {
+      where.push(`d.status IN ('active', 'evidence')`);
+    } else {
+      where.push(`d.status != 'retracted'`);
+    }
+
+    if (hasRecKinds && hasSeaKinds) {
+      where.push(
+        `((d.source_type = 'record' AND d.kind IN (${placeholders(params.recordKinds!.length)})) OR (d.source_type = 'seabed' AND d.kind IN (${placeholders(params.seabedKinds!.length)})))`,
+      );
+      sqlParams.push(...params.recordKinds!, ...params.seabedKinds!);
+    } else if (hasRecKinds) {
+      where.push(
+        `d.source_type = 'record' AND d.kind IN (${placeholders(params.recordKinds!.length)})`,
+      );
+      sqlParams.push(...params.recordKinds!);
+    } else if (hasSeaKinds) {
+      where.push(
+        `d.source_type = 'seabed' AND d.kind IN (${placeholders(params.seabedKinds!.length)})`,
+      );
+      sqlParams.push(...params.seabedKinds!);
+    }
+
+    appendOccurredAtRangeFilter(
+      where,
+      sqlParams,
+      "d.occurred_at",
+      params.since,
+      params.until,
+    );
+
+    if (params.dateWindows && params.dateWindows.length > 0) {
+      const dateOrClauses: string[] = [];
+      for (const w of params.dateWindows) {
+        if (w.startDate && w.endDate) {
+          dateOrClauses.push(
+            `(substr(d.occurred_at, 1, 10) >= ? AND substr(d.occurred_at, 1, 10) <= ?)`,
+          );
+          sqlParams.push(w.startDate, w.endDate);
+        } else if (w.monthDays && w.monthDays.length > 0) {
+          dateOrClauses.push(
+            `(substr(d.occurred_at, 6, 5) IN (${placeholders(w.monthDays.length)}))`,
+          );
+          sqlParams.push(...w.monthDays);
+        }
+      }
+      if (dateOrClauses.length > 0) {
+        where.push(
+          `d.occurred_at IS NOT NULL AND (${dateOrClauses.join(" OR ")})`,
+        );
+      } else if (!hasFtsExpr) {
+        return empty;
+      }
+    }
+
+    if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
+      where.push(`d.item_id IN (SELECT value FROM json_each(?))`);
+      sqlParams.push(JSON.stringify(params.allowedEntryIds));
+    }
+
+    const recGuards: string[] = [
+      `m.source_type = 'record'`,
+      `r.id IS NOT NULL`,
+      `r.redacted_at IS NULL`,
+      `r.sensitivity != 'secret'`,
+      params.includeSuperseded
+        ? `r.status != 'retracted'`
+        : `r.status = 'active'`,
+    ];
+    const recGuardParams: SQLInputValue[] = [];
+    if (params.authorId) {
+      recGuards.push(`r.author_id = ?`);
+      recGuardParams.push(params.authorId);
+    }
+    if (params.thingId) {
+      recGuards.push(`r.thing_id = ?`);
+      recGuardParams.push(params.thingId);
+    }
+
+    const seaGuards: string[] = [
+      `m.source_type = 'seabed'`,
+      `s.id IS NOT NULL`,
+      `s.redacted_at IS NULL`,
+      `s.sensitivity != 'secret'`,
+    ];
+    const seaGuardParams: SQLInputValue[] = [];
+    if (params.thingId) {
+      seaGuards.push(`0`);
+    } else if (params.authorId) {
+      seaGuards.push(`s.author_id = ?`);
+      seaGuardParams.push(params.authorId);
+    }
+
+    const distGuards: string[] = [
+      `m.source_type = 'distillation'`,
+      `x.id IS NOT NULL`,
+      `x.layer != 'card_object'`,
+      params.includeSuperseded
+        ? `x.status != 'retracted'`
+        : `x.status = 'active'`,
+    ];
+    if (
+      hasRecKinds ||
+      hasSeaKinds ||
+      params.thingId ||
+      (params.authorId && params.authorId !== "system")
+    ) {
+      distGuards.push(`0`);
+    }
+
+    const occEpochSql = "meru_iso_ms(j.occurred_at)";
+    const createdEpochSql = "meru_iso_ms(j.created_at)";
+
+    const sql = `
+      WITH m AS MATERIALIZED (
+        SELECT d.item_id, d.source_type, d.realm_id, d.status, ${rankSelectSql}
+        FROM ${fromSql}
+        WHERE ${where.join(" AND ")}
+      ),
+      j AS (
+        SELECT m.item_id,
+               m.source_type,
+               m.realm_id,
+               m.status,
+               m.rank,
+               CASE m.source_type
+                 WHEN 'record' THEN r.occurred_at
+                 WHEN 'seabed' THEN s.occurred_at
+                 WHEN 'distillation' THEN x.created_at
+               END AS occurred_at,
+               COALESCE(r.created_at, s.created_at, x.created_at) AS created_at
+        FROM m
+        LEFT JOIN records r ON m.source_type = 'record' AND r.id = m.item_id
+        LEFT JOIN seabed_entries s ON m.source_type = 'seabed' AND s.id = m.item_id
+        LEFT JOIN distillations x ON m.source_type = 'distillation' AND x.id = m.item_id
+        WHERE (${recGuards.join(" AND ")})
+           OR (${seaGuards.join(" AND ")})
+           OR (${distGuards.join(" AND ")})
+      ),
+      e AS MATERIALIZED (
+        SELECT j.item_id,
+               j.source_type,
+               j.realm_id,
+               j.status,
+               j.rank,
+               j.occurred_at,
+               j.created_at,
+               ${occEpochSql} AS occ_epoch,
+               ${createdEpochSql} AS created_epoch
+        FROM j
+      )
+      SELECT e.item_id,
+             e.source_type,
+             e.realm_id,
+             e.status,
+             e.rank,
+             e.occurred_at,
+             e.created_at,
+             (SELECT COUNT(*) FROM e) AS total
+      FROM e
+      ORDER BY (e.occ_epoch IS NULL) ASC,
+               e.occ_epoch DESC,
+               (e.created_epoch IS NULL) ASC,
+               e.created_epoch DESC,
+               e.item_id COLLATE BINARY DESC
+      LIMIT ?
+    `;
+
+    const rawRows = this.db
+      .prepare(sql)
+      .all(
+        ...sqlParams,
+        ...recGuardParams,
+        ...seaGuardParams,
+        params.limit,
+      ) as Array<Record<string, unknown>>;
+
+    if (rawRows.length === 0) {
+      return empty;
+    }
+
+    const total = Number(rawRows[0]!.total ?? 0);
+    const rows: FtsRecentMatch[] = rawRows.map((r) => ({
+      itemId: String(r.item_id),
+      sourceType: String(r.source_type) as FtsRecentMatch["sourceType"],
+      realmId: String(r.realm_id),
+      status: String(r.status),
+      rank: Number(r.rank),
+      occurredAt: r.occurred_at == null ? null : String(r.occurred_at),
+      createdAt: r.created_at == null ? null : String(r.created_at),
+    }));
+
+    return { rows, total };
   }
 
   listEntriesByDateWindow(
@@ -7867,14 +8727,13 @@ export class SqliteDb implements DbPort {
       sqlParams.push(...params.seabedKinds!);
     }
 
-    if (params.since) {
-      where.push(`d.occurred_at IS NOT NULL AND d.occurred_at >= ?`);
-      sqlParams.push(params.since);
-    }
-    if (params.until) {
-      where.push(`d.occurred_at IS NOT NULL AND d.occurred_at <= ?`);
-      sqlParams.push(params.until);
-    }
+    appendOccurredAtRangeFilter(
+      where,
+      sqlParams,
+      "d.occurred_at",
+      params.since,
+      params.until,
+    );
 
     const dateOrClauses: string[] = [];
     for (const w of params.dateWindows) {

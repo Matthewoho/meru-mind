@@ -19,7 +19,6 @@ import {
   ejectDefaultUiShell,
   exportRecordsAsMarkdown,
   finalizeRedactedAttachments,
-  formatApplicableGuidanceFooter,
   formatChangesMarkdown,
   formatCreateObjectHint,
   formatDoctorMarkdown,
@@ -90,10 +89,16 @@ import {
   type Realm,
   type RecordKind,
   type SeabedKind,
+  type SearchSort,
   type Sensitivity,
   type TokenWriteScope,
 } from "./index.js";
-import { formatWriteMarkdown } from "./format/markdown.js";
+import { formatWriteResultMarkdown } from "./format/markdown.js";
+import {
+  assertAllowedEverydayFlags,
+  assertAllowedFlags,
+  isEverydayVerb,
+} from "./cli-flags.js";
 import {
   prepareAttachmentOutputPath,
   prepareCliAttachments,
@@ -104,6 +109,11 @@ import { runRemoteCliCommand } from "./cli-remote.js";
 import { parseOccurredAtFlag } from "./engine/surface-write.js";
 import { createVisibilityHelpers } from "./engine/visibility.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
+import {
+  formatChangesSinceError,
+  parseStrictInt,
+  validateIfRulesChangedDigests,
+} from "./query/params.js";
 import type { RedactInput } from "./types.js";
 
 // Handle broken stdout pipes cleanly (e.g. `meru-mind tree | head -n 5`)
@@ -119,21 +129,6 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
   multiFlags: Record<string, string[]>;
 }
-
-const GLOBAL_FLAGS = new Set([
-  "home",
-  "url",
-  "token",
-  "drive",
-  "actor",
-  "actor-kind",
-  "as-human",
-  "family",
-  "org",
-  "json",
-  "help",
-  "version",
-]);
 
 const BOOLEAN_FLAGS = new Set([
   "json",
@@ -216,37 +211,21 @@ const REMOVED_COMMAND_HINTS: Record<string, string> = {
   view: "meru-mind show <ref>",
 };
 
-const REMOVED_FLAG_HINTS: Record<string, string> = {
-  realm: "Use --in <realm>, positional <ref>, or MERU_MIND_VIEWER_REALM_ID",
-  type: "Use --only realms|objects|entries|files (or typed ref <kind>:<name>)",
-  target: "Use --in <realm> or positional <ref>",
-  focus: "Use --in <realm> to scope reads (or set MERU_MIND_VIEWER_REALM_ID)",
-  "focus-boost":
-    "Focus tie-breaking is SDK-only; use 'meru-mind search \"<query>\" --in <realm>'",
-  offset: "Use --cursor <cursor> returned by the previous page",
-  tag: "Use --about <type>:<name>",
-  tags: "Use repeatable --about <type>:<name>",
-  class:
-    "Use 'meru-mind write' (conclusions), 'meru-mind rule add --as-human' (rules), or 'meru-mind raw add' (raw)",
-  "include-superseded": "Use --history",
-  "include-history": "Use --history",
-  window: "Use 'meru-mind show <entryId> --context <N>'",
-  refs: "Use repeatable --because <ref>",
-};
-
 function parseArgs(
   argv: string[],
   options?: { tolerant?: boolean },
 ): ParsedArgs {
   const tolerant = options?.tolerant === true;
   const positionals: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  const multiFlags: Record<string, string[]> = {};
+  const flags: Record<string, string | boolean> = Object.create(null);
+  const multiFlags: Record<string, string[]> = Object.create(null);
 
   const recordFlag = (key: string, value: string | boolean) => {
     flags[key] = value;
     if (typeof value === "string") {
-      const arr = multiFlags[key] ?? [];
+      const arr = Object.prototype.hasOwnProperty.call(multiFlags, key)
+        ? multiFlags[key]!
+        : [];
       arr.push(value);
       multiFlags[key] = arr;
     }
@@ -307,26 +286,6 @@ function parseArgs(
   return { positionals, flags, multiFlags };
 }
 
-function assertAllowedFlags(
-  flags: Record<string, string | boolean>,
-  allowed: Iterable<string>,
-  cmdLabel: string,
-): void {
-  const allowSet = new Set([...GLOBAL_FLAGS, ...allowed]);
-  for (const key of Object.keys(flags)) {
-    if (!allowSet.has(key)) {
-      const hint = REMOVED_FLAG_HINTS[key];
-      throw new MindError(
-        "UNKNOWN_FLAG",
-        `Unknown flag "--${key}" for "${cmdLabel}"`,
-        {
-          try: hint ?? `meru-mind ${cmdLabel} --help`,
-        },
-      );
-    }
-  }
-}
-
 function flagStr(
   flags: Record<string, string | boolean>,
   key: string,
@@ -373,46 +332,140 @@ function flagMulti(
 function parseIntFlag(
   flags: Record<string, string | boolean>,
   key: string,
-  options?: { min?: number },
+  options?: { min?: number; max?: number },
 ): number | undefined {
-  const raw = flagStr(flags, key);
+  const raw = flags[key];
   if (raw === undefined) return undefined;
-  if (!/^-?\d+$/.test(raw.trim())) {
+  if (typeof raw !== "string") {
     throw new MindError(
       "INVALID_INPUT",
-      `Flag --${key} must be an integer, got "${raw}"`,
+      `Flag --${key} must be an integer, got ${String(raw)}`,
     );
   }
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new MindError(
-      "INVALID_INPUT",
-      `Flag --${key} must be a finite safe integer, got "${raw}"`,
-    );
-  }
-  if (options?.min !== undefined && parsed < options.min) {
-    throw new MindError(
-      "INVALID_INPUT",
-      `Flag --${key} must be >= ${options.min}, got ${parsed}`,
-    );
-  }
-  return parsed;
+  return parseStrictInt(`Flag --${key}`, raw, options);
 }
 
 function parseDepthFlag(
   flags: Record<string, string | boolean>,
 ): number | "all" | undefined {
-  const raw = flagStr(flags, "depth");
+  const raw = flags["depth"];
   if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Flag --depth / -L must be a non-negative integer or "all"',
+    );
+  }
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "all") return "all";
-  if (!/^\d+$/.test(trimmed)) {
+  try {
+    return parseStrictInt("Flag --depth / -L", raw, { min: 0 });
+  } catch {
     throw new MindError(
       "INVALID_INPUT",
       `Flag --depth / -L must be a non-negative integer or "all", got "${raw}"`,
     );
   }
-  return Number.parseInt(trimmed, 10);
+}
+
+function parseIfRulesChangedFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+): string[] {
+  const hasFlag = "if-rules-changed" in flags;
+  const rawMulti = multiFlags["if-rules-changed"];
+  if (!hasFlag && (!rawMulti || rawMulti.length === 0)) {
+    return [];
+  }
+  if (hasFlag && typeof flags["if-rules-changed"] === "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Flag --if-rules-changed requires a digest value (g1:<12-hex> or g1:<64-hex>)",
+      {
+        try: "Copy the g1:<12-hex> digest from a guidance footer or the g1:<64-hex> guidanceDigest from write output",
+      },
+    );
+  }
+  const raws =
+    rawMulti && rawMulti.length > 0
+      ? rawMulti.slice()
+      : typeof flags["if-rules-changed"] === "string"
+        ? [flags["if-rules-changed"]]
+        : [];
+  if (raws.length === 0) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Flag --if-rules-changed requires a digest value (g1:<12-hex> or g1:<64-hex>)",
+      {
+        try: "Copy the g1:<12-hex> digest from a guidance footer or the g1:<64-hex> guidanceDigest from write output",
+      },
+    );
+  }
+  return validateIfRulesChangedDigests(raws);
+}
+
+function parseChangesSinceFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+  opts: { inRef?: string; aboutRef?: string },
+): number {
+  const rawList = multiFlags["since"];
+  if (rawList && rawList.length > 1) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --since cannot be repeated on "changes" (got ${rawList.length} values)`,
+      { try: "meru-mind changes --since 0" },
+    );
+  }
+  if ("since" in flags && typeof flags["since"] === "boolean") {
+    throw formatChangesSinceError("", {
+      inRef: opts.inRef,
+      aboutRef: opts.aboutRef,
+      surface: "cli",
+    });
+  }
+  const raw =
+    rawList && rawList.length === 1 ? rawList[0] : flagStr(flags, "since");
+  if (raw === undefined) return 0;
+  try {
+    return parseStrictInt("since", raw, { min: 0 });
+  } catch {
+    throw formatChangesSinceError(raw, {
+      inRef: opts.inRef,
+      aboutRef: opts.aboutRef,
+      surface: "cli",
+    });
+  }
+}
+
+function parseSearchSortFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+): SearchSort | undefined {
+  const rawList = multiFlags["sort"];
+  if (rawList && rawList.length > 1) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --sort cannot be repeated on "search" (got ${rawList.length} values)`,
+      { try: 'meru-mind search "<query>" --sort recent' },
+    );
+  }
+  if ("sort" in flags && typeof flags["sort"] === "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Flag --sort requires a value ("relevance" or "recent")',
+      { try: 'meru-mind search "<query>" --sort recent' },
+    );
+  }
+  const raw =
+    rawList && rawList.length === 1 ? rawList[0] : flagStr(flags, "sort");
+  if (raw === undefined) return undefined;
+  if (raw === "relevance" || raw === "recent") return raw;
+  throw new MindError(
+    "INVALID_INPUT",
+    `Invalid --sort value "${raw}". Allowed values: relevance, recent`,
+    { try: 'meru-mind search "<query>" --sort recent' },
+  );
 }
 
 function parseCsvFlag(
@@ -500,7 +553,7 @@ Examples:
 `,
   ls: `Risk: read
 When to use: List sub-realms, objects, entries, and files in a realm, or all entries about an object.
-Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--unfiled [--include-imported | --declared-none] | --mentions] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
+Usage: meru-mind ls [ref] [--only realms|objects|entries|files] [--unfiled [--include-imported | --declared-none] | --mentions] [--kind <k1,k2>] [--about <obj>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]...
 Flags:
   --only <type>          Filter output to realms, objects, entries, or files (legacy Drive files)
   --unfiled              List active non-rule/thing records in a realm with no visible object link or matching tag (excludes imported & --about none by default)
@@ -509,10 +562,11 @@ Flags:
   --mentions             List recent (90d) unfiled visible records mentioning an object's aliases
   --kind <k1,k2>         Comma-separated record/raw kinds
   --about <objRef>       Filter realm entries by unified object ref (<kind>:<name>)
-  --since / --until      ISO timestamps filtering occurred_at (excludes undated; forbidden with --mentions)
+  --since / --until      ISO timestamps filtering occurred_at (excludes undated; date-only YYYY-MM-DD is UTC midnight; forbidden with --mentions)
   --history              Include superseded entries
   --limit <n>            Page size (default: 20, max: 200)
   --cursor <c>           Pagination cursor from previous page
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown (methodologies always shown)
 Examples:
   meru-mind ls /ops --only entries
   meru-mind ls /ops --unfiled
@@ -521,7 +575,7 @@ Examples:
 `,
   show: `Risk: read
 When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief), rec_/sea_ (entry), att_ (metadata and caption; --out saves bytes), or legacy file:/realm/path.
-Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--out <path> [--force]] [--include-descendant-seabed]
+Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--out <path> [--force]] [--include-descendant-seabed] [--if-rules-changed <digest>]...
 Flags:
   --with <objRef>        Repeatable object ref to merge rules with (max 10; object refs only)
   --chars <N>            Character window size (default: 3500, max: 200000)
@@ -533,6 +587,7 @@ Flags:
   --out <path>           Download att_<id> bytes to a local file (refuses overwrite unless --force)
   --force                Allow --out to overwrite an existing file
   --include-descendant-seabed  Include descendant raw seabed in context
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown on entry reads (methodologies always shown; show <realm|object> ignores it and always shows full rules)
 Examples:
   meru-mind show /ops/cicd
   meru-mind show service:payment-api --with service:auth
@@ -541,36 +596,39 @@ Examples:
   meru-mind show file:/ops/cicd/sop.md
 `,
   search: `Risk: read
-When to use: Ranked full-text (CJK-bigram FTS5) and vector search across visible memory. Search includes attachment filenames and captions; hits identify the owning entry.
-Usage: meru-mind search <query> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>]
+When to use: Ranked full-text (CJK-bigram FTS5) and vector search across visible memory. Search includes attachment filenames and captions; hits identify the owning entry. Extra synonym words tighten AND coverage — prefer concise keywords, --about, or --sort recent.
+Usage: meru-mind search <query> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]...
 Flags:
   --in <realm>           Narrow search to visible realm subtree (tree: scope(in) ∩ scope(bound))
   --about <objRef>       Restrict to entries linked/tagged to unified object ref
   --kind <k1,k2>         Filter by record/raw kinds
-  --since / --until      Filter by declared occurred_at ISO range
+  --since / --until      Filter by declared occurred_at ISO range (excludes undated; date-only YYYY-MM-DD is UTC midnight 00:00:00Z)
+  --sort <mode>          relevance (default, FTS+vector) | recent (newest verified lexical matches by occurred_at/created_at)
   --history              Include superseded entries
   --limit <n>            Page size (default: 10, max: 200)
   --cursor <c>           Pagination cursor
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown (methodologies always shown)
 Examples:
   meru-mind search "deployment rollback"
-  meru-mind search "latency" --in /ops --about service:api --limit 5
+  meru-mind search "latency" --in /ops --about service:api --sort recent --limit 5
 `,
   changes: `Risk: read
-When to use: Poll incremental visible change log entries after a sequence number.
-Usage: meru-mind changes [--since <seq>] [--generation <n>] [--in <realm>] [--about <objRef>] [--limit <n>] [--include-descendant-seabed]
+When to use: Poll incremental visible change log entries after a monotonic change-log integer sequence number. For ISO timestamp filtering over occurred_at, use 'ls --since <iso>' or 'search "<query>" --since <iso>'.
+Usage: meru-mind changes [--since <seq>] [--generation <n>] [--in <realm>] [--about <objRef>] [--limit <n>] [--wait <sec>] [--include-descendant-seabed]
 Flags:
-  --since <seq>          Return changes with seq > value (default: 0)
+  --since <seq>          Monotonic change-log integer seq > value (default: 0; NOT an ISO timestamp — use ls --since <iso> or search "<query>" --since <iso> for occurred_at)
   --generation <n>       Expected change-log generation (returns resetRequired if mismatched)
   --in <realm>           SQL-pushed realm subtree filter
   --about <objRef>       SQL-pushed unified object filter (catches link/unlink & card_object)
   --limit <n>            Max entries per page (default: 50, max: 500)
+  --wait <sec>           Optional long-poll wait in seconds (0..25; remote server mode only)
 Examples:
   meru-mind changes --since 0
   meru-mind changes --since 42 --generation 1 --in /ops --about service:api --limit 20
 `,
   write: `Risk: write
 When to use: Record a conclusion (finding, decision, claim, proposal, verdict). Rules require 'meru-mind rule add --as-human'.
-Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--because <ref>]... [--attach <path> --attach-caption <text>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>]
+Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--because <ref>]... [--attach <path> --attach-caption <text>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>] [--if-rules-changed <digest>]...
 Routing (when --in is omitted): bound realm / .meru-mind-realm -> unanimous --about owner -> /inbox (open mode).
 Flags:
   --in <realm>           Optional target writable realm (/path or realm_...); auto-routed if omitted
@@ -588,6 +646,7 @@ Flags:
   --idempotency-key <k>  Explicit idempotency key (default: auto-idempotent per 1-minute UTC bucket;
                          retries straddling a :59/:00 minute boundary create a second entry unless
                          explicit --occurred-at or --idempotency-key is supplied)
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown (methodologies always shown)
 Examples:
   meru-mind write --in /ops --kind decision --about service:api --title "Adopt SQLite WAL" --body 'Alex approved "WAL only with a single writer" (review #42).'
   meru-mind write --in /ops --kind finding --about service:api --because rec_PLAN --title "WAL enabled and verified" --body "PRAGMA journal_mode returned wal; single writer confirmed." --attach ./check.txt --attach-caption "WAL verification output"
@@ -1072,7 +1131,7 @@ async function main(): Promise<void> {
   }
 
   // Reject removed legacy commands & intuitive guesses with exact replacement in `try:`
-  if (cmd in REMOVED_COMMAND_HINTS) {
+  if (Object.prototype.hasOwnProperty.call(REMOVED_COMMAND_HINTS, cmd)) {
     throw new MindError(
       "UNKNOWN_COMMAND",
       `Command "${cmd}" is not part of the CLI surface`,
@@ -1597,6 +1656,33 @@ async function main(): Promise<void> {
   const remoteUrl = (
     flagStr(flags, "url") ?? process.env.MERU_MIND_URL?.trim()
   )?.trim();
+  const isRemote = Boolean(remoteUrl);
+  let ifRulesChangedDigests: string[] = [];
+  let searchSort: SearchSort | undefined;
+  let changesSinceSeq = 0;
+  if (isEverydayVerb(cmd)) {
+    assertAllowedEverydayFlags(cmd, flags, isRemote ? "remote" : "local", {
+      positionalRef: sub,
+    });
+    if (
+      cmd === "ls" ||
+      cmd === "show" ||
+      cmd === "search" ||
+      cmd === "write"
+    ) {
+      ifRulesChangedDigests = parseIfRulesChangedFlag(flags, multiFlags);
+    }
+    if (cmd === "search") {
+      searchSort = parseSearchSortFlag(flags, multiFlags);
+    } else if (cmd === "changes") {
+      changesSinceSeq = parseChangesSinceFlag(flags, multiFlags, {
+        inRef: flagStr(flags, "in") ?? sub,
+        aboutRef: flagStr(flags, "about"),
+      });
+    }
+  }
+  const guidanceOpts =
+    ifRulesChangedDigests.length > 0 ? { ifRulesChangedDigests } : undefined;
   if (remoteUrl) {
     const explicitCliToken = flagStr(flags, "token")?.trim() || "";
     const envToken = process.env.MERU_MIND_TOKEN?.trim() || "";
@@ -1642,7 +1728,6 @@ async function main(): Promise<void> {
     // ======== EVERYDAY 7 VERBS ========
 
     if (cmd === "whoami") {
-      assertAllowedFlags(flags, [], "whoami");
       const ctx = resolveSessionContext({ engine, flags });
       const res = engine.sea.whoami({
         actor,
@@ -1656,11 +1741,6 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "tree") {
-      assertAllowedFlags(
-        flags,
-        ["depth", "objects", "no-objects", "all", "limit"],
-        "tree",
-      );
       const ctx = resolveSessionContext({ engine, flags });
       const includeObjects = flagBool(flags, "no-objects") ? false : true;
       const res = engine.sea.tree({
@@ -1678,25 +1758,6 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "ls") {
-      assertAllowedFlags(
-        flags,
-        [
-          "only",
-          "unfiled",
-          "mentions",
-          "include-imported",
-          "declared-none",
-          "kind",
-          "about",
-          "since",
-          "until",
-          "history",
-          "include-descendant-seabed",
-          "limit",
-          "cursor",
-        ],
-        "ls",
-      );
       const wantUnfiled = flagBool(flags, "unfiled");
       const wantMentions = flagBool(flags, "mentions");
       if (wantUnfiled && wantMentions) {
@@ -1740,37 +1801,11 @@ async function main(): Promise<void> {
         cursor: flagStr(flags, "cursor"),
         scopeCeiling: ctx.boundScope,
       });
-      output(res, formatLsMarkdown(res));
+      output(res, formatLsMarkdown(res, guidanceOpts));
       return;
     }
 
     if (cmd === "show") {
-      if ("limit" in flags) {
-        const refHint = sub?.trim() || "<ref>";
-        const nHint =
-          typeof flags["limit"] === "string" ? flags["limit"] : "<N>";
-        throw new MindError(
-          "UNKNOWN_FLAG",
-          "show does not accept --limit (which counts items on search/ls)",
-          { try: `meru-mind show ${refHint} --chars ${nHint}` },
-        );
-      }
-      assertAllowedFlags(
-        flags,
-        [
-          "with",
-          "around",
-          "cursor",
-          "chars",
-          "full",
-          "history",
-          "context",
-          "out",
-          "force",
-          "include-descendant-seabed",
-        ],
-        "show",
-      );
       const includeDescendantSeabed = flagBool(
         flags,
         "include-descendant-seabed",
@@ -1868,26 +1903,11 @@ async function main(): Promise<void> {
         scopeCeiling: ctx.boundScope,
         ...(diveCtx ? { diveScopeCeiling: diveCtx.boundScope } : {}),
       });
-      output(res, formatShowMarkdown(res));
+      output(res, formatShowMarkdown(res, guidanceOpts));
       return;
     }
 
     if (cmd === "search") {
-      assertAllowedFlags(
-        flags,
-        [
-          "in",
-          "about",
-          "kind",
-          "since",
-          "until",
-          "history",
-          "include-descendant-seabed",
-          "limit",
-          "cursor",
-        ],
-        "search",
-      );
       const includeDescendantSeabed = flagBool(
         flags,
         "include-descendant-seabed",
@@ -1914,34 +1934,23 @@ async function main(): Promise<void> {
         kind: flagStr(flags, "kind"),
         since: flagStr(flags, "since"),
         until: flagStr(flags, "until"),
+        sort: searchSort,
         history: flagBool(flags, "history"),
         includeDescendantSeabed,
         limit: parseIntFlag(flags, "limit", { min: 1 }),
         cursor: flagStr(flags, "cursor"),
         scopeCeiling: ctx.boundScope,
       });
-      output(res, formatSearchMarkdown(res));
+      output(res, formatSearchMarkdown(res, guidanceOpts));
       return;
     }
 
     if (cmd === "changes") {
-      assertAllowedFlags(
-        flags,
-        [
-          "since",
-          "generation",
-          "in",
-          "about",
-          "limit",
-          "include-descendant-seabed",
-        ],
-        "changes",
-      );
       const includeDescendantSeabed = flagBool(
         flags,
         "include-descendant-seabed",
       );
-      const sinceSeq = parseIntFlag(flags, "since", { min: 0 }) ?? 0;
+      const sinceSeq = changesSinceSeq;
       const generation = parseIntFlag(flags, "generation", { min: 0 });
       const limit = parseIntFlag(flags, "limit", { min: 1 });
       const ctx = resolveSessionContext({
@@ -1965,25 +1974,6 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "write") {
-      assertAllowedFlags(
-        flags,
-        [
-          "in",
-          "title",
-          "body",
-          "kind",
-          "about",
-          "strict-about",
-          "supersedes",
-          "because",
-          "attach",
-          "attach-caption",
-          "occurred-at",
-          "sensitivity",
-          "idempotency-key",
-        ],
-        "write",
-      );
       const ctx = resolveSessionContext({ engine, flags });
       const mounts = engine.db.listMounts();
       const explicitIn = flagStr(flags, "in");
@@ -2219,7 +2209,6 @@ async function main(): Promise<void> {
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
       });
-      const relatedActive = echo.relatedActive ?? [];
       const payloadOut = {
         ...rec,
         realmPath: routed.realm.path,
@@ -2248,61 +2237,18 @@ async function main(): Promise<void> {
         ...(echo.createObjectHint
           ? { createObjectHint: echo.createObjectHint }
           : {}),
+        ...(echo.unlinkedBodyMentions
+          ? { unlinkedBodyMentions: echo.unlinkedBodyMentions }
+          : {}),
       };
-      const baseMd = formatWriteMarkdown(
-        `Written [${rec.kind}] -> \`${routed.realm.path}\` (routed: ${routed.routedBy})`,
-        payloadOut,
-        echo.applicableGuidance,
-      );
-      const aliasFooter =
-        echo.resolvedViaAlias && echo.resolvedViaAlias.length > 0
-          ? "\n\nResolved --about aliases:\n" +
-            echo.resolvedViaAlias
-              .map((a) => {
-                const via =
-                  a.matchedBy === "alias" && a.matchedAlias
-                    ? `alias "${a.matchedAlias}"`
-                    : "normalized name";
-                const warn = a.inactive
-                  ? ` ⚠ INACTIVE (${a.inactiveBadge ?? "inactive"})`
-                  : "";
-                return `- \`${a.input}\` -> \`${a.canonicalRef}\` (via ${via})${warn}`;
-              })
-              .join("\n")
-          : "";
-      const renderedGuidance = formatApplicableGuidanceFooter(
-        echo.applicableGuidance,
-      );
-      const ruleFooter = renderedGuidance ? `\n\n${renderedGuidance}` : "";
-      const suggestFooter =
-        echo.suggestedObjects && echo.suggestedObjects.length > 0
-          ? "\n\nUnfiled entry — suggested objects to link:\n" +
-            echo.suggestedObjects
-              .map(
-                (s) =>
-                  `- \`${s.ref}\` (${s.matchedBy}) · \`${s.linkCommand}\``,
-              )
-              .join("\n")
-          : "";
-      const createHintFooter = echo.createObjectHint
-        ? `\n\nTip: no visible object matched that tag; create one with \`${echo.createObjectHint}\``
-        : "";
-      const proposalHintFooter = echo.proposalHint
-        ? `\n\nTip: ${echo.proposalHint}`
-        : "";
-      const echoFooter =
-        relatedActive.length > 0
-          ? "\n\nRelated active entries (context only; if this supersedes one, re-run with `--supersedes <id>`):\n" +
-            relatedActive
-              .map(
-                (r) =>
-                  `- [${r.kind}] \`${r.id}\` ${r.title} (${r.realmPath}${r.occurredAt ? ` @ ${r.occurredAt.slice(0, 10)}` : ""})`,
-              )
-              .join("\n")
-          : "";
       output(
         payloadOut,
-        `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${proposalHintFooter}${echoFooter}`,
+        formatWriteResultMarkdown({
+          title: `Written [${rec.kind}] -> \`${routed.realm.path}\` (routed: ${routed.routedBy})`,
+          payloadOut,
+          echo,
+          ifRulesChangedDigests,
+        }),
       );
       return;
     }
@@ -4644,13 +4590,19 @@ async function main(): Promise<void> {
   }
 }
 
-const errorFormatFlags = parseArgs(process.argv.slice(2), {
-  tolerant: true,
-}).flags;
-const wantsJsonErrors = flagBool(errorFormatFlags, "json");
-const isRemoteCliInvocation = Boolean(
-  (flagStr(errorFormatFlags, "url") ?? process.env.MERU_MIND_URL?.trim())?.trim(),
-);
+let wantsJsonErrors = false;
+let isRemoteCliInvocation = Boolean(process.env.MERU_MIND_URL?.trim());
+try {
+  const errorFormatFlags = parseArgs(process.argv.slice(2), {
+    tolerant: true,
+  }).flags;
+  wantsJsonErrors = flagBool(errorFormatFlags, "json");
+  isRemoteCliInvocation = Boolean(
+    (flagStr(errorFormatFlags, "url") ?? process.env.MERU_MIND_URL?.trim())?.trim(),
+  );
+} catch {
+  // Keep fallback error formatting flags; main() will emit the structured error.
+}
 
 main().catch((err: unknown) => {
   const payload = toSurfaceError(err, {

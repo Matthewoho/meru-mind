@@ -524,6 +524,21 @@ export interface ChildRealmSummary {
   latestCardSummary: string | null;
 }
 
+export interface BriefMountedRealm {
+  realmPath: string;
+  visibleScopes: Array<"ledger" | "drive" | "seabed">;
+  archived?: true;
+}
+
+export type SearchSort = "relevance" | "recent";
+
+export interface UnlinkedBodyMentions {
+  ids: string[];
+  total: number;
+  verified: false;
+  truncated?: true;
+}
+
 export interface BriefObjectIndexItem {
   id: string;
   ref: string;
@@ -622,6 +637,8 @@ export interface BriefOutput {
       summary: string;
     }>;
     childSummaries: BriefSection<ChildRealmSummary>;
+    /** Direct visible mount references from this realm (caller-scoped, omitted when empty). */
+    mountedRealms?: BriefMountedRealm[];
   };
   /** Unified stateless applicable guidance for this realm (wall binding rules + unbound methodologies + stable digest); omitted when complete & empty. */
   applicableGuidance?: ApplicableGuidance;
@@ -658,6 +675,8 @@ export interface RecallQuery {
   focusBoost?: boolean;
   /** Stage 3 & 4: Keyword (FTS5) + Semantic (sqlite-vec) query */
   query?: string;
+  /** Optional sort order: default "relevance" (frozen SEARCH_RANKING_SPEC) or "recent" (verified lexical recency). */
+  sort?: SearchSort;
   limit?: number;
   offset?: number;
 }
@@ -1585,6 +1604,8 @@ export interface SearchResult extends RecallResult {
   includeDescendantSeabed?: boolean;
   since?: string;
   until?: string;
+  /** Present ONLY when non-default sort ("recent") was requested. */
+  sort?: "recent";
   limit?: number;
   scopeSummary?: SearchScopeSummary;
   nextCursor: string | null;

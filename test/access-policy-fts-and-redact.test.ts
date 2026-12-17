@@ -283,7 +283,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       ).kind;
       expect(kindSchema?.enum ?? []).not.toContain("rule");
 
-      // Trying to forge actorKind:"human" or kind:"rule" fails with 4-field forbidden / stays agent
+      // Trying kind:"rule" with valid keys fails with 4-field forbidden
       const ruleTry = await treeClient.callTool({
         name: "mind_write",
         arguments: {
@@ -291,29 +291,56 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
           kind: "rule",
           title: "Forged rule",
           body: "Should be rejected",
-          actorKind: "human",
-        } as Record<string, unknown>,
+        },
       });
       expect(ruleTry.isError).toBe(true);
       const ruleErr = parseText(ruleTry) as { error: string; try?: string };
       expect(ruleErr.error).toBe("forbidden");
       expect(ruleErr.try).toBeTruthy();
 
-      const forgedDecision = parseText(
+      // Trying to forge actorKind:"human" is rejected pre-handler by .strict() with zero writes
+      const forgedActorTry = await treeClient.callTool({
+        name: "mind_write",
+        arguments: {
+          in: "/b2",
+          kind: "decision",
+          title: "B2_DECISION_SPOOFED_ACTOR_KIND_REJECTED",
+          body: "Must be rejected pre-handler.",
+          actorKind: "human",
+        } as Record<string, unknown>,
+      });
+      expect(forgedActorTry.isError).toBe(true);
+      const forgedActorErrText =
+        (forgedActorTry.content as Array<{ type: string; text?: string }>)[0]
+          ?.text ?? "";
+      expect(forgedActorErrText).toContain("invalid_input");
+      expect(forgedActorErrText).toContain("actorKind");
+      const forgedSearchCheck = parseText(
+        await treeClient.callTool({
+          name: "mind_search",
+          arguments: {
+            in: "/b2",
+            query: "B2_DECISION_SPOOFED_ACTOR_KIND_REJECTED",
+          },
+        }),
+      ) as { items: unknown[] };
+      expect(forgedSearchCheck.items).toHaveLength(0);
+
+      // Valid decision write stays bound to agent actor identity
+      const agentDecision = parseText(
         await treeClient.callTool({
           name: "mind_write",
           arguments: {
             in: "/b2",
             kind: "decision",
-            title: "B2 decision with spoofed actorKind",
-            body: "Still recorded as agent.",
-            actorKind: "human",
-          } as Record<string, unknown>,
+            title: "B2 agent decision",
+            body: "Recorded strictly as agent.",
+          },
         }),
       ) as { authorKind: string; confirmedByHuman: boolean; authorId: string };
-      expect(forgedDecision.authorKind).toBe("agent");
-      expect(forgedDecision.confirmedByHuman).toBe(false);
-      expect(forgedDecision.authorId).toBe("b2-agent");
+      expect(agentDecision.authorKind).toBe("agent");
+      expect(agentDecision.confirmedByHuman).toBe(false);
+      expect(agentDecision.authorId).toBe("b2-agent");
 
       // Narrowing search to child C2 MUST intersect scope(C2) ∩ scope(B2):
       // 1) C2's ledger IS visible

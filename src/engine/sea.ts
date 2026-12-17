@@ -10,6 +10,12 @@ import {
   PASSAGE_SEAM_WORD_RE,
   type DiacriticFoldMap,
 } from "../query/fts-query.js";
+import {
+  compareByteOrder,
+  parseNonNegativeSafeInt,
+  parseStrictInt,
+  validateIsoRange,
+} from "../query/params.js";
 import { MERU_MIND_VERSION } from "../version.js";
 import { createInactiveBadgeResolver } from "../format/inactive-badges.js";
 import {
@@ -36,6 +42,7 @@ import type {
   DbPort,
   DrivePort,
   EmbedderPort,
+  FtsRecentMatch,
   UnifiedEntryRef,
 } from "../ports.js";
 import { MAX_GUIDANCE_BINDING_RULES } from "../rule-semantics.js";
@@ -53,6 +60,7 @@ import {
   type BehaviorClass,
   type BriefBudget,
   type BriefLedgerRecord,
+  type BriefMountedRealm,
   type BriefObjectIndexGroup,
   type BriefObjectIndexItem,
   type BriefOutput,
@@ -100,6 +108,7 @@ import {
   type SeabedScopeHint,
   type SearchResult,
   type SearchScopeSummary,
+  type SearchSort,
   type Sensitivity,
   type ShowContextResult,
   type ShowResult,
@@ -163,6 +172,7 @@ import { assertNoAccidentalSecret } from "./secret-guard.js";
 import {
   findLegacyHumanSettlingVerdicts,
   isProposalWithinRecentWindow,
+  parseStrictSqlCompatibleIsoMs,
   RECENT_PROPOSAL_WINDOW_DAYS,
   resolveProposalTimestampMs,
 } from "./proposals.js";
@@ -247,6 +257,10 @@ const VALID_DISTILLATION_LAYERS = new Set<string>([
 const MAX_SETTLE_NARRATIVE_CHARS = 32768;
 const MAX_CARD_OBJECT_SOURCES = 1000;
 const SEARCH_CANDIDATE_POOL_CAP = 500;
+const RECENT_SQL_SCAN_CAP = 1000;
+const RECENT_VERIFIED_CAP = 500;
+const RECENT_HYDRATE_BATCH_SIZE = 100;
+const RECENT_CURSOR_RE = /^r1:(\d+):([0-9a-f]{16})$/;
 
 export interface SearchRankingKeys {
   coverageTier: number;
@@ -514,13 +528,133 @@ const VALID_SEABED_KINDS_SET = new Set<string>([
 
 function parseNumericCursor(cursor?: string): number {
   if (cursor === undefined || cursor === null || cursor.trim() === "") return 0;
-  if (!/^\d+$/.test(cursor.trim())) {
+  const trimmed = cursor.trim();
+  if (!/^\d+$/.test(trimmed)) {
     throw new MindError(
       "INVALID_INPUT",
       `Invalid cursor "${cursor}": expected non-negative integer offset`,
     );
   }
-  return Number.parseInt(cursor.trim(), 10);
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Invalid cursor "${cursor}": expected non-negative safe integer offset`,
+    );
+  }
+  return n;
+}
+
+function parseSearchSort(raw: SearchSort | string | undefined): SearchSort {
+  if (raw === undefined) return "relevance";
+  if (raw === "relevance" || raw === "recent") return raw;
+  throw new MindError(
+    "INVALID_INPUT",
+    `Invalid --sort value "${String(raw)}". Allowed values: relevance, recent`,
+    { try: 'meru-mind search "<query>" --sort recent' },
+  );
+}
+
+function computeRecentCursorBinding(input: {
+  viewerRealmId: string;
+  policy: OrgPolicy;
+  candidateLedgerIds: string[];
+  candidateSeabedIds: string[];
+  query: string;
+  in: string | null;
+  about: string | null;
+  kind: string | null;
+  since: string | null;
+  until: string | null;
+  history: boolean;
+  includeDescendantSeabed: boolean;
+}): string {
+  const canonical = JSON.stringify({
+    v: 1,
+    sort: "recent",
+    viewerRealmId: input.viewerRealmId,
+    policy: input.policy,
+    candidateLedgerIds: input.candidateLedgerIds,
+    candidateSeabedIds: input.candidateSeabedIds,
+    query: input.query,
+    in: input.in,
+    about: input.about,
+    kind: input.kind,
+    since: input.since,
+    until: input.until,
+    history: input.history,
+    includeDescendantSeabed: input.includeDescendantSeabed,
+  });
+  return crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+}
+
+function encodeRecentCursor(offset: number, binding: string): string {
+  return `r1:${offset}:${binding}`;
+}
+
+function parseRecentCursor(
+  cursor: string | undefined,
+  expectedBinding: string,
+): number {
+  if (cursor === undefined || cursor === null || cursor.trim() === "") return 0;
+  const trimmed = cursor.trim();
+  const match = RECENT_CURSOR_RE.exec(trimmed);
+  if (!match) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Invalid cursor "${cursor}" for --sort recent: expected r1:<offset>:<binding> cursor issued by a --sort recent search`,
+      { try: "Restart from page 1 without --cursor using --sort recent" },
+    );
+  }
+  const offset = parseStrictInt("cursor offset", match[1]!, { min: 0 });
+  if (match[2]! !== expectedBinding) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Cursor "${cursor}" does not match the current --sort recent query parameters`,
+      {
+        try: "Restart from page 1 without --cursor when changing query or filter flags",
+      },
+    );
+  }
+  return offset;
+}
+
+interface RecentOrderKey {
+  occMs: number | null;
+  createdMs: number | null;
+  id: string;
+}
+
+function makeRecentOrderKey(item: {
+  occurredAt: string | null;
+  createdAt: string | null;
+  id: string;
+}): RecentOrderKey {
+  return {
+    occMs: parseStrictSqlCompatibleIsoMs(item.occurredAt),
+    createdMs: parseStrictSqlCompatibleIsoMs(item.createdAt),
+    id: item.id,
+  };
+}
+
+function compareRecentOrderKeys(a: RecentOrderKey, b: RecentOrderKey): number {
+  const hasOccA = a.occMs !== null ? 1 : 0;
+  const hasOccB = b.occMs !== null ? 1 : 0;
+  if (hasOccB !== hasOccA) return hasOccB - hasOccA;
+  if (a.occMs !== null && b.occMs !== null && a.occMs !== b.occMs) {
+    return b.occMs - a.occMs;
+  }
+  const hasCrA = a.createdMs !== null ? 1 : 0;
+  const hasCrB = b.createdMs !== null ? 1 : 0;
+  if (hasCrB !== hasCrA) return hasCrB - hasCrA;
+  if (
+    a.createdMs !== null &&
+    b.createdMs !== null &&
+    a.createdMs !== b.createdMs
+  ) {
+    return b.createdMs - a.createdMs;
+  }
+  return compareByteOrder(b.id, a.id);
 }
 
 function clampBudget(value: number | undefined, fallback: number): number {
@@ -1042,7 +1176,13 @@ export class SeaEngine {
       : 0;
 
     const generation = this.db.getChangeLogGeneration();
-    const currentSeq = this.db.getLatestChangeLogSeq(targetRealm.orgId);
+    const currentSeq = this.db.getLatestVisibleChangeLogSeq({
+      orgId: targetRealm.orgId,
+      ledgerRealmIds: scope.readableLedgerIds,
+      seabedRealmIds: scope.readableSeabedIds,
+      driveRealmIds: scope.readableDriveIds,
+      includeSecret: false,
+    });
     const cardSeq = realmCard
       ? this.db.getChangeLogSeqForEntity("distillation", realmCard.id)
       : null;
@@ -1051,6 +1191,9 @@ export class SeaEngine {
         ? this.db.countChangeLogSince({
             orgId: targetRealm.orgId,
             realmIds: [targetRealm.id],
+            ledgerRealmIds: scope.readableLedgerIds,
+            seabedRealmIds: scope.readableSeabedIds,
+            driveRealmIds: scope.readableDriveIds,
             sinceSeq: cardSeq,
             generation,
             includeSecret: false,
@@ -1173,6 +1316,92 @@ export class SeaEngine {
       windowDays: pendingQuestionsRes.windowDays,
     };
 
+    let mountedRealms: BriefMountedRealm[] | undefined;
+    if (canSeeSelfLedger) {
+      const mountedLedgerSet = new Set(centerScope.mountedLedgerIds);
+      const mountedDriveSet = new Set(centerScope.mountedDriveIds);
+      const mountedSeabedSet = new Set(centerScope.mountedSeabedIds);
+      const candidateMountIds = Array.from(
+        new Set<string>([
+          ...centerScope.mountedLedgerIds,
+          ...centerScope.mountedDriveIds,
+          ...centerScope.mountedSeabedIds,
+        ]),
+      );
+      if (candidateMountIds.length > 0) {
+        const orgRealms = realms.filter((r) => r.orgId === targetRealm.orgId);
+        const orgRealmsById = new Map(orgRealms.map((r) => [r.id, r]));
+        const sanitizedMap = new Map(
+          vis.sanitizeRealms(orgRealms).map((r) => [r.id, r]),
+        );
+        const readableLedgerSet = new Set(scope.readableLedgerIds);
+        const readableDriveSet = new Set(scope.readableDriveIds);
+        const readableSeabedSet = new Set(scope.readableSeabedIds);
+
+        const visibleMounts: BriefMountedRealm[] = [];
+        for (const tid of candidateMountIds) {
+          if (!orgRealmsById.has(tid)) continue;
+          const sanitizedTarget = sanitizedMap.get(tid);
+          if (!sanitizedTarget) continue;
+
+          const visibleScopes: Array<"ledger" | "drive" | "seabed"> = [];
+          if (
+            mountedLedgerSet.has(tid) &&
+            readableLedgerSet.has(tid) &&
+            resolveAccess({
+              realms,
+              mounts,
+              actor: params.actor,
+              viewerRealmId: viewerRealm.id,
+              targetRealmId: tid,
+              assetKind: "ledger",
+              explicitDescendantDive: includeDescendantSeabed,
+              orgPolicy,
+            }) !== "none"
+          ) {
+            visibleScopes.push("ledger");
+          }
+          if (
+            mountedDriveSet.has(tid) &&
+            readableDriveSet.has(tid) &&
+            vis.canSeeDriveRealm(tid)
+          ) {
+            visibleScopes.push("drive");
+          }
+          if (
+            mountedSeabedSet.has(tid) &&
+            readableSeabedSet.has(tid) &&
+            resolveAccess({
+              realms,
+              mounts,
+              actor: params.actor,
+              viewerRealmId: viewerRealm.id,
+              targetRealmId: tid,
+              assetKind: "seabed",
+              explicitDescendantDive: includeDescendantSeabed,
+              orgPolicy,
+            }) !== "none"
+          ) {
+            visibleScopes.push("seabed");
+          }
+          if (visibleScopes.length === 0) continue;
+
+          const archived = isRealmEffectivelyArchived(realms, tid);
+          visibleMounts.push({
+            realmPath: sanitizedTarget.path,
+            visibleScopes,
+            ...(archived ? { archived: true as const } : {}),
+          });
+        }
+        if (visibleMounts.length > 0) {
+          visibleMounts.sort((a, b) =>
+            compareByteOrder(a.realmPath, b.realmPath),
+          );
+          mountedRealms = visibleMounts;
+        }
+      }
+    }
+
     return {
       realm: sanitizedCenterRealm,
       ...(targetRealmArchived ? { realmArchived: true } : {}),
@@ -1259,6 +1488,7 @@ export class SeaEngine {
           totalCount: totalChildRealmsCount,
           omittedCount: omittedChildRealmsCount,
         },
+        ...(mountedRealms ? { mountedRealms } : {}),
       },
       ...(shouldAttachApplicableGuidance(briefApplicableGuidance)
         ? { applicableGuidance: briefApplicableGuidance }
@@ -1285,6 +1515,22 @@ export class SeaEngine {
   }> {
     const realms = this.db.listRealms();
     const mounts = this.db.listMounts();
+    const sort = parseSearchSort(query.sort);
+    const isoRange = validateIsoRange(query.since, query.until);
+    const matchesOccurredAtRange = (rawOccurredAt: string | null): boolean => {
+      if (isoRange.sinceMs === undefined && isoRange.untilMs === undefined) {
+        return true;
+      }
+      const occMs = parseStrictSqlCompatibleIsoMs(rawOccurredAt);
+      if (occMs === null) return false;
+      if (isoRange.sinceMs !== undefined && occMs < isoRange.sinceMs) {
+        return false;
+      }
+      if (isoRange.untilMs !== undefined && occMs > isoRange.untilMs) {
+        return false;
+      }
+      return true;
+    };
     const includeSuperseded = Boolean(
       query.includeSuperseded || query.includeHistory,
     );
@@ -2066,7 +2312,13 @@ export class SeaEngine {
         ...rawRecs.map((r) => toRecordItem(r, ["filter"], 1)),
         ...rawSeas.map((s) => toSeabedItem(s, ["filter"], 0.9)),
       ];
-      combined.sort(compareRecencyDesc);
+      if (sort === "recent") {
+        combined.sort((a, b) =>
+          compareRecentOrderKeys(makeRecentOrderKey(a), makeRecentOrderKey(b)),
+        );
+      } else {
+        combined.sort(compareRecencyDesc);
+      }
       const page = annotateRecallPage(combined.slice(offset, offset + limit), {
         recordsById: new Map(rawRecs.map((r) => [r.id, r])),
         seabedById: new Map(rawSeas.map((s) => [s.id, s])),
@@ -2135,7 +2387,188 @@ export class SeaEngine {
         : dateConcepts.map((d) => `(${d.ftsLiteralExpr})`).join(" OR ")
       : null;
 
-    if (isPureDateQuery) {
+    let vectorUsed = false;
+    let vectorCapped = false;
+    const vecMap = new Map<
+      string,
+      { sourceType: "record" | "seabed" | "distillation"; cosine: number }
+    >();
+    const candidateSourceMap = new Map<
+      string,
+      "record" | "seabed" | "distillation"
+    >();
+    let hydratedRecords = new Map<string, LedgerRecord>();
+    let hydratedSeabed = new Map<string, SeabedEntry>();
+    let hydratedDists = new Map<string, Distillation>();
+    const hydratedAttachments = new Map<string, EntryAttachmentRecord[]>();
+
+    let recentSqlRows: FtsRecentMatch[] = [];
+
+    if (sort === "recent") {
+      // Explicit recency retrieval: single-pass global recency SQL prefix, skipping vector stage completely.
+      if (isPureDateQuery) {
+        const windowRes = this.db.searchFtsRecent({
+          dateWindows,
+          ledgerRealmIds,
+          seabedRealmIds,
+          includeSuperseded,
+          recordKinds: query.recordKinds,
+          seabedKinds: query.seabedKinds,
+          authorId: query.authorId,
+          thingId: query.thingId,
+          since: query.since,
+          until: query.until,
+          allowedEntryIds: query.allowedEntryIds,
+          limit: RECENT_SQL_SCAN_CAP,
+        });
+        const literalRes = combinedDateLiteralExpr
+          ? this.db.searchFtsRecent({
+              ftsExpression: combinedDateLiteralExpr,
+              ledgerRealmIds,
+              seabedRealmIds,
+              includeSuperseded,
+              recordKinds: query.recordKinds,
+              seabedKinds: query.seabedKinds,
+              authorId: query.authorId,
+              thingId: query.thingId,
+              since: query.since,
+              until: query.until,
+              allowedEntryIds: query.allowedEntryIds,
+              limit: RECENT_SQL_SCAN_CAP,
+            })
+          : { rows: [], total: 0 };
+
+        const windowCapped = windowRes.total > windowRes.rows.length;
+        const literalCapped = literalRes.total > literalRes.rows.length;
+        let watermark: RecentOrderKey | null = null;
+        if (windowCapped && windowRes.rows.length > 0) {
+          const tail = windowRes.rows[windowRes.rows.length - 1]!;
+          watermark = makeRecentOrderKey({
+            occurredAt: tail.occurredAt,
+            createdAt: tail.createdAt,
+            id: tail.itemId,
+          });
+        }
+        if (literalCapped && literalRes.rows.length > 0) {
+          const tail = literalRes.rows[literalRes.rows.length - 1]!;
+          const litKey = makeRecentOrderKey({
+            occurredAt: tail.occurredAt,
+            createdAt: tail.createdAt,
+            id: tail.itemId,
+          });
+          if (!watermark || compareRecentOrderKeys(litKey, watermark) < 0) {
+            watermark = litKey;
+          }
+        }
+
+        const mergedById = new Map<string, FtsRecentMatch>();
+        for (const m of windowRes.rows) {
+          dateWindowMap.set(m.itemId, { sourceType: m.sourceType });
+          mergedById.set(m.itemId, m);
+        }
+        for (const m of literalRes.rows) {
+          pass1Map.set(m.itemId, { sourceType: m.sourceType, rank: m.rank });
+          if (!mergedById.has(m.itemId)) {
+            mergedById.set(m.itemId, m);
+          }
+        }
+
+        let merged = Array.from(mergedById.values());
+        if (watermark) {
+          merged = merged.filter((m) => {
+            const key = makeRecentOrderKey({
+              occurredAt: m.occurredAt,
+              createdAt: m.createdAt,
+              id: m.itemId,
+            });
+            return compareRecentOrderKeys(key, watermark!) <= 0;
+          });
+        }
+        merged.sort((a, b) =>
+          compareRecentOrderKeys(
+            makeRecentOrderKey({
+              occurredAt: a.occurredAt,
+              createdAt: a.createdAt,
+              id: a.itemId,
+            }),
+            makeRecentOrderKey({
+              occurredAt: b.occurredAt,
+              createdAt: b.createdAt,
+              id: b.itemId,
+            }),
+          ),
+        );
+
+        let overlapCount = 0;
+        if (
+          windowRes.total > 0 &&
+          literalRes.total > 0 &&
+          combinedDateLiteralExpr
+        ) {
+          if (!windowCapped && !literalCapped) {
+            for (const id of dateWindowMap.keys()) {
+              if (pass1Map.has(id)) overlapCount += 1;
+            }
+          } else {
+            overlapCount = this.db.searchFtsRecent({
+              ftsExpression: combinedDateLiteralExpr,
+              dateWindows,
+              ledgerRealmIds,
+              seabedRealmIds,
+              includeSuperseded,
+              recordKinds: query.recordKinds,
+              seabedKinds: query.seabedKinds,
+              authorId: query.authorId,
+              thingId: query.thingId,
+              since: query.since,
+              until: query.until,
+              allowedEntryIds: query.allowedEntryIds,
+              limit: 1,
+            }).total;
+          }
+        }
+        sqlTotal = Math.max(0, windowRes.total + literalRes.total - overlapCount);
+        if (merged.length > RECENT_SQL_SCAN_CAP) {
+          recentSqlRows = merged.slice(0, RECENT_SQL_SCAN_CAP);
+          ftsCapped = true;
+        } else {
+          recentSqlRows = merged;
+          ftsCapped = windowCapped || literalCapped;
+        }
+      } else {
+        const recentExpr =
+          parsedQuery.ftsOrExpression ?? parsedQuery.ftsAndExpression;
+        if (recentExpr) {
+          const recentRes = this.db.searchFtsRecent({
+            ftsExpression: recentExpr,
+            ledgerRealmIds,
+            seabedRealmIds,
+            includeSuperseded,
+            recordKinds: query.recordKinds,
+            seabedKinds: query.seabedKinds,
+            authorId: query.authorId,
+            thingId: query.thingId,
+            since: query.since,
+            until: query.until,
+            allowedEntryIds: query.allowedEntryIds,
+            limit: RECENT_SQL_SCAN_CAP,
+          });
+          recentSqlRows = recentRes.rows;
+          sqlTotal = recentRes.total;
+          ftsCapped = recentRes.total > recentRes.rows.length;
+
+          const usePass1 =
+            !parsedQuery.ftsOrExpression ||
+            parsedQuery.ftsOrExpression === parsedQuery.ftsAndExpression ||
+            `(${parsedQuery.ftsOrExpression})` === parsedQuery.ftsAndExpression;
+          const targetMap = usePass1 ? pass1Map : pass2Map;
+          for (const m of recentRes.rows) {
+            targetMap.set(m.itemId, { sourceType: m.sourceType, rank: m.rank });
+          }
+        }
+      }
+    } else {
+      if (isPureDateQuery) {
       // Pure date-only query: union structured occurred_at ±1 day window WITH literal date phrase FTS
       const windowRes = this.db.listEntriesByDateWindow({
         dateWindows,
@@ -2357,12 +2790,6 @@ export class SeaEngine {
       }
     }
 
-    let vectorUsed = false;
-    let vectorCapped = false;
-    const vecMap = new Map<
-      string,
-      { sourceType: "record" | "seabed" | "distillation"; cosine: number }
-    >();
     if (this.db.vecEnabled && this.embedder.configured) {
       const qVec = await this.embedder.embed(query.query);
       if (qVec) {
@@ -2415,54 +2842,54 @@ export class SeaEngine {
       }
     }
 
-    // Collect unique candidate IDs by sourceType for O(1) batched hydration
-    const recordCandIds: string[] = [];
-    const seabedCandIds: string[] = [];
-    const distCandIds: string[] = [];
-    const candidateSourceMap = new Map<
-      string,
-      "record" | "seabed" | "distillation"
-    >();
+      // Collect unique candidate IDs by sourceType for O(1) batched hydration
+      const recordCandIds: string[] = [];
+      const seabedCandIds: string[] = [];
+      const distCandIds: string[] = [];
 
-    for (const [id, info] of pass1Map.entries()) {
-      candidateSourceMap.set(id, info.sourceType);
-    }
-    for (const [id, info] of pass2Map.entries()) {
-      if (!candidateSourceMap.has(id)) {
+      for (const [id, info] of pass1Map.entries()) {
         candidateSourceMap.set(id, info.sourceType);
       }
-    }
-    for (const [id, info] of dateWindowMap.entries()) {
-      if (!candidateSourceMap.has(id)) {
-        candidateSourceMap.set(id, info.sourceType);
+      for (const [id, info] of pass2Map.entries()) {
+        if (!candidateSourceMap.has(id)) {
+          candidateSourceMap.set(id, info.sourceType);
+        }
+      }
+      for (const [id, info] of dateWindowMap.entries()) {
+        if (!candidateSourceMap.has(id)) {
+          candidateSourceMap.set(id, info.sourceType);
+        }
+      }
+      for (const [id, info] of vecMap.entries()) {
+        if (!candidateSourceMap.has(id)) {
+          candidateSourceMap.set(id, info.sourceType);
+        }
+      }
+
+      for (const [id, sourceType] of candidateSourceMap.entries()) {
+        if (sourceType === "record") recordCandIds.push(id);
+        else if (sourceType === "seabed") seabedCandIds.push(id);
+        else distCandIds.push(id);
+      }
+
+      hydratedRecords = new Map(
+        this.db.getRecordsByIds(recordCandIds).map((r) => [r.id, r]),
+      );
+      hydratedSeabed = new Map(
+        this.db.getSeabedEntriesByIds(seabedCandIds).map((s) => [s.id, s]),
+      );
+      hydratedDists = new Map(
+        this.db.getDistillationsByIds(distCandIds).map((d) => [d.id, d]),
+      );
+      const attachmentCandIds = [...recordCandIds, ...seabedCandIds];
+      if (attachmentCandIds.length > 0) {
+        for (const [eid, atts] of this.db
+          .listEntryBlobsByEntryIds(attachmentCandIds)
+          .entries()) {
+          hydratedAttachments.set(eid, atts);
+        }
       }
     }
-    for (const [id, info] of vecMap.entries()) {
-      if (!candidateSourceMap.has(id)) {
-        candidateSourceMap.set(id, info.sourceType);
-      }
-    }
-
-    for (const [id, sourceType] of candidateSourceMap.entries()) {
-      if (sourceType === "record") recordCandIds.push(id);
-      else if (sourceType === "seabed") seabedCandIds.push(id);
-      else distCandIds.push(id);
-    }
-
-    const hydratedRecords = new Map(
-      this.db.getRecordsByIds(recordCandIds).map((r) => [r.id, r]),
-    );
-    const hydratedSeabed = new Map(
-      this.db.getSeabedEntriesByIds(seabedCandIds).map((s) => [s.id, s]),
-    );
-    const hydratedDists = new Map(
-      this.db.getDistillationsByIds(distCandIds).map((d) => [d.id, d]),
-    );
-    const attachmentCandIds = [...recordCandIds, ...seabedCandIds];
-    const hydratedAttachments =
-      attachmentCandIds.length > 0
-        ? this.db.listEntryBlobsByEntryIds(attachmentCandIds)
-        : new Map<string, EntryAttachmentRecord[]>();
 
     type MatchSource = "pass1" | "pass2" | "vector" | "filter";
     interface RankedCandidate extends SearchRankingKeys {
@@ -3234,61 +3661,64 @@ export class SeaEngine {
     };
 
     const candidates: RankedCandidate[] = [];
+    let recentFilteredWeakCount = 0;
+    let recentRejectedSqlCount = 0;
+    let recentScannedSqlCount = 0;
+    let recentUnscannedSqlRemaining = false;
 
-    for (const [itemId, sourceType] of candidateSourceMap.entries()) {
-      const isSqlCountedCandidate =
-        pass1Map.has(itemId) || pass2Map.has(itemId) || dateWindowMap.has(itemId);
-      const rejectIfFts = () => {
-        if (isSqlCountedCandidate) ftsRejectedByJsCount += 1;
-      };
+    const evaluateHydratedEntry = (
+      itemId: string,
+      sourceType: "record" | "seabed" | "distillation",
+      recMap: Map<string, LedgerRecord>,
+      seaMap: Map<string, SeabedEntry>,
+      distMap: Map<string, Distillation>,
+      attMap: Map<string, EntryAttachmentRecord[]>,
+      onReject: () => void,
+    ): RankedCandidate | null => {
       if (allowedEntrySet && !allowedEntrySet.has(itemId)) {
-        rejectIfFts();
-        continue;
+        onReject();
+        return null;
       }
       if (sourceType === "record") {
-        const rec = hydratedRecords.get(itemId);
+        const rec = recMap.get(itemId);
         if (!rec || rec.sensitivity === "secret" || !vis.canSeeRecord(rec)) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (rec.status === "retracted" || rec.redactedAt !== null) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (!includeSuperseded && rec.status !== "active") {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.thingId && rec.thingId !== query.thingId) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.seabedKinds && !query.recordKinds) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.recordKinds && !query.recordKinds.includes(rec.kind)) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.authorId && rec.authorId !== query.authorId) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
-        if (query.since && (rec.occurredAt === null || rec.occurredAt < query.since)) {
-          rejectIfFts();
-          continue;
-        }
-        if (query.until && (rec.occurredAt === null || rec.occurredAt > query.until)) {
-          rejectIfFts();
-          continue;
+        if (!matchesOccurredAtRange(rec.occurredAt)) {
+          onReject();
+          return null;
         }
 
         const bodyText = appendAttachmentText(
           buildRecordFtsBody(rec.payload),
-          hydratedAttachments.get(rec.id) ?? [],
+          attMap.get(rec.id) ?? [],
         );
-        const cand = evaluateCandidate({
+        return evaluateCandidate({
           id: rec.id,
           sourceType: "record",
           record: rec,
@@ -3299,48 +3729,44 @@ export class SeaEngine {
           titleText: rec.title,
           bodyText,
         });
-        if (cand) candidates.push(cand);
-      } else if (sourceType === "seabed") {
+      }
+      if (sourceType === "seabed") {
         if (query.thingId) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
-        const sea = hydratedSeabed.get(itemId);
+        const sea = seaMap.get(itemId);
         if (!sea || sea.sensitivity === "secret" || !vis.canSeeSeabed(sea)) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (sea.redactedAt !== null) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.recordKinds && !query.seabedKinds) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.seabedKinds && !query.seabedKinds.includes(sea.kind)) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
         if (query.authorId && sea.authorId !== query.authorId) {
-          rejectIfFts();
-          continue;
+          onReject();
+          return null;
         }
-        if (query.since && (sea.occurredAt === null || sea.occurredAt < query.since)) {
-          rejectIfFts();
-          continue;
-        }
-        if (query.until && (sea.occurredAt === null || sea.occurredAt > query.until)) {
-          rejectIfFts();
-          continue;
+        if (!matchesOccurredAtRange(sea.occurredAt)) {
+          onReject();
+          return null;
         }
 
         const titleText = `${sea.kind}:${sea.topicId ?? sea.realmId}`;
         const seabedBodyText = appendAttachmentText(
           sea.text,
-          hydratedAttachments.get(sea.id) ?? [],
+          attMap.get(sea.id) ?? [],
         );
-        const cand = evaluateCandidate({
+        return evaluateCandidate({
           id: sea.id,
           sourceType: "seabed",
           seabed: sea,
@@ -3351,81 +3777,196 @@ export class SeaEngine {
           titleText,
           bodyText: seabedBodyText,
         });
-        if (cand) candidates.push(cand);
-      } else {
-        if (query.thingId) {
-          rejectIfFts();
-          continue;
+      }
+      if (query.thingId) {
+        onReject();
+        return null;
+      }
+      if (query.authorId && query.authorId !== "system") {
+        onReject();
+        return null;
+      }
+      const dist = distMap.get(itemId);
+      if (!dist || !vis.canSeeDistillation(dist)) {
+        onReject();
+        return null;
+      }
+      if (dist.status === "retracted" || dist.layer === "card_object") {
+        onReject();
+        return null;
+      }
+      if (!includeSuperseded && dist.status !== "active") {
+        onReject();
+        return null;
+      }
+      if (query.recordKinds || query.seabedKinds) {
+        onReject();
+        return null;
+      }
+      if (!matchesOccurredAtRange(dist.createdAt)) {
+        onReject();
+        return null;
+      }
+
+      const titleText = `${dist.layer}:${dist.periodKey}`;
+      return evaluateCandidate({
+        id: dist.id,
+        sourceType: "distillation",
+        distillation: dist,
+        realmId: dist.realmId,
+        status: dist.status,
+        occurredAt: dist.createdAt,
+        createdAt: dist.createdAt,
+        titleText,
+        bodyText: dist.narrativeMd,
+      });
+    };
+
+    if (sort === "recent") {
+      const recentVerifiedCap = Math.max(RECENT_VERIFIED_CAP, limit);
+      for (
+        let batchStart = 0;
+        batchStart < recentSqlRows.length;
+        batchStart += RECENT_HYDRATE_BATCH_SIZE
+      ) {
+        if (candidates.length >= recentVerifiedCap) {
+          recentUnscannedSqlRemaining = true;
+          break;
         }
-        if (query.authorId && query.authorId !== "system") {
-          rejectIfFts();
-          continue;
+        const chunk = recentSqlRows.slice(
+          batchStart,
+          batchStart + RECENT_HYDRATE_BATCH_SIZE,
+        );
+        const batchRecIds: string[] = [];
+        const batchSeaIds: string[] = [];
+        const batchDistIds: string[] = [];
+        for (const row of chunk) {
+          if (row.sourceType === "record") batchRecIds.push(row.itemId);
+          else if (row.sourceType === "seabed") batchSeaIds.push(row.itemId);
+          else batchDistIds.push(row.itemId);
         }
-        const dist = hydratedDists.get(itemId);
-        if (!dist || !vis.canSeeDistillation(dist)) {
-          rejectIfFts();
-          continue;
-        }
-        if (dist.status === "retracted" || dist.layer === "card_object") {
-          rejectIfFts();
-          continue;
-        }
-        if (!includeSuperseded && dist.status !== "active") {
-          rejectIfFts();
-          continue;
-        }
-        if (query.recordKinds || query.seabedKinds) {
-          rejectIfFts();
-          continue;
-        }
-        if (query.since && dist.createdAt < query.since) {
-          rejectIfFts();
-          continue;
-        }
-        if (query.until && dist.createdAt > query.until) {
-          rejectIfFts();
-          continue;
+        const batchRecMap =
+          batchRecIds.length > 0
+            ? new Map(
+                this.db.getRecordsByIds(batchRecIds).map((r) => [r.id, r]),
+              )
+            : new Map<string, LedgerRecord>();
+        const batchSeaMap =
+          batchSeaIds.length > 0
+            ? new Map(
+                this.db
+                  .getSeabedEntriesByIds(batchSeaIds)
+                  .map((s) => [s.id, s]),
+              )
+            : new Map<string, SeabedEntry>();
+        const batchDistMap =
+          batchDistIds.length > 0
+            ? new Map(
+                this.db
+                  .getDistillationsByIds(batchDistIds)
+                  .map((d) => [d.id, d]),
+              )
+            : new Map<string, Distillation>();
+        const batchAttIds = [...batchRecIds, ...batchSeaIds];
+        if (batchAttIds.length > 0) {
+          for (const [eid, atts] of this.db
+            .listEntryBlobsByEntryIds(batchAttIds)
+            .entries()) {
+            hydratedAttachments.set(eid, atts);
+          }
         }
 
-        const titleText = `${dist.layer}:${dist.periodKey}`;
-        const cand = evaluateCandidate({
-          id: dist.id,
-          sourceType: "distillation",
-          distillation: dist,
-          realmId: dist.realmId,
-          status: dist.status,
-          occurredAt: dist.createdAt,
-          createdAt: dist.createdAt,
-          titleText,
-          bodyText: dist.narrativeMd,
-        });
+        for (const row of chunk) {
+          if (candidates.length >= recentVerifiedCap) {
+            recentUnscannedSqlRemaining = true;
+            break;
+          }
+          recentScannedSqlCount += 1;
+          let preRejected = false;
+          const cand = evaluateHydratedEntry(
+            row.itemId,
+            row.sourceType,
+            batchRecMap,
+            batchSeaMap,
+            batchDistMap,
+            hydratedAttachments,
+            () => {
+              preRejected = true;
+            },
+          );
+          if (preRejected || !cand) {
+            recentRejectedSqlCount += 1;
+            continue;
+          }
+          const hasVerifiedLexOrDate =
+            cand.matchedBy.includes("fts") || cand.matchedBy.includes("filter");
+          if (!hasVerifiedLexOrDate) {
+            recentRejectedSqlCount += 1;
+            continue;
+          }
+          if (cand.coverageTier < 2) {
+            recentFilteredWeakCount += 1;
+            recentRejectedSqlCount += 1;
+            continue;
+          }
+          candidates.push(cand);
+        }
+        if (recentUnscannedSqlRemaining) {
+          break;
+        }
+      }
+    } else {
+      for (const [itemId, sourceType] of candidateSourceMap.entries()) {
+        const isSqlCountedCandidate =
+          pass1Map.has(itemId) ||
+          pass2Map.has(itemId) ||
+          dateWindowMap.has(itemId);
+        const cand = evaluateHydratedEntry(
+          itemId,
+          sourceType,
+          hydratedRecords,
+          hydratedSeabed,
+          hydratedDists,
+          hydratedAttachments,
+          () => {
+            if (isSqlCountedCandidate) ftsRejectedByJsCount += 1;
+          },
+        );
         if (cand) candidates.push(cand);
       }
     }
 
     // Step A: Compute comparable relevanceBand strictly within each (coverageTier, matchSource) group
-    const groupBest = new Map<string, number>();
-    for (const c of candidates) {
-      const key = `${c.coverageTier}:${c.matchSource}`;
-      const prev = groupBest.get(key);
-      if (prev === undefined || c.rawRelevance > prev) {
-        groupBest.set(key, c.rawRelevance);
+    // (In `--sort recent`, keep relevanceBand corpus-independent so global FTS5 IDF changes never alter scores.)
+    if (sort === "recent") {
+      for (const c of candidates) {
+        c.rawRelevance = 0;
+        c.relevanceBand = 3;
       }
-    }
-    for (const c of candidates) {
-      const best = groupBest.get(`${c.coverageTier}:${c.matchSource}`) ?? 0;
-      if (c.matchSource === "vector") {
-        const gap = best - c.rawRelevance;
-        c.relevanceBand = gap <= 0.05 ? 3 : gap <= 0.12 ? 2 : 1;
-      } else {
-        if (best <= 0) {
-          c.relevanceBand = 3;
-        } else if (c.rawRelevance >= best * 0.85) {
-          c.relevanceBand = 3;
-        } else if (c.rawRelevance >= best * 0.6) {
-          c.relevanceBand = 2;
+    } else {
+      const groupBest = new Map<string, number>();
+      for (const c of candidates) {
+        const key = `${c.coverageTier}:${c.matchSource}`;
+        const prev = groupBest.get(key);
+        if (prev === undefined || c.rawRelevance > prev) {
+          groupBest.set(key, c.rawRelevance);
+        }
+      }
+      for (const c of candidates) {
+        const best = groupBest.get(`${c.coverageTier}:${c.matchSource}`) ?? 0;
+        if (c.matchSource === "vector") {
+          const gap = best - c.rawRelevance;
+          c.relevanceBand = gap <= 0.05 ? 3 : gap <= 0.12 ? 2 : 1;
         } else {
-          c.relevanceBand = 1;
+          if (best <= 0) {
+            c.relevanceBand = 3;
+          } else if (c.rawRelevance >= best * 0.85) {
+            c.relevanceBand = 3;
+          } else if (c.rawRelevance >= best * 0.6) {
+            c.relevanceBand = 2;
+          } else {
+            c.relevanceBand = 1;
+          }
         }
       }
     }
@@ -3522,44 +4063,60 @@ export class SeaEngine {
       }
     }
 
-    // Step C: Optional opt-in intra-band focus tie-breaker (DEFAULT OFF)
-    const focusBoostEnabled = query.focusBoost === true;
-    if (focusBoostEnabled && viewerRealm) {
-      const focusRealmSet = new Set(scope.focusRealmIds);
-      const objRealmMap =
-        scope.policy === "open" && entryCandidateIds.length > 0
-          ? this.db.listObjectRealmIdsByEntryIds(
-              viewerRealm.orgId,
-              entryCandidateIds,
-            )
-          : new Map<string, string[]>();
-      for (const c of candidates) {
-        const derivedRealms =
-          scope.policy === "open"
-            ? [c.realmId, ...(objRealmMap.get(c.id) ?? [])]
-            : [c.realmId];
-        c.focusFlag = derivedRealms.some((rid) => focusRealmSet.has(rid))
-          ? 1
-          : 0;
+    // Step C & D: Ordering
+    if (sort === "recent") {
+      // Exact recency total order matching SQLite searchFtsRecent:
+      // validOccurredAtMs DESC NULLS LAST, validCreatedAtMs DESC NULLS LAST, id COLLATE BINARY DESC.
+      candidates.sort((a, b) =>
+        compareRecentOrderKeys(makeRecentOrderKey(a), makeRecentOrderKey(b)),
+      );
+    } else {
+      // Step C: Optional opt-in intra-band focus tie-breaker (DEFAULT OFF)
+      const focusBoostEnabled = query.focusBoost === true;
+      if (focusBoostEnabled && viewerRealm) {
+        const focusRealmSet = new Set(scope.focusRealmIds);
+        const objRealmMap =
+          scope.policy === "open" && entryCandidateIds.length > 0
+            ? this.db.listObjectRealmIdsByEntryIds(
+                viewerRealm.orgId,
+                entryCandidateIds,
+              )
+            : new Map<string, string[]>();
+        for (const c of candidates) {
+          const derivedRealms =
+            scope.policy === "open"
+              ? [c.realmId, ...(objRealmMap.get(c.id) ?? [])]
+              : [c.realmId];
+          c.focusFlag = derivedRealms.some((rid) => focusRealmSet.has(rid))
+            ? 1
+            : 0;
+        }
       }
-    }
 
-    // Step D: Strict total-order lexicographic sort driven by SEARCH_RANKING_SPEC (id breaks final ties)
-    candidates.sort((a, b) => {
-      const nonRecency = compareRankedCandidatesNonRecency(a, b);
-      if (nonRecency !== 0) return nonRecency;
-      return compareRecencyDesc(a, b);
-    });
+      // Step D: Strict total-order lexicographic sort driven by SEARCH_RANKING_SPEC (id breaks final ties)
+      candidates.sort((a, b) => {
+        const nonRecency = compareRankedCandidatesNonRecency(a, b);
+        if (nonRecency !== 0) return nonRecency;
+        return compareRecencyDesc(a, b);
+      });
+    }
 
     // Always derive confirmed match & pagination counts strictly from JS-verified `candidates`
     // (never treating unscanned SQL prefilter rows beyond the scan cap as verified matches);
     // surface the unverified upper bound explicitly via `candidateBound` when capped.
-    const candidateBound = ftsCapped
-      ? Math.max(
-          candidates.length,
-          sqlTotal + vectorOnlyHydratedCount - ftsRejectedByJsCount,
-        )
-      : candidates.length;
+    const recentResultsCapped =
+      sort === "recent" && (ftsCapped || recentUnscannedSqlRemaining);
+    const candidateBound =
+      sort === "recent"
+        ? recentResultsCapped
+          ? Math.max(candidates.length, sqlTotal - recentRejectedSqlCount)
+          : candidates.length
+        : ftsCapped
+          ? Math.max(
+              candidates.length,
+              sqlTotal + vectorOnlyHydratedCount - ftsRejectedByJsCount,
+            )
+          : candidates.length;
     const totalMatched = candidates.length;
 
     const pageCandidates = candidates.slice(offset, offset + limit);
@@ -3627,22 +4184,34 @@ export class SeaEngine {
     );
 
     const resultsCapped =
-      vectorCapped ||
-      candidates.length < totalMatched ||
-      candidates.length < candidateBound;
+      sort === "recent"
+        ? recentResultsCapped
+        : vectorCapped ||
+          candidates.length < totalMatched ||
+          candidates.length < candidateBound;
 
     const message =
-      page.length > 0
-        ? `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
-        : totalMatched > 0
-          ? "No more results at this cursor."
-          : resultsCapped
-            ? formatEmptyRecallMessage({
-                includeSuperseded,
-                includeDescendantSeabed,
-                capped: true,
-              })
-            : emptyRecallMessage;
+      sort === "recent"
+        ? page.length > 0
+          ? `Found ${totalMatched} matching item(s) (FTS5, sorted by recent${recentFilteredWeakCount > 0 ? `; ${recentFilteredWeakCount} weaker match(es) below coverage threshold excluded` : ""}).`
+          : totalMatched > 0
+            ? "No more results at this cursor."
+            : resultsCapped
+              ? `No verified lexical matches (coverageTier >= 2) within the ${recentScannedSqlCount} most recent scanned candidates (recent mode skips vector search${recentFilteredWeakCount > 0 ? `; ${recentFilteredWeakCount} weaker lexical match(es) filtered` : ""}). Drop --sort recent or refine query terms / add --since, --until, or --about.`
+              : recentFilteredWeakCount > 0
+                ? `No recent matches met the lexical coverage threshold (recent mode ranks verified lexical matches with coverageTier >= 2 and skips vector search; ${recentFilteredWeakCount} weaker match(es) were filtered). Drop --sort recent or refine query terms.`
+                : `No verified lexical matches found in searched scope (recent mode ranks verified lexical matches with coverageTier >= 2 and skips vector search; drop --sort recent to include semantic matches${!includeSuperseded || !includeDescendantSeabed ? `, or check excluded flags: ${[!includeSuperseded ? "--history" : "", !includeDescendantSeabed ? "--include-descendant-seabed" : ""].filter(Boolean).join(", ")}` : ""}).`
+        : page.length > 0
+          ? `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
+          : totalMatched > 0
+            ? "No more results at this cursor."
+            : resultsCapped
+              ? formatEmptyRecallMessage({
+                  includeSuperseded,
+                  includeDescendantSeabed,
+                  capped: true,
+                })
+              : emptyRecallMessage;
 
     return {
       result: {
@@ -4537,6 +5106,8 @@ export class SeaEngine {
         );
       }
     }
+
+    validateIsoRange(params.since, params.until);
 
     const tagFilter = params.tag?.trim()
       ? normalizeResourceTag(params.tag.trim())
@@ -5881,15 +6452,21 @@ export class SeaEngine {
         ? intersectAccessScopes(baseScope, params.scopeCeiling)
         : baseScope;
 
-      const sinceSeq = Math.max(0, Math.floor(params.sinceSeq ?? 0));
+      const sinceSeq = parseNonNegativeSafeInt("sinceSeq", params.sinceSeq ?? 0);
+      const expectedGen =
+        params.generation !== undefined
+          ? parseNonNegativeSafeInt("generation", params.generation)
+          : undefined;
       const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
       const currentGen = this.db.getChangeLogGeneration();
-      const topoVer = this.db.getTopologyVersion();
+      const topoVer = this.db.getVisibleTopologyVersion({
+        orgId: viewerRealm.orgId,
+        ledgerRealmIds: scope.readableLedgerIds,
+        seabedRealmIds: scope.readableSeabedIds,
+        driveRealmIds: scope.readableDriveIds,
+      });
 
-      if (
-        params.generation !== undefined &&
-        params.generation !== currentGen
-      ) {
+      if (expectedGen !== undefined && expectedGen !== currentGen) {
         return {
           generation: currentGen,
           sinceSeq,
@@ -5897,6 +6474,7 @@ export class SeaEngine {
             orgId: viewerRealm.orgId,
             ledgerRealmIds: scope.readableLedgerIds,
             seabedRealmIds: scope.readableSeabedIds,
+            driveRealmIds: scope.readableDriveIds,
             includeSecret: false,
           }),
           topologyVersion: topoVer,
@@ -5980,11 +6558,9 @@ export class SeaEngine {
           includeSecret: false,
           filterRealmIds,
           aboutFilter,
+          topologyVersion: topoVer,
         });
-        if (
-          params.generation !== undefined &&
-          raw.generation !== params.generation
-        ) {
+        if (expectedGen !== undefined && raw.generation !== expectedGen) {
           return {
             generation: raw.generation,
             sinceSeq,
@@ -5992,6 +6568,7 @@ export class SeaEngine {
               orgId: viewerRealm.orgId,
               ledgerRealmIds: scope.readableLedgerIds,
               seabedRealmIds: scope.readableSeabedIds,
+              driveRealmIds: scope.readableDriveIds,
               includeSecret: false,
             }),
             topologyVersion: raw.topologyVersion,
@@ -6136,6 +6713,7 @@ export class SeaEngine {
       orgId: org.id,
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
+      driveRealmIds: scope.readableDriveIds,
       includeSecret: false,
     });
 
@@ -6862,6 +7440,7 @@ export class SeaEngine {
         orgId: viewerRealm.orgId,
         ledgerRealmIds: scope.readableLedgerIds,
         seabedRealmIds: scope.readableSeabedIds,
+        driveRealmIds: scope.readableDriveIds,
         includeSecret: false,
       });
 
@@ -7657,6 +8236,7 @@ export class SeaEngine {
     kinds?: string[];
     since?: string;
     until?: string;
+    sort?: SearchSort;
     history?: boolean;
     includeDescendantSeabed?: boolean;
     limit?: number;
@@ -7671,6 +8251,8 @@ export class SeaEngine {
         { try: 'meru-mind search "keyword"' },
       );
     }
+    const sort = parseSearchSort(params.sort);
+    const isoRange = validateIsoRange(params.since, params.until);
 
     const realms = this.db.listRealms();
     const mounts = this.db.listMounts();
@@ -7810,10 +8392,51 @@ export class SeaEngine {
     }
 
     const limit = Math.max(1, Math.min(params.limit ?? 10, 200));
-    const offset = parseNumericCursor(params.cursor);
     const kindDisplay = rawKinds.length > 0 ? rawKinds.join(",") : undefined;
-    const sinceDisplay = params.since?.trim() || undefined;
-    const untilDisplay = params.until?.trim() || undefined;
+    const sinceDisplay =
+      params.since !== undefined ? params.since.trim() : undefined;
+    const untilDisplay =
+      params.until !== undefined ? params.until.trim() : undefined;
+    const candidateFilterSet = realmIdsFilter ? new Set(realmIdsFilter) : null;
+    const candidateLedgerIds = (
+      candidateFilterSet
+        ? effectiveScope.readableLedgerIds.filter((id) =>
+            candidateFilterSet.has(id),
+          )
+        : effectiveScope.readableLedgerIds
+    )
+      .slice()
+      .sort(compareByteOrder);
+    const candidateSeabedIds = (
+      candidateFilterSet
+        ? effectiveScope.readableSeabedIds.filter((id) =>
+            candidateFilterSet.has(id),
+          )
+        : effectiveScope.readableSeabedIds
+    )
+      .slice()
+      .sort(compareByteOrder);
+    const recentCursorBinding =
+      sort === "recent"
+        ? computeRecentCursorBinding({
+            viewerRealmId: viewerRealm.id,
+            policy: effectiveScope.policy,
+            candidateLedgerIds,
+            candidateSeabedIds,
+            query: queryText,
+            in: rawIn ?? null,
+            about: rawAbout ?? null,
+            kind: rawKinds.length > 0 ? [...rawKinds].sort().join(",") : null,
+            since: isoRange.sinceIso ?? null,
+            until: isoRange.untilIso ?? null,
+            history: Boolean(params.history),
+            includeDescendantSeabed,
+          })
+        : null;
+    const offset =
+      sort === "recent"
+        ? parseRecentCursor(params.cursor, recentCursorBinding!)
+        : parseNumericCursor(params.cursor);
 
     const {
       result: recallRes,
@@ -7827,6 +8450,7 @@ export class SeaEngine {
       realmIdsFilter,
       allowedEntryIds,
       query: queryText,
+      sort,
       recordKinds: recordKinds.length > 0 ? recordKinds : undefined,
       seabedKinds: seabedKinds.length > 0 ? seabedKinds : undefined,
       since: sinceDisplay,
@@ -7925,10 +8549,16 @@ export class SeaEngine {
       ...(includeDescendantSeabed ? { includeDescendantSeabed: true } : {}),
       ...(sinceDisplay ? { since: sinceDisplay } : {}),
       ...(untilDisplay ? { until: untilDisplay } : {}),
+      ...(sort === "recent" ? { sort: "recent" as const } : {}),
       ...(params.limit !== undefined ? { limit } : {}),
       ...(scopeSummary ? { scopeSummary } : {}),
       nextCursor: hasMore
-        ? String(offset + recallRes.items.length)
+        ? sort === "recent"
+          ? encodeRecentCursor(
+              offset + recallRes.items.length,
+              recentCursorBinding!,
+            )
+          : String(offset + recallRes.items.length)
         : null,
       ...(shouldAttachApplicableGuidance(searchApplicableGuidance)
         ? { applicableGuidance: searchApplicableGuidance }

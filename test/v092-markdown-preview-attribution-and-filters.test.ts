@@ -7143,6 +7143,19 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
           name: "Visible",
           actor: adminActor,
         });
+        const peerRealm = eng.ledger.createRealm({
+          orgId,
+          parentId: rootRealm.id,
+          slug: "mounted-peer",
+          name: "Mounted Peer",
+          actor: adminActor,
+        });
+        eng.ledger.mountRealm({
+          actor: adminActor,
+          viewerRealmId: visRealm.id,
+          targetRealmId: peerRealm.id,
+          scope: "ledger",
+        });
 
         const wakeBus = new ChangeWakeBus();
         const fakeHttpServer = new EventEmitter();
@@ -7246,7 +7259,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
         expect(welcomeMsg).toBeDefined();
         const initialTopoVer = Number(welcomeMsg!.topologyVersion);
 
-        // Create hidden sibling realm (bumps topologyVersion, 0 visible frames for member) and wake org bus
+        // Creating a hidden sibling realm MUST NOT leak a WS topologyVersion update to member_1
         const hiddenRealm = eng.ledger.createRealm({
           orgId,
           parentId: rootRealm.id,
@@ -7254,16 +7267,27 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
           name: "Hidden Sibling",
           actor: adminActor,
         });
-        const newTopoVer = eng.db.getTopologyVersion();
-        expect(newTopoVer).toBeGreaterThan(initialTopoVer);
+        expect(hiddenRealm.id).toBeTruthy();
+        wakeBus.notifyEvents([{ seq: eng.db.getLatestChangeLogSeq(orgId), orgId, realmId: "__org__" }]);
+        await new Promise((r) => setTimeout(r, 25));
+        const framesAfterHidden = parseServerTextFrames();
+        expect(framesAfterHidden.filter((m) => m.type === "frames")).toEqual([]);
+
+        // Unmounting a previously-mounted peer realm changes caller-visible topology with 0 visible frames
+        expect(
+          eng.ledger.unmountRealm({
+            actor: adminActor,
+            viewerRealmId: visRealm.id,
+            targetRealmId: peerRealm.id,
+          }),
+        ).toBe(true);
         wakeBus.notifyEvents([{ seq: eng.db.getLatestChangeLogSeq(orgId), orgId, realmId: "__org__" }]);
         await new Promise((r) => setTimeout(r, 25));
 
         const framesAfterTopo = parseServerTextFrames();
         const topoFrame = framesAfterTopo.find(
-          (m) => m.type === "frames" && Number(m.topologyVersion) === newTopoVer,
+          (m) => m.type === "frames" && Number(m.topologyVersion) !== initialTopoVer,
         );
-        expect(hiddenRealm.id).toBeTruthy();
         expect(topoFrame).toBeDefined();
         expect(topoFrame?.frames).toEqual([]);
 

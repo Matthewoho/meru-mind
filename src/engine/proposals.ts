@@ -12,15 +12,25 @@ export const RECENT_PROPOSAL_WINDOW_MS =
 const STRICT_SQL_ISO_RE =
   /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:[ \t\n\r\v\f]*([Zz]|[+-](\d{2}):(\d{2})))?)?$/;
 
+const MIN_ISO_EPOCH_MS = (() => {
+  const dt = new Date(0);
+  dt.setUTCFullYear(0, 0, 1);
+  dt.setUTCHours(0, 0, 0, 0);
+  return dt.getTime();
+})();
+const MAX_ISO_EPOCH_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+
 /**
- * Strict ISO-8601 UTC/offset timestamp parser matching guarded SQLite `unixepoch(..., 'subsec')`
- * semantics down to the exact millisecond:
+ * Deterministic strict ISO-8601 UTC/offset timestamp parser shared across JS and SQLite
+ * (`meru_iso_ms` scalar UDF) with exact integer-millisecond precision:
  * - Accepts `YYYY-MM-DD`, `YYYY-MM-DD[T ]HH:MM[:SS[.fff...]][<ascii-ws>*(Z|z|±HH:MM)]`
  *   (after trimming ASCII whitespace `[ \t\n\r\v\f]`).
  * - Rejects non-ISO dates (`Sep 1 2026`, `2026/09/01`), bare numbers (`2099`), colon-less offsets
- *   (`+0800`), invalid calendar dates (`2026-02-31`, `2026-02-29`), hour `24`, and offsets `> ±14:59`.
- * - Treats timezone-less timestamps strictly as UTC (never local timezone), matching SQLite.
- * - Matches SQLite `parseHhMmSs` + `computeJD` millisecond rounding (`min(sec*1000+999, floor((sec+frac)*1000+0.5))`).
+ *   (`+0800`), invalid calendar dates (`2026-02-31`, `2026-02-29`), hour `24`, offsets `> ±14:59`,
+ *   and UTC-adjusted rollovers outside years `0000..9999`.
+ * - Treats timezone-less timestamps strictly as UTC (never local timezone).
+ * - Uses pure integer millisecond rounding (half-up on the 4th fractional digit, clamped at 999)
+ *   with zero float64 drift.
  */
 export function parseStrictSqlCompatibleIsoMs(
   raw: string | null | undefined,
@@ -48,19 +58,11 @@ export function parseStrictSqlCompatibleIsoMs(
     second = m[6] !== undefined ? Number(m[6]) : 0;
     if (hour > 23 || minute > 59 || second > 59) return null;
     if (m[7] !== undefined) {
-      // Match SQLite parseHhMmSs + computeJD bit-for-bit (cap frac digits to avoid Infinity)
-      const fracStr = m[7].slice(0, 15);
-      let r = 0;
-      let rScale = 1;
-      for (let i = 0; i < fracStr.length; i += 1) {
-        r = r * 10 + (fracStr.charCodeAt(i) - 48);
-        rScale *= 10;
-      }
-      const secMs = Math.min(
-        second * 1000 + 999,
-        Math.floor((second + r / rScale) * 1000 + 0.5),
-      );
-      ms = secMs - second * 1000;
+      // Pure integer half-up rounding to the millisecond, clamped to 999 (never rolls over second)
+      const frac = m[7];
+      const baseMs = Number(frac.slice(0, 3).padEnd(3, "0"));
+      const roundUp = frac.length >= 4 && frac.charCodeAt(3) >= 53;
+      ms = roundUp ? Math.min(999, baseMs + 1) : baseMs;
     }
     if (m[8] && m[8] !== "Z" && m[8] !== "z") {
       const sign = m[8][0] === "-" ? -1 : 1;
@@ -83,7 +85,14 @@ export function parseStrictSqlCompatibleIsoMs(
     return null;
   }
   const epochMs = dt.getTime() - tzOffsetMin * 60_000;
-  return Number.isFinite(epochMs) ? epochMs : null;
+  if (
+    !Number.isFinite(epochMs) ||
+    epochMs < MIN_ISO_EPOCH_MS ||
+    epochMs > MAX_ISO_EPOCH_MS
+  ) {
+    return null;
+  }
+  return epochMs === 0 ? 0 : epochMs;
 }
 
 /**

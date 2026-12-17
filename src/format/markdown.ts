@@ -9,8 +9,14 @@ import {
   formatLosslessShellArg,
   formatShellSafeArg,
   formatShellSafeObjectRef,
+  type AboutAliasResolutionItem,
 } from "../engine/refs.js";
+import type {
+  RelatedActiveEcho,
+  SuggestedObjectEcho,
+} from "../engine/surface-write.js";
 import { isUnfiledSearchHit } from "../engine/unfiled.js";
+import { matchesGuidanceDigest } from "../query/params.js";
 import { formatInactiveBadgesMarkdown } from "./inactive-badges.js";
 import type { DoctorReport } from "../engine/doctor.js";
 import {
@@ -51,11 +57,16 @@ import {
   type ShowResult,
   type ShowWindow,
   type TreeResult,
+  type UnlinkedBodyMentions,
   type WhoamiResult,
 } from "../types.js";
 
 const METHODOLOGY_IMPERATIVE_HINT =
   '若当前任务匹配以下任一触发条件，行动前先执行 `meru-mind show <id>` 或 `mind_show("<id>")` 读取完整步骤并遵循其完成定义';
+
+export interface GuidanceFormatOptions {
+  ifRulesChangedDigests?: readonly string[];
+}
 
 /**
  * Formats the self-contained imperative `规矩` guidance footer appended to `show <rec>`,
@@ -64,8 +75,9 @@ const METHODOLOGY_IMPERATIVE_HINT =
  */
 export function formatApplicableGuidanceFooter(
   guidance: ApplicableGuidance | null | undefined,
+  opts?: GuidanceFormatOptions,
 ): string | null {
-  if (!shouldRenderApplicableGuidanceFooter(guidance) || !guidance) return null;
+  if (!guidance) return null;
   if (guidance.status === "unavailable") {
     const retryTarget = guidance.retryRef ?? guidance.scopeLabel;
     return `> 规矩暂不可用（status=unavailable），请执行 \`meru-mind show ${formatShellSafeArg(retryTarget)}\` 复核生效硬规矩。`;
@@ -74,23 +86,89 @@ export function formatApplicableGuidanceFooter(
     return "> 规矩已按保密/撤回边界隐藏（status=withheld）。";
   }
 
-  const lines: string[] = [];
+  const ifRulesChangedDigests = opts?.ifRulesChangedDigests;
+  const hasIfRulesChanged = Boolean(
+    ifRulesChangedDigests && ifRulesChangedDigests.length > 0,
+  );
   const shortDigest = formatShortGuidanceDigest(guidance.digest);
+
+  const isZeroBindingComplete =
+    guidance.status === "complete" &&
+    guidance.bindingCount === 0 &&
+    (!guidance.omittedScopes || guidance.omittedScopes.length === 0);
+
+  const methodologyLine =
+    guidance.methodologies.length > 0
+      ? `> 方法论 ${guidance.methodologyCount}（${METHODOLOGY_IMPERATIVE_HINT}）: ${guidance.methodologies
+          .map((m) => `\`${m.id}\` ${m.title}`)
+          .join(" · ")}`
+      : null;
+
+  if (isZeroBindingComplete) {
+    if (!hasIfRulesChanged) {
+      if (guidance.methodologyCount === 0 && !methodologyLine) {
+        return null;
+      }
+      const lines: string[] = [
+        `> 规矩 ${guidance.scopeLabel} · 硬规矩 0${shortDigest ? ` · digest ${shortDigest}` : ""}`,
+      ];
+      if (methodologyLine) {
+        lines.push(methodologyLine);
+      }
+      return lines.join("\n");
+    }
+    if (matchesGuidanceDigest(ifRulesChangedDigests!, guidance.digest)) {
+      if (guidance.methodologyCount === 0 && !methodologyLine) {
+        return null;
+      }
+      const unchangedDigestPart = shortDigest
+        ? ` · digest ${shortDigest} (unchanged)`
+        : " (unchanged)";
+      const lines: string[] = [
+        `> 规矩 ${guidance.scopeLabel} · 硬规矩 0${unchangedDigestPart}`,
+      ];
+      if (methodologyLine) {
+        lines.push(methodologyLine);
+      }
+      return lines.join("\n");
+    }
+    const changedDigestPart = shortDigest
+      ? ` · digest ${shortDigest} (changed)`
+      : " (changed)";
+    const lines: string[] = [
+      `> 规矩 ${guidance.scopeLabel} · 硬规矩 0${changedDigestPart}`,
+    ];
+    if (methodologyLine) {
+      lines.push(methodologyLine);
+    }
+    return lines.join("\n");
+  }
+
+  const canFoldBinding =
+    hasIfRulesChanged &&
+    guidance.status === "complete" &&
+    (!guidance.omittedScopes || guidance.omittedScopes.length === 0) &&
+    guidance.bindingCount === guidance.binding.length &&
+    guidance.digest !== null &&
+    matchesGuidanceDigest(ifRulesChangedDigests!, guidance.digest);
+
+  const lines: string[] = [];
   const digestPart = shortDigest ? ` · digest ${shortDigest}` : "";
   const partialPart = guidance.status === "partial" ? " [partial]" : "";
-  lines.push(
-    `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart}${partialPart}`,
-  );
-  for (const r of guidance.binding) {
-    lines.push(`> - [rule] \`${r.id}\` ${r.title} (${r.sourceRef})`);
-  }
-  if (guidance.methodologies.length > 0) {
-    const methList = guidance.methodologies
-      .map((m) => `\`${m.id}\` ${m.title}`)
-      .join(" · ");
+  if (canFoldBinding) {
     lines.push(
-      `> 方法论 ${guidance.methodologyCount}（${METHODOLOGY_IMPERATIVE_HINT}）: ${methList}`,
+      `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart} · 未变，已折叠（去掉 --if-rules-changed 可展开）`,
     );
+  } else {
+    lines.push(
+      `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart}${partialPart}`,
+    );
+    for (const r of guidance.binding) {
+      lines.push(`> - [rule] \`${r.id}\` ${r.title} (${r.sourceRef})`);
+    }
+  }
+  if (methodologyLine) {
+    lines.push(methodologyLine);
   }
   if (
     guidance.status === "partial" &&
@@ -470,7 +548,10 @@ function formatLsEntryLine(item: LsEntry): string {
   return `- ${badge} \`${item.id}\` ${item.title}${ext}${statusTag} — ${item.realmPath} @ ${formatDateLabel(item.occurredAt)}${tags}${attBadge}${inactiveSuffix}`;
 }
 
-export function formatLsMarkdown(res: LsResult): string {
+export function formatLsMarkdown(
+  res: LsResult,
+  opts?: GuidanceFormatOptions,
+): string {
   const archivedTag = res.realmArchived ? " [archived]" : "";
   const modeTag = res.mode ? ` [${res.mode}]` : "";
   const lines: string[] = [
@@ -539,7 +620,10 @@ export function formatLsMarkdown(res: LsResult): string {
       lines.push(`- \`${df.ref}\` (v${df.version}, updated ${df.updatedAt})`);
     }
   }
-  const guidanceFooter = formatApplicableGuidanceFooter(res.applicableGuidance);
+  const guidanceFooter = formatApplicableGuidanceFooter(
+    res.applicableGuidance,
+    opts,
+  );
   if (guidanceFooter) {
     lines.push("", guidanceFooter);
   }
@@ -933,6 +1017,29 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
     }
   }
 
+  if (
+    brief.middleMind.mountedRealms &&
+    brief.middleMind.mountedRealms.length > 0
+  ) {
+    lines.push(
+      "",
+      `## Mounted Realms (${brief.middleMind.mountedRealms.length})`,
+      "Mounted realms are readable as listed; their rules are not inherited here.",
+    );
+    for (const m of brief.middleMind.mountedRealms) {
+      const scopesLabel = m.visibleScopes.join(", ");
+      const archivedSuffix = m.archived ? " [archived]" : "";
+      const isDriveOnly =
+        m.visibleScopes.length === 1 && m.visibleScopes[0] === "drive";
+      const inspectCmd = isDriveOnly
+        ? `meru-mind ls ${formatShellSafeArg(m.realmPath)} --only files`
+        : `meru-mind show ${formatShellSafeArg(m.realmPath)}`;
+      lines.push(
+        `- \`${m.realmPath}\` · ${scopesLabel}${archivedSuffix} · \`${inspectCmd}\``,
+      );
+    }
+  }
+
   // Spec 3.3: Move metadata (Generated / Buckets / Kinds) to footer
   const footerMeta: string[] = [`Generated: ${brief.generatedAt}`];
   if (brief.buckets) {
@@ -1315,20 +1422,35 @@ export function formatWriteMarkdown(
   data: unknown,
   applicableGuidance: ApplicableGuidance | null | undefined,
 ): string {
-  if (isPlainObjectRecord(applicableGuidance) && isPlainObjectRecord(data)) {
-    const record = data;
-    const projected: Record<string, unknown> = {};
-    for (const key of Object.keys(record)) {
-      if (key === "boundRules" || key === "applicableGuidance") {
-        continue;
-      }
-      Object.defineProperty(projected, key, {
-        value: record[key],
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+  if (!isPlainObjectRecord(data)) {
+    return formatGenericMarkdown(title, data);
+  }
+  const hasPlainGuidance = isPlainObjectRecord(applicableGuidance);
+  const hasUnlinkedBodyMentions =
+    Object.prototype.hasOwnProperty.call(data, "unlinkedBodyMentions") &&
+    data.unlinkedBodyMentions !== undefined;
+  if (!hasPlainGuidance && !hasUnlinkedBodyMentions) {
+    return formatGenericMarkdown(title, data);
+  }
+  const projected: Record<string, unknown> = {};
+  for (const key of Object.keys(data)) {
+    if (
+      hasPlainGuidance &&
+      (key === "boundRules" || key === "applicableGuidance")
+    ) {
+      continue;
     }
+    if (key === "unlinkedBodyMentions") {
+      continue;
+    }
+    Object.defineProperty(projected, key, {
+      value: data[key],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (hasPlainGuidance) {
     const hasGuidanceDigest =
       Object.prototype.hasOwnProperty.call(projected, "guidanceDigest") &&
       projected.guidanceDigest !== undefined;
@@ -1340,9 +1462,98 @@ export function formatWriteMarkdown(
         configurable: true,
       });
     }
-    return formatGenericMarkdown(title, projected);
   }
-  return formatGenericMarkdown(title, data);
+  return formatGenericMarkdown(title, projected);
+}
+
+export interface WriteResultMarkdownEcho {
+  applicableGuidance?: ApplicableGuidance | null;
+  resolvedViaAlias?: AboutAliasResolutionItem[];
+  suggestedObjects?: SuggestedObjectEcho[];
+  createObjectHint?: string;
+  proposalHint?: string;
+  unlinkedBodyMentions?: UnlinkedBodyMentions;
+  relatedActive?: RelatedActiveEcho[];
+}
+
+function formatUnlinkedBodyMentionsFooter(
+  mentions?: UnlinkedBodyMentions,
+): string {
+  if (!mentions || mentions.ids.length === 0) {
+    return "";
+  }
+  const idList = mentions.ids.map((id) => `\`${id}\``).join(", ");
+  const extraCount = Math.max(0, mentions.total - mentions.ids.length);
+  const morePart = extraCount > 0 ? ` (+${extraCount} more)` : "";
+  return (
+    `\n\nTip: body mentions ${idList}${morePart} that are NOT linked refs (text mentions are never auto-linked; IDs unverified).` +
+    `\n     Link causal/evidence refs with \`--because <id>\` (not \`--refs\`), or replace a prior conclusion with \`--supersedes <rec_id>\`.`
+  );
+}
+
+export function formatWriteResultMarkdown(params: {
+  title: string;
+  payloadOut: unknown;
+  echo: WriteResultMarkdownEcho;
+  ifRulesChangedDigests?: readonly string[];
+}): string {
+  const { title, payloadOut, echo, ifRulesChangedDigests } = params;
+  const baseMd = formatWriteMarkdown(
+    title,
+    payloadOut,
+    echo.applicableGuidance,
+  );
+  const aliasFooter =
+    echo.resolvedViaAlias && echo.resolvedViaAlias.length > 0
+      ? "\n\nResolved --about aliases:\n" +
+        echo.resolvedViaAlias
+          .map((a) => {
+            const via =
+              a.matchedBy === "alias" && a.matchedAlias
+                ? `alias "${a.matchedAlias}"`
+                : "normalized name";
+            const warn = a.inactive
+              ? ` ⚠ INACTIVE (${a.inactiveBadge ?? "inactive"})`
+              : "";
+            return `- \`${a.input}\` -> \`${a.canonicalRef}\` (via ${via})${warn}`;
+          })
+          .join("\n")
+      : "";
+  const renderedGuidance = formatApplicableGuidanceFooter(
+    echo.applicableGuidance,
+    ifRulesChangedDigests && ifRulesChangedDigests.length > 0
+      ? { ifRulesChangedDigests }
+      : undefined,
+  );
+  const ruleFooter = renderedGuidance ? `\n\n${renderedGuidance}` : "";
+  const suggestFooter =
+    echo.suggestedObjects && echo.suggestedObjects.length > 0
+      ? "\n\nUnfiled entry — suggested objects to link:\n" +
+        echo.suggestedObjects
+          .map((s) => `- \`${s.ref}\` (${s.matchedBy}) · \`${s.linkCommand}\``)
+          .join("\n")
+      : "";
+  const createHintFooter = echo.createObjectHint
+    ? `\n\nTip: no visible object matched that tag; create one with \`${echo.createObjectHint}\``
+    : "";
+  const proposalHintFooter = echo.proposalHint
+    ? `\n\nTip: ${echo.proposalHint}`
+    : "";
+  const unlinkedMentionsFooter = formatUnlinkedBodyMentionsFooter(
+    echo.unlinkedBodyMentions,
+  );
+  const relatedActive = echo.relatedActive ?? [];
+  const echoFooter =
+    relatedActive.length > 0
+      ? "\n\nRelated active entries (context only; if this supersedes one, re-run with `--supersedes <id>`):\n" +
+        relatedActive
+          .map(
+            (r) =>
+              `- [${r.kind}] \`${r.id}\` ${r.title} (${r.realmPath}${r.occurredAt ? ` @ ${r.occurredAt.slice(0, 10)}` : ""})`,
+          )
+          .join("\n")
+      : "";
+  return `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${proposalHintFooter}${unlinkedMentionsFooter}${echoFooter}`;
 }
 
 export function formatTokenListMarkdown(tokens: AuthTokenPublic[]): string {
@@ -1577,7 +1788,10 @@ function formatActivePeersBlock(activePeers?: ShowResult extends never ? never :
   ];
 }
 
-export function formatShowMarkdown(res: ShowResult): string {
+export function formatShowMarkdown(
+  res: ShowResult,
+  opts?: GuidanceFormatOptions,
+): string {
   if (res.refType === "realm") {
     const base = formatBriefMarkdown(res.brief);
     const peerLines = formatActivePeersBlock(res.activePeers);
@@ -1874,7 +2088,10 @@ export function formatShowMarkdown(res: ShowResult): string {
   const w = res.window;
   const isContinuation = w.start > 0 && w.around === undefined;
   const footer = formatShowWindowFooter(res.ref, w);
-  const guidanceFooter = formatApplicableGuidanceFooter(res.applicableGuidance);
+  const guidanceFooter = formatApplicableGuidanceFooter(
+    res.applicableGuidance,
+    opts,
+  );
   const inactiveSuffix = formatInactiveBadgesMarkdown(res.inactive);
   if (isContinuation) {
     const lines: string[] = [
@@ -1987,6 +2204,9 @@ function buildSearchNextPageCommand(
   if (res.until) {
     parts.push("--until", formatLosslessShellArg(res.until));
   }
+  if (res.sort === "recent") {
+    parts.push("--sort", "recent");
+  }
   if (res.history) {
     parts.push("--history");
   }
@@ -2003,6 +2223,25 @@ function buildSearchNextPageCommand(
 
 function formatCappedSearchFooter(res: SearchResult, fallbackWalkable: number): string {
   const walkable = res.walkableCount ?? fallbackWalkable;
+  if (res.sort === "recent") {
+    const lastItem =
+      res.items.length > 0 ? res.items[res.items.length - 1] : undefined;
+    const lastOccurredAt = lastItem?.occurredAt ?? null;
+    const narrowHint = lastOccurredAt
+      ? `narrow with --until ${formatShellSafeArg(lastOccurredAt)}, --in, --about, or --kind`
+      : "narrow with --in, --about, --kind, or --until <iso>";
+    const boundPart =
+      res.candidateBound === undefined
+        ? "additional unverified candidates may exist beyond the recency scan window"
+        : (() => {
+            const bound = Math.max(walkable, res.candidateBound);
+            const unverified = Math.max(0, bound - walkable);
+            return unverified > 0
+              ? `up to ${unverified} unverified candidate(s) beyond the recency scan window; candidate bound: ${bound}`
+              : `candidate bound: ${bound}; recency scan window reached`;
+          })();
+    return `Results capped on recency scan window at ${walkable} walkable match(es) (${boundPart}; undated entries may lie beyond the scan cap); ${narrowHint}.`;
+  }
   if (res.candidateBound === undefined) {
     return `Results capped at ${walkable} walkable match(es) (additional unverified candidates may exist beyond scan cap); narrow with --in, --about, or --kind.`;
   }
@@ -2014,10 +2253,14 @@ function formatCappedSearchFooter(res: SearchResult, fallbackWalkable: number): 
   return `Results capped at ${walkable} walkable match(es) (candidate bound: ${bound}); narrow with --in, --about, or --kind.`;
 }
 
-export function formatSearchMarkdown(res: SearchResult): string {
+export function formatSearchMarkdown(
+  res: SearchResult,
+  opts?: GuidanceFormatOptions,
+): string {
   const scopeParts: string[] = [];
   if (res.in) scopeParts.push(`in=\`${res.in}\``);
   if (res.about) scopeParts.push(`about=\`${res.about}\``);
+  if (res.sort === "recent") scopeParts.push("sort=recent");
   if (res.interpretedDates && res.interpretedDates.length > 0) {
     scopeParts.push(
       `dates=${res.interpretedDates.map((d) => `\`${d}\``).join(",")}`,
@@ -2150,6 +2393,7 @@ export function formatSearchMarkdown(res: SearchResult): string {
   }
   const searchGuidanceFooter = formatApplicableGuidanceFooter(
     res.applicableGuidance,
+    opts,
   );
   if (searchGuidanceFooter) {
     lines.push("", searchGuidanceFooter);

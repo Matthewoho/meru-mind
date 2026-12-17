@@ -1169,11 +1169,17 @@ export function filterVisibleChangeFrames<T extends FilterableChangeFrame>(param
   const seabedSet = new Set(seabedRealmIds);
   const driveSet = new Set(params.driveRealmIds ?? scope.readableDriveIds);
   const fullReadableLedgerSet = new Set(scope.readableLedgerIds);
+  const visibleRealmSet = new Set<string>([
+    ...scope.readableLedgerIds,
+    ...scope.readableSeabedIds,
+    ...scope.readableDriveIds,
+  ]);
 
-  // Batch preload referenced records, seabed entries, objects, and distillations (O(1) SQL queries)
+  // Batch preload referenced records, seabed entries, objects, distillations, and mounts (O(1) SQL queries)
   const checkEntryIds: string[] = [];
   const checkObjectIds: string[] = [];
   const checkDistIds: string[] = [];
+  let hasMountFrame = false;
   for (const entry of frames) {
     if (entry.entityType === "record" || entry.entityType === "seabed") {
       checkEntryIds.push(entry.entityId);
@@ -1193,6 +1199,8 @@ export function filterVisibleChangeFrames<T extends FilterableChangeFrame>(param
       checkObjectIds.push(entry.entityId);
     } else if (entry.entityType === "distillation") {
       checkDistIds.push(entry.entityId);
+    } else if (entry.entityType === "mount" && entry.op === "mount_realm") {
+      hasMountFrame = true;
     }
   }
 
@@ -1221,9 +1229,15 @@ export function filterVisibleChangeFrames<T extends FilterableChangeFrame>(param
       ? db.getDistillationsByIds(uniqueDistIds).map((d) => [d.id, d])
       : [],
   );
+  const mountsById = new Map(
+    hasMountFrame ? db.listMounts().map((m) => [m.id, m]) : [],
+  );
 
   const out: T[] = [];
   for (const entry of frames) {
+    if (entry.entityType === "token") {
+      continue;
+    }
     if (entry.realmId === "__org__") {
       if (!includeOrgLevel || entry.entityType !== "org") continue;
     } else if (entry.entityType === "seabed") {
@@ -1292,6 +1306,26 @@ export function filterVisibleChangeFrames<T extends FilterableChangeFrame>(param
         ) {
           continue;
         }
+      }
+    } else if (entry.entityType === "mount") {
+      if (!ledgerSet.has(entry.realmId)) continue;
+      let targetRealmId: string | null = null;
+      if (entry.op === "mount_realm") {
+        const mount = mountsById.get(entry.entityId);
+        if (mount && mount.viewerRealmId === entry.realmId) {
+          targetRealmId = mount.targetRealmId;
+        }
+      } else if (entry.op === "unmount_realm") {
+        const prefix = `${entry.realmId}->`;
+        if (
+          entry.entityId.startsWith(prefix) &&
+          entry.entityId.length > prefix.length
+        ) {
+          targetRealmId = entry.entityId.slice(prefix.length);
+        }
+      }
+      if (!targetRealmId || !visibleRealmSet.has(targetRealmId)) {
+        continue;
       }
     } else if (!ledgerSet.has(entry.realmId)) {
       continue;

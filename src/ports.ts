@@ -81,6 +81,37 @@ export interface UnifiedFtsSearchResult {
   seabedCount: number;
 }
 
+export interface FtsRecentSearchParams {
+  ftsExpression?: string;
+  ledgerRealmIds: string[];
+  seabedRealmIds: string[];
+  includeSuperseded: boolean;
+  recordKinds?: RecordKind[];
+  seabedKinds?: SeabedKind[];
+  authorId?: string;
+  thingId?: string;
+  since?: string;
+  until?: string;
+  dateWindows?: DateWindowSpec[];
+  allowedEntryIds?: string[];
+  limit: number;
+}
+
+export interface FtsRecentMatch {
+  itemId: string;
+  sourceType: "record" | "seabed" | "distillation";
+  realmId: string;
+  status: string;
+  rank: number;
+  occurredAt: string | null;
+  createdAt: string | null;
+}
+
+export interface FtsRecentSearchResult {
+  rows: FtsRecentMatch[];
+  total: number;
+}
+
 export interface DateWindowQueryParams {
   dateWindows: DateWindowSpec[];
   ledgerRealmIds: string[];
@@ -191,6 +222,12 @@ export interface DbPort {
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
   getTopologyVersion(): number;
+  getVisibleTopologyVersion(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    driveRealmIds: string[];
+  }): number;
   bumpTopologyVersion(orgId?: string): number;
   vacuumInto(destPath: string): void;
   onChangeCommitted(listener: (events: ChangeCommittedEvent[]) => void): () => void;
@@ -657,6 +694,7 @@ export interface DbPort {
     orgId: string;
     ledgerRealmIds: string[];
     seabedRealmIds: string[];
+    driveRealmIds?: string[];
     includeSecret?: boolean;
   }): number;
   getChangeLogSeqForEntity(entityType: string, entityId: string): number | null;
@@ -669,6 +707,9 @@ export interface DbPort {
   countChangeLogSince(params: {
     orgId: string;
     realmIds: string[];
+    ledgerRealmIds?: string[];
+    seabedRealmIds?: string[];
+    driveRealmIds?: string[];
     sinceSeq: number;
     generation: number;
     includeSecret?: boolean;
@@ -698,6 +739,7 @@ export interface DbPort {
     includeSecret?: boolean;
     filterRealmIds?: string[];
     aboutFilter?: ChangeLogAboutFilter;
+    topologyVersion?: number;
   }): { generation: number; topologyVersion: number; frames: PumpChangeFrame[] };
   resetChangeLog(): { generation: number; clearedCount: number };
 
@@ -850,6 +892,7 @@ export interface DbPort {
     includeSuperseded: boolean;
   }): number;
   searchFtsUnified(params: UnifiedFtsSearchParams): UnifiedFtsSearchResult;
+  searchFtsRecent(params: FtsRecentSearchParams): FtsRecentSearchResult;
   matchFtsTexts?(
     ftsExpression: string,
     normalizedTexts: readonly string[],

@@ -10,6 +10,10 @@ import {
   normalizeAlias,
 } from "../format/inactive-badges.js";
 import { extractReadableText } from "../format/snippet.js";
+import {
+  extractUnlinkedBodyMentions,
+  validateStrictOccurredAt,
+} from "../query/params.js";
 import type { DbPort } from "../ports.js";
 import {
   isObjectInactive,
@@ -28,6 +32,7 @@ import {
   type RecordKind,
   type Sensitivity,
   type TokenWriteScope,
+  type UnlinkedBodyMentions,
   type WriteRouteSource,
 } from "../types.js";
 import {
@@ -146,6 +151,7 @@ export interface WriteEchoResult {
   suggestedObjects?: SuggestedObjectEcho[];
   suggestionsSkipped?: boolean;
   createObjectHint?: string;
+  unlinkedBodyMentions?: UnlinkedBodyMentions;
 }
 
 export const MAX_WRITE_ECHO_VISIBLE_ALIASES = 5000;
@@ -181,7 +187,7 @@ export function parseOccurredAtFlag(
   ) {
     return null;
   }
-  return trimmed;
+  return validateStrictOccurredAt(trimmed);
 }
 
 /**
@@ -790,6 +796,7 @@ export async function writeEverydayConclusion(
   if (!body) {
     throw new MindError("INVALID_INPUT", "Record body cannot be empty");
   }
+  const validatedOccurredAt = validateStrictOccurredAt(params.occurredAt);
 
   const normalizedAttachments = validateAttachmentInputs(params.attachments);
   if (normalizedAttachments.length > 0 && sensitivity === "secret") {
@@ -828,7 +835,7 @@ export async function writeEverydayConclusion(
     sensitivity,
     supersedes: params.supersedes,
     because: params.because,
-    occurredAt: params.occurredAt,
+    occurredAt: validatedOccurredAt,
     idempotencyKey: explicitIdemKey,
     strictAbout: params.retryStrictAbout,
     localActor: params.retryLocalActor,
@@ -880,13 +887,13 @@ export async function writeEverydayConclusion(
   if (!idempotencyKey) {
     const nowIso = (params.now ?? new Date()).toISOString();
     const timeSlot =
-      params.occurredAt === undefined
+      validatedOccurredAt === undefined
         ? normalizedAttachments.length > 0
           ? "attachments-stable"
           : `bucket:${nowIso.slice(0, 16)}`
-        : params.occurredAt === null
+        : validatedOccurredAt === null
           ? "null"
-          : params.occurredAt.trim();
+          : validatedOccurredAt;
 
     const baseHash = computePayloadHash({
       orgId: targetRealm.orgId,
@@ -994,7 +1001,7 @@ export async function writeEverydayConclusion(
     retryIdempotencyKey: explicitIdemKey,
     retryLocalActor: params.retryLocalActor,
     supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
-    occurredAt: params.occurredAt,
+    occurredAt: validatedOccurredAt,
     originSessionId: params.originSessionId,
     sensitivity,
     idempotencyKey,
@@ -2115,6 +2122,15 @@ export async function buildWriteEcho(params: {
     };
   }
 
+  const bodyText =
+    typeof newRecord.payload.body === "string" ? newRecord.payload.body : "";
+  const unlinkedBodyMentions = extractUnlinkedBodyMentions(bodyText, {
+    refs: newRecord.refs,
+    supersedesIds: newRecord.supersedesIds,
+    supersedesId: newRecord.supersedesId,
+    selfId: newRecord.id,
+  });
+
   const relatedProposals =
     isAllowedSupersedeKind(newRecord.kind, "proposal")
       ? relatedActive.filter(
@@ -2341,5 +2357,6 @@ export async function buildWriteEcho(params: {
       : {}),
     ...(suggestionsSkipped ? { suggestionsSkipped: true } : {}),
     ...(createObjectHint ? { createObjectHint } : {}),
+    ...(unlinkedBodyMentions ? { unlinkedBodyMentions } : {}),
   };
 }

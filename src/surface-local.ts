@@ -62,6 +62,7 @@ import {
   isRuleSubtypeMethodology,
   ruleSubtypeToExtKind,
 } from "./rule-semantics.js";
+import { validateStrictOccurredAt } from "./query/params.js";
 import { computeRuleBudgetForRealm } from "./engine/object-rules.js";
 import {
   assertValidRuleWriteContent,
@@ -357,6 +358,7 @@ export class LocalMindSurface implements MindSurface {
       orgId: this.principal.orgId,
       ledgerRealmIds: scope.readableLedgerIds,
       seabedRealmIds: scope.readableSeabedIds,
+      driveRealmIds: scope.readableDriveIds,
       includeSecret: false,
     });
     if (seq > this.lastReadSeq) {
@@ -553,6 +555,7 @@ export class LocalMindSurface implements MindSurface {
       kind: params.kind,
       since: params.since,
       until: params.until,
+      sort: params.sort,
       history: params.history,
       includeDescendantSeabed,
       limit: params.limit,
@@ -661,9 +664,10 @@ export class LocalMindSurface implements MindSurface {
       }
     }
 
-    // Validate idempotencyKey characters (no NUL bytes or lone surrogates) strictly AFTER
+    // Validate idempotencyKey characters (no NUL bytes or lone surrogates) and occurredAt strictly AFTER
     // explicit `--in` write-permission check and BEFORE any repair hints or routing side effects.
     assertValidIdempotencyKeyChars(params.idempotencyKey);
+    const validatedOccurredAt = validateStrictOccurredAt(params.occurredAt);
 
     // Strictly validate untrusted defaultAboutHint shape (S18); NEVER read process env/cwd here (S6).
     // Runs strictly AFTER explicit `--in` write-permission check so read-only mounts fail with `forbidden`
@@ -699,7 +703,7 @@ export class LocalMindSurface implements MindSurface {
       sensitivity: params.sensitivity,
       supersedes: params.supersedes,
       because: params.because,
-      occurredAt: params.occurredAt,
+      occurredAt: validatedOccurredAt,
       idempotencyKey: params.idempotencyKey?.trim() || undefined,
       strictAbout: retryStrictAbout,
       about: aboutRes.effectiveAbout,
@@ -859,7 +863,7 @@ export class LocalMindSurface implements MindSurface {
       aboutExplicitNone,
       supersedes: params.supersedes,
       because: params.because,
-      occurredAt: params.occurredAt,
+      occurredAt: validatedOccurredAt,
       originSessionId: params.originSessionId,
       sensitivity: params.sensitivity,
       explicitIdempotencyKey: params.idempotencyKey,
@@ -883,6 +887,7 @@ export class LocalMindSurface implements MindSurface {
       orgId: ctx.org.id,
       ledgerRealmIds: refreshedScope.readableLedgerIds,
       seabedRealmIds: refreshedScope.readableSeabedIds,
+      driveRealmIds: refreshedScope.readableDriveIds,
       includeSecret: false,
     });
     if (seqAfter > this.lastReadSeq) {
@@ -917,6 +922,9 @@ export class LocalMindSurface implements MindSurface {
       ...(echo.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
       ...(echo.createObjectHint
         ? { createObjectHint: echo.createObjectHint }
+        : {}),
+      ...(echo.unlinkedBodyMentions
+        ? { unlinkedBodyMentions: echo.unlinkedBodyMentions }
         : {}),
     };
   }
@@ -958,6 +966,7 @@ export class LocalMindSurface implements MindSurface {
       );
     }
     assertValidIdempotencyKeyChars(params.idempotencyKey);
+    const validatedOccurredAt = validateStrictOccurredAt(params.occurredAt);
 
     const normalizedAttachments = validateAttachmentInputs(params.attachments);
     if (normalizedAttachments.length > 0 && params.sensitivity === "secret") {
@@ -1019,7 +1028,7 @@ export class LocalMindSurface implements MindSurface {
       sensitivity: params.sensitivity,
       topicId: params.topicId?.trim() || undefined,
       sourceRef: params.sourceRef?.trim() || undefined,
-      occurredAt: params.occurredAt,
+      occurredAt: validatedOccurredAt,
       idempotencyKey: params.idempotencyKey?.trim() || undefined,
       strictAbout: retryStrictAbout,
       about: explicitAbout,
@@ -1116,7 +1125,7 @@ export class LocalMindSurface implements MindSurface {
       sourceRef: params.sourceRef,
       ...(objectIds && objectIds.length > 0 ? { objectIds } : {}),
       ...(resourceTags && resourceTags.length > 0 ? { resourceTags } : {}),
-      occurredAt: params.occurredAt,
+      occurredAt: validatedOccurredAt,
       originSessionId: params.originSessionId,
       sensitivity: params.sensitivity,
       idempotencyKey: params.idempotencyKey,

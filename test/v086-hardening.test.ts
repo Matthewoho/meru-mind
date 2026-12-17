@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
-import { strictIsoUnixEpochSql } from "../src/adapters/sqlite-db.js";
+import { registerMeruIsoMsFunction } from "../src/adapters/sqlite-db.js";
 import {
   buildSnippet,
   computeHighlightRanges,
@@ -1323,11 +1323,12 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
   it("7. Exhaustive JS-vs-SQLite ISO-8601 fuzz matrix: 0 mismatches and 0ms drift across lowercase z, tz whitespace, sub-ms rounding, rollovers & non-ISO inputs", () => {
     const memDb = new DatabaseSync(":memory:");
     try {
+      registerMeruIsoMsFunction(memDb);
       const stmt = memDb.prepare(
-        `WITH v(x) AS (SELECT ?) SELECT ${strictIsoUnixEpochSql("v.x")} AS ts FROM v`,
+        `WITH v(x) AS (SELECT ?) SELECT meru_iso_ms(v.x) AS ts FROM v`,
       );
 
-      // Direct spot checks for the R2 60k-fuzz findings
+      // Direct spot checks for sub-ms rounding, whitespace, long fractions, and year-9999 UTC rollover
       const spotCases = [
         "2026-10-16T20:02:02z",
         "2026-10-16T20:02:02 Z",
@@ -1338,13 +1339,16 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
         "2026-10-16T20:02:02.1239Z",
         "2026-10-16T20:02:02.0035Z",
         "2026-10-16T20:02:02.9999Z",
+        "2026-12-17T00:00:01.0004999999999999Z",
+        "9999-12-31T23:59:59-01:00",
+        "0000-01-01T00:00:00+01:00",
         "2026-10-16T20:02:02\u000b",
         "2026-10-16T20:02:02\f",
         "2026-10-16t20:02:02Z",
       ];
       for (const c of spotCases) {
         const sqlRow = stmt.get(c) as { ts: number | null };
-        const sqlMs = sqlRow.ts === null ? null : Math.round(sqlRow.ts * 1000);
+        const sqlMs = sqlRow.ts === null ? null : Number(sqlRow.ts);
         const jsMs = parseStrictSqlCompatibleIsoMs(c);
         expect(jsMs, `spot parity mismatch on ${JSON.stringify(c)}`).toBe(sqlMs);
       }
@@ -1418,7 +1422,7 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
                 const candidate = `${pre}${d}${sep}${tm}${tzSp}${tz}${post}`;
                 checked += 1;
                 const sqlRow = stmt.get(candidate) as { ts: number | null };
-                const sqlMs = sqlRow.ts === null ? null : Math.round(sqlRow.ts * 1000);
+                const sqlMs = sqlRow.ts === null ? null : Number(sqlRow.ts);
                 const jsMs = parseStrictSqlCompatibleIsoMs(candidate);
                 if (sqlMs !== jsMs && mismatches.length < 10) {
                   mismatches.push({ s: candidate, sqlMs, jsMs });

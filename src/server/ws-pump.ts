@@ -4,7 +4,8 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { buildContentCspHeader } from "../engine/attachments.js";
 import type { DbPort } from "../ports.js";
-import type { Principal } from "../types.js";
+import { parseNonNegativeSafeInt } from "../query/params.js";
+import { MindError, type Principal } from "../types.js";
 import { ChangeWakeBus, MindPump } from "./pump.js";
 import { isPrincipalTokenActive } from "./tokens.js";
 
@@ -510,20 +511,67 @@ export function attachPumpWebSocketServer(
         return;
       }
       if (obj.type === "hello") {
-        if (typeof obj.sinceSeq === "number" && Number.isFinite(obj.sinceSeq)) {
-          cursorSeq = Math.max(0, Math.floor(obj.sinceSeq));
+        let parsedSinceSeq = 0;
+        let parsedGen: number | undefined;
+        try {
+          if (obj.sinceSeq !== undefined) {
+            parsedSinceSeq = parseNonNegativeSafeInt(
+              "sinceSeq",
+              obj.sinceSeq as number,
+            );
+          }
+          if (obj.generation !== undefined) {
+            parsedGen = parseNonNegativeSafeInt(
+              "generation",
+              obj.generation as number,
+            );
+          }
+        } catch (err) {
+          const reason =
+            err instanceof MindError
+              ? err.message
+              : "Invalid hello sequence parameters";
+          if (!socket.destroyed && socket.writable) {
+            try {
+              socket.write(
+                encodeWsFrame(
+                  0x1,
+                  Buffer.from(
+                    JSON.stringify({
+                      type: "error",
+                      error: "invalid_input",
+                      message: reason,
+                    }),
+                    "utf8",
+                  ),
+                ),
+              );
+            } catch {
+              // fall through to close
+            }
+          }
+          sendClose(socket, 1008, reason);
+          cleanup();
+          return;
         }
-        if (
-          typeof obj.generation === "number" &&
-          Number.isFinite(obj.generation)
-        ) {
-          clientGen = Math.floor(obj.generation);
-        }
+        cursorSeq = parsedSinceSeq;
+        clientGen = parsedGen;
         helloReceived = true;
-        const { welcomeTopoVer, welcomeGen } = options.db.readTransaction(() => ({
-          welcomeTopoVer: options.db.getTopologyVersion(),
-          welcomeGen: options.db.getChangeLogGeneration(),
-        }));
+        let welcomeTopoVer: number;
+        let welcomeGen: number;
+        try {
+          const state = pump.getVisibleTopologyState(false);
+          welcomeTopoVer = state.topologyVersion;
+          welcomeGen = state.generation;
+        } catch (err) {
+          if (err instanceof MindError && err.code === "ACCESS_DENIED") {
+            sendClose(socket, 4001, "Token revoked");
+          } else {
+            sendClose(socket, 1011, "Pump error");
+          }
+          cleanup();
+          return;
+        }
         lastSentTopologyVersion = welcomeTopoVer;
         void sendJsonFrame({
           type: "welcome",

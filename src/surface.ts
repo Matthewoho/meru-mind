@@ -53,11 +53,13 @@ import type {
   SeabedEntry,
   SeabedKind,
   SearchResult,
+  SearchSort,
   Sensitivity,
   ShowResult,
   ShowSupersedeChainResult,
   TokenWriteScope,
   TreeResult,
+  UnlinkedBodyMentions,
   UploadTicketResult,
   VerifyImportInput,
   VerifyImportResult,
@@ -113,6 +115,7 @@ export interface SurfaceSearchParams {
   kind?: string;
   since?: string;
   until?: string;
+  sort?: SearchSort;
   history?: boolean;
   includeDescendantSeabed?: boolean;
   limit?: number;
@@ -176,6 +179,7 @@ export interface SurfaceWriteResult {
   suggestedObjects?: SuggestedObjectEcho[];
   suggestionsSkipped?: boolean;
   createObjectHint?: string;
+  unlinkedBodyMentions?: UnlinkedBodyMentions;
 }
 
 export interface SurfaceRawAddInput {

@@ -1,8 +1,17 @@
 import fs from "node:fs";
 import readline from "node:readline/promises";
 import { parseOccurredAtFlag } from "./engine/surface-write.js";
-import { formatWriteMarkdown } from "./format/markdown.js";
+import {
+  assertAllowedEverydayFlags,
+  isEverydayVerb,
+} from "./cli-flags.js";
+import { formatWriteResultMarkdown } from "./format/markdown.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
+import {
+  formatChangesSinceError,
+  parseStrictInt,
+  validateIfRulesChangedDigests,
+} from "./query/params.js";
 import {
   prepareAttachmentOutputPath,
   prepareCliAttachments,
@@ -15,7 +24,6 @@ import {
   formatChangesMarkdown,
   formatDoctorMarkdown,
   formatGenericMarkdown,
-  formatApplicableGuidanceFooter,
   formatImportBatchMarkdown,
   formatImportVerifyMarkdown,
   formatLosslessShellArg,
@@ -54,6 +62,7 @@ import {
   type ObjectState,
   type OrgPolicy,
   type SeabedKind,
+  type SearchSort,
   type Sensitivity,
   type TokenWriteScope,
   type VerifyImportResult,
@@ -106,31 +115,140 @@ function multi(multiFlags: Record<string, string[]>, key: string): string[] {
 function intFlag(
   flags: Record<string, string | boolean>,
   key: string,
-  options?: { min?: number },
+  options?: { min?: number; max?: number },
 ): number | undefined {
-  const raw = str(flags, key);
+  const raw = flags[key];
   if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (!/^-?\d+$/.test(trimmed)) {
+  if (typeof raw !== "string") {
     throw new MindError(
       "INVALID_INPUT",
-      `Flag --${key} must be an integer, got "${raw}"`,
+      `Flag --${key} must be an integer, got ${String(raw)}`,
     );
   }
-  const n = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(n)) {
+  return parseStrictInt(`Flag --${key}`, raw, options);
+}
+
+function parseDepthFlag(
+  flags: Record<string, string | boolean>,
+): number | "all" | undefined {
+  const raw = flags["depth"];
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
     throw new MindError(
       "INVALID_INPUT",
-      `Flag --${key} must be a finite safe integer, got "${raw}"`,
+      'Flag --depth / -L must be a non-negative integer or "all"',
     );
   }
-  if (options?.min !== undefined && n < options.min) {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "all") return "all";
+  try {
+    return parseStrictInt("Flag --depth / -L", raw, { min: 0 });
+  } catch {
     throw new MindError(
       "INVALID_INPUT",
-      `Flag --${key} must be >= ${options.min}, got ${n}`,
+      `Flag --depth / -L must be a non-negative integer or "all", got "${raw}"`,
     );
   }
-  return n;
+}
+
+function parseIfRulesChangedFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+): string[] {
+  const hasFlag = "if-rules-changed" in flags;
+  const rawMulti = multiFlags["if-rules-changed"];
+  if (!hasFlag && (!rawMulti || rawMulti.length === 0)) {
+    return [];
+  }
+  if (hasFlag && typeof flags["if-rules-changed"] === "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Flag --if-rules-changed requires a digest value (g1:<12-hex> or g1:<64-hex>)",
+      {
+        try: "Copy the g1:<12-hex> digest from a guidance footer or the g1:<64-hex> guidanceDigest from write output",
+      },
+    );
+  }
+  const raws =
+    rawMulti && rawMulti.length > 0
+      ? rawMulti.slice()
+      : typeof flags["if-rules-changed"] === "string"
+        ? [flags["if-rules-changed"]]
+        : [];
+  if (raws.length === 0) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Flag --if-rules-changed requires a digest value (g1:<12-hex> or g1:<64-hex>)",
+      {
+        try: "Copy the g1:<12-hex> digest from a guidance footer or the g1:<64-hex> guidanceDigest from write output",
+      },
+    );
+  }
+  return validateIfRulesChangedDigests(raws);
+}
+
+function parseChangesSinceFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+  opts: { inRef?: string; aboutRef?: string },
+): number {
+  const rawList = multiFlags["since"];
+  if (rawList && rawList.length > 1) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --since cannot be repeated on "changes" (got ${rawList.length} values)`,
+      { try: "meru-mind changes --since 0" },
+    );
+  }
+  if ("since" in flags && typeof flags["since"] === "boolean") {
+    throw formatChangesSinceError("", {
+      inRef: opts.inRef,
+      aboutRef: opts.aboutRef,
+      surface: "cli",
+    });
+  }
+  const raw =
+    rawList && rawList.length === 1 ? rawList[0] : str(flags, "since");
+  if (raw === undefined) return 0;
+  try {
+    return parseStrictInt("since", raw, { min: 0 });
+  } catch {
+    throw formatChangesSinceError(raw, {
+      inRef: opts.inRef,
+      aboutRef: opts.aboutRef,
+      surface: "cli",
+    });
+  }
+}
+
+function parseSearchSortFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+): SearchSort | undefined {
+  const rawList = multiFlags["sort"];
+  if (rawList && rawList.length > 1) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --sort cannot be repeated on "search" (got ${rawList.length} values)`,
+      { try: 'meru-mind search "<query>" --sort recent' },
+    );
+  }
+  if ("sort" in flags && typeof flags["sort"] === "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Flag --sort requires a value ("relevance" or "recent")',
+      { try: 'meru-mind search "<query>" --sort recent' },
+    );
+  }
+  const raw =
+    rawList && rawList.length === 1 ? rawList[0] : str(flags, "sort");
+  if (raw === undefined) return undefined;
+  if (raw === "relevance" || raw === "recent") return raw;
+  throw new MindError(
+    "INVALID_INPUT",
+    `Invalid --sort value "${raw}". Allowed values: relevance, recent`,
+    { try: 'meru-mind search "<query>" --sort recent' },
+  );
 }
 
 /**
@@ -154,6 +272,51 @@ export async function runRemoteCliCommand(
   }
 
   const [cmd, sub, third, fourth] = positionals;
+  let ifRulesChangedDigests: string[] = [];
+  let treeDepth: number | "all" | undefined;
+  let treeLimit: number | undefined;
+  let lsLimit: number | undefined;
+  let showChars: number | undefined;
+  let showContext: number | undefined;
+  let searchSort: SearchSort | undefined;
+  let searchLimit: number | undefined;
+  let changesSinceSeq = 0;
+  let changesGeneration: number | undefined;
+  let changesLimit: number | undefined;
+  let changesWait: number | undefined;
+  if (isEverydayVerb(cmd)) {
+    assertAllowedEverydayFlags(cmd, flags, "remote", { positionalRef: sub });
+    if (
+      cmd === "ls" ||
+      cmd === "show" ||
+      cmd === "search" ||
+      cmd === "write"
+    ) {
+      ifRulesChangedDigests = parseIfRulesChangedFlag(flags, multiFlags);
+    }
+    if (cmd === "tree") {
+      treeDepth = parseDepthFlag(flags);
+      treeLimit = intFlag(flags, "limit", { min: 1 });
+    } else if (cmd === "ls") {
+      lsLimit = intFlag(flags, "limit", { min: 1 });
+    } else if (cmd === "show") {
+      showChars = intFlag(flags, "chars", { min: 1 });
+      showContext = intFlag(flags, "context", { min: 0 });
+    } else if (cmd === "search") {
+      searchSort = parseSearchSortFlag(flags, multiFlags);
+      searchLimit = intFlag(flags, "limit", { min: 1 });
+    } else if (cmd === "changes") {
+      changesSinceSeq = parseChangesSinceFlag(flags, multiFlags, {
+        inRef: str(flags, "in") ?? sub,
+        aboutRef: str(flags, "about"),
+      });
+      changesGeneration = intFlag(flags, "generation", { min: 0 });
+      changesLimit = intFlag(flags, "limit", { min: 1 });
+      changesWait = intFlag(flags, "wait", { min: 0 });
+    }
+  }
+  const guidanceOpts =
+    ifRulesChangedDigests.length > 0 ? { ifRulesChangedDigests } : undefined;
   if (cmd === "object" && sub === "create") {
     validateObjectCreateBaseInputs({
       kind: reqStr(flags, "kind", "object create"),
@@ -177,18 +340,11 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "tree") {
-      const depthRaw = str(flags, "depth");
-      const depth: number | "all" | undefined =
-        depthRaw === undefined
-          ? undefined
-          : depthRaw.toLowerCase() === "all"
-            ? "all"
-            : Number.parseInt(depthRaw, 10);
       const res = await surface.tree({
         ref: sub,
-        depth,
+        depth: treeDepth,
         includeObjects: bool(flags, "no-objects") ? false : true,
-        limit: intFlag(flags, "limit"),
+        limit: treeLimit,
       });
       output(res, formatTreeMarkdown(res));
       return;
@@ -221,10 +377,10 @@ export async function runRemoteCliCommand(
         until: str(flags, "until"),
         history: bool(flags, "history"),
         includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
-        limit: intFlag(flags, "limit"),
+        limit: lsLimit,
         cursor: str(flags, "cursor"),
       });
-      output(res, formatLsMarkdown(res));
+      output(res, formatLsMarkdown(res, guidanceOpts));
       return;
     }
 
@@ -285,13 +441,13 @@ export async function runRemoteCliCommand(
         with: rawWith && rawWith.length > 0 ? rawWith : undefined,
         around: str(flags, "around"),
         cursor: str(flags, "cursor"),
-        chars: intFlag(flags, "chars"),
+        chars: showChars,
         full: bool(flags, "full"),
         history: bool(flags, "history"),
-        context: intFlag(flags, "context"),
+        context: showContext,
         includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
       });
-      output(res, formatShowMarkdown(res));
+      output(res, formatShowMarkdown(res, guidanceOpts));
       return;
     }
 
@@ -307,24 +463,25 @@ export async function runRemoteCliCommand(
         kind: str(flags, "kind"),
         since: str(flags, "since"),
         until: str(flags, "until"),
+        sort: searchSort,
         history: bool(flags, "history"),
         includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
-        limit: intFlag(flags, "limit"),
+        limit: searchLimit,
         cursor: str(flags, "cursor"),
       });
-      output(res, formatSearchMarkdown(res));
+      output(res, formatSearchMarkdown(res, guidanceOpts));
       return;
     }
 
     if (cmd === "changes") {
       const res = await surface.changes({
-        sinceSeq: intFlag(flags, "since", { min: 0 }) ?? 0,
-        generation: intFlag(flags, "generation", { min: 0 }),
+        sinceSeq: changesSinceSeq,
+        generation: changesGeneration,
         in: str(flags, "in") ?? sub,
         about: str(flags, "about"),
-        limit: intFlag(flags, "limit", { min: 1 }),
+        limit: changesLimit,
         includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
-        waitSeconds: intFlag(flags, "wait", { min: 0 }),
+        waitSeconds: changesWait,
       });
       output(res, formatChangesMarkdown(res));
       return;
@@ -379,65 +536,50 @@ export async function runRemoteCliCommand(
           ? { attachments: uploadedAttachments }
           : {}),
       });
-      const aliasFooter =
-        res.resolvedViaAlias && res.resolvedViaAlias.length > 0
-          ? "\n\nResolved --about aliases:\n" +
-            res.resolvedViaAlias
-              .map((a) => {
-                const via =
-                  a.matchedBy === "alias" && a.matchedAlias
-                    ? `alias "${a.matchedAlias}"`
-                    : "normalized name";
-                const warn = a.inactive
-                  ? ` ⚠ INACTIVE (${a.inactiveBadge ?? "inactive"})`
-                  : "";
-                return `- \`${a.input}\` -> \`${a.canonicalRef}\` (via ${via})${warn}`;
-              })
-              .join("\n")
-          : "";
-      const proposalHintFooter = res.proposalHint
-        ? `\n\nTip: ${res.proposalHint}`
-        : "";
-      const renderedGuidance = formatApplicableGuidanceFooter(
-        res.applicableGuidance,
-      );
-      const guidanceFooter = renderedGuidance ? `\n\n${renderedGuidance}` : "";
+      const payloadOut = {
+        ...res.record,
+        ...(res.realmPath ? { realmPath: res.realmPath } : {}),
+        routedBy: res.routedBy,
+        aboutSource: res.aboutSource,
+        ...(res.ignoredDefaultAbout
+          ? { ignoredDefaultAbout: res.ignoredDefaultAbout }
+          : {}),
+        ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
+        ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
+        ...(res.boundRules ? { boundRules: res.boundRules } : {}),
+        ...(res.applicableGuidance
+          ? { applicableGuidance: res.applicableGuidance }
+          : {}),
+        ...(res.guidanceDigest !== undefined
+          ? { guidanceDigest: res.guidanceDigest }
+          : {}),
+        ...(res.resolvedViaAlias
+          ? { resolvedViaAlias: res.resolvedViaAlias }
+          : {}),
+        ...(res.collisionHints ? { collisionHints: res.collisionHints } : {}),
+        ...(res.unfiled ? { unfiled: true } : {}),
+        ...(res.suggestedObjects
+          ? { suggestedObjects: res.suggestedObjects }
+          : {}),
+        ...(res.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
+        ...(res.createObjectHint
+          ? { createObjectHint: res.createObjectHint }
+          : {}),
+        ...(res.unlinkedBodyMentions
+          ? { unlinkedBodyMentions: res.unlinkedBodyMentions }
+          : {}),
+      };
+      const title = res.realmPath
+        ? `Written [${res.record.kind}] -> \`${res.realmPath}\` (routed: ${res.routedBy})`
+        : `Written [${res.record.kind}] (routed: ${res.routedBy})`;
       output(
-        {
-          ...res.record,
-          ...(res.realmPath ? { realmPath: res.realmPath } : {}),
-          routedBy: res.routedBy,
-          aboutSource: res.aboutSource,
-          ...(res.ignoredDefaultAbout
-            ? { ignoredDefaultAbout: res.ignoredDefaultAbout }
-            : {}),
-          ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
-          ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
-          ...(res.boundRules ? { boundRules: res.boundRules } : {}),
-          ...(res.applicableGuidance
-            ? { applicableGuidance: res.applicableGuidance }
-            : {}),
-          ...(res.guidanceDigest !== undefined
-            ? { guidanceDigest: res.guidanceDigest }
-            : {}),
-          ...(res.resolvedViaAlias
-            ? { resolvedViaAlias: res.resolvedViaAlias }
-            : {}),
-          ...(res.collisionHints ? { collisionHints: res.collisionHints } : {}),
-          ...(res.unfiled ? { unfiled: true } : {}),
-          ...(res.suggestedObjects
-            ? { suggestedObjects: res.suggestedObjects }
-            : {}),
-          ...(res.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
-          ...(res.createObjectHint
-            ? { createObjectHint: res.createObjectHint }
-            : {}),
-        },
-        `${formatWriteMarkdown(
-          `Written [${res.record.kind}] (routed: ${res.routedBy})`,
-          res,
-          res.applicableGuidance,
-        )}${aliasFooter}${guidanceFooter}${proposalHintFooter}`,
+        payloadOut,
+        formatWriteResultMarkdown({
+          title,
+          payloadOut,
+          echo: res,
+          ifRulesChangedDigests,
+        }),
       );
       return;
     }

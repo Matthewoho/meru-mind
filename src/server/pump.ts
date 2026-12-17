@@ -14,6 +14,7 @@ import {
   filterVisibleChangeFrames,
 } from "../engine/visibility.js";
 import type { ChangeLogAboutFilter } from "../ports.js";
+import { parseNonNegativeSafeInt } from "../query/params.js";
 import { isPrincipalTokenActive } from "./tokens.js";
 
 /**
@@ -171,15 +172,25 @@ export class MindPump {
       const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
       const scope = this.refreshScopeIfNeeded(includeDescendantSeabed);
       const currentGen = this.db.getChangeLogGeneration();
-      const topoVer = this.db.getTopologyVersion();
-      const sinceSeq = Math.max(0, Math.floor(params.sinceSeq));
+      const topoVer = this.db.getVisibleTopologyVersion({
+        orgId: this.principal.orgId,
+        ledgerRealmIds: scope.readableLedgerIds,
+        seabedRealmIds: scope.readableSeabedIds,
+        driveRealmIds: scope.readableDriveIds,
+      });
+      const sinceSeq = parseNonNegativeSafeInt("sinceSeq", params.sinceSeq);
+      const expectedGen =
+        params.generation !== undefined
+          ? parseNonNegativeSafeInt("generation", params.generation)
+          : undefined;
       const limit = Math.max(1, Math.min(params.limit ?? 50, 500));
 
-      if (params.generation !== undefined && params.generation !== currentGen) {
+      if (expectedGen !== undefined && expectedGen !== currentGen) {
         const latestSeq = this.db.getLatestVisibleChangeLogSeq({
           orgId: this.principal.orgId,
           ledgerRealmIds: scope.readableLedgerIds,
           seabedRealmIds: scope.readableSeabedIds,
+          driveRealmIds: scope.readableDriveIds,
           includeSecret: false,
         });
         return {
@@ -271,15 +282,14 @@ export class MindPump {
           includeSecret: false,
           filterRealmIds,
           aboutFilter,
+          topologyVersion: topoVer,
         });
-        if (
-          params.generation !== undefined &&
-          raw.generation !== params.generation
-        ) {
+        if (expectedGen !== undefined && raw.generation !== expectedGen) {
           const latestSeq = this.db.getLatestVisibleChangeLogSeq({
             orgId: this.principal.orgId,
             ledgerRealmIds: scope.readableLedgerIds,
             seabedRealmIds: scope.readableSeabedIds,
+            driveRealmIds: scope.readableDriveIds,
             includeSecret: false,
           });
           return {
@@ -437,6 +447,24 @@ export class MindPump {
           fail(err);
         }
       }, Math.round(waitSec * 1000));
+    });
+  }
+
+  getVisibleTopologyState(includeDescendantSeabed = false): {
+    generation: number;
+    topologyVersion: number;
+  } {
+    return this.db.readTransaction(() => {
+      const scope = this.refreshScopeIfNeeded(includeDescendantSeabed);
+      return {
+        generation: this.db.getChangeLogGeneration(),
+        topologyVersion: this.db.getVisibleTopologyVersion({
+          orgId: this.principal.orgId,
+          ledgerRealmIds: scope.readableLedgerIds,
+          seabedRealmIds: scope.readableSeabedIds,
+          driveRealmIds: scope.readableDriveIds,
+        }),
+      };
     });
   }
 

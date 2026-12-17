@@ -33,6 +33,12 @@ import type {
   EmbedderPort,
 } from "../ports.js";
 import {
+  formatChangesSinceError,
+  parseNonNegativeSafeInt,
+  parseStrictInt,
+  validateStrictOccurredAt,
+} from "../query/params.js";
+import {
   isOrgRootHumanAdmin,
   LocalMindSurface,
   markAttachmentsSwept,
@@ -72,6 +78,7 @@ import {
   type OrgPolicy,
   type Principal,
   type PulseVisibility,
+  type SearchSort,
   type Sensitivity,
   type TokenWriteScope,
   type VerifyImportInput,
@@ -415,13 +422,13 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>;
 }
 
-function parseOptionalInt(raw: string | null): number | undefined {
-  if (raw === null || raw.trim() === "") return undefined;
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n)) {
-    throw new MindError("INVALID_INPUT", `Invalid integer parameter: "${raw}"`);
-  }
-  return n;
+function parseOptionalInt(
+  raw: string | null,
+  name = "parameter",
+  opts?: { min?: number; max?: number },
+): number | undefined {
+  if (raw === null) return undefined;
+  return parseStrictInt(name, raw, { ...opts, trim: false });
 }
 
 function parseOptionalBool(raw: string | null): boolean | undefined {
@@ -463,13 +470,13 @@ function parseOptionalStrictTextBoolAlias(
 }
 
 function parseOptionalDepth(raw: string | null): number | "all" | undefined {
-  if (raw === null || raw.trim() === "") return undefined;
-  if (raw.trim().toLowerCase() === "all") return "all";
-  const n = parseOptionalInt(raw);
-  if (n === undefined || n < 0) {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) {
     throw new MindError("INVALID_INPUT", `Invalid depth parameter: "${raw}"`);
   }
-  return n;
+  if (trimmed.toLowerCase() === "all") return "all";
+  return parseOptionalInt(raw, "depth", { min: 0 });
 }
 
 function extractBearerToken(req: IncomingMessage): string | null {
@@ -1832,7 +1839,7 @@ export async function startMindServer(
                 ref: sp.get("ref") ?? undefined,
                 depth: parseOptionalDepth(sp.get("depth")),
                 includeObjects: parseOptionalBool(sp.get("objects")),
-                limit: parseOptionalInt(sp.get("limit")),
+                limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
               });
               sendJson(res, 200, out);
               return;
@@ -1868,7 +1875,7 @@ export async function startMindServer(
                 includeDescendantSeabed: parseOptionalBool(
                   sp.get("include_descendant_seabed"),
                 ),
-                limit: parseOptionalInt(sp.get("limit")),
+                limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
                 cursor: sp.get("cursor") ?? undefined,
               });
               sendJson(res, 200, out);
@@ -1886,10 +1893,12 @@ export async function startMindServer(
                 with: withRefs.length > 0 ? withRefs : undefined,
                 around: sp.get("around") ?? undefined,
                 cursor: sp.get("cursor") ?? undefined,
-                chars: parseOptionalInt(sp.get("chars")),
+                chars: parseOptionalInt(sp.get("chars"), "chars", { min: 1 }),
                 full: parseOptionalBool(sp.get("full")),
                 history: parseOptionalBool(sp.get("history")),
-                context: parseOptionalInt(sp.get("context")),
+                context: parseOptionalInt(sp.get("context"), "context", {
+                  min: 0,
+                }),
                 includeDescendantSeabed: parseOptionalBool(
                   sp.get("include_descendant_seabed"),
                 ),
@@ -1909,6 +1918,26 @@ export async function startMindServer(
                   'Query parameter "query" is required',
                 );
               }
+              const sortVals = sp.getAll("sort");
+              if (sortVals.length > 1) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Duplicate query parameter "sort"',
+                  { try: "Use a single sort parameter: relevance or recent" },
+                );
+              }
+              let sort: SearchSort | undefined;
+              if (sortVals.length === 1) {
+                const rawSort = sortVals[0]!;
+                if (rawSort !== "relevance" && rawSort !== "recent") {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    `Invalid sort parameter "${rawSort}". Allowed values: relevance, recent`,
+                    { try: "Use sort=relevance or sort=recent" },
+                  );
+                }
+                sort = rawSort;
+              }
               const searchKindParams = sp
                 .getAll("kind")
                 .map((v) => v.trim())
@@ -1923,11 +1952,12 @@ export async function startMindServer(
                     : undefined,
                 since: sp.get("since") ?? undefined,
                 until: sp.get("until") ?? undefined,
+                sort,
                 history: parseOptionalBool(sp.get("history")),
                 includeDescendantSeabed: parseOptionalBool(
                   sp.get("include_descendant_seabed"),
                 ),
-                limit: parseOptionalInt(sp.get("limit")),
+                limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
                 cursor: sp.get("cursor") ?? undefined,
               });
               sendJson(res, 200, out);
@@ -1935,37 +1965,83 @@ export async function startMindServer(
             }
 
             if (method === "GET" && pathname === "/v1/changes") {
-              const rawGen = sp.get("generation");
-              let generation: number | undefined;
-              if (rawGen !== null && rawGen.trim() !== "") {
-                const trimmedGen = rawGen.trim();
-                if (!/^\d+$/.test(trimmedGen)) {
-                  throw new MindError(
-                    "INVALID_INPUT",
-                    `Invalid generation parameter: "${rawGen}" (must be a non-negative integer)`,
-                  );
-                }
-                const parsedGen = Number.parseInt(trimmedGen, 10);
-                if (!Number.isSafeInteger(parsedGen) || parsedGen < 0) {
-                  throw new MindError(
-                    "INVALID_INPUT",
-                    `Invalid generation parameter: "${rawGen}" (must be a non-negative integer)`,
-                  );
-                }
-                generation = parsedGen;
+              const sinceVals = sp.getAll("since");
+              if (sinceVals.length > 1) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Duplicate query parameter "since"',
+                );
               }
+              let sinceSeq = 0;
+              if (sinceVals.length === 1) {
+                const rawSince = sinceVals[0]!;
+                try {
+                  sinceSeq = parseStrictInt("since", rawSince, {
+                    min: 0,
+                    trim: false,
+                  });
+                } catch {
+                  throw formatChangesSinceError(rawSince, {
+                    inRef: sp.get("in") ?? undefined,
+                    aboutRef: sp.get("about") ?? undefined,
+                    surface: "http",
+                  });
+                }
+              }
+              const genVals = sp.getAll("generation");
+              if (genVals.length > 1) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Duplicate query parameter "generation"',
+                );
+              }
+              const generation =
+                genVals.length === 1
+                  ? parseStrictInt("generation", genVals[0]!, {
+                      min: 0,
+                      trim: false,
+                    })
+                  : undefined;
+              const limitVals = sp.getAll("limit");
+              if (limitVals.length > 1) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Duplicate query parameter "limit"',
+                );
+              }
+              const limit =
+                limitVals.length === 1
+                  ? parseStrictInt("limit", limitVals[0]!, {
+                      min: 1,
+                      trim: false,
+                    })
+                  : 50;
+              const waitVals = sp.getAll("wait");
+              if (waitVals.length > 1) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Duplicate query parameter "wait"',
+                );
+              }
+              const waitSeconds =
+                waitVals.length === 1
+                  ? parseStrictInt("wait", waitVals[0]!, {
+                      min: 0,
+                      trim: false,
+                    })
+                  : 0;
               const ac = new AbortController();
               req.on("close", () => ac.abort());
               const out = await surface.changes({
-                sinceSeq: parseOptionalInt(sp.get("since")) ?? 0,
+                sinceSeq,
                 generation,
                 in: sp.get("in") ?? undefined,
                 about: sp.get("about") ?? undefined,
-                limit: parseOptionalInt(sp.get("limit")) ?? 50,
+                limit,
                 includeDescendantSeabed: parseOptionalBool(
                   sp.get("include_descendant_seabed"),
                 ),
-                waitSeconds: parseOptionalInt(sp.get("wait")) ?? 0,
+                waitSeconds,
                 signal: ac.signal,
               });
               sendJson(res, 200, out, {
@@ -2064,6 +2140,16 @@ export async function startMindServer(
             if (method === "POST" && pathname === "/v1/write") {
               const raw = await readJsonBody(req);
               if (
+                Object.prototype.hasOwnProperty.call(raw, "refs") &&
+                raw.refs !== undefined
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "refs" is not supported on POST /v1/write; use "because" (string[]) to link causal/evidence references.',
+                  { try: 'Pass "because": ["rec_..."] instead of "refs"' },
+                );
+              }
+              if (
                 raw.about !== undefined &&
                 (!Array.isArray(raw.about) ||
                   !raw.about.every((item) => typeof item === "string"))
@@ -2084,6 +2170,16 @@ export async function startMindServer(
                 );
               }
               if (
+                raw.because !== undefined &&
+                (!Array.isArray(raw.because) ||
+                  !raw.because.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "because" must be an array of strings',
+                );
+              }
+              if (
                 raw.strictAbout !== undefined &&
                 typeof raw.strictAbout !== "boolean"
               ) {
@@ -2098,19 +2194,44 @@ export async function startMindServer(
                   'Field "attachments" must be an array of { uploadId, caption }',
                 );
               }
+              const validatedOccurredAt = validateStrictOccurredAt(
+                raw.occurredAt,
+              );
+              let bodyLastReadSeq: number | undefined;
+              if (raw.lastReadSeq !== undefined) {
+                if (typeof raw.lastReadSeq !== "number") {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    'Field "lastReadSeq" must be a non-negative integer',
+                  );
+                }
+                bodyLastReadSeq = parseNonNegativeSafeInt(
+                  "lastReadSeq",
+                  raw.lastReadSeq,
+                );
+              }
               const body = raw as unknown as SurfaceWriteInput;
               const { originSessionId: _ignoredBodyOrigin, ...safeBody } = body;
               const lastSeqHeader = req.headers["x-meru-last-read-seq"];
-              const parsedHeaderSeq =
-                typeof lastSeqHeader === "string"
-                  ? Number.parseInt(lastSeqHeader, 10)
-                  : undefined;
+              let parsedHeaderSeq: number | undefined;
+              if (lastSeqHeader !== undefined) {
+                if (Array.isArray(lastSeqHeader)) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    "Invalid X-Meru-Last-Read-Seq header: multiple values are not allowed",
+                  );
+                }
+                parsedHeaderSeq = parseStrictInt(
+                  "X-Meru-Last-Read-Seq",
+                  lastSeqHeader,
+                  { min: 0, trim: false },
+                );
+              }
               const out = await surface.write({
                 ...safeBody,
+                occurredAt: validatedOccurredAt,
                 originSessionId: validatedOriginSessionId,
-                lastReadSeq:
-                  safeBody.lastReadSeq ??
-                  (Number.isFinite(parsedHeaderSeq) ? parsedHeaderSeq : undefined),
+                lastReadSeq: bodyLastReadSeq ?? parsedHeaderSeq,
               });
               sendJson(res, 200, out);
               return;
@@ -2143,10 +2264,14 @@ export async function startMindServer(
                   'Field "attachments" must be an array of { uploadId, caption }',
                 );
               }
+              const validatedOccurredAt = validateStrictOccurredAt(
+                raw.occurredAt,
+              );
               const body = raw as unknown as SurfaceRawAddInput;
               const { originSessionId: _ignoredBodyOrigin, ...safeBody } = body;
               const out = await surface.rawAdd({
                 ...safeBody,
+                occurredAt: validatedOccurredAt,
                 originSessionId: validatedOriginSessionId,
               });
               sendJson(res, 200, out);
@@ -3621,7 +3746,7 @@ export async function startMindServer(
             if (method === "GET" && pathname === "/v1/work/ready") {
               const out = await surface.listReadyWork({
                 realmRef: sp.get("ref") ?? undefined,
-                limit: parseOptionalInt(sp.get("limit")),
+                limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
                 cursor: sp.get("cursor") ?? undefined,
               });
               sendJson(res, 200, out);

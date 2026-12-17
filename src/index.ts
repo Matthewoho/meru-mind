@@ -41,6 +41,34 @@ export {
 } from "./adapters/sqlite-db.js";
 export { computeHighlightRanges, placeholders } from "./query/fts-query.js";
 export {
+  MAX_IF_RULES_CHANGED_DIGESTS,
+  GUIDANCE_DIGEST_RE,
+  MAX_UNLINKED_BODY_MENTIONS,
+  compareByteOrder,
+  parseStrictInt,
+  parseNonNegativeSafeInt,
+  normalizeIsoBound,
+  validateIsoRange,
+  validateStrictOccurredAt,
+  formatChangesSinceError,
+  validateIfRulesChangedDigests,
+  matchesGuidanceDigest,
+  extractUnlinkedBodyMentions,
+} from "./query/params.js";
+export {
+  EVERYDAY_VERBS,
+  EVERYDAY_VERB_FLAGS,
+  GLOBAL_FLAGS,
+  REMOVED_FLAG_HINTS,
+  isEverydayVerb,
+  getAllowedEverydayFlags,
+  assertAllowedFlags,
+  assertAllowedEverydayFlags,
+  type CliMode,
+  type EverydayVerb,
+  type EverydayVerbFlagSpec,
+} from "./cli-flags.js";
+export {
   detectPlaintextSecret,
   assertNoAccidentalSecret,
   type SecretPatternMatch,

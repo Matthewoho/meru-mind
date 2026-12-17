@@ -8,6 +8,7 @@ import {
   resolveHarnessSessionContext,
   resolvePrivateOriginSessionId,
 } from "./harness-session.js";
+import { parseNonNegativeSafeInt, parseStrictInt } from "./query/params.js";
 import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
@@ -384,10 +385,17 @@ export class RemoteMindSurface implements MindSurface {
     }
 
     const latestHeader = res.headers.get("x-meru-latest-seq");
-    if (latestHeader) {
-      const seqNum = Number.parseInt(latestHeader, 10);
-      if (Number.isFinite(seqNum) && seqNum > this.lastReadSeq) {
-        this.lastReadSeq = seqNum;
+    if (latestHeader !== null) {
+      try {
+        const seqNum = parseStrictInt("x-meru-latest-seq", latestHeader, {
+          min: 0,
+          trim: false,
+        });
+        if (seqNum > this.lastReadSeq) {
+          this.lastReadSeq = seqNum;
+        }
+      } catch {
+        // Ignore malformed/padded x-meru-latest-seq headers instead of corrupting cursor
       }
     }
 
@@ -461,15 +469,22 @@ export class RemoteMindSurface implements MindSurface {
     return parsed as T;
   }
 
+  private advanceLastReadSeqFromNumber(value: unknown): void {
+    if (typeof value !== "number") return;
+    try {
+      const seqNum = parseNonNegativeSafeInt("latestSeq", value);
+      if (seqNum > this.lastReadSeq) {
+        this.lastReadSeq = seqNum;
+      }
+    } catch {
+      // Ignore invalid non-integer/negative/unsafe latestSeq values
+    }
+  }
+
   async whoami(): Promise<WhoamiResult> {
     const res = await this.request<unknown>("GET", "/v1/whoami");
     assertValidWhoamiPayload(res, this.baseUrl);
-    if (
-      typeof res.latestSeq === "number" &&
-      res.latestSeq > this.lastReadSeq
-    ) {
-      this.lastReadSeq = res.latestSeq;
-    }
+    this.advanceLastReadSeqFromNumber(res.latestSeq);
     return res;
   }
 
@@ -525,7 +540,18 @@ export class RemoteMindSurface implements MindSurface {
   }
 
   async search(params: SurfaceSearchParams): Promise<SearchResult> {
-    return this.request<SearchResult>("GET", "/v1/search", {
+    if (
+      params.sort !== undefined &&
+      params.sort !== "relevance" &&
+      params.sort !== "recent"
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid --sort value "${String(params.sort)}". Allowed values: relevance, recent`,
+        { try: 'meru-mind search "<query>" --sort recent' },
+      );
+    }
+    const res = await this.request<SearchResult>("GET", "/v1/search", {
       query: {
         query: params.query,
         in: params.in,
@@ -533,6 +559,7 @@ export class RemoteMindSurface implements MindSurface {
         kind: params.kind,
         since: params.since,
         until: params.until,
+        sort: params.sort,
         history: params.history,
         include_descendant_seabed: params.includeDescendantSeabed,
         limit: params.limit,
@@ -540,6 +567,16 @@ export class RemoteMindSurface implements MindSurface {
       },
       validate: (v) => isPlainObject(v) && Array.isArray(v.items),
     });
+    if (params.sort === "recent" && res.sort !== "recent") {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Remote server does not support search "--sort recent" (returned relevance results). Upgrade the remote meru-mind server to v0.9.10+ or omit --sort recent.',
+        {
+          try: "Upgrade the remote meru-mind server to v0.9.10+ or omit --sort recent",
+        },
+      );
+    }
+    return res;
   }
 
   async changes(params?: SurfaceChangesParams): Promise<ChangesResult> {
@@ -559,9 +596,7 @@ export class RemoteMindSurface implements MindSurface {
         Array.isArray(v.entries) &&
         typeof v.latestSeq === "number",
     });
-    if (typeof res.latestSeq === "number" && res.latestSeq > this.lastReadSeq) {
-      this.lastReadSeq = res.latestSeq;
-    }
+    this.advanceLastReadSeqFromNumber(res.latestSeq);
     return res;
   }
 
@@ -576,7 +611,9 @@ export class RemoteMindSurface implements MindSurface {
 
   async write(params: SurfaceWriteInput): Promise<SurfaceWriteResult> {
     const lastReadSeq =
-      params.lastReadSeq !== undefined ? params.lastReadSeq : this.lastReadSeq;
+      params.lastReadSeq !== undefined
+        ? parseNonNegativeSafeInt("lastReadSeq", params.lastReadSeq)
+        : this.lastReadSeq;
     const effectiveStrictAbout =
       params.strictAbout !== undefined
         ? params.strictAbout

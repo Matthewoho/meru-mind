@@ -7,8 +7,10 @@ import {
 import { toSurfaceError } from "../format/errors.js";
 import { deduplicateMcpShowResult } from "../format/mcp-dedup.js";
 import {
+  createMindChangesSinceSchema,
+  createMindWriteInputSchema,
   MCP_TOOL_DESCRIPTIONS,
-  MIND_WRITE_KIND_DESCRIPTION,
+  MIND_SEARCH_SORT_SCHEMA,
 } from "../format/mcp-meta.js";
 import type { MindSurface } from "../surface.js";
 import { MERU_MIND_VERSION } from "../version.js";
@@ -172,6 +174,7 @@ export function createSurfaceMcpServer(
       kind: z.string().optional(),
       since: z.string().optional(),
       until: z.string().optional(),
+      sort: MIND_SEARCH_SORT_SCHEMA,
       history: z.boolean().optional(),
       include_descendant_seabed: z.boolean().optional(),
       limit: z.number().int().positive().max(200).optional(),
@@ -187,6 +190,7 @@ export function createSurfaceMcpServer(
             kind: args.kind,
             since: args.since,
             until: args.until,
+            sort: args.sort,
             history: args.history,
             includeDescendantSeabed: args.include_descendant_seabed,
             limit: args.limit,
@@ -203,12 +207,7 @@ export function createSurfaceMcpServer(
     "mind_changes",
     MCP_TOOL_DESCRIPTIONS.mind_changes,
     {
-      since: z
-        .number()
-        .int()
-        .nonnegative()
-        .max(Number.MAX_SAFE_INTEGER)
-        .optional(),
+      since: createMindChangesSinceSchema(),
       generation: z
         .number()
         .int()
@@ -238,22 +237,11 @@ export function createSurfaceMcpServer(
     },
   );
 
-  server.tool(
+  server.registerTool(
     "mind_write",
-    MCP_TOOL_DESCRIPTIONS.mind_write,
     {
-      in: z.string().optional(),
-      title: z.string(),
-      body: z.string(),
-      kind: z.string().describe(MIND_WRITE_KIND_DESCRIPTION).optional(),
-      about: z.array(z.string()).optional(),
-      supersedes: z.array(z.string()).optional(),
-      because: z.array(z.string()).optional(),
-      occurred_at: z.string().nullable().optional(),
-      sensitivity: z
-        .enum(["public", "internal", "confidential", "secret"])
-        .optional(),
-      idempotency_key: z.string().optional(),
+      description: MCP_TOOL_DESCRIPTIONS.mind_write,
+      inputSchema: createMindWriteInputSchema(),
     },
     async (args) => {
       try {
@@ -304,6 +292,9 @@ export function createSurfaceMcpServer(
           ...(res.suggestionsSkipped ? { suggestionsSkipped: true } : {}),
           ...(res.createObjectHint
             ? { createObjectHint: res.createObjectHint }
+            : {}),
+          ...(res.unlinkedBodyMentions
+            ? { unlinkedBodyMentions: res.unlinkedBodyMentions }
             : {}),
         });
       } catch (err) {
