@@ -10,7 +10,6 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   LocalMindSurface,
-  MERU_MIND_VERSION,
   PULSE_SNAPSHOT_VERSION,
   startMindServer,
   type Actor,
@@ -1189,43 +1188,12 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     expect(paletteNotifies).toBeGreaterThan(0);
   });
 
-  it("4. v0.8.12 release invariants: version parity, Schema v17 (31 tables, 37 indexes, 0 sqlite_stat%), MCP 7 tools <= 6000, TOP_LEVEL_HELP <= 30, SKILL.md 25 lines unchanged & OSS hygiene", async () => {
+  it("4. v0.8.12 release invariants: schema, MCP 7 tools <= 6000, TOP_LEVEL_HELP <= 30, historical docs & OSS hygiene", async () => {
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.8"',
-    );
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.3");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.2");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.1");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.0");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.17");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.16");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.13");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.12");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.11");
-    }
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     expect(fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8")).toContain(
       "## [0.8.12] - 2026-12-04",
-    );
-    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain(
-      "Known Limitations (`v0.9.8`)",
     );
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.12`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.13`**:");
@@ -1239,9 +1207,6 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.5`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.6`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.14`**:");
-    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain(
-      "已知局限（`v0.9.8`）",
-    );
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.12`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.13`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.16`**：");
@@ -1344,13 +1309,6 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
     const helpRes = await runCliOnce(["--help"]);
     expect(helpRes.exitCode).toBe(0);
     expect(helpRes.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(30);
-
-    // skills/meru-mind/SKILL.md strictly 25 lines
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
 
     // OSS hygiene check passes cleanly
     const { stdout: ossOut } = await execFileAsync(process.execPath, [

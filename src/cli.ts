@@ -93,6 +93,7 @@ import {
   type Sensitivity,
   type TokenWriteScope,
 } from "./index.js";
+import { formatWriteMarkdown } from "./format/markdown.js";
 import {
   prepareAttachmentOutputPath,
   prepareCliAttachments,
@@ -575,7 +576,7 @@ Flags:
   --in <realm>           Optional target writable realm (/path or realm_...); auto-routed if omitted
   --title <text>         Short conclusion title [required]
   --body <text>          Conclusion details [required]
-  --kind <kind>          decision|finding|claim|proposal|verdict (default: finding; rule forbidden)
+  --kind <kind>          decision (settled choice) | finding (default; fact/observation/run receipt) | proposal | claim | verdict (rule forbidden)
   --about <objRef|none>  Repeatable unified object ref (<kind>:<name>, /<realm>/<k>:<n>, obj_...); 'none' opts out of MERU_MIND_DEFAULT_ABOUT / .meru-mind-about
   --strict-about         Reject unresolved or ambiguous --about refs before routing (zero side effects; also enabled via MERU_MIND_STRICT_ABOUT=1)
   --supersedes <entryId> Repeatable active record ID(s) to supersede atomically
@@ -588,9 +589,9 @@ Flags:
                          retries straddling a :59/:00 minute boundary create a second entry unless
                          explicit --occurred-at or --idempotency-key is supplied)
 Examples:
-  meru-mind write --in /ops --kind decision --title "Use WAL mode" --body "Enabled SQLite WAL."
-  meru-mind write --title "API timeout" --body "Raised timeout to 30s" --about service:api
-  meru-mind write --in /ops --title "Latency trace" --body "Captured flamegraph" --attach ./trace.png --attach-caption "CPU flamegraph showing hot JSON parser"
+  meru-mind write --in /ops --kind decision --about service:api --title "Adopt SQLite WAL" --body 'Alex approved "WAL only with a single writer" (review #42).'
+  meru-mind write --in /ops --kind finding --about service:api --because rec_PLAN --title "WAL enabled and verified" --body "PRAGMA journal_mode returned wal; single writer confirmed." --attach ./check.txt --attach-caption "WAL verification output"
+  # Replace rec_PLAN above with the rec_... ID returned by the decision write; omit --in to auto-route.
 `,
   realm: `Risk: high-risk-write (all realm mutations require --as-human in both open and tree orgs)
 When to use: Create, scope, archive/unarchive, list, or mount realms (slug is immutable; name & scope are mutable).
@@ -2248,9 +2249,10 @@ async function main(): Promise<void> {
           ? { createObjectHint: echo.createObjectHint }
           : {}),
       };
-      const baseMd = formatGenericMarkdown(
+      const baseMd = formatWriteMarkdown(
         `Written [${rec.kind}] -> \`${routed.realm.path}\` (routed: ${routed.routedBy})`,
         payloadOut,
+        echo.applicableGuidance,
       );
       const aliasFooter =
         echo.resolvedViaAlias && echo.resolvedViaAlias.length > 0

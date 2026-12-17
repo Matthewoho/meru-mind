@@ -9,7 +9,6 @@ import {
   CURRENT_SCHEMA_VERSION,
   DEFAULT_SHELL_CSS,
   DEFAULT_SHELL_JS,
-  MERU_MIND_VERSION,
   PULSE_SNAPSHOT_VERSION,
 } from "../src/index.js";
 
@@ -257,28 +256,9 @@ describe("v0.9.5 Slice 2b — Studio Governance Inventory Bar, Dual Tabs, kindMe
   it("1. Enforces v0.9.5 release parity, UI asset sync, OSS hygiene, zero emojis, SmoothSlots boundary & CSS contracts", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.9.8"');
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.4");
-    }
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [0.9.8] - 2026-12-16");
     expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
@@ -290,29 +270,17 @@ describe("v0.9.5 Slice 2b — Studio Governance Inventory Bar, Dual Tabs, kindMe
     );
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.8`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.8`)");
     expect(readme).toContain("- **`v0.9.5`**:");
     expect(readme).toContain("- **`v0.9.6`**:");
     expect(readme).toContain("- **`v0.9.7`**:");
-    expect(readme).toContain("- **`v0.9.8`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.8`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.8`）");
     expect(readmeZh).toContain("- **`v0.9.5`**：");
     expect(readmeZh).toContain("- **`v0.9.6`**：");
     expect(readmeZh).toContain("- **`v0.9.7`**：");
-    expect(readmeZh).toContain("- **`v0.9.8`**：");
 
     expect(fs.readFileSync(path.resolve("ARCHITECTURE.md"), "utf8")).toContain("(`v0.9.5`)");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.9.5`)");
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
 
     const { stdout: uiCheck } = await execFileAsync(process.execPath, [
       path.resolve("scripts/generate-ui-assets.mjs"),

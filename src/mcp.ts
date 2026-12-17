@@ -34,6 +34,11 @@ import {
   sanitizePublicOriginSession,
   validateRawOriginSessionInput,
 } from "./engine/session-provenance.js";
+import { deduplicateMcpShowResult } from "./format/mcp-dedup.js";
+import {
+  MCP_TOOL_DESCRIPTIONS,
+  MIND_WRITE_KIND_DESCRIPTION,
+} from "./format/mcp-meta.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
 import { MERU_MIND_VERSION } from "./version.js";
 
@@ -296,7 +301,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_whoami",
-    "[read] Show bound org, actor, realm scope, visible corpus counts, latestSeq, and next step.",
+    MCP_TOOL_DESCRIPTIONS.mind_whoami,
     {},
     async () => {
       try {
@@ -318,7 +323,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_tree",
-    "[read] Browse visible realm & object tree with counts. Printed refs work verbatim in mind_ls and mind_show.",
+    MCP_TOOL_DESCRIPTIONS.mind_tree,
     {
       ref: z.string().optional(),
       depth: z
@@ -349,7 +354,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_ls",
-    "[read] List visible contents of a realm (/path, @mounted/<alias>) or entries about an object (kind:name, /realm/kind:name). Optional mode: unfiled|mentions.",
+    MCP_TOOL_DESCRIPTIONS.mind_ls,
     {
       ref: z.string().optional(),
       only: z.enum(["realms", "objects", "entries", "files"]).optional(),
@@ -393,7 +398,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_show",
-    "[read] Inspect any ref: /realm (brief), kind:name (object brief + optional with), rec_/sea_/att_ (bounded window), or file:/realm/path.",
+    MCP_TOOL_DESCRIPTIONS.mind_show,
     {
       ref: z.string(),
       with: z.array(z.string()).optional(),
@@ -413,21 +418,23 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           ? resolveCallContext(true)
           : null;
         return okResult(
-          await engine.sea.show({
-            actor: boundActor,
-            viewerRealmId: boundViewerRealmId,
-            ref: args.ref,
-            with: args.with,
-            around: args.around,
-            cursor: args.cursor,
-            chars: args.chars,
-            full: args.full,
-            history: args.history,
-            context: args.context,
-            includeDescendantSeabed,
-            scopeCeiling: ctx.boundScope,
-            ...(diveCtx ? { diveScopeCeiling: diveCtx.boundScope } : {}),
-          }),
+          deduplicateMcpShowResult(
+            await engine.sea.show({
+              actor: boundActor,
+              viewerRealmId: boundViewerRealmId,
+              ref: args.ref,
+              with: args.with,
+              around: args.around,
+              cursor: args.cursor,
+              chars: args.chars,
+              full: args.full,
+              history: args.history,
+              context: args.context,
+              includeDescendantSeabed,
+              scopeCeiling: ctx.boundScope,
+              ...(diveCtx ? { diveScopeCeiling: diveCtx.boundScope } : {}),
+            }),
+          ),
         );
       } catch (err) {
         return errResult(err, cachedErrorCtx);
@@ -437,7 +444,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_search",
-    "[read] Search visible memory (FTS5 + vector). Optional in (/realm) narrows scope; about (kind:name) filters by object.",
+    MCP_TOOL_DESCRIPTIONS.mind_search,
     {
       query: z.string(),
       in: z.string().optional(),
@@ -479,7 +486,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_changes",
-    "[read] Read incremental visible change log after since seq. Optional in (/realm) or about (kind:name) filters in SQL.",
+    MCP_TOOL_DESCRIPTIONS.mind_changes,
     {
       since: z
         .number()
@@ -524,12 +531,12 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
 
   server.tool(
     "mind_write",
-    "[write] Record a conclusion (decision|finding|claim|proposal|verdict; rule forbidden). Omit in to auto-route. For files use CLI write --attach.",
+    MCP_TOOL_DESCRIPTIONS.mind_write,
     {
       in: z.string().optional(),
       title: z.string(),
       body: z.string(),
-      kind: z.string().optional(),
+      kind: z.string().describe(MIND_WRITE_KIND_DESCRIPTION).optional(),
       about: z.array(z.string()).optional(),
       supersedes: z.array(z.string()).optional(),
       because: z.array(z.string()).optional(),

@@ -1651,19 +1651,8 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
     await admin.close();
   });
 
-  it("7. Hard budget gates: SKILL.md === 25 lines, TOP_LEVEL_HELP <= 30 lines, MCP 7 tools <= 6000 & stdio/HTTP deep equality, policy.ts 0-byte diff, Schema v18 & README onboarding", async () => {
-    // 7a. SKILL.md === 25 lines with updated guidance & proposal approve instructions
-    const skillRaw = fs.readFileSync(
-      path.join(REPO_ROOT, "skills", "meru-mind", "SKILL.md"),
-      "utf8",
-    );
-    const skillLines = skillRaw.trimEnd().split("\n");
-    expect(skillLines).toHaveLength(25);
-    expect(skillLines[13]).toContain("Reads end with a 规矩 block:");
-    expect(skillLines[13]).toContain("digest changed");
-    expect(skillLines[24]).toContain(
-      "writing rules (propose via --kind proposal; a human runs rule approve)",
-    );
+  it("7. Hard budget gates: TOP_LEVEL_HELP <= 30 lines, MCP 7 tools <= 6000 & stdio/HTTP deep equality, Schema v18 & README onboarding", async () => {
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     // 7b. TOP_LEVEL_HELP <= 30 lines
     const cliSource = fs.readFileSync(
@@ -1751,12 +1740,6 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
     roDb.close();
     expect(coreTables).toHaveLength(33);
     expect(coreIndexes).toHaveLength(38);
-
-    // 7e. src/policy.ts 0-byte diff vs HEAD
-    const policyDiff = await execFileAsync("git", ["diff", "--", "src/policy.ts"], {
-      cwd: REPO_ROOT,
-    });
-    expect(policyDiff.stdout).toBe("");
 
     // 7f. README.md and README.zh-CN.md host onboarding guides
     const readmeEn = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");

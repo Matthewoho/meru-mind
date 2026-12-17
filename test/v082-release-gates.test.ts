@@ -9,7 +9,6 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   LocalMindSurface,
-  MERU_MIND_VERSION,
   startMindServer,
   type MindServerHandle,
 } from "../src/index.js";
@@ -145,7 +144,7 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
   });
 
-  it("Gate 3: TOP_LEVEL_HELP <= 30 lines & skills/meru-mind/SKILL.md === 25 lines", async () => {
+  it("Gate 3: TOP_LEVEL_HELP <= 30 lines", async () => {
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
     expect(helpMatch).not.toBeNull();
@@ -158,55 +157,11 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
     ]);
     const liveHelpLines = cliHelpOut.trimEnd().split("\n").length;
     expect(liveHelpLines).toBeLessThanOrEqual(30);
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
   });
 
-  it("Gate 4: Version 0.9.8 parity across package.json, src/version.ts, Compose, CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-
-    const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
-    expect(versionTs).toContain('return "0.9.8"');
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.3");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.2");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.1");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.0");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.17");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.16");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.13");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.12");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.11");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.10");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.9");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.8");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.7");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.6");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.5");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.4");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.3");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.2");
-    }
-
+  it("Gate 4: Historical CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [0.9.8] - 2026-12-16");
     expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
@@ -247,14 +202,10 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
     expect(threatModel).toContain("pre-routing `--strict-about`");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.8`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.8`)");
     expect(readme).toContain("MERU_MIND_PULSE_NOTE");
     expect(readme).toContain("MERU_MIND_STRICT_ABOUT");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.8`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.8`）");
     expect(readmeZh).toContain("MERU_MIND_PULSE_NOTE");
     expect(readmeZh).toContain("MERU_MIND_STRICT_ABOUT");
 

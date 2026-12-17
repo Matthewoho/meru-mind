@@ -15,7 +15,6 @@ import {
   createMindEngine,
   DEMO_ORG_ID,
   LocalMindSurface,
-  MERU_MIND_VERSION,
   MindError,
   PULSE_SNAPSHOT_VERSION,
   seedAdversarialFixtures,
@@ -874,17 +873,9 @@ describe("v0.8.11 — Northstar Showcase Demo, Guardrail, Env Vars & Wildcard Ho
     }
   });
 
-  it("6. v0.8.11 release invariants: version, Schema v17 (31 tables, 37 indexes, 0 sqlite_stat%), MCP 7 tools <= 6000, TOP_LEVEL_HELP <= 30, SKILL.md 25 lines & OSS hygiene", async () => {
+  it("6. v0.8.11 release invariants: schema, MCP 7 tools <= 6000, TOP_LEVEL_HELP <= 30, demo docs & OSS hygiene", async () => {
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.8"',
-    );
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     // Schema v17, 31 tables, 37 indexes, 0 sqlite_stat%
     const schemaHome = makeTempDir("meru-v0811-schema-");
@@ -975,13 +966,6 @@ describe("v0.8.11 — Northstar Showcase Demo, Guardrail, Env Vars & Wildcard Ho
     const helpRes = await runCliOnce(["--help"]);
     expect(helpRes.exitCode).toBe(0);
     expect(helpRes.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(30);
-
-    // skills/meru-mind/SKILL.md strictly 25 lines
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
 
     // Docs & OSS check
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain(

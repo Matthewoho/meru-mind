@@ -1302,6 +1302,49 @@ export function formatGenericMarkdown(title: string, data: unknown): string {
   return lines.join("\n");
 }
 
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function formatWriteMarkdown(
+  title: string,
+  data: unknown,
+  applicableGuidance: ApplicableGuidance | null | undefined,
+): string {
+  if (isPlainObjectRecord(applicableGuidance) && isPlainObjectRecord(data)) {
+    const record = data;
+    const projected: Record<string, unknown> = {};
+    for (const key of Object.keys(record)) {
+      if (key === "boundRules" || key === "applicableGuidance") {
+        continue;
+      }
+      Object.defineProperty(projected, key, {
+        value: record[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    const hasGuidanceDigest =
+      Object.prototype.hasOwnProperty.call(projected, "guidanceDigest") &&
+      projected.guidanceDigest !== undefined;
+    if (!hasGuidanceDigest && typeof applicableGuidance.digest === "string") {
+      Object.defineProperty(projected, "guidanceDigest", {
+        value: applicableGuidance.digest,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return formatGenericMarkdown(title, projected);
+  }
+  return formatGenericMarkdown(title, data);
+}
+
 export function formatTokenListMarkdown(tokens: AuthTokenPublic[]): string {
   const lines: string[] = [`# Auth Tokens (${tokens.length})`];
   if (tokens.length === 0) {

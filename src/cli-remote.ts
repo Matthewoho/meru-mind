@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import readline from "node:readline/promises";
 import { parseOccurredAtFlag } from "./engine/surface-write.js";
+import { formatWriteMarkdown } from "./format/markdown.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
 import {
   prepareAttachmentOutputPath,
@@ -432,9 +433,10 @@ export async function runRemoteCliCommand(
             ? { createObjectHint: res.createObjectHint }
             : {}),
         },
-        `${formatGenericMarkdown(
+        `${formatWriteMarkdown(
           `Written [${res.record.kind}] (routed: ${res.routedBy})`,
           res,
+          res.applicableGuidance,
         )}${aliasFooter}${guidanceFooter}${proposalHintFooter}`,
       );
       return;

@@ -26,7 +26,7 @@ flowchart LR
 
     subgraph SURFACE["极简人机交互面"]
         CLI["7 个日常 CLI 动词<br/>whoami · tree · ls · show · search · changes · write"]
-        MCP["7 工具 MCP Server + 25 行官方 Skill<br/>支持 Claude Code · Codex · Cursor · Antigravity"]
+        MCP["7 工具 MCP Server + 精简官方 Skill（<= 25 行）<br/>支持 Claude Code · Codex · Cursor · Antigravity"]
     end
 
     REALM --> SEA --> SURFACE
@@ -39,7 +39,7 @@ flowchart LR
 - **树状空间隔离与继承（`open | tree`）**：所有读写、检索、向量查询与只读切片导出均经过同一套纯函数策略引擎（`src/policy.ts`）。`tree` 模式下兄弟分支在 Top-K 之前即被 SQL/分区键物理排除；祖先规矩向下继承；跨分支访问必须经人类显式 `@mount`。
 - **单真相库，证据（`Seabed`）与定论（`Ledger`）分层**：在同一座 SQLite 真相库内，不可变原始证据（`seabed_entries` + `0o444` 内容寻址 `blobs/`）与水上定论（带原子 `supersedes` 取代链和合规级 `redact` 字节抹除的 `records`）严格分层；FTS5 与可选 `sqlite-vec` 等派生索引随时可用 `admin rebuild` 无损重建。
 - **引擎本身零 Docker、云端可选一键栈**：直接构建于 Node.js 22+ 内置 `node:sqlite`（WAL + CJK 双字 FTS5 + 局部滑动窗口覆盖度），无需 Docker、无需外部数据库即可在本地或裸机毫秒级运行；云端团队部署另提供可选 Docker Compose 一键栈（Caddy HTTPS + Pocket ID / Dex OIDC SSO）。
-- **极简 7 工具 MCP + 25 行 Skill**：引导 Agent 稳定执行 `whoami -> tree -> show <realm> -> search` 冷启动节奏，不浪费上下文预算。
+- **极简 7 工具 MCP + 精简官方 Skill（`<= 25` 行）**：引导 Agent 稳定执行 `whoami -> tree -> show <realm> -> search` 冷启动节奏，不浪费上下文预算。
 
 ---
 
@@ -100,11 +100,11 @@ docker compose -f deploy/docker-compose.yml run --rm meru-mind token create --ac
 MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 ```
 
-更多关于 Pocket ID / Dex OIDC SSO、灾备备份（`admin backup` 仅通过 `VACUUM INTO` 快照 `mind.sqlite`——其中包含 SQLite `meta` 表及按组织存放的 `origin_session_hmac_key:v1:<orgId>` 密钥，而只读 `exportSlice` 严格排除该密钥；SQLite 运行在 WAL 模式，切勿单独拷贝 `mind.sqlite`——启用附件时须对整个 `<MERU_MIND_HOME>`（含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm` 与 `attachments/blobs/`）做原子文件系统/卷快照，或停止/静默 `meru-mind serve` 后运行 `admin backup`（`VACUUM INTO`）并在静默期间拷贝 `<MERU_MIND_HOME>/attachments/blobs/`）、`meru-mind upgrade` 及多 Harness `/swarm` 会话透传配置，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
+更多关于 Pocket ID / Dex OIDC SSO、灾备备份（`admin backup` 仅通过 `VACUUM INTO` 快照 `mind.sqlite`——其中包含 SQLite `meta` 表及按组织存放的 `origin_session_hmac_key:v1:<orgId>` 密钥，而只读 `exportSlice` 严格排除该密钥；SQLite 运行在 WAL 模式，切勿单独拷贝 `mind.sqlite`——启用附件时须对整个 `<MERU_MIND_HOME>`（含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm`、`attachments/blobs/`、`blobs/` 与 `drive/`）做原子文件系统/卷快照，或停止 `meru-mind serve`（或冻结全部待备份面上的所有写入与 `redact`/清理路径），停服离线执行 `MERU_MIND_HOME=<data-dir> meru-mind admin backup --out <snapshot.sqlite> --as-human`（若在线全量静默则执行 `admin backup`），并在恢复写入前拷贝 `attachments/blobs/`（以及 `blobs/` 与 `drive/`））、`meru-mind upgrade` 及多 Harness `/swarm` 会话透传配置，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
 
 ---
 
-## MCP 接入与 25 行官方 Skill
+## MCP 接入与精简官方 Skill（`<= 25` 行）
 
 `meru-mind-mcp` 仅暴露 **7 个精炼工具**（`mind_whoami`、`mind_tree`、`mind_ls`、`mind_show`、`mind_search`、`mind_changes`、`mind_write`），进程内将 `actor.kind` 硬编码为 `"agent"`（规则写入、`redact`、域拓扑变更等高危治理指令仅保留在 CLI）。
 
@@ -122,22 +122,22 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 }
 ```
 
-配合 [`skills/meru-mind/SKILL.md`](./skills/meru-mind/SKILL.md)（25 行官方 Skill）即可接入 Claude Code、Codex、Cursor 或 Antigravity。配置 `MERU_MIND_EMBED_URL` / `MERU_MIND_EMBED_API_KEY` 后可按需开启 `sqlite-vec` 混合检索；未配置或离线时自动退化为纯 FTS5。
+配合 [`skills/meru-mind/SKILL.md`](./skills/meru-mind/SKILL.md)（精简官方 Skill，`<= 25` 行；建议将各宿主的 Skill 目录软链接至 `<install-root>/current/skills/meru-mind` 以随升级同步）即可接入 Claude Code、Codex、Cursor 或 Antigravity。配置 `MERU_MIND_EMBED_URL` / `MERU_MIND_EMBED_API_KEY` 后可按需开启 `sqlite-vec` 混合检索；未配置或离线时自动退化为纯 FTS5。
 
 ### 首次宿主接入指引（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`）
 
-除安装 25 行 `meru-mind` 官方 Skill 与 MCP Server（或 CLI）外，建议将下面这段精简宿主持久指令直接复制进你的全局或工作区规则文件（`AGENTS.md`、`GEMINI.md` 或 `CLAUDE.md`）：
+除安装精简官方 `meru-mind` Skill（`<= 25` 行；使用发布软链接布局时建议将各宿主 Skill 目录指向 `<install-root>/current/skills/meru-mind`）与接入 CLI 或 MCP Server 外，将下面这段简短持久块粘贴进全局或工作区规则文件（`AGENTS.md`、`GEMINI.md` 或 `CLAUDE.md`）：
 
 ```markdown
 ## Meru Mind 记忆与规矩接入
-- 加载并遵循 25 行 `meru-mind` 官方 Skill（`skills/meru-mind/SKILL.md`）。
-- 每次开启新会话以及**上下文压缩（compaction）之后**，先走 `meru-mind`（`whoami` → `tree` → `show <realm>` / `search`）恢复当前域背景与生效规矩，再展开操作。
-- 每次读写返回末尾均附带 `规矩` 尾注块（`applicableGuidance` + `digest`）：严格遵守所有 `[rule]` 硬规矩；若发现 `digest` 变化，先重跑 `show <realm>` 复核。
-- 若当前任务匹配任一方法论触发条件，行动前先执行 `meru-mind show <rec_id>`（或 `mind_show("<rec_id>")`）读取完整步骤，并按其完成定义交付。
-- 形成持久结论或决定后通过 `write --in <realm> --about <kind:name>` 写回（新规矩统一用 `--kind proposal` 提议，由人类执行 `rule approve` 审批）。
+- 加载精简官方 `meru-mind` Skill（`skills/meru-mind/SKILL.md`，`<= 25` 行；优先软链接至 `<install-root>/current/skills/meru-mind`）。
+- 每次会话开始以及**上下文压缩（compaction）之后**，立即执行 `whoami` → `tree` → `show <realm>` / `search` 恢复上下文，再展开操作。
+- 当存在生效硬规矩、方法论或非 `complete` 状态时，严格遵守读写末尾 `规矩` 尾注中的所有 `[rule]` 行（`complete` 且为空时会省略页脚）；若同一作用域内 `digest` 发生变化，重跑 `show <realm>`。注意 `digest` 仅覆盖硬规矩，即使 `digest` 未变，行动前仍需核对匹配的方法论触发条件并调用 `show <rec_id>`。
+- 按 Skill 与写入面约定写回持久结论（新规矩统一通过 `--kind proposal` 提议，由人类执行 `rule approve` 审批）。
+- 仅接入 MCP 的宿主无法上传文件：如有未绑定制品须显式说明（需要挂载已定稿文件时改用 CLI `write --attach`）。
 ```
 
-**为什么做成「宿主规则 + 运行时自足尾注」双保险？** 宿主持久规则（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`）保证每次冷启动与上下文压缩后都会重新回到 `meru-mind`；而 Meru Mind 在全部读/写入口（`show`、`ls`、`search`、`write`）无状态随附的 `规矩` 尾注与 `digest` 自带可执行指令，即使前序对话或 Skill 文本在长会话中被压缩遗忘，Agent 仍能在下一次读取时当场恢复硬规矩并按需拉取方法论全文。
+**四层职责分离**：Skill 负责教日常用法，写入面（`write --help` 与 MCP 工具描述）在写入当场澄清语义，诊断工具（`admin doctor`）捕获可识别错误，`/` 硬规矩仅保留给组织专属行为红线——不要把通用工具使用说明塞进 `/` 规矩。如需在单机多宿主环境运行持久化 `launchd`/`systemd` 守护进程或使用 [`examples/ops/backup.sh`](./examples/ops/backup.sh) 做自动校验 SQLite 备份，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
 
 ### Agent 派发意图与写入强校验（`v0.8.2`）
 
@@ -154,7 +154,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.9.8`）
+### 已知局限（`v0.9.9`）
 1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -162,7 +162,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 5. **`tree` 模式写权限边界**：在 `--policy tree` 模式下，凭据默认仅可写所绑定的当前识界（`--write-scope self`）。非根领域 Token 可在签发时显式开启 `--write-scope subtree` 以向后代识界写入内容（规则仍严格限于自身/人工；根域 `/` 禁止签发 `subtree`，但经核验的根人类管理员在 Bearer/本地模式下可管理后代域对象）。单团队共享写作建议使用 `--policy open`。
 6. **`sensitivity: "secret"` 条目不参与发现与增强（仅限可见域内精确 ID 读取）**：标记为 `secret` 的条目绕过 FTS5、向量索引、`ls`、`search`、`brief`、`changes`、`exportSlice`、写入相似回显、`import verify`、附件及 `v0.9.8` 引证/反查/下潜提示增强，且重导时不做去重（每次重导均新建条目，避免产生存在性探测口）；它们仅在**可见域内按精确 ID 查询**时可读（`show rec_...` / `show sea_...`）。将同一 `sourceRef` 从 `secret` 降级为 `internal` 重导时会新建一条非 secret 活跃记录，原封存的 `secret` 记录保持不动。
 7. **离线 Mermaid 渲染边界**：内置 `mermaid@11.17.2` 离线包会增加约 3.57 MB（`dist/vendor/mermaid.min.js`，打包后不引入运行时依赖），仅在 Studio 主文档阅读器打开含 `mermaid` 代码块的文档时按需懒加载（单图上限 50,000 字符、单篇上限 20 张）；搜索摘要、属性预览、`.md` 附件在线预览弹窗、静态 HTML 沙箱预览及打印/导出场景不渲染 Mermaid iframe，保持纯代码块展示。
-8. **附件与 HMAC 密钥备份恢复边界**：`meru-mind admin backup` 通过 `VACUUM INTO` 仅生成 `mind.sqlite` 快照（覆盖文本记忆、附件元数据与 SQLite `meta`——包含按组织存放、用于派生 `originSessionHash` 的 `origin_session_hmac_key:v1:<orgId>` 密钥，故整库备份须与在线库保持同等保密级别；只读 `exportSlice` 严格排除 `origin_session_hmac_key:*`）。SQLite 运行在 WAL 模式（`mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm`）——**严禁**在 WAL 可能持有已提交事务时单独拷贝 `mind.sqlite`，且在线并发拷贝 `<MERU_MIND_HOME>/attachments/blobs/` 可能与并发写入或 `redact` 物理清理产生竞态导致恢复不一致。启用不可变条目附件时，请二选一采用无竞态流程：（1）对整个 `<MERU_MIND_HOME>` 目录（包含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm` 与 `<MERU_MIND_HOME>/attachments/blobs/`）执行原子文件系统/卷快照（APFS / ZFS / LVM / EBS）；或（2）停止/静默 `meru-mind serve`（暂停附件变更），运行 `meru-mind admin backup`（`VACUUM INTO` 将 WAL 原子物化为独立 SQLite 快照），并在停止/静默期间拷贝 `<MERU_MIND_HOME>/attachments/blobs/`。恢复后须核验 `SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL` 的每条活跃记录均存在于 `<MERU_MIND_HOME>/attachments/blobs/`，且精确字节长度（`bytes`）与 SHA-256（`sha256`）均一致。
+8. **附件与 HMAC 密钥备份恢复边界**：`meru-mind admin backup` 通过 `VACUUM INTO` 仅生成 `mind.sqlite` 快照（覆盖文本记忆、附件元数据与 SQLite `meta`——包含按组织存放、用于派生 `originSessionHash` 的 `origin_session_hmac_key:v1:<orgId>` 密钥，故整库备份须与在线库保持同等保密级别；只读 `exportSlice` 严格排除 `origin_session_hmac_key:*`）。SQLite 运行在 WAL 模式（`mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm`）——**严禁**在 WAL 可能持有已提交事务时单独拷贝 `mind.sqlite`，且在线并发拷贝 `<MERU_MIND_HOME>/attachments/blobs/` 可能与并发写入或 `redact` 物理清理产生竞态导致恢复不一致。启用不可变条目附件时，请二选一采用无竞态流程：（1）对整个 `<MERU_MIND_HOME>` 目录（包含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm`、`<MERU_MIND_HOME>/attachments/blobs/`、历史 `<MERU_MIND_HOME>/blobs/` 与 `<MERU_MIND_HOME>/drive/`）执行原子文件系统/卷快照（APFS / ZFS / LVM / EBS）；或（2）停止 `meru-mind serve`（推荐；若保持在线，须冻结全部待备份面上的所有写入、上传、`drive` 修改与 `redact`/清理路径——仅暂停附件变更仍可能因 `redact` 删除旧 `blobs/` 文件导致不一致）：停服离线执行 `MERU_MIND_HOME=<data-dir> meru-mind admin backup --out <snapshot.sqlite> --as-human`（若在线全量静默则执行 `MERU_MIND_URL=<url> MERU_MIND_TOKEN=<admin-token> meru-mind admin backup`），并在恢复写入前拷贝 `<MERU_MIND_HOME>/attachments/blobs/`（以及仍在使用的 `blobs/` 与 `drive/`）。恢复后须核验 `SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL` 的每条活跃记录均存在于 `<MERU_MIND_HOME>/attachments/blobs/`，且精确字节长度（`bytes`）与 SHA-256（`sha256`）均一致。
 9. **Markdown 附件预览边界**：`.md` 附件在线预览（`previewMode: "markdown"`）仅限同源默认本机存储（`LocalSignedAttachmentAdapter`）且体积 `<= 256 KiB`（`262,144` 字节）的文件，并在 `<meru-markdown>` 中强制关闭 Mermaid（`enableMermaid = false`）；超过 `256 KiB`、配置跨源 `contentBaseUrl` 或使用自定义外部 `AttachmentStoragePort` 的 `.md` 附件自动失败关闭为仅下载。
 
 ---
@@ -185,7 +185,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.9.8`）
+## 已交付能力演进（`v0.2.0` → `v0.9.9`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -230,6 +230,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.9.6`**：零迁移 Studio 一体成型液态玻璃弹窗与全站点击/拖拽液态玻璃分段滑块（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts` 与 `src/server/ui-assets.ts` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——在 `data-surface="liquid-glass"` 下消除 `⌘K` 搜索、新建弹窗与设置弹窗的横向分割线与分层条带底色（严格限定 `.modal-panel > .inspector-head` 与 `.modal-panel .settings-nav` 同步覆盖桌面右边框与移动端 `@media (max-width: 780px)` 下边框，不误伤右栏检查器且保留 `.attachment-preview-header` 预览控件高对比实底），并在全站 5 类分段控件轨道（`.search-pill-group`、`.meru-choice-group`、`.kind-switcher`、`.kind-filter-group`、`.governance-tabs`）上线 `MeruLiquidSegmentedRails` 真实液态玻璃滑块（失败关闭 `data-seg-ready="1"`、弹性拉伸滑移与 `prefers-reduced-motion` 适配、跳过 `SmoothSlots` 冻结克隆、严格多指 `pointerId` 隔离、按同行按钮真实边界夹紧拖拽、跳过禁用项与完整 `disable()` 资源/缓存回收）。
 - **`v0.9.7`**：零迁移 Phase 0 诚实性与确定性内核加固（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts`、`src/server/ui-assets.ts` 与 `skills/meru-mind/SKILL.md` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——将 `read_raw`/`add_raw` 隔离进独立 `PulseAssetClass = "seabed"`（阻止仅账本 `@mount` 与未下潜父识界从 `GET /v1/pulse` 或 `activePeers` 窥见 `sea_*` 元数据）；在匹配与高亮中保留全角中文冒号/斜杠来源语义并按概念拆分纯连字符边界（`order-db` 命中 `告警：service:order-db`、`/baz/qux` 命中 `目录：／baz／qux`、`redis:6381` 命中 `DBA：redis:6381`，`agent-worker` 仍严格拒配 `agent-worker-bridge`）；区分显式 `occurredAt: null` 与省略 `occurredAt` 的幂等哈希并向后兼容 v0.9.7 之前历史记录；统一 `whoami` 版本号返回 `MERU_MIND_VERSION`；打通 `show <realm> --include-descendant-seabed` 向 `brief()` 的 `scopeCeiling` 受控透传；对齐对象卡活跃/历史/机密/原始记录计数及 `counts.records`/`counts.raw` 拆解；补齐远程 `POST /v1/raw` `--about`/`--strict-about` 与零神谕 Token 强制校验；将网络/5xx/非 JSON/204 远程异常诚实归类为 `UNAVAILABLE` 且仅保留调用方主动中止的 `AbortError`；为失效/撤销 Token 补充静态零神谕 `try:` 指引；全链路打通 CLI 与 stdio/HTTP MCP 的 `changes --generation` 失配重置提示；提供纯请求参数级空检索说明、严格基于已验证命中的 `resultsCapped`/`walkableCount`/`candidateBound` 截断尾注、无损转义下一页命令、现役动词 `drilldownHint`，并修复 Linux CI 大小写敏感 `BRIEF.md` 路径。
 - **`v0.9.8`**：零迁移 Phase 1 引证溯源、反向引用查询与原子私有会话来源（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts`、`src/server/ui-assets.ts`、`skills/meru-mind/SKILL.md` 与 `src/ui/shell/` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `25` 行）——在 `show <rec>` 首屏新增纯事实非活跃可见引证状态 `refStatuses` 并在对象卡核心摘要区新增 `citedStatusAlerts`（在 `resolveRefStatuses`、`resolveCurrentHeadId` 与 `traverseSupersedeDag` 全链路统一执行可见域逐跳取代头解析，严禁跨越兄弟域、`secret`、被排除的 `confidential` 或跨组织中间节点，`redactedAt` 优先于 `retracted`，Markdown 呈现 `No visible refs in scope`，并在 `secret` 锚点及正游标 `cursor > 0`（无论是否传 `--full`）下静默全部增强）；基于 Schema `v18` 守卫式 SQLite `json_each` 精确匹配在 `show sea_x` 上线反向引用查询（`referencedBy` 上限 `20` + 调用方作用域 `referencedByTotal`，默认活跃、`--history` 含 `superseded`，同样在 `secret` 锚点与正游标 `cursor > 0` 下静默），并在 `redact()` 附带调用方可见的 `referencingRecords` 回显（零隐藏计数、无可靠视角时省略并保留人工复核提示）；通过专用私密通道（`MERU_MIND_ORIGIN_SESSION_ID` / `X-Meru-Origin-Session-Id` / 显式 SDK `originSessionId`）实现原子私有会话溯源，绝不复用公开 MindPulse 环境变量（`MERU_MIND_SESSION_ID`、`ANTIGRAVITY_CONVERSATION_ID`、`CLAUDE_SESSION_ID`、`CODEX_THREAD_ID`、`OPENCODE_SESSION_ID`）以确保 `activePeers` 永不暴露私有来源（`validateRawOriginSessionInput` 拒绝 C0/DEL/C1 控制字符、首尾空白与超 `256` 字符输入，保证每个可接受原始 ID 严格满足 `decode(encode(x)) === x` 双射；非 ASCII 可打印 UTF-8、字面 `utf8b64:` 前缀及逗号 `,` 均通过无损互不相交的 `utf8b64:` HTTP 头双射编码以阻断代理逗号合并重复头并确保本地与远程哈希完全一致；HTTP `X-Meru-Origin-Session-Id` 对重复、数组、畸形或非法头统一返回 HTTP `400`——REST 返回 `invalid_input`，`/mcp` 在建会话/表面前返回 JSON-RPC `-32600`——仅缺失头解析为 `null`；按组织懒生成 32 字节 HMAC-SHA256 密钥存于 SQLite `meta` 且 `exportSlice` 严禁导出；SQLite `origin_session_id` 使用按行绑定的 keyed-MAC 内部存储标记 `v1:sh_<32hex>:<16hex>`，仅在 `meta` 存在对应组织 HMAC 密钥且逐行 MAC 校验通过时投影为对外 `sh_<32hex>`，确保 v0.9.8 之前的旧原始值（即便形如 `v1:sh_...` 或空串 `""`）绝不误判、绝不原样回显且平滑重放；幂等哈希固定 `originSessionId: null` 并兼容 v0.9.8 前历史记录、`redact()` 原子清零、跨 CLI/REST/stdio MCP/HTTP MCP/切片导出统一零原始值投影、合作式 `written by human:` 标签及 HTTP/stdio MCP `mind_write` `realmPath` 对齐）；在 `show <rec>` 新增零探针纯作用域下潜提示 `seabedScopeHint: "descendant_dive_available"`（在 `LocalMindSurface.show()` 上使用调用方显式传入的 `diveScopeCeiling`，绝不放宽独立受限 `scopeCeiling`，并在 `secret` 锚点及正游标 `cursor > 0`（含 `--full`）下静默）；并交付可复现拆变量 Phase 1 评测框架（`scripts/eval-phase1.mjs`），以规范生成器摘要权威校验防篡改、保护非托管文件并采用精确 BigInt 十进制有理数判定止损门禁。
+- **`v0.9.9`**：零迁移展示层无损去重、Camp C 写入面契约与本机单机运维指南（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts`、`src/server/ui-assets.ts` 与 `src/ui/shell/` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` `<= 25` 行）——在真实识界/对象载荷上完成验证的 MCP 展示层无损去重（详见 `CHANGELOG.md`，排除 `card.recentEntries`，保持 REST、CLI `--json` 与 Engine 输出不变）以及 CLI Markdown `write` 去重；从零重写精简官方 `skills/meru-mind/SKILL.md`（`<= 25` 行），统一共享 MCP 工具描述与 `kind` 语义、补充 `write --help` 成对因果示例，并在 `skills/meru-mind-curator/SKILL.md` 与 `docs/REALM_METHOD.md` 中对齐 Camp C 与四层职责分离（禁止将通用工具用法塞进 `/` 硬规矩）；收口集中式发布门禁测试；并交付本机单机 `launchd`/`systemd` 守护进程指南（`docs/deployment-and-frontend.md` Track 0）、可执行参考备份脚本 `examples/ops/backup.sh`（强制 `0600` 非符号链接 Token 文件与诚实四面覆盖度输出）以及重写版双语宿主接入指引。
 
 ## 开源协议
 

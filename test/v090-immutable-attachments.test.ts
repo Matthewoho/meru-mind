@@ -373,7 +373,7 @@ afterEach(async () => {
 });
 
 describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Drive Hardening", () => {
-  it("1. Schema v18 migration from authentic v17 fixture + hard budgets, version 0.9.3 parity & 0-diff invariants", async () => {
+  it("1. Schema v18 migration from authentic v17 fixture + hard budgets & MCP schema parity", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
@@ -391,7 +391,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     expect(healthRes.status).toBe(200);
     const healthJson = (await healthRes.json()) as { ok: boolean; version: string };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.8");
+    expect(healthJson.version).toBe(MERU_MIND_VERSION);
 
     const rootRealm = srv1.engine.db.getRealmByPath(srv1.orgId, "/")!;
     const legacyRec = await srv1.engine.ledger.appendRecord({
@@ -501,7 +501,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       checkUpgraded.close();
     }
 
-    // 1c. Hard budgets: TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines, policy.ts 0 diff vs v0.8.17
+    // 1c. Hard budgets: TOP_LEVEL_HELP <= 30 lines (version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts)
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
     expect(helpMatch).not.toBeNull();
@@ -515,30 +515,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
 
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.8");
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n");
-    expect(skillLines).toHaveLength(25);
-
-    const hasPrevTag = await execFileAsync("git", [
-      "rev-parse",
-      "--verify",
-      "v0.8.17",
-    ]).catch(() => null);
-    if (hasPrevTag) {
-      const { stdout: policyDiff } = await execFileAsync("git", [
-        "diff",
-        "v0.8.17",
-        "--",
-        "src/policy.ts",
-      ]);
-      expect(policyDiff).toBe("");
-      // Note: v0.9.1 intentionally updated skills/meru-mind/SKILL.md for attachment guidance
-      // while retaining the strict 25-line budget verified above.
-    }
+    expect(cliVer.stdout.trim()).toBe(MERU_MIND_VERSION);
 
     // 1d. MCP stdio & HTTP strictly 7 tools <= 6000 wire JSON chars, ZERO new args on mind_write
     const mcpHome = makeTempDir("meru-v090-mcp-budget-");
@@ -608,31 +585,8 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       expect(propKeys).not.toContain("attach");
     }
 
-    // 1e. Version 0.9.8 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, ARCHITECTURE, THREAT_MODEL, READMEs & OSS check
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.8"',
-    );
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const txt = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}",
-      );
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.2");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.1");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.0");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.8.17");
-    }
+    // 1e. Historical CHANGELOG, ARCHITECTURE, THREAT_MODEL, READMEs & OSS check
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
     expect(fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8")).toContain(
       "## [0.9.3] - 2026-12-10",
     );

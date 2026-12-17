@@ -404,8 +404,8 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
     );
   });
 
-  it("C2: finding->proposal closure, SKILL.md budget, related-proposal write hint, and markdown-free snippets with exact highlight offsets", async () => {
-    // 1. Directional supersede rules & SKILL.md 25-line budget
+  it("C2: finding->proposal closure, related-proposal write hint, and markdown-free snippets with exact highlight offsets", async () => {
+    // 1. Directional supersede rules (SKILL.md line-budget/wording gates live in test/v099-release-gates.test.ts)
     expect(isAllowedSupersedeKind("finding", "proposal")).toBe(true);
     expect(isAllowedSupersedeKind("finding", "claim")).toBe(true);
     expect(isAllowedSupersedeKind("decision", "proposal")).toBe(true);
@@ -413,13 +413,6 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
     expect(isAllowedSupersedeKind("proposal", "decision")).toBe(false);
     expect(isAllowedSupersedeKind("finding", "decision")).toBe(false);
     expect(isAllowedSupersedeKind("finding", "rule")).toBe(false);
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n");
-    expect(skillLines.length).toBeLessThanOrEqual(25);
-    expect(skillLines[19]).toMatch(/`finding` (?:superseding|over) `claim`\/`proposal`/);
 
     const homeDir = makeTempDir("meru-v085-c2-");
     const engine = await createMindEngine({ homeDir, enableVector: false });

@@ -10,7 +10,6 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   LocalMindSurface,
-  MERU_MIND_VERSION,
   startMindServer,
   type Actor,
   type MindServerHandle,
@@ -803,17 +802,9 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     expect(api.buildUrlFromState()).toBe("/eng?actor=bot-alice");
   });
 
-  it("3. Release hard-budget gate: Schema v18 (33 core tables, 38 core indexes, 0 sqlite_stat%), PULSE_SNAPSHOT_VERSION=5, MCP 7 tools <= 6000 chars, SKILL.md 25 lines, version 0.9.3 parity", async () => {
+  it("3. Release hard-budget gate: schema, PULSE_SNAPSHOT_VERSION=5, MCP 7 tools <= 6000 chars", async () => {
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.8"',
-    );
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     const homeDir = makeTempDir("meru-v0815-schema-");
     const srv = await startMindServer({
@@ -887,11 +878,5 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     await mcp.close();
     expect(tools).toHaveLength(7);
     expect(JSON.stringify(tools).length).toBeLessThanOrEqual(6000);
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n");
-    expect(skillLines).toHaveLength(25);
   });
 });

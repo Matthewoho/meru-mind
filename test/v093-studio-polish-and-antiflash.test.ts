@@ -642,35 +642,12 @@ afterEach(async () => {
 });
 
 describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & Craft Polish", () => {
-  it("Gate 1: Version 0.9.8 parity, hard budgets (Schema v18, 0-diff policy.ts vs HEAD, MCP 7 tools <= 6000 & stdio/HTTP equality, TOP_LEVEL_HELP <= 30, SKILL.md 25), ui-assets sync & OSS hygiene", async () => {
+  it("Gate 1: Hard budgets (Schema v18, MCP 7 tools <= 6000 & stdio/HTTP equality, TOP_LEVEL_HELP <= 30), ui-assets sync, historical docs & OSS hygiene", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.8"',
-    );
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const txt = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}",
-      );
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.2");
-    }
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [0.9.8] - 2026-12-16");
     expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
@@ -685,26 +662,20 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
     expect(changelog).toContain("--meru-surface-active");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.8`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.8`)");
     expect(readme).toContain("- **`v0.9.2`**:");
     expect(readme).toContain("- **`v0.9.3`**:");
     expect(readme).toContain("- **`v0.9.4`**:");
     expect(readme).toContain("- **`v0.9.5`**:");
     expect(readme).toContain("- **`v0.9.6`**:");
     expect(readme).toContain("- **`v0.9.7`**:");
-    expect(readme).toContain("- **`v0.9.8`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.8`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.8`）");
     expect(readmeZh).toContain("- **`v0.9.2`**：");
     expect(readmeZh).toContain("- **`v0.9.3`**：");
     expect(readmeZh).toContain("- **`v0.9.4`**：");
     expect(readmeZh).toContain("- **`v0.9.5`**：");
     expect(readmeZh).toContain("- **`v0.9.6`**：");
     expect(readmeZh).toContain("- **`v0.9.7`**：");
-    expect(readmeZh).toContain("- **`v0.9.8`**：");
 
     const threatModel = fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8");
     expect(threatModel).toContain("(`v0.9.3`)");
@@ -733,7 +704,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
       version: string;
     };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.8");
+    expect(healthJson.version).toBe(MERU_MIND_VERSION);
 
     const dbCheck = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
       readOnly: true,
@@ -765,19 +736,10 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
       dbCheck.close();
     }
 
-    // src/policy.ts 0-byte diff vs HEAD
-    const { stdout: policyDiffHead } = await execFileAsync("git", [
-      "diff",
-      "HEAD",
-      "--",
-      "src/policy.ts",
-    ]);
-    expect(policyDiffHead).toBe("");
-
-    // CLI --version, TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines
+    // CLI --version & TOP_LEVEL_HELP <= 30 lines
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.8");
+    expect(cliVer.stdout.trim()).toBe(MERU_MIND_VERSION);
 
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
@@ -788,13 +750,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
     expect(liveHelp.exitCode).toBe(0);
     expect(liveHelp.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(30);
 
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n");
-    expect(skillLines).toHaveLength(25);
-
-    // MCP strictly 7 tools (4355 <= 6000 chars) + stdio/HTTP deep equality
+    // MCP strictly 7 tools (<= 6000 chars) + stdio/HTTP deep equality
     const mcpHome = makeTempDir("meru-v093-mcp-eq-");
     const localMcp = await createMindMcpServer({
       homeDir: mcpHome,
@@ -835,7 +791,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
     expect(localTools).toHaveLength(7);
     expect(httpTools).toHaveLength(7);
     expect(localTools).toEqual(httpTools);
-    expect(JSON.stringify(localTools).length).toBe(4355);
+    expect(JSON.stringify(localTools).length).toBeLessThanOrEqual(6000);
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
 
     // generate-ui-assets --check & check-oss.mjs

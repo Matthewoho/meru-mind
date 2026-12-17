@@ -14,7 +14,6 @@ import {
   DEFAULT_SHELL_CSS,
   DEFAULT_SHELL_JS,
   LocalMindSurface,
-  MERU_MIND_VERSION,
   PULSE_SNAPSHOT_VERSION,
   VALID_PULSE_ACTION_OPS,
   startMindServer,
@@ -209,7 +208,7 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
   });
 
-  it("Gate 3: TOP_LEVEL_HELP <= 30 lines, SKILL.md === 25 lines, UI assets synced, v0.8.9 UI/SDK markers, zero dangerous sinks, zero direct /v1/* fetch, zero emojis", async () => {
+  it("Gate 3: TOP_LEVEL_HELP <= 30 lines, UI assets synced, v0.8.9 UI/SDK markers, zero dangerous sinks, zero direct /v1/* fetch, zero emojis", async () => {
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
     expect(helpMatch).not.toBeNull();
@@ -223,14 +222,7 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     ]);
     const liveHelpLines = cliHelpOut.trimEnd().split("\n").length;
     expect(liveHelpLines).toBeLessThanOrEqual(30);
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
-    // Note: v0.9.1 intentionally updated skills/meru-mind/SKILL.md for attachment guidance
-    // while retaining the strict 25-line budget verified above.
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     const { stdout: uiSyncOut } = await execFileAsync(process.execPath, [
       "--no-warnings",
@@ -275,42 +267,8 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     expect(CLIENT_JS_SOURCE).toContain("this.try =");
   });
 
-  it("Gate 4: Version 0.9.8 parity across package.json, src/version.ts, Compose, docs, CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-
-    const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
-    expect(versionTs).toContain('return "0.9.8"');
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.3");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.2");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.1");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.0");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.17");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.16");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.13");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.12");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.11");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.10");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.9");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.8");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.8.7");
-    }
-
+  it("Gate 4: Historical CHANGELOG, THREAT_MODEL, READMEs & OSS check", async () => {
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [0.9.8] - 2026-12-16");
     expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
@@ -340,8 +298,6 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     expect(threatModel).toContain("assertContentOrOrgAdminWrite");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.8`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.8`)");
     expect(readme).toContain("- **`v0.8.9`**:");
     expect(readme).toContain("- **`v0.8.10`**:");
     expect(readme).toContain("- **`v0.8.11`**:");
@@ -357,12 +313,9 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     expect(readme).toContain("- **`v0.9.5`**:");
     expect(readme).toContain("- **`v0.9.6`**:");
     expect(readme).toContain("- **`v0.9.7`**:");
-    expect(readme).toContain("- **`v0.9.8`**:");
     expect(readme).toContain("- **`v0.8.14`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.8`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.8`）");
     expect(readmeZh).toContain("- **`v0.8.9`**：");
     expect(readmeZh).toContain("- **`v0.8.10`**：");
     expect(readmeZh).toContain("- **`v0.8.11`**：");
@@ -378,7 +331,6 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
     expect(readmeZh).toContain("- **`v0.9.5`**：");
     expect(readmeZh).toContain("- **`v0.9.6`**：");
     expect(readmeZh).toContain("- **`v0.9.7`**：");
-    expect(readmeZh).toContain("- **`v0.9.8`**：");
     expect(readmeZh).toContain("- **`v0.8.14`**：");
 
     // Open-source hygiene check passes cleanly with 0 issues

@@ -11,22 +11,175 @@ Meru Mind `v0.3+` runs as a **single Node.js 22+ process owning one SQLite WAL d
 - **Best fit**: Single-instance compute with a **persistent local block volume** (VPS / ECS / GCE / Fly.io Machines / Railway / Render Disk).
 - **Avoid**: Multi-replica stateless containers sharing SQLite over NFS/SMB (breaks WAL locking) or ephemeral disks without persistent volumes.
 
+### Track 0 (Local Single-Machine Persistent Daemon: macOS `launchd` / Linux `systemd`, `v0.9.9`)
+
+When multiple local coding-agent hosts (Claude Code, Codex, Antigravity, Cursor, or CLI scripts) share one machine, run a single loopback `meru-mind serve` daemon backed by an immutable release layout:
+
+```text
+<install-root>/              # e.g. $HOME/.local/share/meru-mind
+├── releases/
+│   ├── v0.9.8/              # pre-built release (pnpm install --frozen-lockfile && pnpm build)
+│   └── v0.9.9/
+├── current -> releases/v0.9.9
+└── logs/
+<data-root>/                 # MERU_MIND_HOME, e.g. $HOME/.meru-mind-data (always outside repo)
+<backup-root>/               # e.g. $HOME/.meru-mind-backups (mode 0700)
+<secret-root>/               # e.g. $HOME/.config/meru-mind/secrets (mode 0700, tokens 0600)
+```
+
+> **Relationship with `meru-mind upgrade`**: `meru-mind upgrade` upgrades an in-place local git checkout. The `releases/<ver>` + `current` symlink layout is the immutable-release alternative that keeps the previous build intact for instant binary rollback.
+
+**macOS `launchd` (`~/Library/LaunchAgents/io.meru-mind.serve.plist`)** — `launchd` does **not** expand `~` or `$HOME` at load time, so write the plist with a shell heredoc that expands `$HOME` and `$(command -v node)` at install time:
+
+```bash
+INSTALL_ROOT="$HOME/.local/share/meru-mind"
+DATA_ROOT="$HOME/.meru-mind-data"
+NODE_BIN="$(command -v node)"
+mkdir -p "$HOME/Library/LaunchAgents" "$INSTALL_ROOT/logs" "$DATA_ROOT"
+
+cat <<EOF > "$HOME/Library/LaunchAgents/io.meru-mind.serve.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.meru-mind.serve</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${NODE_BIN}</string>
+    <string>${INSTALL_ROOT}/current/dist/cli.js</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MERU_MIND_HOME</key><string>${DATA_ROOT}</string>
+    <key>MERU_MIND_HOST</key><string>127.0.0.1</string>
+    <key>MERU_MIND_PORT</key><string>3800</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${INSTALL_ROOT}/logs/serve.out.log</string>
+  <key>StandardErrorPath</key><string>${INSTALL_ROOT}/logs/serve.err.log</string>
+</dict>
+</plist>
+EOF
+
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/io.meru-mind.serve.plist"
+```
+
+**Linux `systemd --user` (`~/.config/systemd/user/meru-mind.service`)** — uses the `%h` user-home specifier:
+
+```ini
+[Unit]
+Description=Meru Mind single-writer daemon
+After=network.target
+
+[Service]
+Type=simple
+UMask=0077
+Environment=MERU_MIND_HOME=%h/.meru-mind-data
+Environment=MERU_MIND_HOST=127.0.0.1
+Environment=MERU_MIND_PORT=3800
+ExecStart=/usr/bin/env node %h/.local/share/meru-mind/current/dist/cli.js serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+Enable and start with `systemctl --user daemon-reload && systemctl --user enable --now meru-mind.service`.
+
+**Tokens, privilege boundaries & unattended admin backups**:
+- Issue a **separate `actorId` token per host/domain** (for example `agent-eng-codex`, `agent-ops-claude`), stored in individual `0600` files inside `<secret-root>` outside any repository.
+- Online backups (`meru-mind admin backup` / `POST /v1/admin/backup`) require a **root-realm human `admin` Bearer token** (normal agent or `member` tokens return `403`). **Be explicit about the risk**: on a single-user workstation, storing a long-lived human `admin` token on disk means any process running as the same OS user can read that file and act as an org admin (including minting tokens, adding rules, and redacting entries). Keep it strictly in a dedicated `0600` non-symlink file outside workspaces, rotate it on suspected exposure, or isolate the daemon/backup job under a dedicated OS user (or use stopped/quiesced backups instead of unattended online backups).
+- Local CLI admin commands (run only while `meru-mind serve` is stopped) take `--as-human`; remote HTTP commands derive identity strictly from the Bearer token (and reject `--as-human`).
+
+**Do NOT mix stdio MCP with a running daemon on the same `MERU_MIND_HOME`**:
+- While `meru-mind serve` is running, **do not** point stdio `dist/mcp.js` at the same `MERU_MIND_HOME` — stdio MCP opens a local engine and hits the exclusive single-writer lock (`mind.serve.lock`).
+- Connect every host either via HTTP CLI (`MERU_MIND_URL=http://127.0.0.1:3800` + `MERU_MIND_TOKEN`) or via Streamable HTTP MCP (`http://127.0.0.1:3800/mcp`).
+
+**Sync the official skill across all hosts via symlink**:
+Point each host's skill directory at `<install-root>/current/skills/meru-mind` (for example `~/.claude/skills/meru-mind`, `~/.codex/skills/meru-mind`, `~/.gemini/config/skills/meru-mind`, and `<workspace>/.agents/skills/meru-mind`) so flipping `current` updates every host's skill automatically.
+
+**Backup & 4-surface coverage**:
+- Use the reference script at [`examples/ops/backup.sh`](../examples/ops/backup.sh) (repository path: `examples/ops/backup.sh`; installed npm package path: `node_modules/@meru-mind/core/examples/ops/backup.sh`). It runs on the same machine as `meru-mind serve`, reads a `0600` regular non-symlink `MERU_MIND_TOKEN_FILE`, triggers `admin backup --json`, verifies byte size, SHA-256, and read-only `sqlite3` `PRAGMA quick_check`, publishes atomically, rotates only older script-managed snapshots, and reports honest 4-surface coverage:
+  - `coverage.database: VERIFIED`
+  - `coverage.attachments: METADATA_ONLY (active_count=<N>)`
+  - `coverage.legacy_blobs: NOT_CAPTURED`
+  - `coverage.drive: NOT_CAPTURED`
+- Full SQLite backups contain the `meta` table (including `origin_session_hmac_key:v1:<orgId>`), so protect them at the same confidentiality level as live `mind.sqlite` (`exportSlice` strictly excludes `origin_session_hmac_key:*`).
+- For complete disaster recovery covering `attachments/blobs/`, legacy `blobs/`, and `drive/`, follow Track 1's atomic filesystem/volume snapshot or quiesced backup procedure below, and run a periodic restore drill in an **isolated directory** checking every active row in `entry_blobs` (`storage_key`, `bytes`, `sha256`) alongside restored `blobs/` and `drive/` files.
+
+**Upgrade & rollback sequence**:
+```text
+pre-build new release -> verified backup -> stop old daemon -> atomic switch current -> start daemon -> health-poll (version === <target>) -> whoami + read-only realm smoke check
+```
+
+Switch `current` atomically by creating a sibling symlink and renaming it over `current` (`ln -s "$INSTALL_ROOT/releases/$TARGET" "$INSTALL_ROOT/current.next"`, then `mv -hf` on macOS/BSD or `mv -Tf` on GNU/Linux) after stopping the old daemon (`launchctl bootout` on macOS or `systemctl --user stop meru-mind.service` on Linux). After starting the new daemon, poll `/v1/health` with a timeout and parse `version === "<target>"` (do **not** rely on `sleep 2` or HTTP `200` alone):
+
+```bash
+TARGET_VERSION="0.9.9"
+HEALTH_URL="http://127.0.0.1:3800/v1/health"
+TIMEOUT_MS=30000
+
+node -e '
+  const [url, expected, totalMsStr] = process.argv.slice(1);
+  const totalMs = Math.max(1, Number(totalMsStr));
+  const deadline = Date.now() + totalMs;
+  const hardTimer = setTimeout(() => {
+    console.error(`Health check timed out waiting for version ${expected}`);
+    process.exit(1);
+  }, totalMs);
+  (async () => {
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const reqMs = Math.min(2000, remaining);
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(reqMs) });
+        if (r.ok) {
+          const d = await r.json();
+          if (Date.now() <= deadline && d && d.ok === true && d.version === expected) {
+            clearTimeout(hardTimer);
+            process.exit(0);
+          }
+        }
+      } catch {
+        // Retry until deadline expires.
+      }
+      const sleepMs = Math.min(500, deadline - Date.now());
+      if (sleepMs <= 0) break;
+      await new Promise((res) => setTimeout(res, sleepMs));
+    }
+    console.error(`Health check timed out waiting for version ${expected}`);
+    process.exit(1);
+  })();
+' -- "$HEALTH_URL" "$TARGET_VERSION" "$TIMEOUT_MS"
+
+MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru-mind/secrets/agent-smoke.token")" \
+  node "$HOME/.local/share/meru-mind/current/dist/cli.js" whoami
+MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru-mind/secrets/agent-smoke.token")" \
+  node "$HOME/.local/share/meru-mind/current/dist/cli.js" show /
+```
+
+**Rollback**: stop the new daemon, flip `current` back to the previous release, start the daemon, and re-run the health-poll and read-only smoke check. **Do NOT automatically overwrite `mind.sqlite` on a failed health check** — the daemon may simply be slow to start or already have accepted valid writes. Schema migrations are **forward-only**: a same-schema rollback (for example `v0.9.9 -> v0.9.8`, both Schema `v18`) is a pure binary swap, whereas a cross-migration rollback requires restoring a matching point-in-time pre-migration backup covering `mind.sqlite` together with its corresponding `attachments/blobs/`, `blobs/`, and `drive/` directories while the daemon is stopped (do **not** restore `mind.sqlite` alone if post-migration `redact` calls may have purged referenced blob files).
+
 ### Track 1 (Open-Source Self-Hosted Primary): Prebuilt GHCR Docker Compose + Caddy / Fly.io
 
 A 1 vCPU / 1 GB RAM instance handles a small-to-medium human-AI team comfortably with zero heavy middleware (no Kafka, no Elasticsearch, no Neo4j, no CockroachDB).
 
-All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
+All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.9}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
 
 Bind address & port environment variables (`v0.8.11`):
-- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.9.8 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
+- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.9.9 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
 - When mapping a non-`3800` host port (e.g. `-p 127.0.0.1:8080:3800`), pass `-e MERU_MIND_PUBLIC_URL=http://localhost:8080` so printed UI, REST, WS, MCP, Mermaid CSP, and 60-second login URLs match the external host port:
   ```bash
   docker run --rm -p 127.0.0.1:8080:3800 -e MERU_MIND_PUBLIC_URL=http://localhost:8080 \
-    ghcr.io/matthewoho/meru-mind:v0.9.8 serve --demo
+    ghcr.io/matthewoho/meru-mind:v0.9.9 serve --demo
   ```
 
 Upgrading CLI & Server (`v0.6.2`):
@@ -52,8 +205,10 @@ Internet (HTTPS / WSS)
    ▼
 [Persistent Disk Volume: /var/lib/meru-mind]
    ├── mind.sqlite (+ -wal / -shm)
-   ├── blobs/          (0o444 immutable evidence)
-   └── backups/        (scheduled VACUUM INTO snapshots; optional Litestream → S3/R2/GCS)
+   ├── attachments/blobs/  (immutable entry attachments; attachments/tmp/ during upload)
+   ├── blobs/              (0o444 immutable legacy seabed/drive evidence)
+   ├── drive/              (local shared drive working tree; frozen by default in serve mode)
+   └── backups/            (scheduled VACUUM INTO snapshots; optional Litestream → S3/R2/GCS)
 ```
 
 Key operational guardrails:
@@ -88,9 +243,9 @@ Key operational guardrails:
    ```
    Snapshots land in `<MERU_MIND_HOME>/backups/` with SHA-256 verification and can be paired with [Litestream](https://litestream.io/) for continuous WAL replication to S3 / R2 / GCS.
    **Attachment bytes coverage, SQLite WAL mode & online copy race**: `admin backup` runs `VACUUM INTO` to materialize `mind.sqlite` (including committed WAL transactions) into a standalone SQLite snapshot, covering text memory and attachment metadata in `entry_blobs` only (the command reports `activeAttachmentCount`, `attachmentsDir`, and `attachmentsNote` whenever active attachments exist). SQLite opens `mind.sqlite` in WAL mode (`mind.sqlite`, `mind.sqlite-wal`, `mind.sqlite-shm`) — **never** copy `mind.sqlite` alone while WAL may hold committed transactions, and copying `<MERU_MIND_HOME>/attachments/blobs/` online alongside `admin backup` is **not** point-in-time atomic (a `redact` between the SQLite snapshot and the blob copy can remove a file the snapshot still references, while copying blobs first races with newly committed uploads). When using immutable entry attachments, use one of these two race-free procedures:
-   - **Option 1 — Atomic filesystem/volume snapshot**: Take an atomic snapshot (APFS / ZFS / LVM / EBS) covering the entire `<MERU_MIND_HOME>` directory (including `mind.sqlite`, `mind.sqlite-wal`, `mind.sqlite-shm`, and `<MERU_MIND_HOME>/attachments/blobs/`).
-   - **Option 2 — Quiesced SQLite backup**: Stop `meru-mind serve` (or quiesce/pause attachment mutations), run `meru-mind admin backup` (`VACUUM INTO`, which atomically materializes WAL into a standalone SQLite snapshot), and copy `<MERU_MIND_HOME>/attachments/blobs/` while stopped/quiesced.
-   - **Restore integrity check**: After restoring the SQLite snapshot and `<MERU_MIND_HOME>/attachments/blobs/`, verify that every active row returned by `SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL` exists as a file under `<MERU_MIND_HOME>/attachments/blobs/` and matches both exact byte length (`bytes`) and SHA-256 (`sha256`) before bringing the server back online.
+   - **Option 1 — Atomic filesystem/volume snapshot**: Take an atomic snapshot (APFS / ZFS / LVM / EBS) covering the entire `<MERU_MIND_HOME>` directory (including `mind.sqlite`, `mind.sqlite-wal`, `mind.sqlite-shm`, `<MERU_MIND_HOME>/attachments/blobs/`, legacy `<MERU_MIND_HOME>/blobs/`, and `<MERU_MIND_HOME>/drive/`).
+   - **Option 2 — Stopped or fully quiesced SQLite + directory backup**: Stop `meru-mind serve` (recommended — or, if keeping it online, freeze **every** writer, upload, `drive` edit, and `redact`/purge path across **all** captured surfaces, because pausing attachment mutations alone still allows legacy `redact` calls to delete `blobs/` between the SQLite snapshot and directory copy). Then run offline `MERU_MIND_HOME=<data-dir> meru-mind admin backup --out <snapshot.sqlite> --as-human` (`VACUUM INTO`, `--out` required when stopped; if running while fully quiesced instead, run `MERU_MIND_URL=<url> MERU_MIND_TOKEN=<admin-token> meru-mind admin backup`), and copy `<MERU_MIND_HOME>/attachments/blobs/` plus legacy `<MERU_MIND_HOME>/blobs/` and `<MERU_MIND_HOME>/drive/` (if present) before resuming writes or restarting the daemon.
+   - **Restore integrity check**: After restoring the SQLite snapshot together with `<MERU_MIND_HOME>/attachments/blobs/` (and any copied `blobs/` and `drive/` directories), verify that every active row returned by `SELECT storage_key, bytes, sha256 FROM entry_blobs WHERE redacted_at IS NULL` exists as a file under `<MERU_MIND_HOME>/attachments/blobs/` and matches both exact byte length (`bytes`) and SHA-256 (`sha256`) before bringing the server back online.
 
 ### Optional Standard OIDC SSO, Roles, Editable Display Names & Device-Code CLI Login (`v0.6.0` / `v0.6.1`)
 

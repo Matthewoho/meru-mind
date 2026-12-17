@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,15 +8,10 @@ import {
   CURRENT_SCHEMA_VERSION,
   DEFAULT_SHELL_CSS,
   DEFAULT_SHELL_JS,
-  MERU_MIND_VERSION,
   PULSE_SNAPSHOT_VERSION,
 } from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
-
-const V095_BASELINE_COMMIT = "85b6004d75ba888191e42c8f229ac26cd8e74a6d";
-const BASELINE_POLICY_SHA256 = "e74ee385ee3f332084262308bcf3f18df28861aaac46e0ec6b3e9235bde28f17";
-const BASELINE_UI_ASSETS_SHA256 = "54dd211c454e0c9489b1a5e158c9928c1e1f518080fd5c398d634e6031ca3e02";
 
 interface FakeEl {
   tagName: string;
@@ -1866,30 +1860,12 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
     expect(objFocused).toBe(objPills[objPills.length - 2]);
   });
 
-  it("5. Enforces v0.9.8 release parity, hard budgets (Schema v18, deterministic 0-diff policy.ts & ui-assets.ts hashes, TOP_LEVEL_HELP 30, SKILL.md 25), CI drift gate order, ui-shell sync & OSS hygiene", async () => {
+  it("5. Enforces hard budgets (Schema v18, TOP_LEVEL_HELP <= 30), CI drift gate order, ui-shell sync & OSS hygiene", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.9.8"');
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content).toContain("ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}");
-      expect(content).not.toContain("MERU_MIND_TAG:-v0.9.5");
-    }
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [0.9.8] - 2026-12-16");
     expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
@@ -1898,51 +1874,20 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
     );
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.8`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.8`)");
     expect(readme).toContain("- **`v0.9.6`**:");
     expect(readme).toContain("- **`v0.9.7`**:");
-    expect(readme).toContain("- **`v0.9.8`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.8`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.8`）");
     expect(readmeZh).toContain("- **`v0.9.6`**：");
     expect(readmeZh).toContain("- **`v0.9.7`**：");
-    expect(readmeZh).toContain("- **`v0.9.8`**：");
 
     expect(fs.readFileSync(path.resolve("ARCHITECTURE.md"), "utf8")).toContain("(`v0.9.6`)");
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain("(`v0.9.6`)");
 
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
-
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
     expect(helpMatch).not.toBeNull();
-    expect(helpMatch![1]!.trimEnd().split("\n").length).toBe(30);
-
-    // P2-8: Deterministic SHA-256 baseline check (NEVER skips on shallow clones without git tags!)
-    const sha256File = (rel: string) =>
-      crypto.createHash("sha256").update(fs.readFileSync(path.resolve(rel))).digest("hex");
-    expect(sha256File("src/policy.ts")).toBe(BASELINE_POLICY_SHA256);
-    expect(sha256File("src/server/ui-assets.ts")).toBe(BASELINE_UI_ASSETS_SHA256);
-
-    // Also cross-check git diff against baseline commit 85b6004 when available locally
-    const hasBaseline = await execFileAsync("git", ["cat-file", "-e", `${V095_BASELINE_COMMIT}^{commit}`]).catch(() => null);
-    if (hasBaseline) {
-      const { stdout: policyDiff } = await execFileAsync("git", [
-        "diff",
-        V095_BASELINE_COMMIT,
-        "--",
-        "src/policy.ts",
-        "src/server/ui-assets.ts",
-      ]);
-      expect(policyDiff).toBe("");
-    }
+    expect(helpMatch![1]!.trimEnd().split("\n").length).toBeLessThanOrEqual(30);
 
     // P2-8: CI must check committed UI assets BEFORE pnpm build overwrites them
     const ciYml = fs.readFileSync(path.resolve(".github/workflows/ci.yml"), "utf8");

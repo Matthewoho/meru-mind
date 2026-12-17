@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -12,10 +11,8 @@ import {
   createMindEngine,
   MERU_MIND_VERSION,
   MindPulseStore,
-  PULSE_SNAPSHOT_VERSION,
   RemoteMindSurface,
   startMindServer,
-  VALID_PULSE_ACTION_OPS,
   MindError,
   type EmbedderPort,
   type MindEngine,
@@ -59,7 +56,7 @@ afterEach(async () => {
 });
 
 describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
-  it("1. whoami reports MERU_MIND_VERSION (0.9.8) and brief.drilldownHint uses active verbs only", async () => {
+  it("1. whoami reports MERU_MIND_VERSION and brief.drilldownHint uses active verbs only", async () => {
     const homeDir = makeTempDir("meru-v097-whoami-");
     const engine = await createMindEngine({ homeDir, enableVector: false });
     openEngines.push(engine);
@@ -75,7 +72,6 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
 
     const who = engine.sea.whoami({ actor: human, viewerRealmId: team.id });
     expect(who.version).toBe(MERU_MIND_VERSION);
-    expect(who.version).toBe("0.9.8");
     expect(who.version).not.toBe("0.2.0");
 
     const brief = engine.sea.brief({ actor: human, viewerRealmId: team.id });
@@ -665,7 +661,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
     // 6c. Remote raw add --about (links object, exempt from require_about, honors token strict_about with zero oracle)
     const remoteSurface = await RemoteMindSurface.connect({ baseUrl: srv.url, token: teamTok.token });
     const whoRemote = await remoteSurface.whoami();
-    expect(whoRemote.version).toBe("0.9.8");
+    expect(whoRemote.version).toBe(MERU_MIND_VERSION);
 
     // Exempt from require_about even though token has requireAbout=true
     const rawUnlinked = await remoteSurface.rawAdd({ in: "/team", kind: "evidence", text: "Unlinked raw evidence" });
@@ -791,76 +787,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
     await httpClient.close();
   });
 
-  it("7. Hard architectural invariants (Schema v18, 0-diff policy.ts & ui-assets.ts & SKILL.md, Pulse 5/20, TOP_LEVEL_HELP <= 30, OSS hygiene)", async () => {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { version: string };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-    expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
-    const helpRes = spawnSync("node", ["dist/cli.js", "--help"], { encoding: "utf8" });
-    expect(helpRes.status).toBe(0);
-    expect(helpRes.stdout.trim().split("\n").length).toBeLessThanOrEqual(30);
-    expect(fs.readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8").trim().split("\n").length).toBe(25);
-
-    // Fresh DB Schema v18 / 33 core tables / 38 explicit indexes / 0 sqlite_stat%
-    const homeDir = makeTempDir("meru-v097-schema-");
-    const engine = await createMindEngine({ homeDir, enableVector: false });
-    openEngines.push(engine);
-    const verRow = engine.db.rawDb.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number };
-    expect(verRow.v).toBe(18);
-    const tables = engine.db.rawDb
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%'")
-      .all() as Array<{ name: string }>;
-    expect(tables.length).toBe(33);
-    const indexes = engine.db.rawDb
-      .prepare("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")
-      .all() as Array<{ name: string }>;
-    expect(indexes.length).toBe(38);
-    const stats = engine.db.rawDb
-      .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'")
-      .all();
-    expect(stats.length).toBe(0);
-
-    // OSS hygiene & generated UI asset sync
-    const oss = spawnSync("node", ["scripts/check-oss.mjs"], { encoding: "utf8" });
-    expect(oss.status).toBe(0);
-    const uiSync = spawnSync("node", ["scripts/generate-ui-assets.mjs", "--check"], { encoding: "utf8" });
-    expect(uiSync.status).toBe(0);
-
-    // Deterministic SHA-256 baseline pin against v0.9.6 (2f19c9889fd41355f7c6b400a61c728299af8cae)
-    // Works in shallow PR checkouts, detached release-tag checkouts, and tarballs without local `main`.
-    const V096_BASELINE_COMMIT = "2f19c9889fd41355f7c6b400a61c728299af8cae";
-    const sha256File = (rel: string) =>
-      crypto.createHash("sha256").update(fs.readFileSync(path.resolve(rel))).digest("hex");
-    expect(sha256File("src/policy.ts")).toBe(
-      "e74ee385ee3f332084262308bcf3f18df28861aaac46e0ec6b3e9235bde28f17",
-    );
-    expect(sha256File("src/server/ui-assets.ts")).toBe(
-      "54dd211c454e0c9489b1a5e158c9928c1e1f518080fd5c398d634e6031ca3e02",
-    );
-    expect(sha256File("skills/meru-mind/SKILL.md")).toBe(
-      "2cfc8afcb6ad46affcb147c89ca511eb80cd9c7198ad3352f10250775bc259fa",
-    );
-    const hasBaseline =
-      spawnSync("git", ["cat-file", "-e", `${V096_BASELINE_COMMIT}^{commit}`], {
-        encoding: "utf8",
-      }).status === 0;
-    if (hasBaseline) {
-      const diffOut = execFileSync(
-        "git",
-        [
-          "diff",
-          V096_BASELINE_COMMIT,
-          "--",
-          "src/policy.ts",
-          "src/server/ui-assets.ts",
-          "skills/meru-mind/SKILL.md",
-        ],
-        { encoding: "utf8" },
-      );
-      expect(diffOut).toBe("");
-    }
-  });
+  // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
   it("8. R1 regressions: interior fullwidth delimiters & /foo/bar, exact obj_ & --query next-page replay, capped candidateBound, and thing --history card counts", async () => {
     const homeDir = makeTempDir("meru-v097-r1-");

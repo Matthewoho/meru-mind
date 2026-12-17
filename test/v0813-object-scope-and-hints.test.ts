@@ -9,7 +9,6 @@ import {
   createMindEngine,
   formatCreateObjectHint,
   formatSurfaceErrorText,
-  MERU_MIND_VERSION,
   MindError,
   startMindServer,
   toSurfaceError,
@@ -1302,29 +1301,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     }
   });
 
-  it("6. v0.8.13 release invariants: version parity, Schema v17, MCP 7 tools, TOP_LEVEL_HELP <= 30, SKILL.md 25 lines & OSS hygiene", async () => {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain('return "0.9.8"');
-
-    const topHelp = await runCli(["--help"]);
-    expect(topHelp.exitCode).toBe(0);
-    expect(topHelp.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(30);
-
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n");
-    expect(skillLines.length).toBe(25);
-
-    const { stdout: ossOut } = await execFileAsync(process.execPath, [
-      path.resolve("scripts/check-oss.mjs"),
-    ]);
-    expect(ossOut).toContain("0 issues");
-  });
+  // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
   it("7. R3 blind-audit regressions: multi-predecessor & --about supersede retries, rule add ambiguity retry, and archived-realm idempotent replay parity", async () => {
     const homeDir = makeTempDir("meru-v0813-r3-");

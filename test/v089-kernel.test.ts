@@ -134,15 +134,9 @@ afterEach(async () => {
 });
 
 describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy & orgAdmin Link Channel", () => {
-  it("1. Schema v17 migration from v16 copy + hard budgets (31 tables, 37 indexes, 0 sqlite_stat%, SKILL.md 25 lines, 7 MCP tools)", async () => {
+  it("1. Schema v17 migration from v16 copy + hard budgets", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
-
-    // Hard budget: SKILL.md === 25 lines
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n");
-    expect(skillLines).toHaveLength(25);
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     // Create fresh DB with an existing record & token
     const homeDir = makeTempDir("meru-v089-mig17-");

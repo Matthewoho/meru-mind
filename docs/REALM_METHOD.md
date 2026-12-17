@@ -24,13 +24,25 @@ Do not treat Meru Mind primitives as generic folders. Decide placement by asking
    Objects span across realms and aggregate via `ls <kind>:<name>` across your visible scope.
    - **Deliberate Coupling #1 (Object Ownership -> Tier-3 Auto-Routing)**: When `--in` is omitted on `write`, an object owned by a non-root domain realm (e.g. `service:billing-api` owned by `/engineering/billing`) automatically routes the write to that realm. An org-wide cross-cutting object owned by `/` (e.g. `person:alice`, `vendor:cloudflare`) is **intentionally skipped** by Tier-3 routing so it never hijacks placement back to `/`.
 3. **Kind + Supersedes (`--kind`, `--supersedes`) — What is its force and lifecycle?**
-   - `rule` (human-only): **Deliberate Coupling #2** — inherits downward to every descendant realm and is never truncated on `show`.
-   - `decision`: settled choice surfaced in that realm's brief.
-   - `finding` / `proposal` / `verdict`: everyday observations and reviews; use `--supersedes <rec_id>` whenever replacing an outdated conclusion.
+   - **Wall/realm `rule`** (human-only): **Deliberate Coupling #2** — an org-specific binding redline that inherits downward to every descendant realm and is never truncated on `show`. Do **not** put universal tool-usage instructions here.
+   - **Object-scoped `rule`** (human-only): a binding `rule` linked to an object; it applies only within that object's scope instead of every unrelated entry in a realm.
+   - **`methodology`** (human-only, `kind = "rule"` with `extKind = "methodology"`): an on-demand procedure surfaced only by trigger title in the `规矩` footer (agents run `show <rec_id>` when a trigger matches).
+   - **`decision`**: a settled choice surfaced in that realm's brief. Keep a settled plan on its `decision`.
+   - **`finding`**: facts, observations, and **execution receipts** (such as releases, upgrades, checks, or load tests) — link execution receipts back to the governing plan via `--because <plan_rec_id>`.
+   - **`proposal`**: an undecided plan (not yet settled or approved).
+   - **`verdict`**: a review or audit outcome (for example, closing a rule proposal).
+   - Use `--supersedes <rec_id>` **only** when replacing an outdated conclusion; otherwise leave prior records linked via `--because` or standalone.
 4. **Sensitivity & Org Policy (`--sensitivity`, `org set-policy open|tree`) — Who is allowed to read it?**
    - `open | tree` is an **organization-level policy**, not a per-realm flag.
    - In an **`open`** org, creating `/people/hr` isolates **nothing** — protect sensitive records individually with `--sensitivity secret` (excluded from search/brief/list) or `confidential` (excluded from exported slices).
    - In a **`tree`** org, **the realm tree is your access-control table** (ancestors read descendants; siblings are invisible without `@mount`). Design access boundaries *before* splitting sub-realms.
+
+### Four-Layer Separation (Keep Tool Usage Out of `/`)
+Keep guidance in the lightest layer that owns it:
+1. **Skill** (`skills/meru-mind/SKILL.md`): teaches everyday orientation, writing rhythm, and limits.
+2. **Write Surface** (`write --help` and MCP tool schemas): clarifies flags, `kind`, and pairing rules right at write time.
+3. **Diagnostics** (`meru-mind admin doctor`): catches identifiable structural or hygiene errors automatically.
+4. **Org-Specific Binding Rules** (`/` and realm/object `rule`s): reserved strictly for org-specific behavioral redlines — never for universal Meru Mind tool-usage instructions.
 
 ---
 
@@ -114,7 +126,7 @@ Keep the realm tree shallow. **Realms are walls** — create a realm only when i
 ## 6. Migration & Periodic Hygiene Workflow
 
 1. **Migrate cleanly (never dump a legacy vault blindly into `/`)**:
-   - First distill **5–15 binding `rule`s and active `decision`s** for each core realm — that delivers 80% of Meru Mind's value immediately.
+   - First distill the most important org-specific binding `rule`s and active `decision`s for each core realm (zero rules is valid; keep universal tool usage out of `/`) — that delivers most of Meru Mind's value immediately.
    - Import Markdown vaults **per directory** with explicit `--in <realm> --base-dir <vault-root>` and always run **`--dry-run`** first:
      ```bash
      meru-mind import md ./vault/ops --in /ops --base-dir ./vault --dry-run
@@ -128,6 +140,6 @@ Keep the realm tree shallow. **Realms are walls** — create a realm only when i
      ```
    - Sweep unfiled entries (`meru-mind ls <realm> --unfiled`) and object mentions (`meru-mind ls <kind>:<name> --mentions`), linking confirmed records via `meru-mind object link <entryId> <kind>:<name>`, and fill missing `objects.scope` lines (`meru-mind object set <kind>:<name> --scope "..." --as-human`).
    - Archive completed project realms (`meru-mind realm archive /projects/<done> --as-human`).
-   - Promote recurring incident findings into binding `rule`s (`meru-mind rule add --in <realm> ... --as-human`).
+   - Before promoting recurring incident findings into binding `rule`s (`meru-mind rule add --in <realm> ... --as-human`), distinguish **product defect** (fix the tool or surface) vs **reusable methodology** (on-demand `rule add --methodology` procedure) vs **org-specific redline** (binding `rule add`).
 
 For guided agent-assisted bootstrapping, migration planning, and periodic hygiene plans, pair this guide with [`skills/meru-mind-curator/SKILL.md`](../skills/meru-mind-curator/SKILL.md).

@@ -7,6 +7,8 @@ description: Use on demand when bootstrapping a new Meru Mind realm tree, migrat
 
 Reference methodology: [`docs/REALM_METHOD.md`](../../docs/REALM_METHOD.md).
 
+**Four-layer separation**: the official Skill teaches everyday usage, the write surface (`write --help` and MCP tool schemas) clarifies choices at write time, diagnostics (`admin doctor`) catch identifiable errors, and `/` binding `rule`s stay strictly for org-specific behavioral redlines — **never put universal Meru Mind tool-usage instructions into `/` binding rules**.
+
 ## Hard Governance Rule (Plan-Only for Agents)
 
 Creating realms, updating realm `scope`, setting object `scope` (`object set --scope`), adding `/old-path` path aliases, adding `rule`s, moving entries (`entry move`), archiving realms, and redacting are **human-only** operations.
@@ -21,7 +23,7 @@ Creating realms, updating realm `scope`, setting object `scope` (`object set --s
    - Solo or multi-person team? Do branches need hard sibling isolation (`tree`) or shared visibility (`open`)?
    - What are the 2–5 durable working areas (teams, repos, or domains) that each need a distinct `show <realm>` brief?
    - Which active finite projects should live under `/projects/<slug>` so they can be archived when done?
-   - What 3–5 non-negotiable guardrails should become binding `rule`s on `/` or core domains on day one?
+   - Which (if any — zero is valid) non-negotiable org-specific guardrails should become binding `rule`s on `/` or core domains on day one? Do not put universal Meru Mind tool-usage instructions into `/` rules.
    - Which cross-cutting entities (`person:*`, `vendor:*`) belong on `/`, and which domain objects (`service:*`, `project:*`) belong in domain realms?
 2. Reject type-bucket realms (`/decisions`, `/notes`, `/facts`, `/resources`, or catch-all `/people`) unless a realm passes the **Brief Test** ("an agent working here needs this exact `show <realm>` brief, while others do not") plus at least one of Rule / Boundary / Lifecycle.
 3. Draft an executable plan for the human:
@@ -36,7 +38,7 @@ Creating realms, updating realm `scope`, setting object `scope` (`object set --s
 Never dump an unsorted vault into `/` or rely on `/inbox` to absorb thousands of unmatched historical records.
 
 1. **Sample first**: Inspect 50–100 representative files/rows and list the natural directory/domain boundaries.
-2. **Distill rules & key decisions first**: Before bulk importing history, extract the 5–15 most important rules and active decisions per realm so every realm's `show` brief is useful immediately.
+2. **Distill rules & key decisions first**: Before bulk importing history, distill the most important org-specific rules and active decisions per realm — zero rules is valid (never put universal tool-usage instructions into `/` rules) — so every realm's `show` brief is useful immediately.
 3. **Anchor objects cleanly**:
    - Domain-owned objects (`service:billing-api` -> `/engineering/billing`) become Tier-3 auto-routing magnets.
    - Cross-cutting objects (`person:alice`, `vendor:cloudflare`) belong on `/` so they never hijack routing into a bucket.
@@ -47,7 +49,7 @@ Never dump an unsorted vault into `/` or rely on `/inbox` to absorb thousands of
      ```
    - For JSONL, test your `mapping.json` with `meru-mind import jsonl ./events.jsonl --map ./mapping.json --dry-run`.
    - Fix **every** entry under `unresolvedRealms` and minimize `defaultRealmCount` before handing the final non-dry-run commands to the human.
-5. **Post-import gate**: Run `meru-mind admin doctor` and verify zero `warn` findings.
+5. **Post-import gate**: Run `meru-mind admin doctor` and triage every actionable finding (note: `info`-level diagnostics like `zero_rules_org` do not require adding dummy root rules).
 
 ---
 
@@ -89,4 +91,4 @@ Never dump an unsorted vault into `/` or rely on `/inbox` to absorb thousands of
 6. **Fight truth rot**:
    - Inspect active decisions in core realms (`show <realm>`) and core objects (`show <kind>:<name>`); identify stale/contradictory entries that should be superseded (`write --supersedes <rec_id>`).
    - Identify finished `/projects/<slug>` realms for `meru-mind realm archive /projects/<slug> --as-human`.
-   - Spot repeated incident findings and propose promoting them into durable `rule add` commands.
+   - Spot repeated incident findings and first distinguish **product defect** (fix the tool or surface) vs **reusable methodology** (on-demand `rule add --methodology` procedure) vs **org-specific redline** (binding `rule add`) before proposing promotion.

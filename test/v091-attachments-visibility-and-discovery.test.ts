@@ -241,38 +241,13 @@ afterEach(async () => {
 });
 
 describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start Discoverability", () => {
-  it("1. Version 0.9.8 parity, hard budgets (Schema v18, 0-diff policy.ts, TOP_LEVEL_HELP <= 30, SKILL.md 25) & full MCP tools/list deep equality", async () => {
+  it("1. Hard budgets (Schema v18, TOP_LEVEL_HELP <= 30), historical docs & full MCP tools/list deep equality", async () => {
     expect(CURRENT_SCHEMA_VERSION).toBe(18);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
-    // 1a. Package, src/version.ts, Compose, docs, CHANGELOG, READMEs, THREAT_MODEL, ARCHITECTURE
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(fs.readFileSync(path.resolve("src/version.ts"), "utf8")).toContain(
-      'return "0.9.8"',
-    );
-
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      const txt = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(txt).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}",
-      );
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.5");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.2");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.1");
-      expect(txt).not.toContain("MERU_MIND_TAG:-v0.9.0");
-    }
-
+    // 1a. Historical CHANGELOG, READMEs, THREAT_MODEL, ARCHITECTURE
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
-    expect(changelog).toContain("## [0.9.8] - 2026-12-16");
     expect(changelog).toContain("## [0.9.7] - 2026-12-15");
     expect(changelog).toContain("## [0.9.6] - 2026-12-14");
     expect(changelog).toContain("## [0.9.5] - 2026-12-11");
@@ -285,8 +260,6 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     expect(changelog).toContain("inspector-attachments");
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain("Known Limitations (`v0.9.8`)");
-    expect(readme).toContain("Shipped Capabilities (`v0.2.0` → `v0.9.8`)");
     expect(readme).toContain("- **`v0.9.0`**:");
     expect(readme).toContain("- **`v0.9.1`**:");
     expect(readme).toContain("- **`v0.9.2`**:");
@@ -295,11 +268,8 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     expect(readme).toContain("- **`v0.9.5`**:");
     expect(readme).toContain("- **`v0.9.6`**:");
     expect(readme).toContain("- **`v0.9.7`**:");
-    expect(readme).toContain("- **`v0.9.8`**:");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain("已知局限（`v0.9.8`）");
-    expect(readmeZh).toContain("已交付能力演进（`v0.2.0` → `v0.9.8`）");
     expect(readmeZh).toContain("- **`v0.9.0`**：");
     expect(readmeZh).toContain("- **`v0.9.1`**：");
     expect(readmeZh).toContain("- **`v0.9.2`**：");
@@ -308,7 +278,6 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     expect(readmeZh).toContain("- **`v0.9.5`**：");
     expect(readmeZh).toContain("- **`v0.9.6`**：");
     expect(readmeZh).toContain("- **`v0.9.7`**：");
-    expect(readmeZh).toContain("- **`v0.9.8`**：");
 
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain(
       "(`v0.9.1`)",
@@ -336,7 +305,7 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
       version: string;
     };
     expect(healthJson.ok).toBe(true);
-    expect(healthJson.version).toBe("0.9.8");
+    expect(healthJson.version).toBe(MERU_MIND_VERSION);
 
     const dbCheck = new DatabaseSync(path.join(homeDir, "mind.sqlite"), {
       readOnly: true,
@@ -368,26 +337,10 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
       dbCheck.close();
     }
 
-    // 1c. src/policy.ts 0-byte diff vs v0.9.0 tag
-    const hasV090Tag = await execFileAsync("git", [
-      "rev-parse",
-      "--verify",
-      "v0.9.0",
-    ]).catch(() => null);
-    if (hasV090Tag) {
-      const { stdout: policyDiff } = await execFileAsync("git", [
-        "diff",
-        "v0.9.0",
-        "--",
-        "src/policy.ts",
-      ]);
-      expect(policyDiff).toBe("");
-    }
-
     // 1d. CLI --version, TOP_LEVEL_HELP <= 30 lines (source + runtime) & attachment discovery tokens
     const cliVer = await runCli(["--version"]);
     expect(cliVer.exitCode).toBe(0);
-    expect(cliVer.stdout.trim()).toContain("0.9.8");
+    expect(cliVer.stdout.trim()).toBe(MERU_MIND_VERSION);
 
     const cliSource = fs.readFileSync(path.resolve("src/cli.ts"), "utf8");
     const helpMatch = /const TOP_LEVEL_HELP = `([\s\S]*?)`;/.exec(cliSource);
@@ -405,18 +358,6 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     expect(liveHelp.stdout).toContain("att_...");
     expect(liveHelp.stdout).toContain("--attach");
     expect(liveHelp.stdout).toContain("--attach-caption");
-
-    // 1e. skills/meru-mind/SKILL.md exact 25 lines with attachment + MCP-vs-CLI guidance
-    const skillText = fs.readFileSync(
-      path.resolve("skills/meru-mind/SKILL.md"),
-      "utf8",
-    );
-    const skillLines = skillText.trimEnd().split("\n");
-    expect(skillLines).toHaveLength(25);
-    expect(skillText).toContain("--attach");
-    expect(skillText).toContain("--attach-caption");
-    expect(skillText).toContain("--because");
-    expect(skillText).toContain("MCP `mind_write` cannot upload files");
 
     // 1f. Stdio vs HTTP MCP tools/list DEEP EQUALITY, 7 tools <= 6000 chars, mind_write exact 10 fields
     const mcpHome = makeTempDir("meru-v091-mcp-eq-");
@@ -463,7 +404,7 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
 
     const writeTool = localTools.find((t) => t.name === "mind_write")!;
-    expect(writeTool.description).toContain("For files use CLI write --attach.");
+    // mind_write description contract lives in test/v099-release-gates.test.ts.
     const writePropKeys = Object.keys(
       (writeTool.inputSchema as { properties?: Record<string, unknown> })
         .properties ?? {},

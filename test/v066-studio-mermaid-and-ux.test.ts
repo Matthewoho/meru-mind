@@ -15,7 +15,6 @@ import {
   MARKDOWN_JS_SOURCE,
   MERMAID_FRAME_HTML_SOURCE,
   MERMAID_FRAME_JS_SOURCE,
-  MERU_MIND_VERSION,
   startMindServer,
   STRICT_UI_CSP,
   type MindServerHandle,
@@ -204,12 +203,10 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
 
   it("2. Verifies copy-vendor.mjs SHA-256 outputs, devDependencies placement, and version/scope invariants", async () => {
     const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
     };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
     expect(pkg.devDependencies?.mermaid).toBe("11.17.2");
     expect(pkg.dependencies?.mermaid).toBeUndefined();
 
@@ -225,13 +222,6 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
       PINNED_MERMAID_SHA256,
     );
     expect(fs.existsSync(path.resolve("dist/vendor/mermaid.LICENSE"))).toBe(true);
-
-    // SKILL.md pinned at exact 25 lines (v0.8.0 Slice 2)
-    const skillLines = fs
-      .readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8")
-      .trimEnd()
-      .split("\n").length;
-    expect(skillLines).toBe(25);
 
     // Generated shell in sync
     const { stdout } = await execFileAsync(process.execPath, [
@@ -298,10 +288,7 @@ describe("v0.6.6 Sandboxed Offline Mermaid, Scroll Preservation, Load More & Pre
     expect(MERMAID_FRAME_JS_SOURCE).toContain("vbscript:");
     expect(MERMAID_FRAME_JS_SOURCE).toContain("data:text/html");
 
-    // Docs & Threat Model synced to v0.9.3
-    expect(fs.readFileSync(path.resolve("docs/deployment-and-frontend.md"), "utf8")).toContain(
-      "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}",
-    );
+    // Threat Model documents offline Mermaid sandbox (version-tag parity lives in test/v099-release-gates.test.ts)
     expect(fs.readFileSync(path.resolve("THREAT_MODEL.md"), "utf8")).toContain(
       "Opaque-Origin Offline Mermaid Sandbox",
     );

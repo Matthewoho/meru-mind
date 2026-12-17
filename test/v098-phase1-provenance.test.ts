@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -17,19 +17,16 @@ import {
   encodeOriginSessionHeaderValue,
   isVerifiedStoredOriginSessionHash,
   LocalMindSurface,
-  MERU_MIND_VERSION,
   OPAQUE_ORIGIN_SESSION_HASH_RE,
   ORIGIN_SESSION_ENV,
   ORIGIN_SESSION_HEADER,
   originSessionHmacMetaKey,
-  PULSE_SNAPSHOT_VERSION,
   RemoteMindSurface,
   resolveAccessScope,
   resolvePrivateOriginSessionId,
   restoreWritablePermissions,
   startMindServer,
   STORED_ORIGIN_SESSION_HASH_PREFIX,
-  VALID_PULSE_ACTION_OPS,
   validateRawOriginSessionInput,
   type MindEngine,
   type MindServerHandle,
@@ -2516,7 +2513,7 @@ describe("v0.9.8 — Phase 1 Provenance & Reference Lifecycle Verification", () 
     expect(independentEvidenceUnits.has(seaCanon.id)).toBe(true);
   });
 
-  it("7. P1-6 Eval harness self-test & v0.9.8 hard architectural invariants", async () => {
+  it("7. P1-6 Eval harness self-test", async () => {
     // 7a. P1-6 eval-phase1.mjs --mode self-test
     const selfTestRes = spawnSync("node", ["scripts/eval-phase1.mjs", "--mode", "self-test"], {
       encoding: "utf8",
@@ -2634,131 +2631,7 @@ describe("v0.9.8 — Phase 1 Provenance & Reference Lifecycle Verification", () 
       p14ReopenGate: "ELIGIBLE_FOR_V099",
     });
 
-    // 7b. Version parity, Pulse 5/20, TOP_LEVEL_HELP <= 30, SKILL.md === 25 lines
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    expect(PULSE_SNAPSHOT_VERSION).toBe(5);
-    expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
-
-    const helpRes = spawnSync("node", ["dist/cli.js", "--help"], { encoding: "utf8" });
-    expect(helpRes.status).toBe(0);
-    expect(helpRes.stdout.trim().split("\n").length).toBeLessThanOrEqual(30);
-    expect(
-      fs.readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8").trim().split("\n").length,
-    ).toBe(25);
-
-    // 7c. Fresh DB Schema v18 / 33 core tables / 38 explicit indexes / 0 sqlite_stat%
-    const schemaHome = makeTempDir("meru-v098-schema-");
-    const engine = await createMindEngine({ homeDir: schemaHome, enableVector: false });
-    openEngines.push(engine);
-    const verRow = engine.db.rawDb
-      .prepare("SELECT MAX(version) AS v FROM schema_migrations")
-      .get() as { v: number };
-    expect(verRow.v).toBe(18);
-    const tables = engine.db.rawDb
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%'",
-      )
-      .all() as Array<{ name: string }>;
-    expect(tables.length).toBe(33);
-    const indexes = engine.db.rawDb
-      .prepare("SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")
-      .all() as Array<{ name: string }>;
-    expect(indexes.length).toBe(38);
-    const stats = engine.db.rawDb
-      .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'")
-      .all();
-    expect(stats.length).toBe(0);
-
-    // 7d. MCP strictly 7 tools, stdio === HTTP deep equal, serialized tools/list JSON <= 6000 chars
-    const mcpHome = makeTempDir("meru-v098-mcp-inv-");
-    const mcpSeed = await createMindEngine({ homeDir: mcpHome, enableVector: false });
-    const { org: mcpOrg, rootRealm: mcpRoot } = mcpSeed.ledger.createOrg({ name: "McpInvOrg", policy: "tree" });
-    const mcpTok = createAuthToken({
-      db: mcpSeed.db,
-      orgId: mcpOrg.id,
-      actorId: "alice",
-      actorKind: "human",
-      actorRole: "admin",
-      boundRealmId: mcpRoot.id,
-      createdBy: "alice",
-      label: "mcp-inv",
-    });
-    mcpSeed.close();
-
-    const stdioMcp = await createMindMcpServer({
-      homeDir: mcpHome,
-      viewerRealmId: mcpRoot.id,
-      actorId: "alice",
-    });
-    const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    await stdioMcp.server.connect(sTrans);
-    const stdioClient = new Client({ name: "v098-inv-stdio", version: "1.0.0" });
-    await stdioClient.connect(cTrans);
-    const stdioTools = await stdioClient.listTools();
-    await stdioClient.close();
-    await stdioMcp.server.close();
-    await stdioMcp.engine.close();
-
-    const srv = await startMindServer({ homeDir: mcpHome, host: "127.0.0.1", port: 0, enableVector: false });
-    openServers.push(srv);
-    const httpClient = new Client({ name: "v098-inv-http", version: "1.0.0" });
-    const httpTransport = new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
-      requestInit: { headers: { Authorization: `Bearer ${mcpTok.token}` } },
-    });
-    await httpClient.connect(httpTransport);
-    const httpTools = await httpClient.listTools();
-    await httpClient.close();
-
-    expect(stdioTools.tools.length).toBe(7);
-    expect(httpTools.tools).toEqual(stdioTools.tools);
-    expect(JSON.stringify(stdioTools).length).toBeLessThanOrEqual(6000);
-
-    // 7e. Exact SHA-256 pins and 0-byte diff vs v0.9.7 (840b4f33279d49ca69f40aa237ab2e8d6d0bd311)
-    const V097_BASELINE_COMMIT = "840b4f33279d49ca69f40aa237ab2e8d6d0bd311";
-    const sha256File = (rel: string) =>
-      crypto.createHash("sha256").update(fs.readFileSync(path.resolve(rel))).digest("hex");
-    expect(sha256File("src/policy.ts")).toBe(
-      "e74ee385ee3f332084262308bcf3f18df28861aaac46e0ec6b3e9235bde28f17",
-    );
-    expect(sha256File("src/server/ui-assets.ts")).toBe(
-      "54dd211c454e0c9489b1a5e158c9928c1e1f518080fd5c398d634e6031ca3e02",
-    );
-    expect(sha256File("skills/meru-mind/SKILL.md")).toBe(
-      "2cfc8afcb6ad46affcb147c89ca511eb80cd9c7198ad3352f10250775bc259fa",
-    );
-
-    const hasBaseline =
-      spawnSync("git", ["cat-file", "-e", `${V097_BASELINE_COMMIT}^{commit}`], {
-        encoding: "utf8",
-      }).status === 0;
-    if (hasBaseline) {
-      const diffOut = execFileSync(
-        "git",
-        [
-          "diff",
-          V097_BASELINE_COMMIT,
-          "--",
-          "src/policy.ts",
-          "src/server/ui-assets.ts",
-          "skills/meru-mind/SKILL.md",
-          "src/ui/shell/",
-        ],
-        { encoding: "utf8" },
-      );
-      expect(diffOut).toBe("");
-    }
-
-    // 7f. OSS hygiene & UI asset sync check
-    const oss = spawnSync("node", ["scripts/check-oss.mjs"], { encoding: "utf8" });
-    expect(oss.status).toBe(0);
-    const uiSync = spawnSync("node", ["scripts/generate-ui-assets.mjs", "--check"], {
-      encoding: "utf8",
-    });
-    expect(uiSync.status).toBe(0);
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
   });
 
   it("8. R1 blind-QA regressions: chain barriers, non-standard restricted ceiling, pre-trim/C1 validator, hash-shaped v0.9.7 token, history/context hash, Pulse isolation & Unicode HTTP transport", async () => {

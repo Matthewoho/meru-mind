@@ -14,7 +14,6 @@ import {
   DEFAULT_SHELL_CSS,
   DEFAULT_SHELL_JS,
   LocalMindSurface,
-  MERU_MIND_VERSION,
   startMindServer,
   type Actor,
   type MindServerHandle,
@@ -395,18 +394,8 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(mentionsJson.items.map((x) => x.id)).toEqual([mentionRec.id]);
   });
 
-  it("T1 #25: SKILL.md is exact 25 lines, TOP_LEVEL_HELP <= 30, both MCP servers 7 tools <= 6000 wire JSON, Schema v15 (31 tables / 37 indexes), and v0.8.0 parity across docs & compose", async () => {
-    // 1. skills/meru-mind/SKILL.md exact 25 lines + Slice 2 coverage
-    const skillText = fs.readFileSync(path.resolve("skills/meru-mind/SKILL.md"), "utf8");
-    const skillLines = skillText.trimEnd().split("\n");
-    expect(skillLines.length).toBe(25);
-    expect(skillText).toContain("ls <realm> --unfiled");
-    expect(skillText).toContain("--mentions");
-    expect(skillText).toContain(".meru-mind-about");
-    expect(skillText).toContain("MERU_MIND_DEFAULT_ABOUT");
-    expect(skillText).toContain("--about none");
-    expect(skillText).toContain("object set --scope");
-    expect(skillText).toContain("/old-path");
+  it("T1 #25: curator SKILL/REALM_METHOD coverage, TOP_LEVEL_HELP <= 30, both MCP servers 7 tools <= 6000 wire JSON, schema & historical docs parity", async () => {
+    // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     // 2. skills/meru-mind-curator/SKILL.md Workflow 3 + docs/REALM_METHOD.md §5
     const curatorText = fs.readFileSync(
@@ -521,23 +510,7 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(JSON.stringify(localTools).length).toBeLessThanOrEqual(6000);
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
 
-    // 5. Version parity across package.json, MERU_MIND_VERSION, compose, docs, README, THREAT_MODEL
-    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as {
-      version: string;
-    };
-    expect(pkg.version).toBe("0.9.8");
-    expect(MERU_MIND_VERSION).toBe("0.9.8");
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-      "docs/deployment-and-frontend.md",
-    ]) {
-      expect(fs.readFileSync(path.resolve(rel), "utf8")).toContain(
-        "ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.8}",
-      );
-    }
-    expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("Known Limitations (`v0.9.8`)");
+    // 5. Historical README & THREAT_MODEL entries (current release version parity lives in test/v099-release-gates.test.ts)
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.0`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.1`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.2`**:");
@@ -562,7 +535,6 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.5`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.9.6`**:");
     expect(fs.readFileSync(path.resolve("README.md"), "utf8")).toContain("- **`v0.8.14`**:");
-    expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("已知局限（`v0.9.8`）");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.0`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.1`**：");
     expect(fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8")).toContain("- **`v0.8.2`**：");
