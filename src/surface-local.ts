@@ -1,11 +1,14 @@
 import crypto from "node:crypto";
 import {
+  assertRuleGovernancePermission,
   assertWriteAccess,
   assertWritePermission,
   effectiveWriteScope as resolveEffectiveWriteScope,
   getDescendantIds,
   intersectAccessScopes,
+  isRealmEffectivelyArchived,
   resolveAccessScope,
+  resolveRuleGovernanceWriteAccess,
 } from "./policy.js";
 import type { MindEngine } from "./index.js";
 import type { DbPort } from "./ports.js";
@@ -41,6 +44,8 @@ import {
 } from "./engine/visibility.js";
 import {
   assertValidIdempotencyKeyChars,
+  isInternalIdempotentReplay,
+  markInternalIdempotentReplay,
   sweepAttachments,
 } from "./engine/ledger.js";
 import { isRecordEligibleForAttachments } from "./engine/sea.js";
@@ -65,6 +70,7 @@ import {
 import { validateStrictOccurredAt } from "./query/params.js";
 import { computeRuleBudgetForRealm } from "./engine/object-rules.js";
 import {
+  assertCookieRulePreviewCommitGuard,
   assertValidRuleWriteContent,
   parseOptionalRuleSubtype,
 } from "./engine/rule-validation.js";
@@ -88,7 +94,9 @@ import {
 } from "./work/registry.js";
 import type {
   MindSurface,
+  SurfaceAddRuleCommitInput,
   SurfaceAddRuleInput,
+  SurfaceAddRulePreviewInput,
   SurfaceAddRuleResult,
   SurfaceApproveRuleInput,
   SurfaceChangesParams,
@@ -106,7 +114,10 @@ import type {
   SurfaceMoveObjectInput,
   SurfaceRawAddInput,
   SurfaceRedactInput,
+  SurfaceRejectRuleCommitInput,
   SurfaceRejectRuleInput,
+  SurfaceRejectRulePreviewInput,
+  SurfaceRejectRuleResult,
   SurfaceSearchParams,
   SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
@@ -122,6 +133,7 @@ import type {
 import {
   MindError,
   type AccessScope,
+  type AddRuleResult,
   type ApproveRuleResult,
   type AttachmentDownloadTicket,
   type AuthTokenPublic,
@@ -129,6 +141,7 @@ import {
   type ChangesResult,
   type CreateObjectResult,
   type Distillation,
+  type EntryGovernanceActions,
   type ImportBatchInput,
   type ImportBatchResult,
   type LedgerRecord,
@@ -146,7 +159,11 @@ import {
   type RealmMount,
   type RealmUnarchiveResult,
   type RedactResult,
+  type RejectRulePreviewResult,
   type RejectRuleResult,
+  type RuleAddPreviewResult,
+  type RuleBindingMode,
+  type RuleScope,
   type SeabedEntry,
   type SearchResult,
   type Sensitivity,
@@ -177,6 +194,8 @@ export interface LocalMindSurfaceOptions {
   sandboxAllowed?: boolean;
   /** Whether bounded same-origin Markdown preview is permitted for this deployment (default: false, fail-closed) */
   markdownPreviewAllowed?: boolean;
+  /** Whether official built-in Studio browser Cookie sessions may perform preview -> commit rule governance (default: false, fail-closed) */
+  cookieRuleGovernanceAllowed?: boolean;
 }
 
 const ATTACHMENT_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -249,6 +268,29 @@ export function isOrgRootHumanAdmin(
 }
 
 /**
+ * Single authoritative org-root human rule-governance admin predicate (v0.9.11).
+ * Orthogonal to `isOrgRootHumanAdmin`: grants ONLY rule governance on strict descendants
+ * (never object/realm/token/admin mutations). Always reads live DB actor row (never cached Cookie role).
+ */
+export function isOrgRootHumanRuleAdmin(
+  db: DbPort,
+  principal: Pick<Principal, "orgId" | "actor" | "boundRealmId" | "authKind">,
+  cookieRuleGovernanceAllowed = false,
+): boolean {
+  if (principal.authKind === "cookie" && !cookieRuleGovernanceAllowed) {
+    return false;
+  }
+  if (principal.actor.kind !== "human") return false;
+  const root = db.getRealmByPath(principal.orgId, "/");
+  if (!root || root.parentId !== null || principal.boundRealmId !== root.id) {
+    return false;
+  }
+  if (db.isActorDisabled(principal.orgId, principal.actor.id)) return false;
+  const actorRec = db.getActor(principal.orgId, principal.actor.id);
+  return Boolean(actorRec && actorRec.role === "admin");
+}
+
+/**
  * Local in-process implementation of `MindSurface`.
  * Single authoritative policy choke point used by local CLI, stdio MCP, HTTP REST, and Streamable HTTP MCP.
  */
@@ -263,6 +305,7 @@ export class LocalMindSurface implements MindSurface {
   private readonly ownsEngine: boolean;
   private readonly sandboxAllowed: boolean;
   private readonly markdownPreviewAllowed: boolean;
+  private readonly cookieRuleGovernanceAllowed: boolean;
   private readonly defaultWorkspaceHint: string | null;
   private readonly storeDescriptor: { path: string; localOnly: boolean };
   private lastReadSeq = 0;
@@ -275,6 +318,9 @@ export class LocalMindSurface implements MindSurface {
     this.ownsEngine = options.ownsEngine ?? false;
     this.sandboxAllowed = Boolean(options.sandboxAllowed);
     this.markdownPreviewAllowed = Boolean(options.markdownPreviewAllowed);
+    this.cookieRuleGovernanceAllowed = Boolean(
+      options.cookieRuleGovernanceAllowed,
+    );
     this.defaultWorkspaceHint = options.defaultWorkspaceHint ?? null;
     this.storeDescriptor = options.storeDescriptor ?? {
       path: options.engine.homeDir,
@@ -325,6 +371,110 @@ export class LocalMindSurface implements MindSurface {
         { try: cliCommand },
       );
     }
+  }
+
+  private assertCookieRuleGovernancePrecheck(cliCommand: string): void {
+    if (this.principal.authKind !== "cookie") return;
+    if (!this.cookieRuleGovernanceAllowed) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Rule governance is disabled for browser Cookie sessions on this server.",
+        {
+          reason: "cookie_session_restricted",
+          try: cliCommand,
+        },
+      );
+    }
+    if (
+      this.principal.actor.kind !== "human" ||
+      this.engine.db.isActorDisabled(
+        this.principal.orgId,
+        this.principal.actor.id,
+      )
+    ) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Active human actor is required for browser Studio rule governance.",
+        { reason: "rule_admin_required", try: cliCommand },
+      );
+    }
+    const actorRec = this.engine.db.getActor(
+      this.principal.orgId,
+      this.principal.actor.id,
+    );
+    if (!actorRec) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Active human actor record is required for browser Studio rule governance.",
+        { reason: "rule_admin_required", try: cliCommand },
+      );
+    }
+  }
+
+  private assertCookieRuleGovernancePolicy(
+    principal: Principal,
+    targetRealm: Realm,
+    viewerRealm: Realm,
+    cliCommand?: string,
+  ): void {
+    if (principal.authKind !== "cookie") return;
+    if (!this.cookieRuleGovernanceAllowed) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Rule governance is disabled for browser Cookie sessions on this server.",
+        {
+          reason: "cookie_session_restricted",
+          ...(cliCommand ? { try: cliCommand } : {}),
+        },
+      );
+    }
+    if (
+      principal.actor.kind !== "human" ||
+      this.engine.db.isActorDisabled(principal.orgId, principal.actor.id)
+    ) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Active human actor is required for browser Studio rule governance.",
+        {
+          reason: "rule_admin_required",
+          ...(cliCommand ? { try: cliCommand } : {}),
+        },
+      );
+    }
+    const actorRec = this.engine.db.getActor(
+      principal.orgId,
+      principal.actor.id,
+    );
+    if (!actorRec) {
+      throw new MindError(
+        "ACCESS_DENIED",
+        "Active human actor record is required for browser Studio rule governance.",
+        {
+          reason: "rule_admin_required",
+          ...(cliCommand ? { try: cliCommand } : {}),
+        },
+      );
+    }
+    if (targetRealm.parentId === null || targetRealm.id !== viewerRealm.id) {
+      if (actorRec.role !== "admin") {
+        throw new MindError(
+          "ACCESS_DENIED",
+          "Root or cross-realm rule governance from Studio requires an active admin role.",
+          {
+            reason: "rule_admin_required",
+            ...(cliCommand ? { try: cliCommand } : {}),
+          },
+        );
+      }
+    }
+  }
+
+  private isOrgRootHumanRuleAdmin(): boolean {
+    return isOrgRootHumanRuleAdmin(
+      this.engine.db,
+      this.principal,
+      this.cookieRuleGovernanceAllowed,
+    );
   }
 
   private resolveScopeContext(includeDescendantSeabed = false): {
@@ -438,6 +588,43 @@ export class LocalMindSurface implements MindSurface {
             this.principal.actor.id,
           )
         : "scoped";
+    const boundRealm = ctx.realms.find(
+      (r) => r.id === this.principal.boundRealmId && r.orgId === ctx.org.id,
+    );
+    let canWriteRules: boolean;
+    let ruleScope: RuleScope;
+    if (this.principal.authKind === "cookie") {
+      const liveActorRec =
+        this.principal.actor.kind === "human" &&
+        !this.engine.db.isActorDisabled(ctx.org.id, this.principal.actor.id)
+          ? this.engine.db.getActor(ctx.org.id, this.principal.actor.id)
+          : null;
+      if (!this.cookieRuleGovernanceAllowed || !liveActorRec || !boundRealm) {
+        canWriteRules = false;
+        ruleScope = "none";
+      } else if (
+        liveActorRec.role === "admin" &&
+        (boundRealm.parentId === null || ctx.org.policy === "open")
+      ) {
+        canWriteRules = true;
+        ruleScope = "org";
+      } else if (boundRealm.parentId !== null) {
+        canWriteRules = true;
+        ruleScope = "self";
+      } else {
+        canWriteRules = false;
+        ruleScope = "none";
+      }
+    } else {
+      canWriteRules = this.principal.actor.kind === "human";
+      if (!canWriteRules) {
+        ruleScope = "none";
+      } else if (ctx.org.policy === "open" || this.isOrgRootHumanRuleAdmin()) {
+        ruleScope = "org";
+      } else {
+        ruleScope = "self";
+      }
+    }
     return {
       ...res,
       store: {
@@ -446,9 +633,8 @@ export class LocalMindSurface implements MindSurface {
       },
       write: {
         ...res.write,
-        canWriteRules:
-          this.principal.actor.kind === "human" &&
-          this.principal.authKind !== "cookie",
+        canWriteRules,
+        ruleScope,
         canRedact:
           this.principal.actor.kind === "human" &&
           this.principal.authKind !== "cookie",
@@ -540,7 +726,136 @@ export class LocalMindSurface implements MindSurface {
       markdownPreviewAllowed: this.markdownPreviewAllowed,
     });
     this.updateLastReadSeq(effectiveScopeCeiling);
+    if (res.refType === "entry" && res.entry.kind === "record") {
+      const actions = this.computeEntryGovernanceActions(
+        res.entry.record.id,
+        ctx,
+        effectiveScopeCeiling,
+      );
+      if (actions) {
+        return { ...res, actions };
+      }
+    }
     return res;
+  }
+
+  private computeEntryGovernanceActions(
+    recordId: string,
+    ctx: {
+      org: Organization;
+      realms: Realm[];
+      mounts: RealmMount[];
+      scope: AccessScope;
+    },
+    effectiveScope: AccessScope,
+  ): EntryGovernanceActions | undefined {
+    if (this.principal.actor.kind !== "human") return undefined;
+    if (this.engine.db.isActorDisabled(ctx.org.id, this.principal.actor.id)) {
+      return undefined;
+    }
+    const rawRec = this.engine.db.getRecord(recordId);
+    if (
+      !rawRec ||
+      rawRec.orgId !== ctx.org.id ||
+      rawRec.status !== "active" ||
+      rawRec.redactedAt !== null ||
+      rawRec.supersededById !== null ||
+      rawRec.sensitivity === "secret"
+    ) {
+      return undefined;
+    }
+    const entryRealm = ctx.realms.find(
+      (r) => r.id === rawRec.realmId && r.orgId === ctx.org.id,
+    );
+    const viewerRealm = ctx.realms.find(
+      (r) => r.id === this.principal.boundRealmId && r.orgId === ctx.org.id,
+    );
+    if (!entryRealm || !viewerRealm) return undefined;
+    if (isRealmEffectivelyArchived(ctx.realms, entryRealm.id)) {
+      return undefined;
+    }
+    if (this.principal.authKind === "cookie") {
+      if (!this.cookieRuleGovernanceAllowed) return undefined;
+      const liveActorRec = this.engine.db.getActor(
+        ctx.org.id,
+        this.principal.actor.id,
+      );
+      if (!liveActorRec) return undefined;
+      if (
+        (entryRealm.parentId === null || entryRealm.id !== viewerRealm.id) &&
+        liveActorRec.role !== "admin"
+      ) {
+        return undefined;
+      }
+    }
+    const orgRuleAdmin = this.isOrgRootHumanRuleAdmin();
+    const ruleWriteAccess = resolveRuleGovernanceWriteAccess({
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      targetRealmId: entryRealm.id,
+      orgPolicy: ctx.org.policy,
+      writeScope: this.effectiveWriteScope(),
+      orgRuleAdmin,
+    });
+    if (ruleWriteAccess !== "write") return undefined;
+
+    const readableLedgerSet = new Set(effectiveScope.readableLedgerIds);
+    const vis = createVisibilityHelpers({
+      db: this.engine.db,
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      scope: effectiveScope,
+    });
+    const canSeeAllEntryBindings = (): boolean => {
+      const rawObjIds = this.engine.db.listObjectIdsForEntry(
+        rawRec.id,
+        rawRec.orgId,
+      );
+      for (const oid of rawObjIds) {
+        const obj = this.engine.db.getObject(oid);
+        if (
+          !obj ||
+          obj.orgId !== rawRec.orgId ||
+          !readableLedgerSet.has(obj.realmId)
+        ) {
+          return false;
+        }
+      }
+      if (rawRec.thingId) {
+        const thingRec = this.engine.db.getRecord(rawRec.thingId);
+        if (
+          !thingRec ||
+          thingRec.orgId !== rawRec.orgId ||
+          !vis.canSeeRecord(thingRec)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const actions: EntryGovernanceActions = {};
+    if (isRuleAsset(rawRec)) {
+      if (canSeeAllEntryBindings()) {
+        actions.reviseRule = true;
+      }
+    } else if (rawRec.kind === "proposal") {
+      const legacySettled =
+        this.engine.db.findLegacySettlingHumanVerdictForProposal(
+          rawRec.realmId,
+          rawRec.id,
+        );
+      if (!legacySettled && canSeeAllEntryBindings()) {
+        actions.reviewRuleProposal = true;
+      }
+    } else if (rawRec.kind === "decision") {
+      actions.promoteDecisionToRule = true;
+    }
+    return Object.keys(actions).length > 0 ? actions : undefined;
   }
 
   async search(params: SurfaceSearchParams): Promise<SearchResult> {
@@ -1317,6 +1632,9 @@ export class LocalMindSurface implements MindSurface {
     };
   }
 
+  addRule(params: SurfaceAddRulePreviewInput): Promise<RuleAddPreviewResult>;
+  addRule(params: SurfaceAddRuleCommitInput): Promise<AddRuleResult>;
+  addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult>;
   async addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult> {
     const rawAbout = params.about ?? [];
     const previewAbout = rawAbout
@@ -1331,28 +1649,85 @@ export class LocalMindSurface implements MindSurface {
       : "";
     const reclassifyHint = params.reclassify ? " --reclassify" : "";
     const cliCmd = `meru-mind rule add --in ${params.in}${methHint}${reclassifyHint} --title ${JSON.stringify(params.title)} --body ${JSON.stringify(params.body)}${aboutHint} --as-human`;
-    this.assertNotWeakenedCookie("rule add", cliCmd);
     this.assertHuman("add rules", cliCmd);
+    this.assertCookieRuleGovernancePrecheck(cliCmd);
+    assertCookieRulePreviewCommitGuard({
+      authKind: this.principal.authKind,
+      mode: params.mode,
+      reviewSha: params.reviewSha,
+      cliHint: cliCmd,
+    });
+
+    if (
+      params.mode !== undefined &&
+      params.mode !== "preview" &&
+      params.mode !== "commit"
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid mode "${String(params.mode)}"; expected "preview" or "commit"`,
+      );
+    }
+
     const subtype = parseOptionalRuleSubtype(params.subtype);
     const extKind = ruleSubtypeToExtKind(subtype);
     const reclassify = Boolean(params.reclassify);
+    let bindingMode: RuleBindingMode | undefined;
+    if (params.bindingMode !== undefined) {
+      if (
+        params.bindingMode !== "preserve" &&
+        params.bindingMode !== "realm" &&
+        params.bindingMode !== "explicit"
+      ) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Invalid bindingMode "${String(params.bindingMode)}"; expected "preserve", "realm", or "explicit"`,
+          { reason: "invalid_binding_mode" },
+        );
+      }
+      bindingMode = params.bindingMode;
+    }
+
     const ctx = this.resolveScopeContext(false);
+    const viewerRealm = ctx.realms.find(
+      (r) => r.id === this.principal.boundRealmId && r.orgId === ctx.org.id,
+    );
+    if (!viewerRealm) {
+      throw new MindError("NOT_FOUND", "Realm not found in visible scope");
+    }
+    if (this.principal.authKind === "cookie" && viewerRealm.parentId === null) {
+      this.assertCookieRuleGovernancePolicy(
+        this.principal,
+        viewerRealm,
+        viewerRealm,
+        cliCmd,
+      );
+    }
     const targetRealm = resolveVisibleRealm({
       realms: ctx.realms,
       orgId: ctx.org.id,
       ref: params.in,
       scope: ctx.scope,
     });
-    assertWritePermission({
+    if (this.principal.authKind === "cookie") {
+      this.assertCookieRuleGovernancePolicy(
+        this.principal,
+        targetRealm,
+        viewerRealm,
+        cliCmd,
+      );
+    }
+    const orgRuleAdmin = this.isOrgRootHumanRuleAdmin();
+    assertRuleGovernancePermission({
       realms: ctx.realms,
       mounts: ctx.mounts,
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       targetRealmId: targetRealm.id,
-      assetKind: "rule",
       orgPolicy: ctx.org.policy,
       writeScope: this.effectiveWriteScope(),
-      category: "admin",
+      orgRuleAdmin,
+      scope: ctx.scope,
     });
     assertValidIdempotencyKeyChars(params.idempotencyKey);
     for (const item of rawAbout) {
@@ -1360,18 +1735,40 @@ export class LocalMindSurface implements MindSurface {
         throw new MindError(
           "INVALID_INPUT",
           "--about values must not be empty",
-          { try: 'Omit --about for a realm-wide rule, or pass "--about <kind>:<name>"' },
+          {
+            try: 'Omit --about for a realm-wide rule, or pass "--about <kind>:<name>"',
+          },
         );
       }
       if (item.trim().toLowerCase() === "none") {
         throw new MindError(
           "INVALID_INPUT",
           'Rules do not accept "--about none"; omit --about for a realm-wide rule',
-          { try: 'Omit --about for a realm-wide rule, or pass "--about <kind>:<name>"' },
+          {
+            try: 'Omit --about for a realm-wide rule, or pass "--about <kind>:<name>"',
+          },
         );
       }
     }
     const aboutList = rawAbout.map((a) => a.trim());
+    if (
+      (bindingMode === "realm" || bindingMode === "preserve") &&
+      aboutList.length > 0
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `bindingMode "${bindingMode}" cannot be combined with explicit --about bindings`,
+        { reason: "invalid_binding_mode" },
+      );
+    }
+    if (bindingMode === "explicit" && aboutList.length === 0) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'bindingMode "explicit" requires at least one --about binding; use bindingMode "realm" for an unbound rule',
+        { reason: "invalid_binding_mode" },
+      );
+    }
+
     const sensitivity: Sensitivity = params.sensitivity ?? "internal";
     const validatedContent = assertValidRuleWriteContent({
       title: params.title,
@@ -1421,24 +1818,6 @@ export class LocalMindSurface implements MindSurface {
       localActor: ruleLocalActor,
       about: aboutList,
     };
-    const effectiveStrictAbout = this.principal.strictAbout === true;
-    if (effectiveStrictAbout && aboutList.length > 0) {
-      assertStrictAboutResolved({
-        db: this.engine.db,
-        realms: ctx.realms,
-        mounts: ctx.mounts,
-        scope: ctx.scope,
-        orgId: ctx.org.id,
-        actor: this.principal.actor,
-        viewerRealmId: this.principal.boundRealmId,
-        about: aboutList,
-        allowAliasResolution: true,
-        strictAbout: true,
-        explicitInRealm: explicitRuleRealm,
-        command: "rule",
-        retryContext: ruleRetryContext,
-      });
-    }
     const vis = createVisibilityHelpers({
       db: this.engine.db,
       realms: ctx.realms,
@@ -1447,41 +1826,103 @@ export class LocalMindSurface implements MindSurface {
       viewerRealmId: this.principal.boundRealmId,
       scope: ctx.scope,
     });
-    const resolvedAbout = resolveAboutRefsForWrite({
-      db: this.engine.db,
-      realms: ctx.realms,
-      orgId: ctx.org.id,
-      about: aboutList,
-      scope: ctx.scope,
-      vis,
-      explicitInRealm: explicitRuleRealm,
-      command: "rule",
-      retryContext: ruleRetryContext,
-    });
+
+    let resolvedObjectIds: string[] = [];
+    let resolvedResourceTags: string[] = [];
+    let resolvedThingId: string | null = null;
+    if (aboutList.length > 0) {
+      const effectiveStrictAbout = this.principal.strictAbout === true;
+      if (effectiveStrictAbout) {
+        assertStrictAboutResolved({
+          db: this.engine.db,
+          realms: ctx.realms,
+          mounts: ctx.mounts,
+          scope: ctx.scope,
+          orgId: ctx.org.id,
+          actor: this.principal.actor,
+          viewerRealmId: this.principal.boundRealmId,
+          about: aboutList,
+          allowAliasResolution: true,
+          strictAbout: true,
+          explicitInRealm: explicitRuleRealm,
+          command: "rule",
+          retryContext: ruleRetryContext,
+        });
+      }
+      const resolvedAbout = resolveAboutRefsForWrite({
+        db: this.engine.db,
+        realms: ctx.realms,
+        orgId: ctx.org.id,
+        about: aboutList,
+        scope: ctx.scope,
+        vis,
+        explicitInRealm: explicitRuleRealm,
+        command: "rule",
+        retryContext: ruleRetryContext,
+      });
+      resolvedObjectIds = resolvedAbout.objectIds;
+      resolvedResourceTags = resolvedAbout.resourceTags;
+      resolvedThingId = resolvedAbout.thingId ?? null;
+    }
+
     const supersedesList = (params.supersedes ?? [])
       .map((s) => s.trim())
       .filter(Boolean);
     const becauseList = (params.because ?? [])
       .map((s) => s.trim())
       .filter(Boolean);
+
+    if (params.mode === "preview") {
+      return this.engine.ledger.previewAddRule({
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        targetRealmId: targetRealm.id,
+        subtype,
+        title: params.title,
+        body: params.body,
+        sensitivity: params.sensitivity,
+        bindingMode,
+        objectIds: resolvedObjectIds,
+        resourceTags: resolvedResourceTags,
+        thingId: resolvedThingId,
+        refs: becauseList,
+        supersedesIds: supersedesList.length > 0 ? supersedesList : undefined,
+        reclassify,
+        expectedHead: params.expectedHead,
+        occurredAt: params.occurredAt,
+        writeScope: this.effectiveWriteScope(),
+        scopeCeiling: ctx.scope,
+        orgRuleAdmin,
+        allowRedactedReingest:
+          this.principal.authKind === "local" &&
+          this.principal.actor.kind === "human",
+      });
+    }
+
     const record = await this.engine.ledger.appendRecord({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       targetRealmId: targetRealm.id,
-      thingId: resolvedAbout.thingId,
+      thingId: resolvedThingId,
       kind: "rule",
       extKind,
       title: validatedContent.title,
       payload: buildWriteRecordPayload(validatedContent.body),
       refs: becauseList,
-      objectIds: resolvedAbout.objectIds,
-      resourceTags: resolvedAbout.resourceTags,
-      retryAboutRefs: aboutList.length > 0 ? Array.from(new Set(aboutList)) : undefined,
+      objectIds: resolvedObjectIds,
+      resourceTags: resolvedResourceTags,
+      retryAboutRefs:
+        aboutList.length > 0 ? Array.from(new Set(aboutList)) : undefined,
       retryStrictAbout: params.retryStrictAbout,
       retryIdempotencyKey: ruleIdemKey,
       retryLocalActor: ruleLocalActor,
       supersedesIds: supersedesList.length > 0 ? supersedesList : undefined,
       reclassify,
+      bindingMode,
+      reviewSha: params.reviewSha,
+      expectedHead: params.expectedHead,
+      orgRuleAdmin,
+      scopeCeiling: ctx.scope,
       occurredAt: params.occurredAt,
       originSessionId: params.originSessionId,
       sensitivity: params.sensitivity,
@@ -1491,6 +1932,7 @@ export class LocalMindSurface implements MindSurface {
         this.principal.authKind === "local" &&
         this.principal.actor.kind === "human",
     });
+    const isReplay = isInternalIdempotentReplay(record);
     const isMethodology = isRuleSubtypeMethodology(subtype);
     const budgetInfo = !isMethodology
       ? computeRuleBudgetForRealm({
@@ -1512,11 +1954,15 @@ export class LocalMindSurface implements MindSurface {
       ...validatedContent.warnings,
       ...(budgetInfo?.warnings ?? []),
     ];
-    return {
+    const addResult: AddRuleResult = {
       ...record,
       ...(budgetWarnings.length > 0 ? { budgetWarnings } : {}),
       ...(budgetInfo ? { ruleBudget: budgetInfo.ruleBudget } : {}),
     };
+    if (isReplay) {
+      markInternalIdempotentReplay(addResult);
+    }
+    return addResult;
   }
 
   async approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult> {
@@ -1525,41 +1971,218 @@ export class LocalMindSurface implements MindSurface {
     const cliCmd = rawProposalId
       ? `meru-mind rule approve ${formatShellSafeArg(rawProposalId)} --preview --as-human`
       : "meru-mind rule approve <proposal_id> --preview --as-human";
-    // Reject Cookie sessions BEFORE reading the proposal (zero existence oracle)
-    this.assertNotWeakenedCookie("rule approve", cliCmd);
+    // Enforce human + Cookie precheck + preview/commit guard BEFORE reading any proposal (zero existence oracle)
     this.assertHuman("approve rule proposals", cliCmd);
+    this.assertCookieRuleGovernancePrecheck(cliCmd);
+    assertCookieRulePreviewCommitGuard({
+      authKind: this.principal.authKind,
+      mode: params.mode,
+      reviewSha: params.reviewSha,
+      cliHint: cliCmd,
+    });
     if (!rawProposalId) {
       throw new MindError("INVALID_INPUT", "proposalId must be a non-empty string");
     }
+
+    let explicitBindingMode: RuleBindingMode | undefined;
+    if (params.bindingMode !== undefined) {
+      if (
+        params.bindingMode !== "preserve" &&
+        params.bindingMode !== "realm" &&
+        params.bindingMode !== "explicit"
+      ) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Invalid bindingMode "${String(params.bindingMode)}"; expected "preserve", "realm", or "explicit"`,
+          { reason: "invalid_binding_mode" },
+        );
+      }
+      explicitBindingMode = params.bindingMode;
+    }
+
+    const rawAbout = params.about ?? [];
+    for (const item of rawAbout) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "--about values must not be empty",
+          {
+            try: 'Omit --about to preserve proposal bindings, or pass "--binding-mode explicit --about <kind>:<name>"',
+          },
+        );
+      }
+      if (item.trim().toLowerCase() === "none") {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Rules do not accept "--about none"; use "--binding-mode realm" for a realm-wide rule',
+          {
+            try: 'Pass "--binding-mode realm" for a realm-wide rule, or "--binding-mode explicit --about <kind>:<name>"',
+          },
+        );
+      }
+    }
+    const aboutList = rawAbout.map((a) => a.trim());
+    if (
+      (explicitBindingMode === "preserve" || explicitBindingMode === "realm") &&
+      aboutList.length > 0
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `bindingMode "${explicitBindingMode}" cannot be combined with explicit --about bindings`,
+        { reason: "invalid_binding_mode" },
+      );
+    }
+    if (explicitBindingMode === "explicit" && aboutList.length === 0) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'bindingMode "explicit" requires at least one --about binding; use bindingMode "realm" for an unbound rule',
+        { reason: "invalid_binding_mode" },
+      );
+    }
+    const effectiveBindingMode: RuleBindingMode | undefined =
+      explicitBindingMode ?? (aboutList.length > 0 ? "explicit" : undefined);
+
     const ctx = this.resolveScopeContext(false);
-    const targetRealmId =
+    const viewerRealm = ctx.realms.find(
+      (r) => r.id === this.principal.boundRealmId && r.orgId === ctx.org.id,
+    );
+    if (!viewerRealm) {
+      throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+    }
+    if (this.principal.authKind === "cookie" && viewerRealm.parentId === null) {
+      this.assertCookieRuleGovernancePolicy(
+        this.principal,
+        viewerRealm,
+        viewerRealm,
+        cliCmd,
+      );
+    }
+
+    const targetRealm =
       params.in !== undefined
         ? resolveVisibleRealm({
             realms: ctx.realms,
             orgId: ctx.org.id,
             ref: params.in,
             scope: ctx.scope,
-          }).id
+          })
         : undefined;
+    if (this.principal.authKind === "cookie" && targetRealm) {
+      this.assertCookieRuleGovernancePolicy(
+        this.principal,
+        targetRealm,
+        viewerRealm,
+        cliCmd,
+      );
+    }
+
+    const vis = createVisibilityHelpers({
+      db: this.engine.db,
+      realms: ctx.realms,
+      mounts: ctx.mounts,
+      actor: this.principal.actor,
+      viewerRealmId: this.principal.boundRealmId,
+      scope: ctx.scope,
+    });
+    const visibleProposal = (() => {
+      const rec = this.engine.db.getRecord(rawProposalId);
+      return rec && rec.orgId === ctx.org.id && vis.canSeeRecord(rec)
+        ? rec
+        : null;
+    })();
+    const visibleProposalRealm = visibleProposal
+      ? ctx.realms.find(
+          (r) =>
+            r.id === visibleProposal.realmId && r.orgId === ctx.org.id,
+        )
+      : undefined;
+
+    if (this.principal.authKind === "cookie" && visibleProposalRealm) {
+      this.assertCookieRuleGovernancePolicy(
+        this.principal,
+        visibleProposalRealm,
+        viewerRealm,
+        cliCmd,
+      );
+      const effectiveTarget = targetRealm ?? visibleProposalRealm;
+      this.assertCookieRuleGovernancePolicy(
+        this.principal,
+        effectiveTarget,
+        viewerRealm,
+        cliCmd,
+      );
+    }
+
+    let resolvedObjectIds: string[] | undefined;
+    let resolvedResourceTags: string[] | undefined;
+    let resolvedThingId: string | null | undefined;
+    if (aboutList.length > 0) {
+      const explicitAboutRealm = targetRealm ?? visibleProposalRealm;
+      const explicitInRealm: ExplicitInRealm | null = explicitAboutRealm
+        ? { id: explicitAboutRealm.id, path: explicitAboutRealm.path }
+        : null;
+      if (this.principal.strictAbout === true) {
+        assertStrictAboutResolved({
+          db: this.engine.db,
+          realms: ctx.realms,
+          mounts: ctx.mounts,
+          scope: ctx.scope,
+          orgId: ctx.org.id,
+          actor: this.principal.actor,
+          viewerRealmId: this.principal.boundRealmId,
+          about: aboutList,
+          allowAliasResolution: true,
+          strictAbout: true,
+          explicitInRealm,
+          command: "rule",
+        });
+      }
+      const resolvedAbout = resolveAboutRefsForWrite({
+        db: this.engine.db,
+        realms: ctx.realms,
+        orgId: ctx.org.id,
+        about: aboutList,
+        scope: ctx.scope,
+        vis,
+        explicitInRealm,
+        command: "rule",
+      });
+      resolvedObjectIds = resolvedAbout.objectIds;
+      resolvedResourceTags = resolvedAbout.resourceTags;
+      resolvedThingId = resolvedAbout.thingId ?? null;
+    }
+
+    const orgRuleAdmin = this.isOrgRootHumanRuleAdmin();
     return this.engine.ledger.approveRuleProposal({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       mode: params.mode,
       proposalId: rawProposalId,
-      targetRealmId,
+      targetRealmId: targetRealm?.id,
       explicitTargetRealmRef: params.in,
       subtype: params.subtype,
       title: params.title,
       body: params.body,
       sensitivity: params.sensitivity,
+      bindingMode: effectiveBindingMode,
+      ...(resolvedObjectIds !== undefined ? { objectIds: resolvedObjectIds } : {}),
+      ...(resolvedResourceTags !== undefined
+        ? { resourceTags: resolvedResourceTags }
+        : {}),
+      ...(resolvedThingId !== undefined ? { thingId: resolvedThingId } : {}),
+      ...(aboutList.length > 0
+        ? { explicitAboutRefs: Array.from(new Set(aboutList)) }
+        : {}),
       supersedesIds: params.supersedes,
       reclassify: params.reclassify,
       reviewSha: params.reviewSha,
       expectedHead: params.expectedHead,
       verdictBody: params.verdictBody,
+      idempotencyKey: params.idempotencyKey,
       originSessionId: params.originSessionId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgRuleAdmin,
       allowRedactedReingest:
         this.principal.authKind === "local" &&
         this.principal.actor.kind === "human",
@@ -1568,27 +2191,106 @@ export class LocalMindSurface implements MindSurface {
     });
   }
 
-  async rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult> {
+  rejectRule(
+    params: SurfaceRejectRulePreviewInput,
+  ): Promise<RejectRulePreviewResult>;
+  rejectRule(params: SurfaceRejectRuleCommitInput): Promise<RejectRuleResult>;
+  rejectRule(params: SurfaceRejectRuleInput): Promise<SurfaceRejectRuleResult>;
+  async rejectRule(
+    params: SurfaceRejectRuleInput,
+  ): Promise<SurfaceRejectRuleResult> {
     const rawProposalId =
       typeof params?.proposalId === "string" ? params.proposalId.trim() : "";
     const cliCmd = rawProposalId
       ? `meru-mind rule reject ${formatShellSafeArg(rawProposalId)} --reason "<reason>" --as-human`
       : 'meru-mind rule reject <proposal_id> --reason "<reason>" --as-human';
-    // Reject Cookie sessions BEFORE reading the proposal (zero existence oracle)
-    this.assertNotWeakenedCookie("rule reject", cliCmd);
+    // Enforce human + Cookie precheck + preview/commit guard BEFORE reading any proposal (zero existence oracle)
     this.assertHuman("reject rule proposals", cliCmd);
+    this.assertCookieRuleGovernancePrecheck(cliCmd);
+    assertCookieRulePreviewCommitGuard({
+      authKind: this.principal.authKind,
+      mode: params.mode,
+      reviewSha: params.reviewSha,
+      cliHint: cliCmd,
+    });
+
+    if (
+      params.mode !== undefined &&
+      params.mode !== "preview" &&
+      params.mode !== "commit"
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid mode "${String(params.mode)}"; expected "preview" or "commit"`,
+      );
+    }
+
     if (!rawProposalId) {
       throw new MindError("INVALID_INPUT", "proposalId must be a non-empty string");
     }
     const ctx = this.resolveScopeContext(false);
+    const viewerRealm = ctx.realms.find(
+      (r) => r.id === this.principal.boundRealmId && r.orgId === ctx.org.id,
+    );
+    if (!viewerRealm) {
+      throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
+    }
+    if (this.principal.authKind === "cookie") {
+      if (viewerRealm.parentId === null) {
+        this.assertCookieRuleGovernancePolicy(
+          this.principal,
+          viewerRealm,
+          viewerRealm,
+          cliCmd,
+        );
+      }
+      const vis = createVisibilityHelpers({
+        db: this.engine.db,
+        realms: ctx.realms,
+        mounts: ctx.mounts,
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        scope: ctx.scope,
+      });
+      const rec = this.engine.db.getRecord(rawProposalId);
+      if (rec && rec.orgId === ctx.org.id && vis.canSeeRecord(rec)) {
+        const proposalRealm = ctx.realms.find(
+          (r) => r.id === rec.realmId && r.orgId === ctx.org.id,
+        );
+        if (proposalRealm) {
+          this.assertCookieRuleGovernancePolicy(
+            this.principal,
+            proposalRealm,
+            viewerRealm,
+            cliCmd,
+          );
+        }
+      }
+    }
+
+    const orgRuleAdmin = this.isOrgRootHumanRuleAdmin();
+    if (params.mode === "preview") {
+      return this.engine.ledger.previewRejectRuleProposal({
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        proposalId: rawProposalId,
+        reason: params.reason,
+        writeScope: this.effectiveWriteScope(),
+        scopeCeiling: ctx.scope,
+        orgRuleAdmin,
+      });
+    }
     return this.engine.ledger.rejectRuleProposal({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       proposalId: rawProposalId,
       reason: params.reason,
+      reviewSha: params.reviewSha,
+      idempotencyKey: params.idempotencyKey,
       originSessionId: params.originSessionId,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
+      orgRuleAdmin,
       allowRedactedReingest:
         this.principal.authKind === "local" &&
         this.principal.actor.kind === "human",

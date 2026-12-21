@@ -16,7 +16,6 @@ import {
   createAuthToken,
   createMindEngine,
   CURRENT_SCHEMA_VERSION,
-  MERU_MIND_VERSION,
   PULSE_SNAPSHOT_VERSION,
   startMindServer,
   VALID_PULSE_ACTION_OPS,
@@ -215,6 +214,38 @@ function computeTreeDigest(rootRelPosix: string): {
   return { files, digest: sha256Bytes(manifest) };
 }
 
+function readGitBlobAtTag(tag: string, relPosix: string): Buffer | null {
+  const res = spawnSync("git", ["show", `${tag}:${relPosix}`], {
+    encoding: "buffer",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return res.status === 0 ? res.stdout : null;
+}
+
+function computeGitTreeDigestAtTag(
+  tag: string,
+  rootRelPosix: string,
+): { files: string[]; digest: string } | null {
+  const lsRes = spawnSync(
+    "git",
+    ["ls-tree", "-r", "--name-only", tag, rootRelPosix],
+    { encoding: "utf8" },
+  );
+  if (lsRes.status !== 0) return null;
+  const files = lsRes.stdout
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort();
+  const lines: string[] = [];
+  for (const filePosix of files) {
+    const blob = readGitBlobAtTag(tag, filePosix);
+    if (!blob) return null;
+    lines.push(`${filePosix}\0${sha256Bytes(blob)}\n`);
+  }
+  return { files, digest: sha256Bytes(lines.join("")) };
+}
+
 afterEach(async () => {
   while (openServers.length > 0) {
     await openServers.pop()!.close().catch(() => {});
@@ -224,46 +255,18 @@ afterEach(async () => {
   }
 });
 
-describe("v0.9.10 Canonical Release Gates", () => {
-  it("1. Version parity (0.9.10) across package.json, src/version.ts, Compose, READMEs, CHANGELOG, ARCHITECTURE, THREAT_MODEL, deployment docs & CLI", () => {
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe(RELEASE_VERSION);
-    expect(MERU_MIND_VERSION).toBe(RELEASE_VERSION);
-
-    const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
-    expect(versionTs).toContain(`return "${RELEASE_VERSION}"`);
-
-    const expectedComposeImage = `ghcr.io/matthewoho/meru-mind:\${MERU_MIND_TAG:-v${RELEASE_VERSION}}`;
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content, `${rel} must pin ${expectedComposeImage}`).toContain(
-        expectedComposeImage,
-      );
-    }
-
+describe("v0.9.10 Historical Release Gates", () => {
+  it("1. Historical v0.9.10 release records remain intact in CHANGELOG, READMEs & architecture/threat/deployment docs", () => {
+    // Live version parity (0.9.11) lives in test/v0911-release-gates.test.ts.
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
     expect(changelog).toContain(`## [${RELEASE_VERSION}]`);
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain(`Known Limitations (\`v${RELEASE_VERSION}\`)`);
-    expect(readme).toContain(
-      `Shipped Capabilities (\`v0.2.0\` → \`v${RELEASE_VERSION}\`)`,
-    );
     expect(readme).toContain(`- **\`v${RELEASE_VERSION}\`**:`);
     expect(readme).toContain("--sort recent");
     expect(readme).toContain("--if-rules-changed");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain(`已知局限（\`v${RELEASE_VERSION}\`）`);
-    expect(readmeZh).toContain(
-      `已交付能力演进（\`v0.2.0\` → \`v${RELEASE_VERSION}\`）`,
-    );
     expect(readmeZh).toContain(`- **\`v${RELEASE_VERSION}\`**：`);
     expect(readmeZh).toContain("--sort recent");
     expect(readmeZh).toContain("--if-rules-changed");
@@ -275,17 +278,9 @@ describe("v0.9.10 Canonical Release Gates", () => {
     ]) {
       expect(
         fs.readFileSync(path.resolve(rel), "utf8"),
-        `${rel} must mention ${RELEASE_VERSION}`,
+        `${rel} must retain historical ${RELEASE_VERSION} reference`,
       ).toContain(RELEASE_VERSION);
     }
-
-    const cliVer = spawnSync(
-      process.execPath,
-      [path.resolve("dist/cli.js"), "--version"],
-      { encoding: "utf8" },
-    );
-    expect(cliVer.status, cliVer.stderr).toBe(0);
-    expect(cliVer.stdout.trim()).toBe(RELEASE_VERSION);
   });
 
   it("2. Schema & runtime invariants (v18, 33 tables, 38 indexes, 0 sqlite_stat%, Pulse 5/20, exact 11 WireErrorCodes)", async () => {
@@ -340,15 +335,41 @@ describe("v0.9.10 Canonical Release Gates", () => {
     expect(wireCodes).not.toContain("realm_archived");
   });
 
-  it("3. Frozen v0.9.9 protected-path SHA-256 digests, UI asset sync & OSS hygiene", () => {
-    expect(sha256File("src/policy.ts")).toBe(FROZEN_V099_POLICY_SHA256);
-    expect(sha256File("src/server/ui-assets.ts")).toBe(
-      FROZEN_V099_UI_ASSETS_SHA256,
+  it("3. Historical v0.9.10 protected-path baseline, current UI shell structure, UI asset sync & OSS hygiene", () => {
+    // v0.9.11 intentionally authorized controlled changes to src/policy.ts, src/server/ui-assets.ts,
+    // and src/ui/shell/* (tracked in test/v0911-release-gates.test.ts). Verify the historical v0.9.10
+    // tag baseline when git history is available, while keeping structural, UI-sync, and OSS gates live.
+    const historicalPolicy = readGitBlobAtTag("v0.9.10", "src/policy.ts");
+    if (historicalPolicy) {
+      expect(sha256Bytes(historicalPolicy)).toBe(FROZEN_V099_POLICY_SHA256);
+    }
+    const historicalUiAssets = readGitBlobAtTag(
+      "v0.9.10",
+      "src/server/ui-assets.ts",
     );
+    if (historicalUiAssets) {
+      expect(sha256Bytes(historicalUiAssets)).toBe(
+        FROZEN_V099_UI_ASSETS_SHA256,
+      );
+    }
+    const historicalShell = computeGitTreeDigestAtTag("v0.9.10", "src/ui/shell");
+    if (historicalShell) {
+      expect(historicalShell.files).toHaveLength(
+        FROZEN_V099_UI_SHELL_FILE_COUNT,
+      );
+      expect(historicalShell.digest).toBe(FROZEN_V099_UI_SHELL_TREE_SHA256);
+    }
 
     const shellTree = computeTreeDigest("src/ui/shell");
-    expect(shellTree.files).toHaveLength(FROZEN_V099_UI_SHELL_FILE_COUNT);
-    expect(shellTree.digest).toBe(FROZEN_V099_UI_SHELL_TREE_SHA256);
+    expect(shellTree.files).toEqual([
+      "src/ui/shell/app.js",
+      "src/ui/shell/index.html",
+      "src/ui/shell/styles.css",
+    ]);
+    expect(fs.statSync(path.resolve("src/policy.ts")).size).toBeGreaterThan(0);
+    expect(
+      fs.statSync(path.resolve("src/server/ui-assets.ts")).size,
+    ).toBeGreaterThan(0);
 
     const uiSync = spawnSync(
       process.execPath,

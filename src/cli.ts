@@ -88,6 +88,7 @@ import {
   type OrgPolicy,
   type Realm,
   type RecordKind,
+  type RuleBindingMode,
   type SeabedKind,
   type SearchSort,
   type Sensitivity,
@@ -705,8 +706,8 @@ Examples:
   rule: `Risk: high-risk-write (human-only; --as-human required in local mode)
 When to use: Add a binding rule or methodology, or approve/reject a proposal into a rule atomically.
 Usage:
-  meru-mind rule add --in <realm> --title <T> --body <B> [--methodology] [--reclassify] [--about <obj>]... [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] --as-human
-  meru-mind rule approve <proposal_id> [--methodology] [--in <realm>] [--supersedes <rule_id>]... [--title <T>] [--body <B>] [--verdict-body|--note <text>] [--sensitivity <level>] [--reclassify] [--sha <hex>] [--expect-head <none|rec_id>] [--preview] [--yes] --as-human
+  meru-mind rule add --in <realm> --title <T> --body <B> [--methodology] [--reclassify] [--binding-mode <preserve|realm|explicit>] [--about <obj>]... [--supersedes <id>]... [--because <ref>]... [--occurred-at <iso|none>] [--sensitivity <level>] --as-human
+  meru-mind rule approve <proposal_id> [--methodology] [--in <realm>] [--binding-mode <preserve|realm|explicit>] [--about <obj>]... [--supersedes <rule_id>]... [--title <T>] [--body <B>] [--verdict-body|--note <text>] [--sensitivity <level>] [--reclassify] [--sha <hex>] [--expect-head <none|rec_id>] [--preview] [--yes] --as-human
   meru-mind rule reject <proposal_id> --reason <text> --as-human
 Examples:
   meru-mind rule add --in / --title "Require CI" --body "All merges must pass CI." --as-human
@@ -3662,6 +3663,18 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "rule") {
+      const parseBindingModeFlag = (): RuleBindingMode | undefined => {
+        if (!("binding-mode" in flags)) return undefined;
+        const raw = flags["binding-mode"];
+        if (raw === "preserve" || raw === "realm" || raw === "explicit") {
+          return raw;
+        }
+        throw new MindError(
+          "INVALID_INPUT",
+          'Flag --binding-mode must be "preserve", "realm", or "explicit"',
+          { reason: "invalid_binding_mode" },
+        );
+      };
       if (sub === "add") {
         assertAllowedFlags(
           flags,
@@ -3671,6 +3684,7 @@ async function main(): Promise<void> {
             "body",
             "methodology",
             "reclassify",
+            "binding-mode",
             "about",
             "strict-about",
             "supersedes",
@@ -3687,6 +3701,7 @@ async function main(): Promise<void> {
         const body = requireFlag(flags, "body", "rule add");
         const isMethodology = flagBool(flags, "methodology");
         const reclassify = flagBool(flags, "reclassify");
+        const bindingMode = parseBindingModeFlag();
         const hasExplicitRuleStrict = "strict-about" in flags;
         const ruleStrictAbout = hasExplicitRuleStrict
           ? flagBool(flags, "strict-about")
@@ -3726,6 +3741,7 @@ async function main(): Promise<void> {
             title,
             body,
             ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+            ...(bindingMode !== undefined ? { bindingMode } : {}),
             ...(reclassify ? { reclassify: true } : {}),
             about:
               multiFlags["about"] !== undefined
@@ -3754,6 +3770,8 @@ async function main(): Promise<void> {
           [
             "methodology",
             "in",
+            "binding-mode",
+            "about",
             "supersedes",
             "title",
             "body",
@@ -3792,6 +3810,7 @@ async function main(): Promise<void> {
         try {
           const isMethodology = flagBool(flags, "methodology");
           const reclassify = flagBool(flags, "reclassify");
+          const bindingMode = parseBindingModeFlag();
           const previewFlag = flagBool(flags, "preview");
           const shaFlag = flagStr(flags, "sha")?.trim();
           const rawExpectHead = flagStr(flags, "expect-head");
@@ -3835,6 +3854,10 @@ async function main(): Promise<void> {
             proposalId,
             ...(flagStr(flags, "in") ? { in: flagStr(flags, "in") } : {}),
             ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+            ...(bindingMode !== undefined ? { bindingMode } : {}),
+            ...(multiFlags["about"] !== undefined
+              ? { about: multiFlags["about"].slice() }
+              : {}),
             ...(flagStr(flags, "title") !== undefined
               ? { title: flagStr(flags, "title") }
               : {}),

@@ -20,7 +20,10 @@ import {
 import { sweepAttachments } from "../engine/ledger.js";
 import { decodeOriginSessionHeaderValue } from "../engine/session-provenance.js";
 import { resolveAccessScope } from "../policy.js";
-import { parseOptionalRuleSubtype } from "../engine/rule-validation.js";
+import {
+  assertCookieRulePreviewCommitGuard,
+  parseOptionalRuleSubtype,
+} from "../engine/rule-validation.js";
 import { toSurfaceError } from "../format/errors.js";
 import {
   createMindEngine,
@@ -70,6 +73,7 @@ import type {
 import {
   MindError,
   type ActorRole,
+  type AuthKind,
   type DistillationLayer,
   type ImportBatchInput,
   type LsMode,
@@ -78,6 +82,7 @@ import {
   type OrgPolicy,
   type Principal,
   type PulseVisibility,
+  type RuleBindingMode,
   type SearchSort,
   type Sensitivity,
   type TokenWriteScope,
@@ -127,6 +132,7 @@ import {
 import {
   attachPumpWebSocketServer,
   extractUnnormalizedPath,
+  isExactOriginAllowed,
   isOriginAllowed,
   pathEntersContentNamespace,
   type PumpWsHandle,
@@ -213,11 +219,74 @@ function escapeBounceHtmlAttr(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+function isRequestSecure(req: IncomingMessage): boolean {
+  if (Boolean((req.socket as { encrypted?: boolean })?.encrypted)) {
+    return true;
+  }
+  const fwd = req.headers["x-forwarded-proto"];
+  if (
+    typeof fwd === "string" &&
+    fwd.split(",")[0]?.trim().toLowerCase() === "https"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseOptionalRuleBindingMode(
+  raw: unknown,
+): RuleBindingMode | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === "preserve" || raw === "realm" || raw === "explicit") {
+    return raw;
+  }
+  throw new MindError(
+    "INVALID_INPUT",
+    'Field "bindingMode" must be "preserve", "realm", or "explicit"',
+    { reason: "invalid_binding_mode" },
+  );
+}
+
+function assertCookieRuleGovernanceHttpGuard(params: {
+  req: IncomingMessage;
+  principal: Principal;
+  cookieRuleGovernanceAllowed: boolean;
+  actionName: string;
+  cliHint: string;
+}): void {
+  if (params.principal.authKind !== "cookie") return;
+  if (!params.cookieRuleGovernanceAllowed) {
+    throw new MindError(
+      "ACCESS_DENIED",
+      `"${params.actionName}" is not allowed from a browser Cookie session on this server. Run this operation with a CLI Bearer token instead.`,
+      {
+        reason: "cookie_session_restricted",
+        try: params.cliHint,
+      },
+    );
+  }
+  const rawFetchSite = params.req.headers["sec-fetch-site"];
+  if (
+    typeof rawFetchSite !== "string" ||
+    rawFetchSite.trim().toLowerCase() !== "same-origin"
+  ) {
+    throw new MindError(
+      "ACCESS_DENIED",
+      "Browser Studio rule governance requires Sec-Fetch-Site: same-origin.",
+      {
+        reason: "cookie_fetch_metadata_rejected",
+        try: params.cliHint,
+      },
+    );
+  }
+}
+
 function assertCookieCsrfAllowed(params: {
   req: IncomingMessage;
   method: string;
   principal: Principal;
   allowedOrigins?: string[];
+  exactOrigin?: boolean;
 }): void {
   if (params.principal.authKind !== "cookie") return;
   if (
@@ -235,13 +304,19 @@ function assertCookieCsrfAllowed(params: {
       "Cookie-authenticated write requests require Content-Type: application/json",
     );
   }
-  if (
-    !isOriginAllowed({
-      originHeader: params.req.headers.origin,
-      hostHeader: params.req.headers.host,
-      allowedOrigins: params.allowedOrigins,
-    })
-  ) {
+  const originOk = params.exactOrigin
+    ? isExactOriginAllowed({
+        originHeader: params.req.headers.origin,
+        hostHeader: params.req.headers.host,
+        isSecure: isRequestSecure(params.req),
+        allowedOrigins: params.allowedOrigins,
+      })
+    : isOriginAllowed({
+        originHeader: params.req.headers.origin,
+        hostHeader: params.req.headers.host,
+        allowedOrigins: params.allowedOrigins,
+      });
+  if (!originOk) {
     throw new MindError(
       "ACCESS_DENIED",
       "Cross-origin or missing-Origin Cookie write rejected",
@@ -257,6 +332,7 @@ export interface AccessLogEntry {
   statusCode: number;
   durationMs: number;
   actorId: string | null;
+  authKind?: AuthKind | null;
 }
 
 export interface MindServerOptions {
@@ -324,6 +400,7 @@ export interface MindServerHandle {
   readonly port: number;
   readonly sandboxAllowed: boolean;
   readonly markdownPreviewAllowed: boolean;
+  readonly cookieRuleGovernanceAllowed: boolean;
   readonly homeDir: string;
   readonly orgId: string;
   readonly engine: MindEngine;
@@ -834,6 +911,13 @@ export async function startMindServer(
             configuredPublicParsed &&
             configuredContentParsed.origin === configuredPublicParsed.origin,
         ));
+    // Official built-in Studio Cookie rule governance is ONLY enabled when serving the
+    // trusted built-in Studio UI without custom --web-dir, extraRouteHandler, or custom
+    // cookieAuthenticator overrides (v0.9.11 Decision 1A / 3A).
+    const cookieRuleGovernanceAllowed =
+      resolvedWebDir === null &&
+      !options.extraRouteHandler &&
+      !options.cookieAuthenticator;
 
     const extraContentOrigins = [
       ...(configuredContentParsed ? [configuredContentParsed.origin] : []),
@@ -1067,6 +1151,7 @@ export async function startMindServer(
         ownsEngine: false,
         sandboxAllowed,
         markdownPreviewAllowed,
+        cookieRuleGovernanceAllowed,
       });
       const {
         sessionTag,
@@ -1100,7 +1185,7 @@ export async function startMindServer(
       }
       // Strictly log pathname ONLY — NEVER query string, headers, or body
       process.stderr.write(
-        `[meru-mind serve] ${entry.method} ${entry.pathname} ${entry.statusCode} ${entry.durationMs}ms actor=${entry.actorId ?? "-"}\n`,
+        `[meru-mind serve] ${entry.method} ${entry.pathname} ${entry.statusCode} ${entry.durationMs}ms actor=${entry.actorId ?? "-"} auth=${entry.authKind ?? "-"}\n`,
       );
     };
 
@@ -1361,7 +1446,13 @@ export async function startMindServer(
       const parsedUrl = boundary.parsedUrl;
       const pathname = boundary.pathname;
       const effectiveContentBoundary = boundary.isContentBoundary;
+      const isRuleGovernanceRoute =
+        method === "POST" &&
+        (pathname === "/v1/rules" ||
+          pathname === "/v1/rules/approve" ||
+          pathname === "/v1/rules/reject");
       let actorId: string | null = null;
+      let authKind: AuthKind | null = null;
 
       res.on("finish", () => {
         logAccess({
@@ -1371,6 +1462,7 @@ export async function startMindServer(
           statusCode: res.statusCode,
           durationMs: Math.round(performance.now() - t0),
           actorId,
+          authKind,
         });
       });
 
@@ -1566,6 +1658,7 @@ export async function startMindServer(
           const cookiePrincipal = resolveCookiePrincipal(req);
           if (cookiePrincipal) {
             actorId = cookiePrincipal.actor.id;
+            authKind = cookiePrincipal.authKind;
             const surface = createSurface(cookiePrincipal, req);
             try {
               const includeDescendantSeabed = parseOptionalBool(rawDive);
@@ -1642,6 +1735,7 @@ export async function startMindServer(
             skipTouchLastUsed: true,
           });
           actorId = principal.actor.id;
+          authKind = principal.authKind;
           const parsedBody = await readJsonBody(req);
           let originSessionId: string | null;
           try {
@@ -1729,12 +1823,15 @@ export async function startMindServer(
             skipTouchLastUsed: isSilentReadRoute || isProvenanceWriteRoute,
           });
           actorId = principal.actor.id;
+          authKind = principal.authKind;
           // P0 #3: Enforce JSON Content-Type and same-Origin CSRF boundary on Cookie writes
+          // (exact scheme + host + port Origin matching on rule governance routes)
           assertCookieCsrfAllowed({
             req,
             method,
             principal,
             allowedOrigins: options.allowedOrigins,
+            exactOrigin: isRuleGovernanceRoute,
           });
           let validatedOriginSessionId: string | null = null;
           if (isProvenanceWriteRoute) {
@@ -2341,17 +2438,38 @@ export async function startMindServer(
             }
 
             if (method === "POST" && pathname === "/v1/rules") {
-              if (principal.authKind === "cookie") {
+              // Enforce Cookie governance eligibility & Fetch Metadata BEFORE reading body
+              assertCookieRuleGovernanceHttpGuard({
+                req,
+                principal,
+                cookieRuleGovernanceAllowed,
+                actionName: "rule add",
+                cliHint:
+                  'meru-mind rule add --in <realm> --title "<title>" --body "<body>"',
+              });
+              const raw = await readJsonBody(req);
+              assertCookieRulePreviewCommitGuard({
+                authKind: principal.authKind,
+                mode: raw.mode,
+                reviewSha: raw.reviewSha,
+                cliHint:
+                  'meru-mind rule add --in <realm> --title "<title>" --body "<body>"',
+              });
+              if (
+                "mode" in raw &&
+                raw.mode !== undefined &&
+                raw.mode !== "preview" &&
+                raw.mode !== "commit"
+              ) {
                 throw new MindError(
-                  "ACCESS_DENIED",
-                  '"rule add" is not allowed from a browser Cookie session (read + reversible actions only). Run this operation with a CLI Bearer token instead.',
-                  {
-                    reason: "cookie_session_restricted",
-                    try: 'meru-mind rule add --in <realm> --title "<title>" --body "<body>"',
-                  },
+                  "INVALID_INPUT",
+                  'Field "mode" must be "preview" or "commit"',
                 );
               }
-              const raw = await readJsonBody(req);
+              const bindingMode =
+                "bindingMode" in raw
+                  ? parseOptionalRuleBindingMode(raw.bindingMode)
+                  : undefined;
               if (
                 raw.about !== undefined &&
                 (!Array.isArray(raw.about) ||
@@ -2419,11 +2537,62 @@ export async function startMindServer(
                   'Field "sensitivity" must be a string',
                 );
               }
+              if (
+                "reviewSha" in raw &&
+                raw.reviewSha !== undefined &&
+                typeof raw.reviewSha !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "reviewSha" must be a string',
+                );
+              }
+              let expectedHead: string | null | undefined;
+              if ("expectedHead" in raw && raw.expectedHead !== undefined) {
+                if (raw.expectedHead === null) {
+                  expectedHead = null;
+                } else if (
+                  typeof raw.expectedHead === "string" &&
+                  raw.expectedHead.trim().length > 0
+                ) {
+                  expectedHead = raw.expectedHead.trim();
+                } else {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    'Field "expectedHead" must be null or a non-empty string when provided',
+                  );
+                }
+              }
+              if (
+                "occurredAt" in raw &&
+                raw.occurredAt !== undefined &&
+                raw.occurredAt !== null &&
+                typeof raw.occurredAt !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "occurredAt" must be a valid ISO-8601 timestamp string or null',
+                );
+              }
+              if (
+                "idempotencyKey" in raw &&
+                raw.idempotencyKey !== undefined &&
+                typeof raw.idempotencyKey !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "idempotencyKey" must be a string',
+                );
+              }
               const body: SurfaceAddRuleInput = {
+                ...(raw.mode === "preview" || raw.mode === "commit"
+                  ? { mode: raw.mode }
+                  : {}),
                 in: raw.in,
                 title: raw.title,
                 body: raw.body,
                 ...(subtype !== undefined ? { subtype } : {}),
+                ...(bindingMode !== undefined ? { bindingMode } : {}),
                 ...(typeof raw.reclassify === "boolean"
                   ? { reclassify: raw.reclassify }
                   : {}),
@@ -2438,30 +2607,36 @@ export async function startMindServer(
                   typeof raw.sensitivity === "string"
                     ? (raw.sensitivity as Sensitivity)
                     : undefined,
-                idempotencyKey:
-                  typeof raw.idempotencyKey === "string"
-                    ? raw.idempotencyKey
-                    : undefined,
+                ...(typeof raw.reviewSha === "string"
+                  ? { reviewSha: raw.reviewSha }
+                  : {}),
+                ...(expectedHead !== undefined ? { expectedHead } : {}),
+                ...(typeof raw.idempotencyKey === "string"
+                  ? { idempotencyKey: raw.idempotencyKey }
+                  : {}),
                 originSessionId: validatedOriginSessionId,
               };
               const out = await surface.addRule(body);
-              sendJson(res, 200, out);
+              sendJson(res, 200, out, { "Cache-Control": "private, no-store" });
               return;
             }
 
             if (method === "POST" && pathname === "/v1/rules/approve") {
-              // Reject Cookie sessions BEFORE touching body or proposal (zero existence oracle)
-              if (principal.authKind === "cookie") {
-                throw new MindError(
-                  "ACCESS_DENIED",
-                  '"rule approve" is not allowed from a browser Cookie session (read + reversible actions only). Run this operation with a CLI Bearer token instead.',
-                  {
-                    reason: "cookie_session_restricted",
-                    try: "meru-mind rule approve <proposal_id> --preview",
-                  },
-                );
-              }
+              // Enforce Cookie governance eligibility & Fetch Metadata BEFORE touching body or proposal (zero existence oracle)
+              assertCookieRuleGovernanceHttpGuard({
+                req,
+                principal,
+                cookieRuleGovernanceAllowed,
+                actionName: "rule approve",
+                cliHint: "meru-mind rule approve <proposal_id> --preview",
+              });
               const raw = await readJsonBody(req);
+              assertCookieRulePreviewCommitGuard({
+                authKind: principal.authKind,
+                mode: raw.mode,
+                reviewSha: raw.reviewSha,
+                cliHint: "meru-mind rule approve <proposal_id> --preview",
+              });
               if (raw.mode !== "preview" && raw.mode !== "commit") {
                 throw new MindError(
                   "INVALID_INPUT",
@@ -2488,6 +2663,21 @@ export async function startMindServer(
                 "subtype" in raw
                   ? parseOptionalRuleSubtype(raw.subtype)
                   : undefined;
+              const bindingMode =
+                "bindingMode" in raw
+                  ? parseOptionalRuleBindingMode(raw.bindingMode)
+                  : undefined;
+              if (
+                "about" in raw &&
+                raw.about !== undefined &&
+                (!Array.isArray(raw.about) ||
+                  !raw.about.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "about" must be an array of strings',
+                );
+              }
               if (
                 "title" in raw &&
                 raw.title !== undefined &&
@@ -2575,11 +2765,25 @@ export async function startMindServer(
                   'Field "verdictBody" must be a string',
                 );
               }
+              if (
+                "idempotencyKey" in raw &&
+                raw.idempotencyKey !== undefined &&
+                typeof raw.idempotencyKey !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "idempotencyKey" must be a string',
+                );
+              }
               const body: SurfaceApproveRuleInput = {
                 mode: raw.mode,
                 proposalId: raw.proposalId.trim(),
                 ...(typeof raw.in === "string" ? { in: raw.in.trim() } : {}),
                 ...(subtype !== undefined ? { subtype } : {}),
+                ...(bindingMode !== undefined ? { bindingMode } : {}),
+                ...(Array.isArray(raw.about)
+                  ? { about: raw.about as string[] }
+                  : {}),
                 ...(typeof raw.title === "string" ? { title: raw.title } : {}),
                 ...(typeof raw.body === "string" ? { body: raw.body } : {}),
                 ...(typeof raw.sensitivity === "string"
@@ -2598,26 +2802,45 @@ export async function startMindServer(
                 ...(typeof raw.verdictBody === "string"
                   ? { verdictBody: raw.verdictBody }
                   : {}),
+                ...(typeof raw.idempotencyKey === "string"
+                  ? { idempotencyKey: raw.idempotencyKey }
+                  : {}),
                 originSessionId: validatedOriginSessionId,
               };
               const out = await surface.approveRule(body);
-              sendJson(res, 200, out);
+              sendJson(res, 200, out, { "Cache-Control": "private, no-store" });
               return;
             }
 
             if (method === "POST" && pathname === "/v1/rules/reject") {
-              // Reject Cookie sessions BEFORE touching body or proposal (zero existence oracle)
-              if (principal.authKind === "cookie") {
+              // Enforce Cookie governance eligibility & Fetch Metadata BEFORE touching body or proposal (zero existence oracle)
+              assertCookieRuleGovernanceHttpGuard({
+                req,
+                principal,
+                cookieRuleGovernanceAllowed,
+                actionName: "rule reject",
+                cliHint:
+                  'meru-mind rule reject <proposal_id> --reason "<reason>"',
+              });
+              const raw = await readJsonBody(req);
+              assertCookieRulePreviewCommitGuard({
+                authKind: principal.authKind,
+                mode: raw.mode,
+                reviewSha: raw.reviewSha,
+                cliHint:
+                  'meru-mind rule reject <proposal_id> --reason "<reason>"',
+              });
+              if (
+                "mode" in raw &&
+                raw.mode !== undefined &&
+                raw.mode !== "preview" &&
+                raw.mode !== "commit"
+              ) {
                 throw new MindError(
-                  "ACCESS_DENIED",
-                  '"rule reject" is not allowed from a browser Cookie session (read + reversible actions only). Run this operation with a CLI Bearer token instead.',
-                  {
-                    reason: "cookie_session_restricted",
-                    try: 'meru-mind rule reject <proposal_id> --reason "<reason>"',
-                  },
+                  "INVALID_INPUT",
+                  'Field "mode" must be "preview" or "commit"',
                 );
               }
-              const raw = await readJsonBody(req);
               if (typeof raw.proposalId !== "string" || !raw.proposalId.trim()) {
                 throw new MindError(
                   "INVALID_INPUT",
@@ -2630,13 +2853,42 @@ export async function startMindServer(
                   'Field "reason" must be a non-empty string',
                 );
               }
+              if (
+                "reviewSha" in raw &&
+                raw.reviewSha !== undefined &&
+                typeof raw.reviewSha !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "reviewSha" must be a string',
+                );
+              }
+              if (
+                "idempotencyKey" in raw &&
+                raw.idempotencyKey !== undefined &&
+                typeof raw.idempotencyKey !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "idempotencyKey" must be a string',
+                );
+              }
               const body: SurfaceRejectRuleInput = {
+                ...(raw.mode === "preview" || raw.mode === "commit"
+                  ? { mode: raw.mode }
+                  : {}),
                 proposalId: raw.proposalId.trim(),
                 reason: raw.reason,
+                ...(typeof raw.reviewSha === "string"
+                  ? { reviewSha: raw.reviewSha }
+                  : {}),
+                ...(typeof raw.idempotencyKey === "string"
+                  ? { idempotencyKey: raw.idempotencyKey }
+                  : {}),
                 originSessionId: validatedOriginSessionId,
               };
               const out = await surface.rejectRule(body);
-              sendJson(res, 200, out);
+              sendJson(res, 200, out, { "Cache-Control": "private, no-store" });
               return;
             }
 
@@ -3805,10 +4057,13 @@ export async function startMindServer(
         }
         const status = httpStatusForError(err);
         const payload = toSurfaceError(err, { surface: "cli", remote: true });
+        const errHeaders = isRuleGovernanceRoute
+          ? { "Cache-Control": "private, no-store" }
+          : undefined;
         if (status === 403 && !actorId) {
-          sendJson(res, 401, payload);
+          sendJson(res, 401, payload, errHeaders);
         } else {
-          sendJson(res, status, payload);
+          sendJson(res, status, payload, errHeaders);
         }
       }
     });
@@ -3911,6 +4166,7 @@ export async function startMindServer(
       port: boundPort,
       sandboxAllowed,
       markdownPreviewAllowed,
+      cookieRuleGovernanceAllowed,
       homeDir,
       orgId,
       engine,

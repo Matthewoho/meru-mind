@@ -16,7 +16,7 @@ import {
   DEFAULT_SHELL_HTML,
   DEFAULT_SHELL_JS,
 } from "./ui-assets.js";
-import type { OidcManager } from "./oidc.js";
+import { sanitizeReturnTo, type OidcManager } from "./oidc.js";
 import type { UiSessionManager } from "./ui-auth.js";
 import { isOriginAllowed } from "./ws-pump.js";
 
@@ -81,6 +81,37 @@ export function buildUiCsp(extraContentOrigins?: ReadonlyArray<string>): string 
 }
 
 const SAFE_HOST_HEADER_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+
+/**
+ * Sanitizes a relative `return_to` path and serializes it into a strictly ASCII
+ * HTTP `Location` header value (percent-encoding Unicode characters such as `/规则`
+ * into `/%E8%A7%84%E5%88%99`) while preventing origin escapes, control chars, or
+ * overlong headers.
+ */
+export function serializeHeaderSafeReturnTo(
+  raw: string | null | undefined,
+): string {
+  const sanitized = sanitizeReturnTo(raw);
+  if (sanitized === "/") return "/";
+  try {
+    const parsed = new URL(sanitized, "http://meru.local");
+    if (parsed.origin !== "http://meru.local") {
+      return "/";
+    }
+    const serialized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    if (
+      !serialized.startsWith("/") ||
+      serialized.startsWith("//") ||
+      serialized.length > 2048 ||
+      !/^[\x21-\x7e]+$/.test(serialized)
+    ) {
+      return "/";
+    }
+    return serialized;
+  } catch {
+    return "/";
+  }
+}
 
 function parseSafeOrigin(raw: string | null | undefined): string | null {
   const trimmed = raw?.trim();
@@ -487,6 +518,11 @@ export function createUiRouteHandler(options: UiRouterOptions) {
         );
         return true;
       }
+      // Validate & ASCII-serialize `return_to` BEFORE consuming the one-time login code
+      // so Unicode paths (e.g. `/规则`) percent-encode cleanly and never throw ERR_INVALID_CHAR.
+      const safeReturnTo = serializeHeaderSafeReturnTo(
+        url.searchParams.get("return_to"),
+      );
       const code = url.searchParams.get("code") ?? "";
       const exchanged = options.uiSessions.exchangeLoginCode(code, engine.db);
       const setCookie = options.uiSessions.buildSetCookieHeader(
@@ -495,7 +531,7 @@ export function createUiRouteHandler(options: UiRouterOptions) {
         isRequestSecure(req),
       );
       res.writeHead(302, {
-        Location: "/",
+        Location: safeReturnTo,
         "Set-Cookie": setCookie,
         "Cache-Control": "no-store",
         "Content-Security-Policy": effectiveUiCsp,

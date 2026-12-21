@@ -146,7 +146,22 @@ export function createMindClient(options = {}) {
   const tabSessionId = generateTabSessionId();
 
   async function apiRequest(method, path, opts = {}) {
-    const url = new URL((baseUrl || window.location.origin) + path);
+    const originBase =
+      baseUrl ||
+      (typeof window !== "undefined" && window.location ? window.location.origin : "");
+    const url = new URL(originBase + path);
+    if (opts.strictSameOrigin === true) {
+      const expectedOrigin =
+        typeof window !== "undefined" && window.location && window.location.origin
+          ? window.location.origin
+          : (baseUrl ? new URL(baseUrl).origin : null);
+      if (!expectedOrigin || url.origin !== expectedOrigin) {
+        throw new MeruClientError(0, {
+          error: "forbidden",
+          message: "Rule governance requests require strict same-origin URLs.",
+        });
+      }
+    }
     if (opts.query) {
       for (const [k, v] of Object.entries(opts.query)) {
         if (Array.isArray(v)) {
@@ -167,13 +182,17 @@ export function createMindClient(options = {}) {
     };
     if (opts.revalidate === true) headers["X-Meru-Pulse-Revalidate"] = "1";
     if (opts.body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetch(url.toString(), {
+    const fetchOpts = {
       method,
       credentials: "same-origin",
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: opts.signal,
-    });
+    };
+    if (opts.redirect) {
+      fetchOpts.redirect = opts.redirect;
+    }
+    const res = await fetch(url.toString(), fetchOpts);
     const text = await res.text();
     let json = null;
     if (text) {
@@ -543,6 +562,27 @@ export function createMindClient(options = {}) {
       return { ...res, highlights };
     },
     write: (input) => apiRequest("POST", "/v1/write", { body: input }),
+    addRule: (input, reqOpts = {}) =>
+      apiRequest("POST", "/v1/rules", {
+        body: input,
+        signal: reqOpts && typeof reqOpts === "object" ? reqOpts.signal : undefined,
+        strictSameOrigin: true,
+        redirect: "error",
+      }),
+    approveRule: (input, reqOpts = {}) =>
+      apiRequest("POST", "/v1/rules/approve", {
+        body: input,
+        signal: reqOpts && typeof reqOpts === "object" ? reqOpts.signal : undefined,
+        strictSameOrigin: true,
+        redirect: "error",
+      }),
+    rejectRule: (input, reqOpts = {}) =>
+      apiRequest("POST", "/v1/rules/reject", {
+        body: input,
+        signal: reqOpts && typeof reqOpts === "object" ? reqOpts.signal : undefined,
+        strictSameOrigin: true,
+        redirect: "error",
+      }),
     move: (input) => apiRequest("POST", "/v1/move", { body: input }),
     attachments: {
       ticket: (id, opts = {}) => {

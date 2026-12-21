@@ -61,6 +61,7 @@ import {
   type MountScope,
   type ObjectState,
   type OrgPolicy,
+  type RuleBindingMode,
   type SeabedKind,
   type SearchSort,
   type Sensitivity,
@@ -667,11 +668,29 @@ export async function runRemoteCliCommand(
       const occurredAt = parseOccurredAtFlag(str(flags, "occurred-at"));
       const isMethodology = bool(flags, "methodology");
       const reclassify = bool(flags, "reclassify");
+      let bindingMode: RuleBindingMode | undefined;
+      if ("binding-mode" in flags) {
+        const rawMode = flags["binding-mode"];
+        if (
+          rawMode === "preserve" ||
+          rawMode === "realm" ||
+          rawMode === "explicit"
+        ) {
+          bindingMode = rawMode;
+        } else {
+          throw new MindError(
+            "INVALID_INPUT",
+            'Flag --binding-mode must be "preserve", "realm", or "explicit"',
+            { reason: "invalid_binding_mode" },
+          );
+        }
+      }
       const res = await surface.addRule({
         in: reqStr(flags, "in", "rule add"),
         title: reqStr(flags, "title", "rule add"),
         body: reqStr(flags, "body", "rule add"),
         ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+        ...(bindingMode !== undefined ? { bindingMode } : {}),
         ...(reclassify ? { reclassify: true } : {}),
         about:
           multiFlags["about"] !== undefined
@@ -698,6 +717,23 @@ export async function runRemoteCliCommand(
       }
       const isMethodology = bool(flags, "methodology");
       const reclassify = bool(flags, "reclassify");
+      let bindingMode: RuleBindingMode | undefined;
+      if ("binding-mode" in flags) {
+        const rawMode = flags["binding-mode"];
+        if (
+          rawMode === "preserve" ||
+          rawMode === "realm" ||
+          rawMode === "explicit"
+        ) {
+          bindingMode = rawMode;
+        } else {
+          throw new MindError(
+            "INVALID_INPUT",
+            'Flag --binding-mode must be "preserve", "realm", or "explicit"',
+            { reason: "invalid_binding_mode" },
+          );
+        }
+      }
       const previewFlag = bool(flags, "preview");
       const shaFlag = str(flags, "sha")?.trim();
       const rawExpectHead = str(flags, "expect-head");
@@ -728,6 +764,10 @@ export async function runRemoteCliCommand(
         proposalId,
         ...(str(flags, "in") ? { in: str(flags, "in") } : {}),
         ...(isMethodology ? { subtype: RULE_SUBTYPE_METHODOLOGY } : {}),
+        ...(bindingMode !== undefined ? { bindingMode } : {}),
+        ...(multiFlags["about"] !== undefined
+          ? { about: multiFlags["about"].slice() }
+          : {}),
         ...(str(flags, "title") !== undefined ? { title: str(flags, "title") } : {}),
         ...(str(flags, "body") !== undefined ? { body: str(flags, "body") } : {}),
         ...(verdictBody !== undefined ? { verdictBody } : {}),

@@ -48,7 +48,10 @@ import type {
   RealmMount,
   RealmUnarchiveResult,
   RedactResult,
+  RejectRulePreviewResult,
   RejectRuleResult,
+  RuleAddPreviewResult,
+  RuleBindingMode,
   RuleSubtype,
   SeabedEntry,
   SeabedKind,
@@ -227,14 +230,18 @@ export interface SurfaceSettleInput {
 }
 
 export interface SurfaceAddRuleInput {
+  mode?: "preview" | "commit";
   in: string;
   title: string;
   body: string;
   subtype?: RuleSubtype;
   reclassify?: boolean;
+  bindingMode?: RuleBindingMode;
   about?: string[];
   supersedes?: string[];
   because?: string[];
+  reviewSha?: string;
+  expectedHead?: string | null;
   occurredAt?: string | null;
   sensitivity?: Sensitivity;
   idempotencyKey?: string;
@@ -246,7 +253,15 @@ export interface SurfaceAddRuleInput {
   retryLocalActor?: LocalActorRetryFlags;
 }
 
-export type SurfaceAddRuleResult = AddRuleResult;
+export type SurfaceAddRulePreviewInput = SurfaceAddRuleInput & {
+  mode: "preview";
+};
+
+export type SurfaceAddRuleCommitInput = SurfaceAddRuleInput & {
+  mode?: "commit";
+};
+
+export type SurfaceAddRuleResult = AddRuleResult | RuleAddPreviewResult;
 
 export interface SurfaceApproveRuleInput {
   mode: "preview" | "commit";
@@ -256,11 +271,14 @@ export interface SurfaceApproveRuleInput {
   title?: string;
   body?: string;
   sensitivity?: Sensitivity;
+  bindingMode?: RuleBindingMode;
+  about?: string[];
   supersedes?: string[];
   reclassify?: boolean;
   reviewSha?: string;
   expectedHead?: string | null;
   verdictBody?: string;
+  idempotencyKey?: string;
   /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
   originSessionId?: string | null;
   /** Local CLI explicit actor/scope flags for preview confirmCommand; never set on remote HTTP/MCP. */
@@ -268,11 +286,24 @@ export interface SurfaceApproveRuleInput {
 }
 
 export interface SurfaceRejectRuleInput {
+  mode?: "preview" | "commit";
   proposalId: string;
   reason: string;
+  reviewSha?: string;
+  idempotencyKey?: string;
   /** Optional private origin session identifier (strictly separate from public MindPulse session tags; HMAC-hashed on committed insert). */
   originSessionId?: string | null;
 }
+
+export type SurfaceRejectRulePreviewInput = SurfaceRejectRuleInput & {
+  mode: "preview";
+};
+
+export type SurfaceRejectRuleCommitInput = SurfaceRejectRuleInput & {
+  mode?: "commit";
+};
+
+export type SurfaceRejectRuleResult = RejectRuleResult | RejectRulePreviewResult;
 
 export interface SurfaceRedactInput {
   entryId: string;
@@ -390,10 +421,15 @@ export interface MindSurface {
   move(params: SurfaceMoveInput): Promise<MoveEntriesResult>;
   getEntryChain(entryId: string): Promise<ShowSupersedeChainResult>;
 
-  // Human governance operations (Cookie sessions receive 403 + CLI command for irreversible/scope-widening verbs)
+  // Human governance operations (Cookie sessions receive 403 + CLI command for irreversible/scope-widening verbs;
+  // official built-in Studio Cookie sessions may perform preview -> commit rule governance when enabled)
+  addRule(params: SurfaceAddRulePreviewInput): Promise<RuleAddPreviewResult>;
+  addRule(params: SurfaceAddRuleCommitInput): Promise<AddRuleResult>;
   addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult>;
   approveRule(params: SurfaceApproveRuleInput): Promise<ApproveRuleResult>;
-  rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult>;
+  rejectRule(params: SurfaceRejectRulePreviewInput): Promise<RejectRulePreviewResult>;
+  rejectRule(params: SurfaceRejectRuleCommitInput): Promise<RejectRuleResult>;
+  rejectRule(params: SurfaceRejectRuleInput): Promise<SurfaceRejectRuleResult>;
   redact(params: SurfaceRedactInput): Promise<RedactResult>;
   createRealm(params: SurfaceCreateRealmInput): Promise<Realm>;
   updateRealm(params: SurfaceUpdateRealmInput): Promise<Realm>;

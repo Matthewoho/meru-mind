@@ -673,8 +673,14 @@ export function toSurfaceError(
       err.details?.reason === "proposal_already_settled" ||
       err.details?.reason === "expected_head_mismatch" ||
       err.details?.reason === "invisible_proposal_binding" ||
+      err.details?.reason === "invisible_rule_binding" ||
+      err.details?.reason === "invalid_binding_mode" ||
       err.details?.reason === "rule_subtype_mismatch" ||
-      err.details?.reason === "cookie_session_restricted"
+      err.details?.reason === "rule_preview_required" ||
+      err.details?.reason === "rule_admin_required" ||
+      err.details?.reason === "cross_realm_verdict_note_forbidden" ||
+      err.details?.reason === "cookie_session_restricted" ||
+      err.details?.reason === "cookie_fetch_metadata_rejected"
     ) {
       safeDetails.reason = err.details.reason;
     } else if (
@@ -740,7 +746,14 @@ export function formatSurfaceErrorText(payload: SurfaceErrorPayload): string {
     payload.details?.reason === "proposal_already_settled" ||
     payload.details?.reason === "expected_head_mismatch" ||
     payload.details?.reason === "invisible_proposal_binding" ||
-    payload.details?.reason === "rule_subtype_mismatch"
+    payload.details?.reason === "invisible_rule_binding" ||
+    payload.details?.reason === "invalid_binding_mode" ||
+    payload.details?.reason === "rule_subtype_mismatch" ||
+    payload.details?.reason === "rule_preview_required" ||
+    payload.details?.reason === "rule_admin_required" ||
+    payload.details?.reason === "cross_realm_verdict_note_forbidden" ||
+    payload.details?.reason === "cookie_session_restricted" ||
+    payload.details?.reason === "cookie_fetch_metadata_rejected"
   ) {
     lines.push(`reason: ${payload.details.reason}`);
   }

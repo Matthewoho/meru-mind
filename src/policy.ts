@@ -550,6 +550,8 @@ export function getWritableRealmIds(params: {
  *          AND `viewer.parentId !== null` (root `/` is never granted subtree content write in tree mode).
  *       2. `category === "admin"` AND `assetKind !== "rule"` AND `actor.kind === "human"`
  *          AND `viewer.parentId === null` AND `orgAdmin === true` (default `false`; Cookie always `false`).
+ *       3. `category === "admin"` AND `assetKind === "rule"` AND `actor.kind === "human"`
+ *          AND `viewer.parentId === null` AND `orgRuleAdmin === true` (default `false`; orthogonal to `orgAdmin`).
  *     - Ancestors, siblings, `@mount`, unrelated -> always "none".
  */
 export function resolveWriteAccess(params: {
@@ -564,6 +566,8 @@ export function resolveWriteAccess(params: {
   category: WriteCategory;
   /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
   orgAdmin?: boolean;
+  /** Explicit opt-in for verified org-root human rule governance admin (`role === "admin"`). Orthogonal to `orgAdmin`; defaults strictly to `false`. */
+  orgRuleAdmin?: boolean;
 }): "none" | "write" {
   const {
     realms,
@@ -575,6 +579,7 @@ export function resolveWriteAccess(params: {
     writeScope = "self",
     category,
     orgAdmin = false,
+    orgRuleAdmin = false,
   } = params;
 
   const realmsById = new Map(realms.map((r) => [r.id, r]));
@@ -625,6 +630,15 @@ export function resolveWriteAccess(params: {
     ) {
       return "write";
     }
+    if (
+      category === "admin" &&
+      assetKind === "rule" &&
+      actor.kind === "human" &&
+      viewer.parentId === null &&
+      orgRuleAdmin === true
+    ) {
+      return "write";
+    }
     return "none";
   }
 
@@ -649,6 +663,8 @@ export function assertWritePermission(params: {
   category: WriteCategory;
   /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
   orgAdmin?: boolean;
+  /** Explicit opt-in for verified org-root human rule governance admin (`role === "admin"`). Defaults strictly to `false`. */
+  orgRuleAdmin?: boolean;
   /** Optional effective visibility scope (after `scopeCeiling` intersection) to prevent masked realm ID leaks. */
   scope?: AccessScope;
 }): void {
@@ -708,6 +724,8 @@ export function assertWriteAccess(params: {
   category: WriteCategory;
   /** Explicit opt-in for verified org-root human admin (`role === "admin"`, non-Cookie). Defaults strictly to `false`. */
   orgAdmin?: boolean;
+  /** Explicit opt-in for verified org-root human rule governance admin (`role === "admin"`). Defaults strictly to `false`. */
+  orgRuleAdmin?: boolean;
   /** Optional effective visibility scope (after `scopeCeiling` intersection) to prevent masked-ancestor path leaks. */
   scope?: AccessScope;
 }): void {
@@ -817,6 +835,85 @@ export function assertContentOrOrgAdminWrite(params: {
       orgAdmin: params.orgAdmin,
     });
   }
+}
+
+export interface RuleGovernanceWriteParams {
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  targetRealmId: string;
+  orgPolicy?: OrgPolicy;
+  writeScope?: TokenWriteScope;
+  /** Explicit opt-in for verified org-root human rule governance admin (`role === "admin"`). Orthogonal to `orgAdmin`; defaults strictly to `false`. */
+  orgRuleAdmin?: boolean;
+  /** Optional effective visibility scope (after `scopeCeiling` intersection) to prevent masked realm ID leaks. */
+  scope?: AccessScope;
+}
+
+/**
+ * Single authoritative rule-governance write access resolver (`assetKind: "rule"`, `category: "admin"`).
+ * Orthogonal to `orgAdmin`: never grants non-rule ledger/object/content write permissions.
+ */
+export function resolveRuleGovernanceWriteAccess(
+  params: Omit<RuleGovernanceWriteParams, "scope">,
+): "none" | "write" {
+  return resolveWriteAccess({
+    realms: params.realms,
+    mounts: params.mounts,
+    actor: params.actor,
+    viewerRealmId: params.viewerRealmId,
+    targetRealmId: params.targetRealmId,
+    assetKind: "rule",
+    orgPolicy: params.orgPolicy,
+    writeScope: params.writeScope,
+    category: "admin",
+    orgRuleAdmin: params.orgRuleAdmin === true,
+  });
+}
+
+/**
+ * Single authoritative rule-governance permission check WITHOUT archive-freeze enforcement
+ * (used for pre-routing validation and idempotent replay authorization checks).
+ */
+export function assertRuleGovernancePermission(
+  params: RuleGovernanceWriteParams,
+): void {
+  assertWritePermission({
+    realms: params.realms,
+    mounts: params.mounts,
+    actor: params.actor,
+    viewerRealmId: params.viewerRealmId,
+    targetRealmId: params.targetRealmId,
+    assetKind: "rule",
+    orgPolicy: params.orgPolicy,
+    writeScope: params.writeScope,
+    category: "admin",
+    orgRuleAdmin: params.orgRuleAdmin === true,
+    scope: params.scope,
+  });
+}
+
+/**
+ * Single authoritative rule-governance write assertion combining permission check
+ * and archive-freeze enforcement (`assetKind: "rule"`, `category: "admin"`).
+ */
+export function assertRuleGovernanceWrite(
+  params: RuleGovernanceWriteParams,
+): void {
+  assertWriteAccess({
+    realms: params.realms,
+    mounts: params.mounts,
+    actor: params.actor,
+    viewerRealmId: params.viewerRealmId,
+    targetRealmId: params.targetRealmId,
+    assetKind: "rule",
+    orgPolicy: params.orgPolicy,
+    writeScope: params.writeScope,
+    category: "admin",
+    orgRuleAdmin: params.orgRuleAdmin === true,
+    scope: params.scope,
+  });
 }
 
 /**

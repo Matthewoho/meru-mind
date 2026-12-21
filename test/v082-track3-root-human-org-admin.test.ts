@@ -217,6 +217,136 @@ describe("v0.8.2 Track 3 Commit C8: policy.ts root human org-admin symmetry (org
       }),
     ).toBe("none");
 
+    // 4b. v0.9.11 orthogonal orgRuleAdmin matrix:
+    //     - root human + rule + admin + strict descendant + orgRuleAdmin: true -> "write"
+    //     - agent, non-root viewer, @mount, or non-rule assetKind -> strictly "none"
+    expect(
+      resolveWriteAccess({
+        realms,
+        mounts,
+        actor: rootAdminActor,
+        viewerRealmId: rootRealm.id,
+        targetRealmId: sub.id,
+        assetKind: "rule",
+        orgPolicy: "tree",
+        category: "admin",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("write");
+    expect(
+      resolveWriteAccess({
+        realms,
+        mounts,
+        actor: rootAgentActor,
+        viewerRealmId: rootRealm.id,
+        targetRealmId: sub.id,
+        assetKind: "rule",
+        orgPolicy: "tree",
+        category: "admin",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("none");
+    expect(
+      resolveWriteAccess({
+        realms,
+        mounts,
+        actor: rootAdminActor,
+        viewerRealmId: ops.id,
+        targetRealmId: sub.id,
+        assetKind: "rule",
+        orgPolicy: "tree",
+        writeScope: "subtree",
+        category: "admin",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("none");
+    expect(
+      resolveWriteAccess({
+        realms,
+        mounts,
+        actor: rootAdminActor,
+        viewerRealmId: rootRealm.id,
+        targetRealmId: sub.id,
+        assetKind: "ledger",
+        orgPolicy: "tree",
+        category: "admin",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("none");
+    expect(
+      resolveWriteAccess({
+        realms,
+        mounts,
+        actor: rootAdminActor,
+        viewerRealmId: rootRealm.id,
+        targetRealmId: sub.id,
+        assetKind: "rule",
+        orgPolicy: "tree",
+        category: "content",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("none");
+    const siblingRealm = engine.ledger.createRealm({
+      orgId: org.id,
+      actor: rootAdminActor,
+      viewerRealmId: rootRealm.id,
+      parentId: rootRealm.id,
+      slug: "sibling",
+      name: "Sibling",
+    });
+    const otherOrg = engine.ledger.createOrg({
+      name: "OtherOrgForMount",
+      policy: "tree",
+    });
+    const realmsWithSibling = engine.db.listRealms();
+    const mountCases = [
+      ...mounts,
+      {
+        id: "mnt_ops_sibling",
+        orgId: org.id,
+        viewerRealmId: ops.id,
+        targetRealmId: siblingRealm.id,
+        scope: "all" as const,
+        createdAt: new Date().toISOString(),
+        createdBy: rootAdminActor.id,
+      },
+      {
+        id: "mnt_root_cross_org",
+        orgId: org.id,
+        viewerRealmId: rootRealm.id,
+        targetRealmId: otherOrg.rootRealm.id,
+        scope: "all" as const,
+        createdAt: new Date().toISOString(),
+        createdBy: rootAdminActor.id,
+      },
+    ];
+    expect(
+      resolveWriteAccess({
+        realms: realmsWithSibling,
+        mounts: mountCases,
+        actor: rootAdminActor,
+        viewerRealmId: ops.id,
+        targetRealmId: siblingRealm.id,
+        assetKind: "rule",
+        orgPolicy: "tree",
+        category: "admin",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("none");
+    expect(
+      resolveWriteAccess({
+        realms: realmsWithSibling,
+        mounts: mountCases,
+        actor: rootAdminActor,
+        viewerRealmId: rootRealm.id,
+        targetRealmId: otherOrg.rootRealm.id,
+        assetKind: "rule",
+        orgPolicy: "tree",
+        category: "admin",
+        orgRuleAdmin: true,
+      }),
+    ).toBe("none");
+
     // 5. actor.kind === "agent" stays strictly "none" even if caller passed orgAdmin: true
     expect(
       resolveWriteAccess({
@@ -451,15 +581,17 @@ describe("v0.8.2 Track 3 Commit C8: policy.ts root human org-admin symmetry (org
     });
     expect(childUnlink).toBe(true);
 
-    // - rule writes (rule add --in child, rule link/unlink in child) STAY DENIED!
-    await expect(
-      adminSurf.addRule({
-        in: "/ops/sub",
-        title: "Root admin rule add blocked",
-        body: "Child rules stay strictly denied for root.",
-      }),
-    ).rejects.toMatchObject({ code: "ACCESS_DENIED" });
+    // - v0.9.11: root human Bearer admin governs descendant rules via orthogonal orgRuleAdmin
+    const childRule = await adminSurf.addRule({
+      in: "/ops/sub",
+      title: "Root admin descendant rule",
+      body: "Governed via orthogonal orgRuleAdmin channel.",
+    });
+    expect(childRule.realmId).toBe(sub.id);
+    expect(childRule.kind).toBe("rule");
+    expect(childRule.confirmedByHuman).toBe(true);
 
+    // - descendant rule object unlink STILL DENIED!
     await expect(
       adminSurf.unlinkObject({
         entryId: subRule.id,

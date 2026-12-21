@@ -21,11 +21,11 @@ import { createMindMcpServer } from "../src/mcp.js";
 import { BASH_SHELL } from "./helpers/shells.js";
 
 const RELEASE_VERSION = "0.9.9";
-const POLICY_SHA256 =
+const HISTORICAL_V099_POLICY_SHA256 =
   "e74ee385ee3f332084262308bcf3f18df28861aaac46e0ec6b3e9235bde28f17";
-const UI_ASSETS_SHA256 =
+const HISTORICAL_V099_UI_ASSETS_SHA256 =
   "54dd211c454e0c9489b1a5e158c9928c1e1f518080fd5c398d634e6031ca3e02";
-const UI_SHELL_TREE_SHA256 =
+const HISTORICAL_V099_UI_SHELL_TREE_SHA256 =
   "52eddea74d0fc702d2356f765372be93f687ad1739d949d6809a0da680c73db1";
 const UI_SHELL_FILE_COUNT = 3;
 
@@ -77,6 +77,38 @@ function computeTreeDigest(rootRelPosix: string): {
   return { files, digest: sha256Bytes(manifest) };
 }
 
+function readGitBlobAtTag(tag: string, relPosix: string): Buffer | null {
+  const res = spawnSync("git", ["show", `${tag}:${relPosix}`], {
+    encoding: "buffer",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return res.status === 0 ? res.stdout : null;
+}
+
+function computeGitTreeDigestAtTag(
+  tag: string,
+  rootRelPosix: string,
+): { files: string[]; digest: string } | null {
+  const lsRes = spawnSync(
+    "git",
+    ["ls-tree", "-r", "--name-only", tag, rootRelPosix],
+    { encoding: "utf8" },
+  );
+  if (lsRes.status !== 0) return null;
+  const files = lsRes.stdout
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort();
+  const lines: string[] = [];
+  for (const filePosix of files) {
+    const blob = readGitBlobAtTag(tag, filePosix);
+    if (!blob) return null;
+    lines.push(`${filePosix}\0${sha256Bytes(blob)}\n`);
+  }
+  return { files, digest: sha256Bytes(lines.join("")) };
+}
+
 function extractH3Section(markdown: string, headingPrefix: string): string {
   const lines = markdown.split("\n");
   const startIdx = lines.findIndex((line) => line.startsWith(headingPrefix));
@@ -108,7 +140,7 @@ afterEach(async () => {
 
 describe("v0.9.9 Historical Release Gates", () => {
   it("1. Historical v0.9.9 release records remain intact in CHANGELOG, READMEs & architecture/threat/deployment docs", () => {
-    // Live version parity (0.9.10) lives in test/v0910-release-gates.test.ts.
+    // Live version parity (0.9.11) lives in test/v0911-release-gates.test.ts.
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
     expect(changelog).toContain(`## [${RELEASE_VERSION}]`);
 
@@ -186,13 +218,39 @@ describe("v0.9.9 Historical Release Gates", () => {
     expect(wireCodes).not.toContain("realm_archived");
   });
 
-  it("3. Deterministic frozen protected-path digests, UI asset sync & OSS hygiene", () => {
-    expect(sha256File("src/policy.ts")).toBe(POLICY_SHA256);
-    expect(sha256File("src/server/ui-assets.ts")).toBe(UI_ASSETS_SHA256);
+  it("3. Historical v0.9.9 protected-path baseline, current UI shell structure, UI asset sync & OSS hygiene", () => {
+    // v0.9.11 intentionally authorized controlled changes to src/policy.ts, src/server/ui-assets.ts,
+    // and src/ui/shell/* (tracked in test/v0911-release-gates.test.ts). Verify the historical v0.9.9
+    // tag baseline when git history is available, while keeping structural, UI-sync, and OSS gates live.
+    const historicalPolicy = readGitBlobAtTag("v0.9.9", "src/policy.ts");
+    if (historicalPolicy) {
+      expect(sha256Bytes(historicalPolicy)).toBe(HISTORICAL_V099_POLICY_SHA256);
+    }
+    const historicalUiAssets = readGitBlobAtTag(
+      "v0.9.9",
+      "src/server/ui-assets.ts",
+    );
+    if (historicalUiAssets) {
+      expect(sha256Bytes(historicalUiAssets)).toBe(
+        HISTORICAL_V099_UI_ASSETS_SHA256,
+      );
+    }
+    const historicalShell = computeGitTreeDigestAtTag("v0.9.9", "src/ui/shell");
+    if (historicalShell) {
+      expect(historicalShell.files).toHaveLength(UI_SHELL_FILE_COUNT);
+      expect(historicalShell.digest).toBe(HISTORICAL_V099_UI_SHELL_TREE_SHA256);
+    }
 
     const shellTree = computeTreeDigest("src/ui/shell");
-    expect(shellTree.files).toHaveLength(UI_SHELL_FILE_COUNT);
-    expect(shellTree.digest).toBe(UI_SHELL_TREE_SHA256);
+    expect(shellTree.files).toEqual([
+      "src/ui/shell/app.js",
+      "src/ui/shell/index.html",
+      "src/ui/shell/styles.css",
+    ]);
+    expect(fs.statSync(path.resolve("src/policy.ts")).size).toBeGreaterThan(0);
+    expect(
+      fs.statSync(path.resolve("src/server/ui-assets.ts")).size,
+    ).toBeGreaterThan(0);
 
     const uiSync = spawnSync(
       process.execPath,

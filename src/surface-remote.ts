@@ -13,7 +13,9 @@ import type { WorkBindingRecord } from "./work/provider.js";
 import type { SafeListReadyResult, SafeResolveResult } from "./work/registry.js";
 import type {
   MindSurface,
+  SurfaceAddRuleCommitInput,
   SurfaceAddRuleInput,
+  SurfaceAddRulePreviewInput,
   SurfaceAddRuleResult,
   SurfaceApproveRuleInput,
   SurfaceChangesParams,
@@ -31,7 +33,10 @@ import type {
   SurfaceMoveObjectInput,
   SurfaceRawAddInput,
   SurfaceRedactInput,
+  SurfaceRejectRuleCommitInput,
   SurfaceRejectRuleInput,
+  SurfaceRejectRulePreviewInput,
+  SurfaceRejectRuleResult,
   SurfaceSearchParams,
   SurfaceSetObjectScopeInput,
   SurfaceSetObjectStateInput,
@@ -46,6 +51,7 @@ import type {
 } from "./surface.js";
 import {
   MindError,
+  type AddRuleResult,
   type ApproveRuleResult,
   type AttachmentDownloadTicket,
   type AuthTokenPublic,
@@ -70,7 +76,9 @@ import {
   type RealmMount,
   type RealmUnarchiveResult,
   type RedactResult,
+  type RejectRulePreviewResult,
   type RejectRuleResult,
+  type RuleAddPreviewResult,
   type SeabedEntry,
   type SearchResult,
   type ShowResult,
@@ -691,12 +699,20 @@ export class RemoteMindSurface implements MindSurface {
     );
   }
 
+  addRule(params: SurfaceAddRulePreviewInput): Promise<RuleAddPreviewResult>;
+  addRule(params: SurfaceAddRuleCommitInput): Promise<AddRuleResult>;
+  addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult>;
   async addRule(params: SurfaceAddRuleInput): Promise<SurfaceAddRuleResult> {
     const { originSessionId, ...rest } = params;
+    const isPreview = params.mode === "preview";
     return this.request<SurfaceAddRuleResult>("POST", "/v1/rules", {
       body: rest,
       extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
-      validate: (v) => isPlainObject(v) && typeof v.id === "string",
+      validate: (v) =>
+        isPlainObject(v) &&
+        (isPreview
+          ? v.preview === true && typeof v.reviewSha === "string"
+          : typeof v.id === "string"),
     });
   }
 
@@ -712,15 +728,25 @@ export class RemoteMindSurface implements MindSurface {
     });
   }
 
-  async rejectRule(params: SurfaceRejectRuleInput): Promise<RejectRuleResult> {
+  rejectRule(
+    params: SurfaceRejectRulePreviewInput,
+  ): Promise<RejectRulePreviewResult>;
+  rejectRule(params: SurfaceRejectRuleCommitInput): Promise<RejectRuleResult>;
+  rejectRule(params: SurfaceRejectRuleInput): Promise<SurfaceRejectRuleResult>;
+  async rejectRule(
+    params: SurfaceRejectRuleInput,
+  ): Promise<SurfaceRejectRuleResult> {
     const { originSessionId, ...rest } = params;
-    return this.request<RejectRuleResult>("POST", "/v1/rules/reject", {
+    const isPreview = params.mode === "preview";
+    return this.request<SurfaceRejectRuleResult>("POST", "/v1/rules/reject", {
       body: rest,
       extraHeaders: this.resolveOriginSessionHeaders(originSessionId),
       validate: (v) =>
         isPlainObject(v) &&
         typeof v.proposalId === "string" &&
-        typeof v.closureId === "string",
+        (isPreview
+          ? v.preview === true && typeof v.reviewSha === "string"
+          : typeof v.closureId === "string"),
     });
   }
 

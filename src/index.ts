@@ -110,9 +110,14 @@ export type {
   SurfaceMoveInput,
   SurfaceSettleInput,
   SurfaceAddRuleInput,
+  SurfaceAddRulePreviewInput,
+  SurfaceAddRuleCommitInput,
   SurfaceAddRuleResult,
   SurfaceApproveRuleInput,
   SurfaceRejectRuleInput,
+  SurfaceRejectRulePreviewInput,
+  SurfaceRejectRuleCommitInput,
+  SurfaceRejectRuleResult,
   SurfaceRedactInput,
   SurfaceCreateRealmInput,
   SurfaceCreateUploadTicketInput,
@@ -133,6 +138,7 @@ export type {
 export {
   finalizeRedactedAttachments,
   isOrgRootHumanAdmin,
+  isOrgRootHumanRuleAdmin,
   LocalMindSurface,
   markAttachmentsSwept,
   type LocalMindSurfaceOptions,
@@ -343,6 +349,7 @@ export {
 export {
   attachPumpWebSocketServer,
   isOriginAllowed,
+  isExactOriginAllowed,
   type AttachPumpWsOptions,
   type PumpWsHandle,
 } from "./server/ws-pump.js";
@@ -663,13 +670,20 @@ export {
 export {
   assertNoNulByte,
   assertValidRuleWriteContent,
+  computeRuleAddReviewSha,
   computeRuleApprovalReviewSha,
   computeRuleApprovalReviewShaV1,
   computeRuleApprovalReviewShaV1WithVerdictBody,
+  computeRuleApprovalReviewShaV2,
+  computeRuleRejectReviewSha,
+  deriveRuleGovernanceIdempotencyKey,
   normalizeReviewShaPrefix,
   parseOptionalRuleSubtype,
   REVIEW_SHA_PREFIX_RE,
+  type RuleAddReviewShaInput,
   type RuleApprovalReviewShaInput,
+  type RuleHeadBindingDigest,
+  type RuleRejectReviewShaInput,
   type ValidatedRuleWriteContent,
 } from "./engine/rule-validation.js";
 export {

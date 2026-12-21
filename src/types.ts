@@ -215,7 +215,15 @@ export type RecordStatus = "active" | "superseded" | "retracted";
 
 export type BehaviorClass = "rule" | "conclusion" | "raw";
 
-import type { RuleGuidanceKind, RuleSubtype } from "./rule-semantics.js";
+import type {
+  HiddenRuleContentCode,
+  HiddenRuleContentWarning,
+  MethodologySectionId,
+  MethodologyStructureAnalysis,
+  RuleGuidanceKind,
+  RuleLimits,
+  RuleSubtype,
+} from "./rule-semantics.js";
 export {
   RULE_SUBTYPE_METHODOLOGY,
   BINDING_RULE_TITLE_ADVISORY_CHARS,
@@ -237,10 +245,18 @@ export {
   isRuleGuidanceKindMethodology,
   isMethodologyTitleTriggerable,
   getRuleGuidanceKind,
+  getRuleLimits,
+  analyzeMethodologyStructure,
+  detectHiddenRuleContent,
   type RuleSubtype,
   type RuleGuidanceKind,
   type RuleKindCarrier,
   type RuleSubtypeCarrier,
+  type MethodologySectionId,
+  type MethodologyStructureAnalysis,
+  type HiddenRuleContentCode,
+  type HiddenRuleContentWarning,
+  type RuleLimits,
 } from "./rule-semantics.js";
 
 export type ObjectState = "active" | "inactive";
@@ -1181,6 +1197,14 @@ export type WriteRouteSource =
   | "about"
   | "inbox";
 
+export type RuleScope = "none" | "self" | "subtree" | "org";
+
+export interface EntryGovernanceActions {
+  reviseRule?: true;
+  reviewRuleProposal?: true;
+  promoteDecisionToRule?: true;
+}
+
 export interface WhoamiResult {
   org: {
     id: string;
@@ -1204,6 +1228,7 @@ export interface WhoamiResult {
     scope?: TokenWriteScope;
     allowed: string;
     canWriteRules: boolean;
+    ruleScope?: RuleScope;
     canRedact: boolean;
   };
   store: {
@@ -1574,6 +1599,7 @@ export type ShowResult =
       context?: ShowContextResult;
       inactive?: string[];
       applicableGuidance?: ApplicableGuidance;
+      actions?: EntryGovernanceActions;
     }
   | {
       refType: "file";
@@ -2200,6 +2226,24 @@ export interface RuleApprovalSupersedeSummary {
   subtype: RuleGuidanceKind;
 }
 
+export type RuleBindingMode = "preserve" | "realm" | "explicit";
+
+export interface RuleBindingDiff {
+  previousMode: "realm" | "explicit";
+  nextMode: "realm" | "explicit";
+  previousObjectIds: string[];
+  nextObjectIds: string[];
+  previousObjectRefs: string[];
+  nextObjectRefs: string[];
+  previousResourceTags: string[];
+  nextResourceTags: string[];
+  previousThingId: string | null;
+  nextThingId: string | null;
+  scopeExpanded: boolean;
+  scopeNarrowed: boolean;
+  bindingsChanged: boolean;
+}
+
 export interface RuleApprovalBindingsSummary {
   objectIds: string[];
   objectRefs: string[];
@@ -2207,22 +2251,72 @@ export interface RuleApprovalBindingsSummary {
   thingId: string | null;
 }
 
+export interface RuleAddPreviewResult {
+  preview: true;
+  reviewSha: string;
+  idempotencyKey: string;
+  targetRealmId: string;
+  targetRealmPath: string;
+  subtype: RuleGuidanceKind;
+  suggestedSubtype: RuleGuidanceKind;
+  title: string;
+  body: string;
+  sensitivity: Sensitivity;
+  bindingMode: RuleBindingMode;
+  effectiveBindings: RuleApprovalBindingsSummary;
+  bindingDiff: RuleBindingDiff | null;
+  isRealmWall: boolean;
+  affectedDescendantCount: number;
+  ruleBudget: RuleBudgetSummary | null;
+  limits: RuleLimits;
+  titleCodePoints: number;
+  bodyCodePoints: number;
+  warnings: string[];
+  hiddenContentWarnings: HiddenRuleContentWarning[];
+  missingMethodologySections: MethodologySectionId[];
+  methodologyEmptySkeleton: boolean;
+  methodologyTitleTriggerable: boolean;
+  deadRuleWarning: string | null;
+  reclassifyRequired: boolean;
+  reclassify: boolean;
+  supersedes: RuleApprovalSupersedeSummary[];
+  expectedHead: string | null;
+  occurredAt?: string | null;
+}
+
 export interface ApproveRulePreviewResult {
   preview: true;
   reviewSha: string;
+  idempotencyKey?: string;
   proposalId: string;
   proposalRealmId: string;
   proposalRealmPath: string;
   targetRealmId: string;
   targetRealmPath: string;
   subtype: RuleGuidanceKind;
+  suggestedSubtype?: RuleGuidanceKind;
   title: string;
   body: string;
   verdictBody: string;
+  sourceClosureNeutral: boolean;
   sensitivity: Sensitivity;
+  bindingMode?: RuleBindingMode;
+  sourceBindings?: RuleApprovalBindingsSummary;
   bindings: RuleApprovalBindingsSummary;
+  bindingDiff?: RuleBindingDiff;
   isRealmWall: boolean;
+  affectedDescendantCount?: number;
+  limits?: RuleLimits;
+  titleCodePoints?: number;
+  bodyCodePoints?: number;
+  hiddenContentWarnings?: HiddenRuleContentWarning[];
+  missingMethodologySections?: MethodologySectionId[];
+  methodologyEmptySkeleton?: boolean;
+  methodologyTitleTriggerable?: boolean;
+  deadRuleWarning?: string | null;
+  reclassifyRequired?: boolean;
   supersedes: RuleApprovalSupersedeSummary[];
+  expectedHead?: string | null;
   reclassify: boolean;
   reviewedAttachments: RuleApprovalReviewedAttachment[];
   budgetWarnings?: string[];
@@ -2248,9 +2342,23 @@ export type ApproveRuleResult =
   | ApproveRulePreviewResult
   | ApproveRuleCommitResult;
 
+export interface RejectRulePreviewResult {
+  preview: true;
+  reviewSha: string;
+  idempotencyKey: string;
+  proposalId: string;
+  proposalRealmId: string;
+  proposalRealmPath: string;
+  proposalTitle: string;
+  reason: string;
+  bindings: RuleApprovalBindingsSummary;
+  hiddenContentWarnings: HiddenRuleContentWarning[];
+}
+
 export interface RejectRuleResult {
   proposalId: string;
   closureId: string;
   replayed: boolean;
   closure: LedgerRecord;
+  reviewSha?: string;
 }

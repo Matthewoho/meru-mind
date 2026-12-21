@@ -1460,12 +1460,16 @@ describe("v0.9.5 Slice 1b — Methodology Subtype, --reclassify & Atomic Proposa
       cliProp.id,
       "--home",
       localHome,
+      "--expect-head",
+      "none",
       "--as-human",
       "--json",
     ]);
     expect(previewCli.code).toBe(0);
     const prevJson = JSON.parse(previewCli.stdout) as ApproveRulePreviewResult;
     expect(prevJson.preview).toBe(true);
+    expect(prevJson.expectedHead).toBeNull();
+    expect(prevJson.confirmCommand).toContain("--expect-head none");
     expect(prevJson.confirmCommand).toContain("--sha ");
     expect(prevJson.confirmCommand).toContain("--as-human");
 

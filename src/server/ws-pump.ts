@@ -162,6 +162,9 @@ function rejectUpgrade(
   }
 }
 
+const SAFE_ORIGIN_HOST_HEADER_RE =
+  /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+
 export function isOriginAllowed(params: {
   originHeader: string | undefined;
   hostHeader: string | undefined;
@@ -176,6 +179,64 @@ export function isOriginAllowed(params: {
   try {
     const parsed = new URL(origin);
     return parsed.host === params.hostHeader.trim();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Exact scheme + host + port Origin check for high-privilege Cookie mutations
+ * (v0.9.11 Studio rule governance). Unlike `isOriginAllowed`, rejects scheme
+ * mismatches (e.g. `http://` origin against an `https://` request) and non-canonical
+ * origin strings.
+ */
+export function isExactOriginAllowed(params: {
+  originHeader: string | undefined;
+  hostHeader: string | undefined;
+  isSecure: boolean;
+  allowedOrigins?: string[];
+}): boolean {
+  const origin = params.originHeader?.trim();
+  if (!origin) return false;
+  const host = params.hostHeader?.trim();
+  if (!host || !SAFE_ORIGIN_HOST_HEADER_RE.test(host)) return false;
+  const expectedProtocol = params.isSecure ? "https:" : "http:";
+  try {
+    const parsedOrigin = new URL(origin);
+    if (
+      parsedOrigin.protocol !== expectedProtocol ||
+      parsedOrigin.username ||
+      parsedOrigin.password ||
+      parsedOrigin.origin !== origin
+    ) {
+      return false;
+    }
+    const expectedUrl = new URL(`${expectedProtocol}//${host}`);
+    if (parsedOrigin.host !== expectedUrl.host) {
+      return false;
+    }
+    if (params.allowedOrigins && params.allowedOrigins.length > 0) {
+      return params.allowedOrigins.some((entry) => {
+        const trimmed = entry.trim();
+        if (!trimmed) return false;
+        try {
+          const parsedAllowed = new URL(trimmed);
+          return (
+            (parsedAllowed.protocol === "http:" ||
+              parsedAllowed.protocol === "https:") &&
+            !parsedAllowed.username &&
+            !parsedAllowed.password &&
+            parsedAllowed.pathname === "/" &&
+            !parsedAllowed.search &&
+            !parsedAllowed.hash &&
+            parsedAllowed.origin === parsedOrigin.origin
+          );
+        } catch {
+          return false;
+        }
+      });
+    }
+    return true;
   } catch {
     return false;
   }

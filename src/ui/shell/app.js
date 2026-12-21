@@ -19,6 +19,12 @@ function isMethodologyRule(rec) {
   return isRuleAsset(rec) && rec?.extKind === RULE_SUBTYPE_METHODOLOGY;
 }
 
+function isRuleSubtypeMeth(val) {
+  return val === RULE_SUBTYPE_METHODOLOGY;
+}
+
+const COMPOSER_RULE_SEGMENT = "add-rule";
+
 function makeMeruSubLogo(size = 18) {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("width", String(size));
@@ -275,10 +281,96 @@ const VOCAB = {
       (pattern ? " (" + pattern + ")" : "") +
       ", so it wasn't saved. Remove the sensitive value or reference an environment variable name (e.g. env:API_KEY) and try again.",
     composerWriteFailed: "Could not save entry.",
+    newRuleTooltip: "New rule (C)",
+    governanceNewRuleTooltip: "New rule",
+    composerRuleTitleAdd: (realm) => "New Rule · " + realm,
+    composerRuleTitleRevise: (realm) => "Revise Rule · " + realm,
+    composerRuleTitleApprove: (realm) => "Review Rule Proposal · " + realm,
+    composerRuleTitlePromote: (realm) => "Create Rule from Decision · " + realm,
+    composerRulePlaceholderBinding: "State the binding rule clearly in one line...",
+    composerRulePlaceholderMethodology: "When <trigger condition> -> <recommended playbook>",
+    composerRuleBodyPlaceholderBinding: "Explain the rule, boundary, and rationale in plain text...",
+    composerRuleBodyPlaceholderMethodology: "## When to use\n...\n\n## Steps\n...\n\n## Definition of Done\n...\n\n## Controlled Entry\n...",
+    ruleSubtypeLabel: "Rule type",
+    ruleSubtypeBinding: "Binding Rule",
+    ruleSubtypeMethodology: "Methodology",
+    ruleScopeLabel: "Scope",
+    ruleScopeRealm: "Realm-wide",
+    ruleScopeRealmSub: (n) => "Realm-wide (+" + n + " sub-realms)",
+    ruleScopeBound: "Bound to objects",
+    ruleTargetRealmLabel: "Target realm",
+    ruleBindingsLabel: "Bound objects",
+    ruleBindingsAddBtn: "Add object",
+    ruleBindingsFilterPlaceholder: "Filter visible objects...",
+    ruleBindingsEmptyHint: "Select at least one object, or switch scope to Realm-wide.",
+    ruleBindingsNoneMatch: "No matching visible objects.",
+    ruleReviseSourceLabel: (title) => "Revising active rule: " + title,
+    ruleApproveSourceLabel: (title) => "Reviewing proposal: " + title,
+    rulePromoteSourceLabel: (title) => "From decision: " + title,
+    ruleFillMissingSections: "Fill missing sections",
+    ruleMissingSectionsHint: (names) => "Missing sections: " + names,
+    ruleEmptySkeletonHint: "Add content under the sections before previewing.",
+    ruleTitleRequired: "Please enter a single-line rule title.",
+    ruleBodyRequired: "Please enter the rule body.",
+    ruleTitleOverHardLimit: (n, max) => "Title exceeds " + max + " characters (" + n + ").",
+    ruleBodyOverHardLimit: (n, max) => "Body exceeds " + max + " characters (" + n + ").",
+    rulePreviewBtn: "Preview…",
+    rulePreviewingBtn: "Previewing…",
+    ruleConfirmBtn: "Confirm & Apply",
+    ruleConfirmRealmWideBtn: "Confirm Realm-Wide Rule",
+    ruleCommittingBtn: "Applying…",
+    rulePreviewLoading: "Validating and preparing preview…",
+    ruleReviewRawHeading: "Canonical plain-text preview (exact agent-visible text)",
+    ruleReclassifyWarning: "Subtype change (Binding Rule <-> Methodology) requires explicit confirmation.",
+    ruleReclassifyConfirmLabel: "Confirm subtype reclassification",
+    ruleScopeExpandedNote: (realm, n) =>
+      n > 0
+        ? "This rule will drop previous object bindings and apply across " + realm + " and " + n + " sub-realm(s)."
+        : "This rule will drop previous object bindings and apply across all of " + realm + ".",
+    ruleBindingDiffLine: (prev, next) => "Bindings: " + prev + " -> " + next,
+    ruleBindingScopeRealmShort: "Realm-wide",
+    ruleHiddenContentHeading: "Hidden or deceptive text detected",
+    ruleBudgetHeading: "Advisory notices",
+    ruleSuggestedMethodology: "Detected 4 methodology sections — switch to Methodology",
+    ruleReviewedAttachments: (n) => (n === 1 ? "1 reviewed attachment" : String(n) + " reviewed attachments"),
+    ruleViewAttachments: "Inspect",
+    ruleHideAttachments: "Hide",
+    ruleApprovalNoteLabel: "Approval note (optional)",
+    ruleApprovalNotePlaceholder: "Add an optional closure note for the proposal verdict...",
+    ruleCrossRealmNeutralHint: "Across realms, the source closure note stays neutral.",
+    ruleSupersedesOptionalLabel: "Supersede existing rule (optional)",
+    ruleSupersedesEmpty: "No active rules in target realm.",
+    ruleRejectBtn: "Reject",
+    ruleRejectReasonLabel: "Rejection reason",
+    ruleRejectReasonPlaceholder: "Explain why this rule proposal is rejected...",
+    ruleRejectPreviewBtn: "Preview rejection",
+    ruleRejectConfirmBtn: "Confirm rejection",
+    ruleRejectCancelBtn: "Cancel",
+    ruleRejectPreviewing: "Preparing rejection preview…",
+    ruleRejectCommitting: "Rejecting…",
+    ruleStaleRePreviewNotice: "The underlying record changed. Preview refreshed — review and confirm again.",
+    ruleStaleHeadDriftNotice: "The underlying rule head changed and the previous preview was cleared. Review the latest state or update the superseded rule before previewing again.",
+    ruleProposalSettledToast: "This proposal was already settled. View refreshed.",
+    ruleSavedToast: (realm) => "Rule applied in " + realm,
+    ruleRevisedToast: (realm) => "Rule revised in " + realm,
+    ruleApprovedToast: (realm) => "Rule proposal approved in " + realm,
+    ruleRejectedToast: "Rule proposal rejected.",
+    rulePreviewFailed: "Could not preview rule.",
+    ruleCommitFailed: "Could not apply rule.",
+    ruleRejectFailed: "Could not reject proposal.",
+    authCodePlaceholder: "Paste CLI login code or URL",
+    authCodeSubmit: "Sign in",
+    authCodeInvalid: "Enter a valid CLI login code or link.",
 
     // Document Reader
     readerResolveProposal: "Resolve…",
     readerResolveProposalTooltip: "Write a decision or finding that supersedes this proposal",
+    readerReviseRuleTooltip: "Revise rule",
+    readerReviewRuleProposalTooltip: "Review rule proposal",
+    readerMoreActionsTooltip: "More actions",
+    readerPromoteDecisionToRule: "Create rule from decision",
+    readerViewCurrentVersion: "View current version",
+    readerSupersededNotice: "This is a historical superseded version.",
     md: "Markdown view",
     raw: "Raw source",
     html: "HTML preview",
@@ -892,10 +984,96 @@ const VOCAB = {
       (pattern ? "（" + pattern + "）" : "") +
       "，为防泄露未保存。请移除敏感值（或改为环境变量名，如 env:API_KEY）后重试。",
     composerWriteFailed: "保存失败，请稍后重试。",
+    newRuleTooltip: "新建规矩 (C)",
+    governanceNewRuleTooltip: "新建规矩",
+    composerRuleTitleAdd: (realm) => "新建规矩 · " + realm,
+    composerRuleTitleRevise: (realm) => "修订规矩 · " + realm,
+    composerRuleTitleApprove: (realm) => "审阅规矩提议 · " + realm,
+    composerRuleTitlePromote: (realm) => "从决定创建规矩 · " + realm,
+    composerRulePlaceholderBinding: "用一句话清晰写明这条硬规矩…",
+    composerRulePlaceholderMethodology: "当遇到某类场景 → 执行对应方法论",
+    composerRuleBodyPlaceholderBinding: "用纯文本写清规则边界、原因与例外…",
+    composerRuleBodyPlaceholderMethodology: "## 何时用\n…\n\n## 步骤\n…\n\n## 完成定义\n…\n\n## 受控入口\n…",
+    ruleSubtypeLabel: "规矩类型",
+    ruleSubtypeBinding: "硬规矩",
+    ruleSubtypeMethodology: "方法论",
+    ruleScopeLabel: "生效范围",
+    ruleScopeRealm: "全识界生效",
+    ruleScopeRealmSub: (n) => "全识界继承（含 " + n + " 个子识界）",
+    ruleScopeBound: "按对象关联",
+    ruleTargetRealmLabel: "目标识界",
+    ruleBindingsLabel: "关联对象",
+    ruleBindingsAddBtn: "添加对象",
+    ruleBindingsFilterPlaceholder: "筛选可见对象…",
+    ruleBindingsEmptyHint: "请至少选择一个关联对象，或切换为全识界继承。",
+    ruleBindingsNoneMatch: "没有匹配的可见对象。",
+    ruleReviseSourceLabel: (title) => "修订当前规矩：" + title,
+    ruleApproveSourceLabel: (title) => "审阅提议：" + title,
+    rulePromoteSourceLabel: (title) => "基于决定：" + title,
+    ruleFillMissingSections: "补齐缺失段落",
+    ruleMissingSectionsHint: (names) => "缺少段落：" + names,
+    ruleEmptySkeletonHint: "请先在段落下方补充具体内容后再预览。",
+    ruleTitleRequired: "请填写单合规矩标题。",
+    ruleBodyRequired: "请填写规矩正文内容。",
+    ruleTitleOverHardLimit: (n, max) => "标题超过 " + max + " 字上限（当前 " + n + " 字）。",
+    ruleBodyOverHardLimit: (n, max) => "正文超过 " + max + " 字上限（当前 " + n + " 字）。",
+    rulePreviewBtn: "预览…",
+    rulePreviewingBtn: "预览中…",
+    ruleConfirmBtn: "确认生效",
+    ruleConfirmRealmWideBtn: "确认全识界生效",
+    ruleCommittingBtn: "生效中…",
+    rulePreviewLoading: "正在校验并生成生效预览…",
+    ruleReviewRawHeading: "生效原文核对（与 Agent 读取到的纯文本完全一致）",
+    ruleReclassifyWarning: "正在变更规矩类型（硬规矩 ↔ 方法论），需显式勾选确认后方可生效。",
+    ruleReclassifyConfirmLabel: "确认变更规矩类型",
+    ruleScopeExpandedNote: (realm, n) =>
+      n > 0
+        ? "新规矩将移除原对象关联，对 " + realm + " 及 " + n + " 个子识界全部生效"
+        : "新规矩将移除原对象关联，对 " + realm + " 全部生效",
+    ruleBindingDiffLine: (prev, next) => "关联范围变更：" + prev + " → " + next,
+    ruleBindingScopeRealmShort: "全识界",
+    ruleHiddenContentHeading: "检测到隐藏或易误导字符",
+    ruleBudgetHeading: "提醒事项",
+    ruleSuggestedMethodology: "检测到方法论四段结构，可切换为方法论",
+    ruleReviewedAttachments: (n) => "已核对附件 " + n + " 份",
+    ruleViewAttachments: "查看",
+    ruleHideAttachments: "收起",
+    ruleApprovalNoteLabel: "审批说明（可选）",
+    ruleApprovalNotePlaceholder: "可选：为提议收口结论补充说明…",
+    ruleCrossRealmNeutralHint: "跨识界批准时，来源识界的结案记录保持中性文案。",
+    ruleSupersedesOptionalLabel: "取代已有规矩（可选）",
+    ruleSupersedesEmpty: "目标识界暂无生效规矩。",
+    ruleRejectBtn: "驳回",
+    ruleRejectReasonLabel: "驳回理由",
+    ruleRejectReasonPlaceholder: "请写明驳回该规矩提议的原因…",
+    ruleRejectPreviewBtn: "预览驳回",
+    ruleRejectConfirmBtn: "确认驳回",
+    ruleRejectCancelBtn: "取消",
+    ruleRejectPreviewing: "正在生成驳回预览…",
+    ruleRejectCommitting: "驳回中…",
+    ruleStaleRePreviewNotice: "底层记录已发生变化，已重新生成最新预览，请核对后再次确认。",
+    ruleStaleHeadDriftNotice: "底层规矩版本已变更，已清除旧预览。请核对最新规矩状态或重新选择取代目标后再预览。",
+    ruleProposalSettledToast: "该提议已被处理，已刷新视图。",
+    ruleSavedToast: (realm) => "规矩已在 " + realm + " 生效",
+    ruleRevisedToast: (realm) => "规矩已在 " + realm + " 修订生效",
+    ruleApprovedToast: (realm) => "规矩提议已在 " + realm + " 批准生效",
+    ruleRejectedToast: "已驳回该规矩提议。",
+    rulePreviewFailed: "生成规矩预览失败。",
+    ruleCommitFailed: "规矩生效失败。",
+    ruleRejectFailed: "驳回提议失败。",
+    authCodePlaceholder: "粘贴 CLI 登录码或登录链接",
+    authCodeSubmit: "登录",
+    authCodeInvalid: "请输入有效的 CLI 登录码或登录链接。",
 
     // Document Reader
     readerResolveProposal: "写结论…",
     readerResolveProposalTooltip: "写入新决定或发现并取代该提议",
+    readerReviseRuleTooltip: "修订规矩",
+    readerReviewRuleProposalTooltip: "审阅规矩提议",
+    readerMoreActionsTooltip: "更多操作",
+    readerPromoteDecisionToRule: "从此决定创建规矩",
+    readerViewCurrentVersion: "查看当前生效版本",
+    readerSupersededNotice: "当前查看的是历史被取代版本。",
     md: "Markdown 阅读视图",
     raw: "查看原文",
     html: "HTML 沙箱预览",
@@ -1524,6 +1702,14 @@ const ICONS = {
     "M14 4h6v6",
     "M10 14L20 4",
     "M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5",
+  ], size),
+  pencil: (size = 14) => makeSvg([
+    "M12 20h9",
+    "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z",
+  ], size),
+  shieldCheck: (size = 14) => makeSvg([
+    "M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3Z",
+    "M9 12.2l2 2 4.2-4.2",
   ], size),
 };
 
@@ -4273,6 +4459,9 @@ const state = {
   writeAbout: [],
   writeSubmitting: false,
   writeError: null, // null | { kind: "secret" | "error", text: string }
+  composerOperation: "write", // "write" | "resolve-proposal" | "add-rule" | "revise-rule" | "approve-rule" | "promote-decision"
+  composerSessionSeq: 0,
+  ruleComposer: null,
   createObjectKind: "service",
   createObjectName: "",
   createObjectParent: "",
@@ -4516,6 +4705,8 @@ function getModalLayer() {
 
 let lastSearchOpenerEl = null;
 let lastSettingsOpenerEl = null;
+let lastComposerOpenerEl = null;
+let lastComposerOpenerUi = null;
 let activeSearchModalUpdater = null;
 let activeCanvasSearchUpdater = null;
 let activeRealmSearchUpdater = null;
@@ -4554,6 +4745,7 @@ function renderModalLayer(force = true) {
   let searchCaret = null;
   let preservedModalFocus = null;
   let preservedSettingsScrollTop = null;
+  let preservedComposerScrollTop = null;
   if (state.modal === "search") {
     const prevInp = layer.querySelector("#studio-search-input");
     const prevBody = layer.querySelector('[data-ui="search-modal-body"]');
@@ -4566,6 +4758,11 @@ function renderModalLayer(force = true) {
         start: typeof prevInp.selectionStart === "number" ? prevInp.selectionStart : null,
         end: typeof prevInp.selectionEnd === "number" ? prevInp.selectionEnd : null,
       };
+    }
+  } else if (state.modal === "write" && prevModalType === "write") {
+    const prevCompBody = typeof layer.querySelector === "function" ? layer.querySelector(".composer-body") : null;
+    if (prevCompBody) {
+      preservedComposerScrollTop = prevCompBody.scrollTop;
     }
   } else if (state.modal === "settings" && prevModalType === "settings") {
     const prevPane = typeof layer.querySelector === "function" ? layer.querySelector(".settings-pane") : null;
@@ -4588,6 +4785,8 @@ function renderModalLayer(force = true) {
       if (grp?.dataset?.ui) {
         preservedModalFocus = { kind: "choice", groupUi: grp.dataset.ui, choice: ae.dataset.choice };
       }
+    } else if (ae.dataset?.kind && typeof ae.closest === "function" && ae.closest(".kind-switcher")) {
+      preservedModalFocus = { kind: "composer-kind", composerKind: ae.dataset.kind };
     } else if (ae.dataset?.searchScope) {
       preservedModalFocus = { kind: "search-scope", scope: ae.dataset.searchScope };
     } else if (ae.dataset?.searchKind) {
@@ -4644,6 +4843,11 @@ function renderModalLayer(force = true) {
     if (nextSettingsPane) {
       nextSettingsPane.scrollTop = preservedSettingsScrollTop;
     }
+  } else if (state.modal === "write" && preservedComposerScrollTop !== null && typeof layer.querySelector === "function") {
+    const nextCompBody = layer.querySelector(".composer-body");
+    if (nextCompBody) {
+      nextCompBody.scrollTop = preservedComposerScrollTop;
+    }
   }
   lastAnimatedModalType = state.modal || null;
   if (isNewModalOpen && state.modal === "settings") {
@@ -4688,6 +4892,13 @@ function renderModalLayer(force = true) {
           }
         }
         if (nextFocusEl) break;
+      }
+    } else if (preservedModalFocus.kind === "composer-kind") {
+      for (const btn of layer.querySelectorAll(".kind-switcher button.kind-switcher-btn")) {
+        if (btn.dataset?.kind === preservedModalFocus.composerKind) {
+          nextFocusEl = btn;
+          break;
+        }
       }
     } else if (preservedModalFocus.kind === "search-scope") {
       for (const btn of layer.querySelectorAll("button.search-pill-btn")) {
@@ -4737,9 +4948,31 @@ function closeModal(opts = {}) {
   const o = opts && !(opts instanceof Event) ? opts : {};
   if (!state.modal && !renderedModalKey) return;
   const wasSearch = state.modal === "search";
+  const wasWrite = state.modal === "write";
   const wasSettings = state.modal === "settings";
   const wasAttachmentPreview = state.modal === "attachment-preview";
   const attachmentOpenerEl = wasAttachmentPreview ? (state.attachmentPreview?.openedByEl || null) : null;
+  if (wasWrite) {
+    state.composerSessionSeq = (state.composerSessionSeq || 0) + 1;
+  }
+  if (wasWrite && state.ruleComposer) {
+    if (state.ruleComposer.abortController) {
+      try { state.ruleComposer.abortController.abort(); } catch {}
+      state.ruleComposer.abortController = null;
+    }
+    if (state.ruleComposer.rejectAbortController) {
+      try { state.ruleComposer.rejectAbortController.abort(); } catch {}
+      state.ruleComposer.rejectAbortController = null;
+    }
+    state.ruleComposer.requestSeq = (state.ruleComposer.requestSeq || 0) + 1;
+    state.ruleComposer.rejectRequestSeq = (state.ruleComposer.rejectRequestSeq || 0) + 1;
+    if (state.ruleComposer.phase === "previewing") {
+      state.ruleComposer.phase = "editing";
+    }
+    if (state.ruleComposer.rejectPhase === "previewing") {
+      state.ruleComposer.rejectPhase = "idle";
+    }
+  }
   if (wasSearch) {
     const prevBody = document.querySelector('#meru-modal-layer [data-ui="search-modal-body"]');
     if (prevBody) {
@@ -4808,6 +5041,37 @@ function closeModal(opts = {}) {
   } else if (wasAttachmentPreview && o.restoreFocus !== false && attachmentOpenerEl && document.contains(attachmentOpenerEl)) {
     if (typeof attachmentOpenerEl.focus === "function") {
       try { attachmentOpenerEl.focus(); } catch {}
+    }
+  } else if (wasWrite) {
+    const opener = typeof lastComposerOpenerEl !== "undefined" ? lastComposerOpenerEl : null;
+    const openerUi = typeof lastComposerOpenerUi === "string" ? lastComposerOpenerUi : null;
+    if (typeof lastComposerOpenerEl !== "undefined") {
+      lastComposerOpenerEl = null;
+    }
+    if (typeof lastComposerOpenerUi !== "undefined") {
+      lastComposerOpenerUi = null;
+    }
+    const isFocusableOpener = (el) =>
+      Boolean(
+        el &&
+          document.contains(el) &&
+          !el.disabled &&
+          !el.hidden &&
+          el.inert !== true &&
+          (typeof el.closest !== "function" || !el.closest("[inert], [hidden]")) &&
+          typeof el.focus === "function",
+      );
+    let restoreTarget = isFocusableOpener(opener) ? opener : null;
+    if (!restoreTarget && openerUi && typeof document.querySelectorAll === "function") {
+      for (const candidate of document.querySelectorAll("[data-ui]")) {
+        if (candidate.dataset?.ui === openerUi && isFocusableOpener(candidate)) {
+          restoreTarget = candidate;
+          break;
+        }
+      }
+    }
+    if (o.restoreFocus !== false && restoreTarget) {
+      try { restoreTarget.focus(); } catch {}
     }
   }
   if (wasSearch && o.skipCursorSync !== true && (state.openEntry || state.selectedObject) && typeof syncStudioSelfCursor === "function") {
@@ -8605,6 +8869,98 @@ function isPulseRealmWritable(candidatePath) {
   return candidatePath === boundPath;
 }
 
+function isMountedRealmPath(candidatePath) {
+  const p = String(candidatePath || "").trim();
+  if (!p) return true;
+  return p.startsWith("@") || !p.startsWith("/");
+}
+
+function isRealmEffectivelyArchivedInUi(realmPath) {
+  if (!realmPath) return true;
+  if (typeof isRealmArchivedInTree === "function" && isRealmArchivedInTree(realmPath)) {
+    return true;
+  }
+  const stack = Array.isArray(state.realmTree) ? state.realmTree.slice() : [];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.realm?.path === realmPath) {
+      if (node.effectivelyArchived === true || node.realm.archivedAt || node.realm.status === "archived") {
+        return true;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const ch of node.children) stack.push(ch);
+    }
+  }
+  return false;
+}
+
+function isPathDescendantOrSelf(candidatePath, basePath) {
+  if (!candidatePath || !basePath) return false;
+  if (candidatePath === basePath) return true;
+  if (basePath === "/") return candidatePath.startsWith("/");
+  return candidatePath.startsWith(basePath + "/");
+}
+
+function canGovernRulesInRealm(candidatePath) {
+  const targetPath = String(candidatePath || "").trim();
+  if (!targetPath || isMountedRealmPath(targetPath)) return false;
+  const w = state.whoami?.write;
+  if (!w || w.canWriteRules !== true) return false;
+  const ruleScope = w.ruleScope || "none";
+  if (ruleScope === "none") return false;
+  if (isRealmEffectivelyArchivedInUi(targetPath)) return false;
+  const realms = Array.isArray(state.realms) ? state.realms : [];
+  if (realms.length > 0) {
+    const found = realms.find((r) => r && r.path === targetPath);
+    if (!found || found.archivedAt || found.status === "archived") return false;
+  }
+  const boundPath = state.whoami?.bound?.realmPath || "/";
+  if (ruleScope === "self") {
+    return targetPath === boundPath;
+  }
+  if (ruleScope === "subtree") {
+    return isPathDescendantOrSelf(targetPath, boundPath);
+  }
+  if (ruleScope === "org") {
+    const orgPolicy = state.whoami?.org?.policy || state.whoami?.read?.policy || "tree";
+    if (orgPolicy === "open" || boundPath === "/") {
+      return true;
+    }
+    return isPathDescendantOrSelf(targetPath, boundPath);
+  }
+  return false;
+}
+
+function getGovernableRealms() {
+  const realms = Array.isArray(state.realms) ? state.realms : [];
+  return realms.filter((r) => r && r.path && canGovernRulesInRealm(r.path));
+}
+
+function countActiveVisibleDescendantsInUi(realmPath) {
+  const targetPath = String(realmPath || "").trim();
+  if (!targetPath) return 0;
+  const realms = Array.isArray(state.realms) ? state.realms : [];
+  let count = 0;
+  for (const r of realms) {
+    if (!r || !r.path || r.path === targetPath) continue;
+    if (isMountedRealmPath(r.path)) continue;
+    if (isRealmEffectivelyArchivedInUi(r.path)) continue;
+    if (isPathDescendantOrSelf(r.path, targetPath)) count += 1;
+  }
+  return count;
+}
+
+function extractEntryRawBody(entry) {
+  if (!entry) return "";
+  if (typeof entry.rawBody === "string") return entry.rawBody;
+  if (typeof entry.payload?.body === "string") return entry.payload.body;
+  const raw = String(entry.body || entry.snippet || "");
+  const payloadIdx = raw.indexOf("\n## Payload\n");
+  return payloadIdx >= 0 ? raw.slice(0, payloadIdx).trim() : raw;
+}
+
 let selfCursorSyncSeq = 0;
 let pendingCursorSyncPromise = null;
 
@@ -10267,6 +10623,10 @@ async function fetchFlatEntry(entryId, opts = {}) {
         sourceType: "record",
         aboutExplicitNone: Boolean(e.record?.aboutExplicitNone),
         realmPath: e.realmPath,
+        guidanceKind: e.guidanceKind || null,
+        currentHeadId: e.currentHeadId || null,
+        actions: showRes.actions && typeof showRes.actions === "object" ? showRes.actions : null,
+        rawBody: typeof e.record?.payload?.body === "string" ? e.record.payload.body : null,
         body: showRes.content,
       }
     : e.kind === "seabed"
@@ -11420,6 +11780,7 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
       nextFlat.status !== state.focusedEntry.status ||
       nextFlat.redactedAt !== state.focusedEntry.redactedAt ||
       nextFlat.updatedAt !== state.focusedEntry.updatedAt ||
+      JSON.stringify(nextFlat.actions || null) !== JSON.stringify(state.focusedEntry.actions || null) ||
       entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.focusedEntry) ||
       (typeof entryAttachmentsSignature === "function" &&
         entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.focusedEntry));
@@ -11536,6 +11897,7 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       nextFlat.status !== state.openEntry.status ||
       nextFlat.redactedAt !== state.openEntry.redactedAt ||
       nextFlat.updatedAt !== state.openEntry.updatedAt ||
+      JSON.stringify(nextFlat.actions || null) !== JSON.stringify(state.openEntry.actions || null) ||
       entryObjectLinkSignature(nextFlat) !== entryObjectLinkSignature(state.openEntry) ||
       (typeof entryAttachmentsSignature === "function" &&
         entryAttachmentsSignature(nextFlat) !== entryAttachmentsSignature(state.openEntry));
@@ -11591,7 +11953,9 @@ async function revalidateOpenEntryOnWsChange(entryId) {
       ...state.openEntry,
       title: "",
       body: "",
+      rawBody: null,
       snippet: "",
+      actions: null,
       attachments: [],
     };
     state.focusedEntry = state.openEntry;
@@ -11935,19 +12299,1129 @@ async function refreshAll(opts = {}) {
   }
 }
 
+function isRuleComposerOperation(op) {
+  return (
+    op === "add-rule" ||
+    op === "revise-rule" ||
+    op === "approve-rule" ||
+    op === "promote-decision"
+  );
+}
+
+function normalizeRuleDraftText(raw) {
+  return String(raw || "").trim().replace(/\r\n?/g, "\n");
+}
+
+function countRuleCodePoints(raw) {
+  return Array.from(normalizeRuleDraftText(raw)).length;
+}
+
+function getRuleLimitsForSubtype(subtype) {
+  if (isRuleSubtypeMeth(subtype)) {
+    return { titleSoft: 96, titleHard: 160, bodySoft: 6000, bodyHard: 8000 };
+  }
+  return { titleSoft: 64, titleHard: 120, bodySoft: 400, bodyHard: 1200 };
+}
+
+const METHODOLOGY_SECTION_SPECS = [
+  {
+    id: "when_to_use",
+    cn: "## 何时用",
+    en: "## When to use",
+    re: /^(?:何时用|when\s+to\s+use)(?:\s|$|[:：(（])/i,
+  },
+  {
+    id: "steps",
+    cn: "## 步骤",
+    en: "## Steps",
+    re: /^(?:步骤|steps)(?:\s|$|[:：(（])/i,
+  },
+  {
+    id: "dod",
+    cn: "## 完成定义",
+    en: "## Definition of Done",
+    re: /^(?:完成定义|definition\s+of\s+done|dod)(?:\s|$|[:：(（])/i,
+  },
+  {
+    id: "controlled_entry",
+    cn: "## 受控入口",
+    en: "## Controlled Entry",
+    re: /^(?:受控入口|受控引用|controlled\s+entr(?:y|ies)|controlled\s+references?)(?:\s|$|[:：(（])/i,
+  },
+];
+
+function getMethodologyTemplate(lang) {
+  if (lang === "zh-CN") {
+    return "## 何时用\n\n## 步骤\n\n## 完成定义\n\n## 受控入口\n";
+  }
+  return "## When to use\n\n## Steps\n\n## Definition of Done\n\n## Controlled Entry\n";
+}
+
+function getMethodologyHeadingLabel(sectionId, lang) {
+  const spec = METHODOLOGY_SECTION_SPECS.find((s) => s.id === sectionId);
+  if (!spec) return "## " + sectionId;
+  return lang === "zh-CN" ? spec.cn : spec.en;
+}
+
+function analyzeRuleMethodologyClient(rawBody) {
+  const body = normalizeRuleDraftText(rawBody);
+  const lines = body ? body.split("\n") : [];
+  const sections = [];
+  let nonHeadingProseLines = 0;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const ch = marker[0];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = marker.length;
+      } else if (
+        ch === fenceChar &&
+        marker.length >= fenceLen &&
+        new RegExp("^ {0,3}" + ch + "{" + fenceLen + ",}\\s*$").test(line)
+      ) {
+        inFence = false;
+      }
+      if (sections.length > 0) sections[sections.length - 1].contentLines.push(line);
+      else nonHeadingProseLines += 1;
+      continue;
+    }
+    if (!inFence) {
+      const hMatch = /^##[ \t]+(.+?)\s*$/.exec(line);
+      if (hMatch) {
+        sections.push({ heading: hMatch[1].trim(), contentLines: [] });
+        continue;
+      }
+    }
+    if (sections.length > 0) {
+      sections[sections.length - 1].contentLines.push(line);
+    } else if (line.replace(/<!--[\s\S]*?-->/g, "").trim().length > 0) {
+      nonHeadingProseLines += 1;
+    }
+  }
+
+  const missingSections = [];
+  let allPresentSectionsEmpty = sections.length > 0;
+  for (const req of METHODOLOGY_SECTION_SPECS) {
+    const matching = sections.filter((sec) => req.re.test(sec.heading));
+    if (matching.length === 0) {
+      missingSections.push(req.id);
+      continue;
+    }
+    const hasBodyText = matching.some(
+      (sec) => sec.contentLines.join("\n").replace(/<!--[\s\S]*?-->/g, "").trim().length > 0,
+    );
+    if (hasBodyText) {
+      allPresentSectionsEmpty = false;
+    }
+  }
+  const hasAllFourSections = missingSections.length === 0;
+  const isEmptySkeleton =
+    sections.length > 0 &&
+    allPresentSectionsEmpty &&
+    nonHeadingProseLines === 0 &&
+    (hasAllFourSections || sections.every((sec) => sec.contentLines.join("\n").replace(/<!--[\s\S]*?-->/g, "").trim().length === 0));
+
+  return {
+    hasAllFourSections,
+    missingSections,
+    isEmptySkeleton,
+    hasAnyMethodologyHeading: sections.some((sec) => METHODOLOGY_SECTION_SPECS.some((req) => req.re.test(sec.heading))),
+  };
+}
+
+function appendMissingMethodologySections(currentBody, missingIds, lang) {
+  const existing = String(currentBody || "").replace(/\r\n?/g, "\n");
+  const ids = Array.isArray(missingIds) ? missingIds : [];
+  if (ids.length === 0) {
+    return { nextBody: existing, cursorOffset: existing.length };
+  }
+  const trimmedEnd = existing.replace(/\s+$/, "");
+  const prefix = trimmedEnd.length > 0 ? trimmedEnd + "\n\n" : "";
+  const firstHeading = getMethodologyHeadingLabel(ids[0], lang);
+  const block = ids.map((id) => getMethodologyHeadingLabel(id, lang) + "\n").join("\n");
+  const nextBody = prefix + block;
+  const cursorOffset = prefix.length + firstHeading.length + 1;
+  return { nextBody, cursorOffset };
+}
+
+function extractEntryBindingsForRuleComposer(entry) {
+  const objectRefs = [];
+  const seenRefs = new Set();
+  const pushRef = (val) => {
+    const s = String(val || "").trim();
+    if (!s) return;
+    const k = s.toLowerCase();
+    if (seenRefs.has(k)) return;
+    seenRefs.add(k);
+    objectRefs.push(s);
+  };
+  if (Array.isArray(entry?.objectRefs)) {
+    for (const o of entry.objectRefs) {
+      if (typeof o === "string") pushRef(o);
+      else if (o && typeof o.ref === "string") pushRef(o.ref);
+    }
+  }
+  const resourceTags = [];
+  const seenTags = new Set();
+  if (Array.isArray(entry?.resourceTags)) {
+    for (const t of entry.resourceTags) {
+      const s = String(t || "").trim();
+      if (!s) continue;
+      const k = s.toLowerCase();
+      if (seenTags.has(k)) continue;
+      seenTags.add(k);
+      resourceTags.push(s);
+    }
+  }
+  const objectIds = Array.isArray(entry?.objectIds)
+    ? entry.objectIds.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+    : [];
+  const thingId = typeof entry?.thingId === "string" && entry.thingId.trim() ? entry.thingId.trim() : null;
+  const combinedAbout = [];
+  const seenAbout = new Set();
+  for (const r of [...objectRefs, ...resourceTags]) {
+    const k = r.toLowerCase();
+    if (seenAbout.has(k)) continue;
+    seenAbout.add(k);
+    combinedAbout.push(r);
+  }
+  return {
+    objectIds,
+    objectRefs,
+    resourceTags,
+    thingId,
+    combinedAbout,
+    hasBindings: objectIds.length > 0 || objectRefs.length > 0 || resourceTags.length > 0 || Boolean(thingId),
+  };
+}
+
+function createInitialRuleComposerState(opts = {}) {
+  const op = isRuleComposerOperation(opts.operation) ? opts.operation : "add-rule";
+  const sourceEntry = opts.sourceEntry || null;
+  const sourceRealmPath =
+    (op === "approve-rule" && sourceEntry?.realmPath)
+      ? sourceEntry.realmPath
+      : (opts.realmPath || sourceEntry?.realmPath || state.activeRealmPath || "/");
+  const governable = getGovernableRealms();
+  let targetRealmPath = sourceRealmPath;
+  if (!canGovernRulesInRealm(targetRealmPath) && governable.length > 0) {
+    targetRealmPath = governable[0].path;
+  }
+
+  let title = typeof opts.title === "string" ? opts.title : "";
+  let body = typeof opts.body === "string" ? opts.body : "";
+  let subtype = "binding";
+  let originalSubtype = null;
+  let bindingMode = "realm";
+  let scopeUi = "realm";
+  let sourceBindings = {
+    objectIds: [],
+    objectRefs: [],
+    resourceTags: [],
+    thingId: null,
+    combinedAbout: [],
+    hasBindings: false,
+  };
+  let explicitAbout = [];
+  let supersedes = [];
+  let because = [];
+  let proposalId = null;
+  let sourceEntryId = null;
+  let sourceEntryTitle = "";
+  let sensitivity = "internal";
+  let reviewedAttachments = [];
+
+  if (sourceEntry) {
+    sourceEntryId = sourceEntry.id || null;
+    sourceEntryTitle = String(sourceEntry.title || sourceEntry.id || "");
+    title = String(sourceEntry.title || "");
+    body = extractEntryRawBody(sourceEntry);
+    if (sourceEntry.sensitivity && sourceEntry.sensitivity !== "secret") {
+      sensitivity = sourceEntry.sensitivity;
+    }
+    if (Array.isArray(sourceEntry.attachments)) {
+      reviewedAttachments = sourceEntry.attachments.map((a) => ({
+        id: a.id,
+        filename: a.filename || a.id,
+        bytes: a.bytes || 0,
+      }));
+    }
+  }
+
+  if (op === "revise-rule" && sourceEntry) {
+    const isMeth = isMethodologyRule(sourceEntry) || isRuleSubtypeMeth(sourceEntry.guidanceKind);
+    subtype = isMeth ? RULE_SUBTYPE_METHODOLOGY : "binding";
+    originalSubtype = subtype;
+    supersedes = [sourceEntry.id];
+    sourceBindings = extractEntryBindingsForRuleComposer(sourceEntry);
+    bindingMode = "preserve";
+    scopeUi = sourceBindings.hasBindings ? "bound" : "realm";
+    explicitAbout = sourceBindings.combinedAbout.slice();
+  } else if (op === "approve-rule" && sourceEntry) {
+    proposalId = sourceEntry.id;
+    sourceBindings = extractEntryBindingsForRuleComposer(sourceEntry);
+    bindingMode = "preserve";
+    scopeUi = sourceBindings.hasBindings ? "bound" : "realm";
+    explicitAbout = sourceBindings.combinedAbout.slice();
+    const struct = analyzeRuleMethodologyClient(body);
+    if (struct.hasAllFourSections || (countRuleCodePoints(body) > 1200 && struct.hasAnyMethodologyHeading)) {
+      subtype = RULE_SUBTYPE_METHODOLOGY;
+    }
+  } else if (op === "promote-decision" && sourceEntry) {
+    because = [sourceEntry.id];
+    bindingMode = "realm";
+    scopeUi = "realm";
+    const struct = analyzeRuleMethodologyClient(body);
+    if (struct.hasAllFourSections) {
+      subtype = RULE_SUBTYPE_METHODOLOGY;
+    }
+  }
+
+  return {
+    operation: op,
+    phase: "editing", // "editing" | "previewing" | "ready" | "committing" | "committed"
+    sourceRealmPath,
+    targetRealmPath,
+    proposalId,
+    sourceEntryId,
+    sourceEntryTitle,
+    originalSubtype,
+    sourceBindings,
+    bindingsCustomized: false,
+    reviewedAttachments,
+    attachmentsExpanded: false,
+    subtype,
+    title,
+    body,
+    sensitivity,
+    bindingMode,
+    scopeUi,
+    explicitAbout,
+    supersedes,
+    because,
+    reclassify: false,
+    reclassifyNeededFromServer: false,
+    sourceClosureNeutralFromServer: false,
+    verdictBody: "",
+    rejectOpen: false,
+    rejectReason: "",
+    rejectPhase: "idle", // "idle" | "previewing" | "ready" | "committing"
+    rejectPreview: null,
+    rejectRequestSeq: 0,
+    rejectAbortController: null,
+    rejectError: null,
+    requestSeq: 0,
+    abortController: null,
+    preview: null,
+    previewDraftSig: "",
+    previewFrozenRequest: null,
+    error: null,
+    notice: null,
+    objectPickerOpen: false,
+    objectPickerQuery: "",
+    targetRealmPickerOpen: false,
+    supersedesPickerOpen: false,
+    supersedesCandidates: [],
+    supersedesLoading: false,
+    supersedesLoadSeq: 0,
+  };
+}
+
+function isApproveTargetCrossRealmNeutral(rc) {
+  if (!rc || rc.operation !== "approve-rule") return false;
+  if (rc.preview && rc.preview.sourceClosureNeutral === true) return true;
+  if (rc.sourceClosureNeutralFromServer === true) return true;
+  const src = String(rc.sourceRealmPath || "/");
+  const tgt = String(rc.targetRealmPath || "/");
+  if (!src || !tgt) return false;
+  return src !== tgt;
+}
+
+function computeRuleDraftSignature(rc) {
+  if (!rc) return "";
+  const effectiveVerdictBody = isApproveTargetCrossRealmNeutral(rc)
+    ? ""
+    : String(rc.verdictBody || "").trim();
+  return JSON.stringify({
+    operation: rc.operation,
+    proposalId: rc.proposalId || null,
+    targetRealmPath: rc.targetRealmPath || "/",
+    subtype: isRuleSubtypeMeth(rc.subtype) ? RULE_SUBTYPE_METHODOLOGY : "binding",
+    title: String(rc.title || ""),
+    body: String(rc.body || ""),
+    sensitivity: rc.sensitivity || "internal",
+    bindingMode: rc.bindingMode || "realm",
+    explicitAbout: Array.isArray(rc.explicitAbout) ? rc.explicitAbout.slice().sort() : [],
+    supersedes: Array.isArray(rc.supersedes) ? rc.supersedes.slice().sort() : [],
+    because: Array.isArray(rc.because) ? rc.because.slice().sort() : [],
+    reclassify: Boolean(rc.reclassify),
+    verdictBody: effectiveVerdictBody,
+  });
+}
+
+function invalidateRulePreview(rc, opts = {}) {
+  if (!rc) return;
+  if (rc.abortController) {
+    try { rc.abortController.abort(); } catch {}
+    rc.abortController = null;
+  }
+  rc.requestSeq = (rc.requestSeq || 0) + 1;
+  rc.preview = null;
+  rc.previewDraftSig = "";
+  rc.previewFrozenRequest = null;
+  rc.reclassifyNeededFromServer = false;
+  if (rc.phase !== "committed") {
+    rc.phase = "editing";
+  }
+  rc.error = null;
+  if (!opts.keepNotice) {
+    rc.notice = null;
+  }
+}
+
+function invalidateRuleRejectPreview(rc) {
+  if (!rc) return;
+  if (rc.rejectAbortController) {
+    try { rc.rejectAbortController.abort(); } catch {}
+    rc.rejectAbortController = null;
+  }
+  rc.rejectRequestSeq = (rc.rejectRequestSeq || 0) + 1;
+  rc.rejectPreview = null;
+  rc.rejectPhase = "idle";
+  rc.rejectError = null;
+}
+
+function hasClientReclassifyMismatch(rc) {
+  if (!rc) return false;
+  const nextIsMeth = isRuleSubtypeMeth(rc.subtype);
+  if (rc.operation === "revise-rule" && rc.originalSubtype) {
+    return isRuleSubtypeMeth(rc.originalSubtype) !== nextIsMeth;
+  }
+  if (Array.isArray(rc.supersedes) && rc.supersedes.length > 0 && Array.isArray(rc.supersedesCandidates)) {
+    for (const sid of rc.supersedes) {
+      const cand = rc.supersedesCandidates.find((c) => c.id === sid);
+      if (cand && isRuleSubtypeMeth(cand.subtype) !== nextIsMeth) {
+        return true;
+      }
+    }
+  }
+  return Boolean(rc.reclassifyNeededFromServer);
+}
+
+function validateRuleComposerClient(rc) {
+  const limits = getRuleLimitsForSubtype(rc.subtype);
+  const normTitle = normalizeRuleDraftText(rc.title);
+  const normBody = normalizeRuleDraftText(rc.body);
+  const titleCp = Array.from(normTitle).length;
+  const bodyCp = Array.from(normBody).length;
+  const isMeth = isRuleSubtypeMeth(rc.subtype);
+  const methAnalysis = isMeth
+    ? analyzeRuleMethodologyClient(rc.body)
+    : { hasAllFourSections: false, missingSections: [], isEmptySkeleton: false, hasAnyMethodologyHeading: false };
+  const missingFromPreview =
+    rc.preview && Array.isArray(rc.preview.missingMethodologySections)
+      ? rc.preview.missingMethodologySections
+      : null;
+  const missingSections = isMeth
+    ? (missingFromPreview && missingFromPreview.length > 0 ? missingFromPreview : methAnalysis.missingSections)
+    : [];
+  const isEmptySkeleton = isMeth && (Boolean(rc.preview?.methodologyEmptySkeleton) || methAnalysis.isEmptySkeleton);
+  const titleTooLong = titleCp > limits.titleHard;
+  const bodyTooLong = bodyCp > limits.bodyHard;
+  const titleMultiline = normTitle.includes("\n");
+  const missingBindings = rc.bindingMode === "explicit" && (!Array.isArray(rc.explicitAbout) || rc.explicitAbout.length === 0);
+
+  let blockingReason = null;
+  if (!normTitle || titleMultiline) {
+    blockingReason = st("ruleTitleRequired");
+  } else if (titleTooLong) {
+    blockingReason = st("ruleTitleOverHardLimit", titleCp, limits.titleHard);
+  } else if (!normBody) {
+    blockingReason = st("ruleBodyRequired");
+  } else if (bodyTooLong) {
+    blockingReason = st("ruleBodyOverHardLimit", bodyCp, limits.bodyHard);
+  } else if (missingBindings) {
+    blockingReason = st("ruleBindingsEmptyHint");
+  } else if (isEmptySkeleton) {
+    blockingReason = st("ruleEmptySkeletonHint");
+  }
+
+  return {
+    limits,
+    titleCp,
+    bodyCp,
+    titleWarn: titleCp > limits.titleSoft && !titleTooLong,
+    titleOver: titleTooLong,
+    bodyWarn: bodyCp > limits.bodySoft && !bodyTooLong,
+    bodyOver: bodyTooLong,
+    missingSections,
+    isEmptySkeleton,
+    missingBindings,
+    blockingReason,
+    canPreview: !blockingReason,
+  };
+}
+
+function buildRulePreviewPayload(rc) {
+  const isMeth = isRuleSubtypeMeth(rc.subtype);
+  const supersedes = Array.isArray(rc.supersedes) ? rc.supersedes.filter(Boolean) : [];
+  const because = Array.isArray(rc.because) ? rc.because.filter(Boolean) : [];
+  const explicitAbout = Array.isArray(rc.explicitAbout) ? rc.explicitAbout.filter(Boolean) : [];
+
+  if (rc.operation === "approve-rule") {
+    const payload = {
+      mode: "preview",
+      proposalId: rc.proposalId,
+      in: rc.targetRealmPath,
+      title: rc.title,
+      body: rc.body,
+      bindingMode: rc.bindingMode,
+      sensitivity: rc.sensitivity || "internal",
+    };
+    if (isMeth) payload.subtype = RULE_SUBTYPE_METHODOLOGY;
+    if (rc.bindingMode === "explicit") payload.about = explicitAbout.slice();
+    if (supersedes.length > 0) payload.supersedes = supersedes.slice();
+    if (supersedes.length === 1) payload.expectedHead = supersedes[0];
+    if (rc.reclassify) payload.reclassify = true;
+    if (!isApproveTargetCrossRealmNeutral(rc) && String(rc.verdictBody || "").trim()) {
+      payload.verdictBody = rc.verdictBody;
+    }
+    return payload;
+  }
+
+  const payload = {
+    mode: "preview",
+    in: rc.targetRealmPath,
+    title: rc.title,
+    body: rc.body,
+    bindingMode: rc.bindingMode,
+    sensitivity: rc.sensitivity || "internal",
+  };
+  if (isMeth) payload.subtype = RULE_SUBTYPE_METHODOLOGY;
+  if (rc.bindingMode === "explicit") payload.about = explicitAbout.slice();
+  if (supersedes.length > 0) payload.supersedes = supersedes.slice();
+  if (supersedes.length === 1) payload.expectedHead = supersedes[0];
+  if (because.length > 0) payload.because = because.slice();
+  if (rc.reclassify) payload.reclassify = true;
+  return payload;
+}
+
+function buildRuleFrozenCommitPayload(preview, sentSnapshot) {
+  const isMeth = isRuleSubtypeMeth(preview.subtype);
+  const effectiveBindingMode = preview.bindingMode || sentSnapshot.bindingMode;
+  const supersedes = sentSnapshot.supersedes.slice();
+
+  if (sentSnapshot.operation === "approve-rule") {
+    const payload = {
+      mode: "commit",
+      proposalId: preview.proposalId,
+      in: preview.targetRealmPath,
+      title: preview.title,
+      body: preview.body,
+      bindingMode: effectiveBindingMode,
+      sensitivity: preview.sensitivity,
+      reviewSha: preview.reviewSha,
+    };
+    if (isMeth) payload.subtype = RULE_SUBTYPE_METHODOLOGY;
+    if (effectiveBindingMode === "explicit") payload.about = sentSnapshot.explicitAbout.slice();
+    if (supersedes.length > 0) payload.supersedes = supersedes;
+    if (supersedes.length === 1 && preview.expectedHead) {
+      payload.expectedHead = preview.expectedHead;
+    } else if (supersedes.length === 0 && preview.expectedHead === null) {
+      payload.expectedHead = null;
+    }
+    if (preview.reclassify) payload.reclassify = true;
+    if (preview.sourceClosureNeutral !== true && String(sentSnapshot.verdictBody || "").trim()) {
+      payload.verdictBody = sentSnapshot.verdictBody;
+    }
+    if (preview.idempotencyKey) payload.idempotencyKey = preview.idempotencyKey;
+    return payload;
+  }
+
+  const payload = {
+    mode: "commit",
+    in: preview.targetRealmPath,
+    title: preview.title,
+    body: preview.body,
+    bindingMode: effectiveBindingMode,
+    sensitivity: preview.sensitivity,
+    reviewSha: preview.reviewSha,
+  };
+  if (isMeth) payload.subtype = RULE_SUBTYPE_METHODOLOGY;
+  if (effectiveBindingMode === "explicit") payload.about = sentSnapshot.explicitAbout.slice();
+  if (supersedes.length > 0) payload.supersedes = supersedes;
+  if (supersedes.length === 1 && preview.expectedHead) {
+    payload.expectedHead = preview.expectedHead;
+  } else if (supersedes.length === 0 && preview.expectedHead === null) {
+    payload.expectedHead = null;
+  }
+  if (sentSnapshot.because.length > 0) payload.because = sentSnapshot.because.slice();
+  if (preview.reclassify) payload.reclassify = true;
+  if (preview.idempotencyKey) payload.idempotencyKey = preview.idempotencyKey;
+  return payload;
+}
+
+async function loadSupersedesCandidatesForRealm(rc, realmPath) {
+  if (!rc || rc.operation !== "approve-rule" || !realmPath) return;
+  const seq = (rc.supersedesLoadSeq = (rc.supersedesLoadSeq || 0) + 1);
+  rc.supersedesLoading = true;
+  try {
+    const res = await client.ls({ ref: realmPath, only: "entries", limit: 100 });
+    if (state.ruleComposer !== rc || rc.supersedesLoadSeq !== seq) return;
+    const items = Array.isArray(res?.items) ? res.items : [];
+    rc.supersedesCandidates = items
+      .filter((it) => it && isRuleAsset(it) && it.status === "active" && !it.supersededById && it.realmPath === realmPath)
+      .map((it) => ({
+        id: it.id,
+        title: String(it.title || it.id),
+        subtype: (isMethodologyRule(it) || isRuleSubtypeMeth(it.guidanceKind)) ? RULE_SUBTYPE_METHODOLOGY : "binding",
+      }));
+  } catch {
+    if (state.ruleComposer !== rc || rc.supersedesLoadSeq !== seq) return;
+    rc.supersedesCandidates = [];
+  } finally {
+    if (state.ruleComposer === rc && rc.supersedesLoadSeq === seq) {
+      rc.supersedesLoading = false;
+      if (state.modal === "write" && rc.supersedesPickerOpen) {
+        renderModalLayer(true);
+      }
+    }
+  }
+}
+
+async function refreshAfterRuleGovernanceCommit(opts = {}) {
+  const createdEntryId = opts.createdEntryId || null;
+  const prevObjRef = opts.prevObjRef || null;
+  const proposalId = opts.proposalId || null;
+  const navigateToEntry = opts.navigateToEntry !== false;
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  state.readerSyncedChangeGen = -1;
+  if (state.actorActivity) {
+    state.actorActivity.syncDirty = true;
+  }
+  await refreshAll({
+    keepReader: Boolean((!navigateToEntry || !createdEntryId) && state.openEntry),
+    background: !navigateToEntry,
+    skipUrlSync: !navigateToEntry,
+  });
+  if (prevObjRef) {
+    const [freshObj] = await Promise.all([
+      client.show(prevObjRef, {}, { revalidate: true }).catch(() => null),
+      loadObjectEntries(prevObjRef, true, { preserveLoadedCount: state.objectEntries.length > 25 }).catch(() => null),
+    ]);
+    if (freshObj?.refType === "object" && freshObj.card) {
+      state.objectSyncedChangeGen = -1;
+      state.objectSyncedRef = null;
+      if (state.selectedObject?.ref === prevObjRef) state.selectedObject = freshObj.card;
+      if (state.previousObject?.ref === prevObjRef) state.previousObject = freshObj.card;
+    }
+  }
+  if (!navigateToEntry || state.modal === "write") {
+    if (proposalId && state.openEntry?.id === proposalId) {
+      await openEntryInCenter(proposalId, {
+        fromObject: Boolean(prevObjRef),
+        silent: true,
+        skipUrlSync: true,
+        skipCursorSync: true,
+      });
+    } else if (prevObjRef) {
+      render();
+    }
+    return;
+  }
+  if (createdEntryId) {
+    await openEntryInCenter(createdEntryId, { fromObject: Boolean(prevObjRef) });
+  } else if (proposalId && state.openEntry?.id === proposalId) {
+    await openEntryInCenter(proposalId, { fromObject: Boolean(prevObjRef) });
+  } else if (prevObjRef) {
+    render();
+  }
+}
+
+async function runRulePreview(opts = {}) {
+  const rc = state.ruleComposer;
+  if (!rc || state.modal !== "write" || !isRuleComposerOperation(state.composerOperation)) return;
+  if (rc.phase === "committing") return;
+
+  const check = validateRuleComposerClient(rc);
+  if (!check.canPreview) {
+    rc.error = { kind: "error", text: check.blockingReason };
+    renderModalLayer(true);
+    return;
+  }
+
+  if (rc.abortController) {
+    try { rc.abortController.abort(); } catch {}
+    rc.abortController = null;
+  }
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  rc.abortController = ac;
+  const opSessionSeq = state.composerSessionSeq || 0;
+  const mySeq = (rc.requestSeq = (rc.requestSeq || 0) + 1);
+  const draftSig = computeRuleDraftSignature(rc);
+  const crossRealmNeutral = isApproveTargetCrossRealmNeutral(rc);
+  const sentSnapshot = {
+    operation: rc.operation,
+    proposalId: rc.proposalId,
+    targetRealmPath: rc.targetRealmPath,
+    bindingMode: rc.bindingMode,
+    explicitAbout: rc.explicitAbout.slice(),
+    supersedes: rc.supersedes.slice(),
+    because: rc.because.slice(),
+    verdictBody: crossRealmNeutral ? "" : rc.verdictBody,
+  };
+  const payload = buildRulePreviewPayload(rc);
+
+  rc.phase = "previewing";
+  rc.preview = null;
+  rc.previewDraftSig = "";
+  rc.previewFrozenRequest = null;
+  rc.error = null;
+  rc.reclassifyNeededFromServer = false;
+  if (!opts.preserveNotice) {
+    rc.notice = null;
+  }
+  renderModalLayer(true);
+
+  try {
+    const res = rc.operation === "approve-rule"
+      ? await client.approveRule(payload, ac ? { signal: ac.signal } : {})
+      : await client.addRule(payload, ac ? { signal: ac.signal } : {});
+    if (
+      opSessionSeq !== (state.composerSessionSeq || 0) ||
+      state.modal !== "write" ||
+      state.ruleComposer !== rc ||
+      rc.requestSeq !== mySeq ||
+      computeRuleDraftSignature(rc) !== draftSig
+    ) {
+      return;
+    }
+    rc.abortController = null;
+    rc.preview = res;
+    if (rc.operation === "approve-rule") {
+      rc.sourceClosureNeutralFromServer = Boolean(res?.sourceClosureNeutral === true);
+    }
+    rc.previewDraftSig = computeRuleDraftSignature(rc);
+    rc.previewFrozenRequest = buildRuleFrozenCommitPayload(res, sentSnapshot);
+    if (Array.isArray(res?.reviewedAttachments)) {
+      rc.reviewedAttachments = res.reviewedAttachments;
+    }
+    if (opts.staleRecovery) {
+      rc.notice = st("ruleStaleRePreviewNotice");
+    }
+    rc.phase = "ready";
+    rc.error = null;
+    renderModalLayer(true);
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (
+      opSessionSeq !== (state.composerSessionSeq || 0) ||
+      state.modal !== "write" ||
+      state.ruleComposer !== rc ||
+      rc.requestSeq !== mySeq
+    ) {
+      return;
+    }
+    rc.abortController = null;
+    const reason = err?.details?.reason;
+    const isConflict = err?.status === 409 || String(err?.code || "").toLowerCase() === "conflict";
+    if (isConflict && reason === "proposal_already_settled") {
+      const pid = rc.proposalId;
+      const prevObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+      state.ruleComposer = null;
+      closeModal({ restoreFocus: true });
+      showToast(st("ruleProposalSettledToast"));
+      await refreshAfterRuleGovernanceCommit({ proposalId: pid, prevObjRef, navigateToEntry: true });
+      return;
+    }
+    rc.phase = "editing";
+    rc.preview = null;
+    rc.previewDraftSig = "";
+    rc.previewFrozenRequest = null;
+    if (reason === "cross_realm_verdict_note_forbidden") {
+      rc.sourceClosureNeutralFromServer = true;
+      rc.notice = st("ruleCrossRealmNeutralHint");
+      rc.error = null;
+      renderModalLayer(true);
+      return;
+    }
+    if (reason === "rule_subtype_mismatch") {
+      rc.reclassifyNeededFromServer = true;
+      rc.error = null;
+      renderModalLayer(true);
+      return;
+    }
+    if (opts.staleRecovery) {
+      rc.notice = st("ruleStaleHeadDriftNotice");
+    }
+    const secretNotice = parseSecretGuardError(err);
+    if (secretNotice) {
+      rc.error = { kind: "secret", text: secretNotice };
+    } else {
+      rc.error = {
+        kind: "error",
+        text: err?.message || st("rulePreviewFailed"),
+      };
+    }
+    renderModalLayer(true);
+  }
+}
+
+async function commitRuleFromPreview() {
+  const rc = state.ruleComposer;
+  if (!rc || state.modal !== "write" || !isRuleComposerOperation(state.composerOperation)) return;
+  if (rc.phase !== "ready" || !rc.preview || !rc.previewFrozenRequest) return;
+  if (rc.previewDraftSig !== computeRuleDraftSignature(rc)) {
+    invalidateRulePreview(rc);
+    renderModalLayer(true);
+    return;
+  }
+  if (rc.preview.reclassifyRequired && !rc.preview.reclassify) return;
+  if (rc.preview.methodologyEmptySkeleton) return;
+
+  const opSessionSeq = state.composerSessionSeq || 0;
+  const frozenPayload = rc.previewFrozenRequest;
+  const myOp = rc.operation;
+  const myTargetRealm = rc.preview.targetRealmPath || rc.targetRealmPath;
+  const myProposalId = rc.proposalId;
+  const prevObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+
+  rc.phase = "committing";
+  rc.error = null;
+  state.objectSyncedChangeGen = -1;
+  state.objectSyncedRef = null;
+  state.readerSyncedChangeGen = -1;
+  if (state.actorActivity) state.actorActivity.syncDirty = true;
+  renderModalLayer(true);
+
+  try {
+    const res = myOp === "approve-rule"
+      ? await client.approveRule(frozenPayload)
+      : await client.addRule(frozenPayload);
+    const createdEntryId = myOp === "approve-rule"
+      ? (res?.ruleId || res?.rule?.id || null)
+      : (res?.id || null);
+    rc.phase = "committed";
+    const isSameComposerSession =
+      opSessionSeq === (state.composerSessionSeq || 0) &&
+      state.modal === "write" &&
+      state.ruleComposer === rc;
+    if (isSameComposerSession) {
+      state.ruleComposer = null;
+      state.writeTitle = "";
+      state.writeBody = "";
+      closeModal({ restoreFocus: false });
+    }
+    if (myOp === "approve-rule") {
+      showToast(st("ruleApprovedToast", myTargetRealm));
+    } else if (myOp === "revise-rule") {
+      showToast(st("ruleRevisedToast", myTargetRealm));
+    } else {
+      showToast(st("ruleSavedToast", myTargetRealm));
+    }
+    await refreshAfterRuleGovernanceCommit({
+      createdEntryId,
+      prevObjRef,
+      proposalId: myProposalId,
+      navigateToEntry: isSameComposerSession,
+    });
+  } catch (err) {
+    const isSameComposerSession =
+      opSessionSeq === (state.composerSessionSeq || 0) &&
+      state.modal === "write" &&
+      state.ruleComposer === rc;
+    const reason = err?.details?.reason;
+    const isConflict = err?.status === 409 || String(err?.code || "").toLowerCase() === "conflict";
+    if (!isSameComposerSession) {
+      if (isConflict) {
+        await refreshAfterRuleGovernanceCommit({
+          proposalId: myProposalId,
+          prevObjRef,
+          navigateToEntry: false,
+        });
+      }
+      return;
+    }
+    if (isConflict && reason === "proposal_already_settled") {
+      state.ruleComposer = null;
+      closeModal({ restoreFocus: true });
+      showToast(st("ruleProposalSettledToast"));
+      await refreshAfterRuleGovernanceCommit({
+        proposalId: myProposalId,
+        prevObjRef,
+        navigateToEntry: true,
+      });
+      return;
+    }
+    if (reason === "cross_realm_verdict_note_forbidden") {
+      invalidateRulePreview(rc, { keepNotice: false });
+      rc.sourceClosureNeutralFromServer = true;
+      rc.notice = st("ruleCrossRealmNeutralHint");
+      renderModalLayer(true);
+      return;
+    }
+    if (isConflict || reason === "review_stale" || reason === "expected_head_mismatch") {
+      invalidateRulePreview(rc, { keepNotice: false });
+      rc.notice = st("ruleStaleHeadDriftNotice");
+      renderModalLayer(true);
+      if (rc.operation === "approve-rule") {
+        void loadSupersedesCandidatesForRealm(rc, rc.targetRealmPath);
+      }
+      void runRulePreview({ preserveNotice: true, staleRecovery: true });
+      return;
+    }
+    rc.phase = rc.preview && rc.previewDraftSig === computeRuleDraftSignature(rc) ? "ready" : "editing";
+    const secretNotice = parseSecretGuardError(err);
+    rc.error = secretNotice
+      ? { kind: "secret", text: secretNotice }
+      : { kind: "error", text: err?.message || st("ruleCommitFailed") };
+    renderModalLayer(true);
+  }
+}
+
+async function runRejectRulePreview(opts = {}) {
+  const rc = state.ruleComposer;
+  if (!rc || state.modal !== "write" || rc.operation !== "approve-rule" || !rc.proposalId) return;
+  const reason = String(rc.rejectReason || "").trim();
+  if (!reason) return;
+  if (rc.rejectAbortController) {
+    try { rc.rejectAbortController.abort(); } catch {}
+    rc.rejectAbortController = null;
+  }
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  rc.rejectAbortController = ac;
+  const opSessionSeq = state.composerSessionSeq || 0;
+  const mySeq = (rc.rejectRequestSeq = (rc.rejectRequestSeq || 0) + 1);
+  rc.rejectPhase = "previewing";
+  rc.rejectPreview = null;
+  rc.rejectError = null;
+  renderModalLayer(true);
+
+  try {
+    const res = await client.rejectRule(
+      { mode: "preview", proposalId: rc.proposalId, reason },
+      ac ? { signal: ac.signal } : {},
+    );
+    if (
+      opSessionSeq !== (state.composerSessionSeq || 0) ||
+      state.modal !== "write" ||
+      state.ruleComposer !== rc ||
+      rc.rejectRequestSeq !== mySeq
+    ) {
+      return;
+    }
+    if (String(rc.rejectReason || "").trim() !== reason) return;
+    rc.rejectAbortController = null;
+    rc.rejectPreview = res;
+    if (opts.staleRecovery) {
+      rc.notice = st("ruleStaleRePreviewNotice");
+    }
+    rc.rejectPhase = "ready";
+    rc.rejectError = null;
+    renderModalLayer(true);
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (
+      opSessionSeq !== (state.composerSessionSeq || 0) ||
+      state.modal !== "write" ||
+      state.ruleComposer !== rc ||
+      rc.rejectRequestSeq !== mySeq
+    ) {
+      return;
+    }
+    rc.rejectAbortController = null;
+    const errReason = err?.details?.reason;
+    const isConflict = err?.status === 409 || String(err?.code || "").toLowerCase() === "conflict";
+    if (isConflict && errReason === "proposal_already_settled") {
+      const pid = rc.proposalId;
+      const prevObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+      state.ruleComposer = null;
+      closeModal({ restoreFocus: true });
+      showToast(st("ruleProposalSettledToast"));
+      await refreshAfterRuleGovernanceCommit({ proposalId: pid, prevObjRef, navigateToEntry: true });
+      return;
+    }
+    rc.rejectPhase = "idle";
+    rc.rejectPreview = null;
+    if (opts.staleRecovery) {
+      rc.notice = st("ruleStaleHeadDriftNotice");
+    }
+    rc.rejectError = err?.message || st("ruleRejectFailed");
+    renderModalLayer(true);
+  }
+}
+
+async function commitRejectRuleFromPreview() {
+  const rc = state.ruleComposer;
+  if (!rc || state.modal !== "write" || rc.operation !== "approve-rule" || rc.rejectPhase !== "ready" || !rc.rejectPreview) return;
+  const opSessionSeq = state.composerSessionSeq || 0;
+  const frozen = rc.rejectPreview;
+  const prevObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
+  const pid = rc.proposalId;
+
+  rc.rejectPhase = "committing";
+  rc.rejectError = null;
+  renderModalLayer(true);
+
+  try {
+    const res = await client.rejectRule({
+      mode: "commit",
+      proposalId: frozen.proposalId,
+      reason: frozen.reason,
+      reviewSha: frozen.reviewSha,
+      idempotencyKey: frozen.idempotencyKey,
+    });
+    const closureId = res?.closureId || res?.closure?.id || null;
+    rc.rejectPhase = "committed";
+    const isSameComposerSession =
+      opSessionSeq === (state.composerSessionSeq || 0) &&
+      state.modal === "write" &&
+      state.ruleComposer === rc;
+    if (isSameComposerSession) {
+      state.ruleComposer = null;
+      closeModal({ restoreFocus: false });
+    }
+    showToast(st("ruleRejectedToast"));
+    await refreshAfterRuleGovernanceCommit({
+      createdEntryId: closureId,
+      prevObjRef,
+      proposalId: pid,
+      navigateToEntry: isSameComposerSession,
+    });
+  } catch (err) {
+    const isSameComposerSession =
+      opSessionSeq === (state.composerSessionSeq || 0) &&
+      state.modal === "write" &&
+      state.ruleComposer === rc;
+    const reason = err?.details?.reason;
+    const isConflict = err?.status === 409 || String(err?.code || "").toLowerCase() === "conflict";
+    if (!isSameComposerSession) {
+      if (isConflict) {
+        await refreshAfterRuleGovernanceCommit({
+          proposalId: pid,
+          prevObjRef,
+          navigateToEntry: false,
+        });
+      }
+      return;
+    }
+    if (isConflict && reason === "proposal_already_settled") {
+      state.ruleComposer = null;
+      closeModal({ restoreFocus: true });
+      showToast(st("ruleProposalSettledToast"));
+      await refreshAfterRuleGovernanceCommit({
+        proposalId: pid,
+        prevObjRef,
+        navigateToEntry: true,
+      });
+      return;
+    }
+    if (isConflict || reason === "review_stale") {
+      invalidateRuleRejectPreview(rc);
+      rc.notice = st("ruleStaleHeadDriftNotice");
+      renderModalLayer(true);
+      void runRejectRulePreview({ staleRecovery: true });
+      return;
+    }
+    rc.rejectPhase = rc.rejectPreview ? "ready" : "idle";
+    rc.rejectError = err?.message || st("ruleRejectFailed");
+    renderModalLayer(true);
+  }
+}
+
 function openWriteModal(opts = {}) {
+  const o = opts && !(opts instanceof Event) ? opts : {};
   closePopover();
+  const targetRealm = o.realmPath || o.sourceEntry?.realmPath || state.activeRealmPath || "/";
+  const canWriteHere = isPulseRealmWritable(targetRealm);
+  const canGovernHere = canGovernRulesInRealm(targetRealm);
+
+  let requestedOp = o.operation || null;
+  if (!requestedOp) {
+    if (Array.isArray(o.supersedes) && o.supersedes.length > 0) {
+      requestedOp = "resolve-proposal";
+    } else if (!canWriteHere && canGovernHere) {
+      requestedOp = "add-rule";
+    } else {
+      requestedOp = "write";
+    }
+  }
+
+  // Enforce governance permission before opening any rule flow (blocks shortcuts & programmatic attempts)
+  if (isRuleComposerOperation(requestedOp)) {
+    const allowedByAction =
+      (requestedOp === "revise-rule" && o.sourceEntry?.actions?.reviseRule === true) ||
+      (requestedOp === "approve-rule" && o.sourceEntry?.actions?.reviewRuleProposal === true) ||
+      (requestedOp === "promote-decision" && o.sourceEntry?.actions?.promoteDecisionToRule === true);
+    if (!allowedByAction && !canGovernHere) {
+      return;
+    }
+  } else if (state.whoami && !canWriteHere) {
+    if (requestedOp === "write" && canGovernHere) {
+      requestedOp = "add-rule";
+    } else {
+      return;
+    }
+  }
+
+  lastComposerOpenerEl =
+    o.openerEl ||
+    (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null);
+  lastComposerOpenerUi =
+    lastComposerOpenerEl && lastComposerOpenerEl.dataset && lastComposerOpenerEl.dataset.ui
+      ? String(lastComposerOpenerEl.dataset.ui)
+      : null;
+
+  state.composerSessionSeq = (state.composerSessionSeq || 0) + 1;
+  state.writeSubmitting = false;
   state.writeError = null;
-  if (opts && Array.isArray(opts.supersedes) && opts.supersedes.length > 0) {
-    state.writeTargetRealmPath = opts.realmPath || state.activeRealmPath;
-    state.writeKind = (opts.kind === "finding" || opts.kind === "decision") ? opts.kind : "decision";
-    state.writeSupersedes = opts.supersedes.filter(Boolean).map(String);
-    state.writeSupersedesMeta = opts.supersedesMeta || {
+  state.composerOperation = requestedOp;
+
+  if (isRuleComposerOperation(requestedOp)) {
+    if (state.ruleComposer) {
+      invalidateRulePreview(state.ruleComposer);
+      invalidateRuleRejectPreview(state.ruleComposer);
+    }
+    state.ruleComposer = createInitialRuleComposerState({
+      operation: requestedOp,
+      realmPath: targetRealm,
+      sourceEntry: o.sourceEntry || null,
+      title: typeof o.title === "string" ? o.title : "",
+      body: typeof o.body === "string" ? o.body : "",
+    });
+    state.modal = "write";
+    renderModalLayer(true);
+    if (requestedOp === "approve-rule") {
+      void loadSupersedesCandidatesForRealm(state.ruleComposer, state.ruleComposer.targetRealmPath);
+      void runRulePreview();
+    } else {
+      const inp = document.getElementById("composer-title-input");
+      if (inp) inp.focus();
+    }
+    return;
+  }
+
+  state.ruleComposer = null;
+  if (requestedOp === "resolve-proposal" && Array.isArray(o.supersedes) && o.supersedes.length > 0) {
+    state.writeTargetRealmPath = targetRealm;
+    state.writeKind = (o.kind === "finding" || o.kind === "decision") ? o.kind : "decision";
+    state.writeSupersedes = o.supersedes.filter(Boolean).map(String);
+    state.writeSupersedesMeta = o.supersedesMeta || {
       id: state.writeSupersedes[0],
       title: "",
     };
-    state.writeAbout = Array.isArray(opts.about)
-      ? opts.about.filter(Boolean).map(String)
+    state.writeAbout = Array.isArray(o.about)
+      ? o.about.filter(Boolean).map(String)
       : [];
   } else {
     state.writeTargetRealmPath = null;
@@ -11956,7 +13430,7 @@ function openWriteModal(opts = {}) {
     state.writeAbout = [];
   }
   state.modal = "write";
-  renderModalLayer();
+  renderModalLayer(true);
   const inp = document.getElementById("composer-title-input");
   if (inp) inp.focus();
 }
@@ -12327,8 +13801,79 @@ function renderAuthScreen() {
   cmdRow.appendChild(makeIconBtn(ICONS.copy(), st("copyLoginCmd"), () => copyText(cmdText)));
   card.appendChild(cmdRow);
 
+  const codeForm = document.createElement("form");
+  codeForm.className = "auth-code-form";
+  codeForm.dataset.ui = "auth-code-form";
+  const codeInp = document.createElement("input");
+  codeInp.type = "text";
+  codeInp.className = "auth-code-input";
+  codeInp.dataset.ui = "auth-code-input";
+  codeInp.placeholder = st("authCodePlaceholder");
+  codeInp.autocomplete = "off";
+  codeInp.spellcheck = false;
+  const codeSubmit = document.createElement("button");
+  codeSubmit.type = "submit";
+  codeSubmit.className = "meru-btn primary auth-code-submit";
+  codeSubmit.dataset.ui = "auth-code-submit";
+  codeSubmit.textContent = st("authCodeSubmit");
+  const codeErr = document.createElement("p");
+  codeErr.className = "auth-code-error";
+  codeErr.dataset.ui = "auth-code-error";
+  codeErr.hidden = true;
+  codeForm.appendChild(codeInp);
+  codeForm.appendChild(codeSubmit);
+  codeForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const raw = String(codeInp.value || "").trim();
+    const exchangeUrl = typeof buildAuthCodeExchangeUrl === "function"
+      ? buildAuthCodeExchangeUrl(raw, window.location)
+      : null;
+    if (!exchangeUrl) {
+      codeErr.textContent = st("authCodeInvalid");
+      codeErr.hidden = false;
+      return;
+    }
+    codeErr.hidden = true;
+    window.location.assign(exchangeUrl);
+  });
+  card.appendChild(codeForm);
+  card.appendChild(codeErr);
+
   screen.appendChild(card);
   app.appendChild(screen);
+}
+
+function buildAuthCodeExchangeUrl(rawInput, loc) {
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) return null;
+  let code = "";
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("/_meru/auth")) {
+    try {
+      const parsed = new URL(trimmed, (loc && loc.origin) || "http://localhost");
+      if (parsed.pathname === "/_meru/auth") {
+        code = String(parsed.searchParams.get("code") || "").trim();
+      }
+    } catch {
+      return null;
+    }
+  } else {
+    code = trimmed;
+  }
+  if (!code || /[\s"'<>]/.test(code)) return null;
+  const pathname = String(loc?.pathname || "/");
+  const search = String(loc?.search || "");
+  const candidate = pathname + search;
+  const isSafeReturnTo =
+    candidate.startsWith("/") &&
+    !candidate.startsWith("//") &&
+    !candidate.startsWith("/_meru/auth") &&
+    !candidate.startsWith("/_meru/oidc/") &&
+    candidate.length <= 2048;
+  const base = "/_meru/auth?code=" + encodeURIComponent(code);
+  if (isSafeReturnTo && candidate !== "/") {
+    return base + "&return_to=" + encodeURIComponent(candidate);
+  }
+  return base;
 }
 
 function buildPresencePane() {
@@ -14164,10 +15709,16 @@ function buildTopbar() {
 
   const actions = document.createElement("div");
   actions.className = "topbar-actions";
-  const newBtn = makeIconBtn(ICONS.plus(), st("newEntryTooltip"), () => {
-    openWriteModal();
+  const canWriteActive = typeof isPulseRealmWritable === "function" ? isPulseRealmWritable(state.activeRealmPath) : true;
+  const canGovernActive = typeof canGovernRulesInRealm === "function" ? canGovernRulesInRealm(state.activeRealmPath) : false;
+  const newBtnTip = (!canWriteActive && canGovernActive) ? st("newRuleTooltip") : st("newEntryTooltip");
+  const newBtn = makeIconBtn(ICONS.plus(), newBtnTip, () => {
+    openWriteModal({ openerEl: newBtn });
   });
   newBtn.dataset.ui = "new-entry-trigger";
+  if (state.whoami && !canWriteActive && !canGovernActive) {
+    newBtn.disabled = true;
+  }
   actions.appendChild(newBtn);
 
   actions.appendChild(makeIconBtn(ICONS.refresh(), st("refreshTooltip"), () => {
@@ -14553,7 +16104,27 @@ function buildRulesWhisperBanner(rules) {
       listEl = null;
     }
   });
-  box.appendChild(toggleBtn);
+  const canGovernHere =
+    typeof canGovernRulesInRealm === "function" && canGovernRulesInRealm(state.activeRealmPath);
+  if (canGovernHere && typeof makeIconBtn === "function" && typeof openWriteModal === "function") {
+    const headRow = document.createElement("div");
+    headRow.className = "rules-whisper-head";
+    headRow.appendChild(toggleBtn);
+    const addRuleBtn = makeIconBtn(
+      ICONS.plus(14),
+      st("governanceNewRuleTooltip"),
+      (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        openWriteModal({ operation: "add-rule", realmPath: state.activeRealmPath, openerEl: addRuleBtn });
+      },
+      "governance-new-rule-btn",
+    );
+    addRuleBtn.dataset.ui = "governance-new-rule-btn";
+    headRow.appendChild(addRuleBtn);
+    box.appendChild(headRow);
+  } else {
+    box.appendChild(toggleBtn);
+  }
 
   if (state.rulesBannerExpanded) {
     listEl = buildRulesListEl();
@@ -14620,6 +16191,24 @@ function buildRulesSection(rules) {
     desc.textContent = st("emptyRulesDesc");
     empty.appendChild(desc);
 
+    const canGovernEmpty =
+      typeof canGovernRulesInRealm === "function" && canGovernRulesInRealm(state.activeRealmPath);
+    if (canGovernEmpty && typeof makeIconBtn === "function" && typeof openWriteModal === "function") {
+      const emptyActions = document.createElement("div");
+      emptyActions.className = "teaching-empty-actions";
+      const addEmptyBtn = makeIconBtn(
+        ICONS.plus(15),
+        st("governanceNewRuleTooltip"),
+        () => {
+          openWriteModal({ operation: "add-rule", realmPath: state.activeRealmPath, openerEl: addEmptyBtn });
+        },
+        "governance-new-rule-btn is-empty",
+      );
+      addEmptyBtn.dataset.ui = "governance-new-rule-btn";
+      emptyActions.appendChild(addEmptyBtn);
+      empty.appendChild(emptyActions);
+    }
+
     const cmdText = 'meru-mind rule add --in ' + state.activeRealmPath + ' --title "..." --body "..." --as-human';
     const cmdRow = document.createElement("div");
     cmdRow.className = "cli-cmd-row teaching-empty-cli";
@@ -14667,6 +16256,8 @@ function buildRulesSection(rules) {
   invLeft.appendChild(invSummary);
   invBar.appendChild(invLeft);
 
+  const invRight = document.createElement("span");
+  invRight.className = "rules-whisper-right";
   if (digest) {
     const digChip = document.createElement("span");
     digChip.className = "governance-digest-chip is-visible";
@@ -14674,7 +16265,24 @@ function buildRulesSection(rules) {
     digChip.dataset.digest = digest;
     digChip.title = st("governanceDigestLabel") + ": " + digest;
     digChip.textContent = digest.length > 15 ? digest.slice(0, 15) : digest;
-    invBar.appendChild(digChip);
+    invRight.appendChild(digChip);
+  }
+  const canGovernSection =
+    typeof canGovernRulesInRealm === "function" && canGovernRulesInRealm(state.activeRealmPath);
+  if (canGovernSection && typeof makeIconBtn === "function" && typeof openWriteModal === "function") {
+    const addSecBtn = makeIconBtn(
+      ICONS.plus(14),
+      st("governanceNewRuleTooltip"),
+      () => {
+        openWriteModal({ operation: "add-rule", realmPath: state.activeRealmPath, openerEl: addSecBtn });
+      },
+      "governance-new-rule-btn",
+    );
+    addSecBtn.dataset.ui = "governance-new-rule-btn";
+    invRight.appendChild(addSecBtn);
+  }
+  if (invRight.childNodes.length > 0) {
+    invBar.appendChild(invRight);
   }
   sec.appendChild(invBar);
 
@@ -15424,19 +17032,23 @@ function buildEntriesSection(rules, rc) {
     desc.textContent = st("emptyEntriesDesc");
     empty.appendChild(desc);
 
-    const actions = document.createElement("div");
-    actions.className = "teaching-empty-actions";
-    const createBtn = document.createElement("button");
-    createBtn.type = "button";
-    createBtn.className = "meru-btn primary";
-    createBtn.dataset.ui = "empty-new-entry-btn";
-    createBtn.appendChild(ICONS.plus());
-    const createLbl = document.createElement("span");
-    createLbl.textContent = st("newEntryBtn");
-    createBtn.appendChild(createLbl);
-    createBtn.addEventListener("click", () => openWriteModal());
-    actions.appendChild(createBtn);
-    empty.appendChild(actions);
+    const canWriteEmpty = typeof isPulseRealmWritable === "function" ? isPulseRealmWritable(state.activeRealmPath) : true;
+    const canGovernEmpty = typeof canGovernRulesInRealm === "function" ? canGovernRulesInRealm(state.activeRealmPath) : false;
+    if (!state.whoami || canWriteEmpty || canGovernEmpty) {
+      const actions = document.createElement("div");
+      actions.className = "teaching-empty-actions";
+      const createBtn = document.createElement("button");
+      createBtn.type = "button";
+      createBtn.className = "meru-btn primary";
+      createBtn.dataset.ui = "empty-new-entry-btn";
+      createBtn.appendChild(ICONS.plus());
+      const createLbl = document.createElement("span");
+      createLbl.textContent = (!canWriteEmpty && canGovernEmpty) ? st("governanceNewRuleTooltip") : st("newEntryBtn");
+      createBtn.appendChild(createLbl);
+      createBtn.addEventListener("click", () => openWriteModal({ openerEl: createBtn }));
+      actions.appendChild(createBtn);
+      empty.appendChild(actions);
+    }
 
     sec.appendChild(empty);
     return sec;
@@ -15814,19 +17426,23 @@ function buildEntriesSection(rules, rc) {
         ? st("emptyEntriesSubtree", fmtNum(subtreeConclusions), childRealmsCount)
         : st("emptyEntriesDesc");
       empty.appendChild(desc);
-      const actions = document.createElement("div");
-      actions.className = "teaching-empty-actions";
-      const createBtn = document.createElement("button");
-      createBtn.type = "button";
-      createBtn.className = "meru-btn primary";
-      createBtn.dataset.ui = "empty-new-entry-btn";
-      createBtn.appendChild(ICONS.plus());
-      const createLbl = document.createElement("span");
-      createLbl.textContent = st("newEntryBtn");
-      createBtn.appendChild(createLbl);
-      createBtn.addEventListener("click", () => openWriteModal());
-      actions.appendChild(createBtn);
-      empty.appendChild(actions);
+      const canWriteEmptySub = typeof isPulseRealmWritable === "function" ? isPulseRealmWritable(state.activeRealmPath) : true;
+      const canGovernEmptySub = typeof canGovernRulesInRealm === "function" ? canGovernRulesInRealm(state.activeRealmPath) : false;
+      if (!state.whoami || canWriteEmptySub || canGovernEmptySub) {
+        const actions = document.createElement("div");
+        actions.className = "teaching-empty-actions";
+        const createBtn = document.createElement("button");
+        createBtn.type = "button";
+        createBtn.className = "meru-btn primary";
+        createBtn.dataset.ui = "empty-new-entry-btn";
+        createBtn.appendChild(ICONS.plus());
+        const createLbl = document.createElement("span");
+        createLbl.textContent = (!canWriteEmptySub && canGovernEmptySub) ? st("governanceNewRuleTooltip") : st("newEntryBtn");
+        createBtn.appendChild(createLbl);
+        createBtn.addEventListener("click", () => openWriteModal({ openerEl: createBtn }));
+        actions.appendChild(createBtn);
+        empty.appendChild(actions);
+      }
       const commitMode = (opts.preserveScroll || restoreFocus) ? "append" : (opts.animate ? "replace" : "silent");
       realmSlot.commit([empty], { mode: commitMode, scrollEl: wsScroll, enterTarget: empty, prevScrollTop });
       return;
@@ -16437,6 +18053,73 @@ function buildDocumentReader() {
   const rightControls = document.createElement("div");
   rightControls.className = "reader-toolbar-right";
 
+  const entryActions = !isRedacted && e.status === "active" && !e.supersededById && e.actions && typeof e.actions === "object"
+    ? e.actions
+    : null;
+
+  if (entryActions?.reviseRule === true && typeof openWriteModal === "function") {
+    const reviseBtn = makeIconBtn(
+      typeof ICONS.pencil === "function" ? ICONS.pencil(14) : ICONS.actionWrite(14),
+      st("readerReviseRuleTooltip"),
+      () => {
+        openWriteModal({
+          operation: "revise-rule",
+          realmPath: e.realmPath || state.activeRealmPath,
+          sourceEntry: e,
+          openerEl: reviseBtn,
+        });
+      },
+      "reader-gov-action-btn",
+    );
+    reviseBtn.dataset.ui = "reader-revise-rule-btn";
+    rightControls.appendChild(reviseBtn);
+  }
+
+  if (entryActions?.reviewRuleProposal === true && typeof openWriteModal === "function") {
+    const reviewPropBtn = makeIconBtn(
+      typeof ICONS.shieldCheck === "function" ? ICONS.shieldCheck(14) : ICONS.kindRule(14),
+      st("readerReviewRuleProposalTooltip"),
+      () => {
+        openWriteModal({
+          operation: "approve-rule",
+          realmPath: e.realmPath || state.activeRealmPath,
+          sourceEntry: e,
+          openerEl: reviewPropBtn,
+        });
+      },
+      "reader-gov-action-btn",
+    );
+    reviewPropBtn.dataset.ui = "reader-review-rule-proposal-btn";
+    rightControls.appendChild(reviewPropBtn);
+  }
+
+  if (entryActions?.promoteDecisionToRule === true && typeof openWriteModal === "function") {
+    const moreBtn = makeIconBtn(
+      ICONS.dots(),
+      st("readerMoreActionsTooltip"),
+      (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (state.popover && state.popover.kind === "reader-more-actions" && state.popover.entryId === e.id) {
+          closePopover();
+          return;
+        }
+        state.popover = {
+          kind: "reader-more-actions",
+          entryId: e.id,
+          entry: e,
+          openerEl: moreBtn,
+          anchorRect: typeof rectOf === "function" ? rectOf(moreBtn) : null,
+          placement: "below",
+        };
+        if (typeof renderPopoverLayer === "function") renderPopoverLayer();
+      },
+      "reader-gov-action-btn",
+    );
+    moreBtn.dataset.ui = "reader-more-actions-btn";
+    moreBtn.setAttribute("aria-haspopup", "menu");
+    rightControls.appendChild(moreBtn);
+  }
+
   if (canResolveProposalEntry(e)) {
     const resolveBtn = document.createElement("button");
     resolveBtn.type = "button";
@@ -16738,6 +18421,28 @@ function buildDocumentReader() {
     submeta.appendChild(chipsWrap);
   }
   canvas.appendChild(submeta);
+
+  const currentHeadForSuperseded = !isRedacted && e.status === "superseded"
+    ? (e.currentHeadId || e.supersededById || state.selectedChain?.currentHeadId || null)
+    : null;
+  if (currentHeadForSuperseded && currentHeadForSuperseded !== e.id) {
+    const supBanner = document.createElement("div");
+    supBanner.className = "reader-superseded-banner";
+    supBanner.dataset.ui = "reader-superseded-banner";
+    const supMsg = document.createElement("span");
+    supMsg.textContent = st("readerSupersededNotice");
+    const viewHeadBtn = document.createElement("button");
+    viewHeadBtn.type = "button";
+    viewHeadBtn.className = "small-btn reader-view-current-btn";
+    viewHeadBtn.dataset.ui = "reader-view-current-version";
+    viewHeadBtn.textContent = st("readerViewCurrentVersion");
+    viewHeadBtn.addEventListener("click", () => {
+      void openEntryInCenter(currentHeadForSuperseded, { fromObject: Boolean(state.previousObject) });
+    });
+    supBanner.appendChild(supMsg);
+    supBanner.appendChild(viewHeadBtn);
+    canvas.appendChild(supBanner);
+  }
 
   if (state.readerObjectError && state.readerObjectError.entryId === e.id) {
     const errStrip = document.createElement("div");
@@ -22990,6 +24695,34 @@ function renderPopover() {
     return pop;
   }
 
+  if (state.popover.kind === "reader-more-actions") {
+    const entry = state.popover.entry;
+    const openerEl = state.popover.openerEl || null;
+    pop.setAttribute("role", "menu");
+    if (entry?.actions?.promoteDecisionToRule === true) {
+      const promoteBtn = document.createElement("button");
+      promoteBtn.type = "button";
+      promoteBtn.className = "menu-item";
+      promoteBtn.setAttribute("role", "menuitem");
+      promoteBtn.dataset.ui = "reader-promote-decision-btn";
+      promoteBtn.appendChild(ICONS.kindRule(14));
+      const pSpan = document.createElement("span");
+      pSpan.textContent = st("readerPromoteDecisionToRule");
+      promoteBtn.appendChild(pSpan);
+      promoteBtn.addEventListener("click", () => {
+        closePopover();
+        openWriteModal({
+          operation: "promote-decision",
+          realmPath: entry.realmPath || state.activeRealmPath,
+          sourceEntry: entry,
+          openerEl,
+        });
+      });
+      pop.appendChild(promoteBtn);
+    }
+    return pop.childNodes.length > 0 ? pop : null;
+  }
+
   return null;
 }
 
@@ -23116,6 +24849,7 @@ async function submitComposer() {
     });
     return;
   }
+  const opSessionSeq = state.composerSessionSeq || 0;
   state.writeSubmitting = true;
   state.objectSyncedChangeGen = -1;
   state.objectSyncedRef = null;
@@ -23140,22 +24874,35 @@ async function submitComposer() {
   }
   try {
     const res = await client.write(writePayload);
-    state.writeTitle = "";
-    state.writeBody = "";
-    state.writeTargetRealmPath = null;
-    state.writeSupersedes = [];
-    state.writeSupersedesMeta = null;
-    state.writeAbout = [];
-    state.writeSubmitting = false;
-    state.writeError = null;
-    closeModal();
+    const isRuleOp = typeof isRuleComposerOperation === "function" && isRuleComposerOperation(state.composerOperation);
+    const isSameComposerSession =
+      opSessionSeq === (state.composerSessionSeq || 0) &&
+      (state.modal === undefined || state.modal === "write") &&
+      !isRuleOp;
+    if (isSameComposerSession) {
+      state.writeTitle = "";
+      state.writeBody = "";
+      state.writeTargetRealmPath = null;
+      state.writeSupersedes = [];
+      state.writeSupersedesMeta = null;
+      state.writeAbout = [];
+      state.writeSubmitting = false;
+      state.writeError = null;
+      closeModal();
+    } else if (opSessionSeq === (state.composerSessionSeq || 0)) {
+      state.writeSubmitting = false;
+    }
     showToast(st("composerSavedToast", targetRealm));
     state.objectSyncedChangeGen = -1;
     state.objectSyncedRef = null;
     if (state.actorActivity) {
       state.actorActivity.syncDirty = true;
     }
-    await refreshAll();
+    await refreshAll({
+      keepReader: Boolean((!isSameComposerSession || !res?.record?.id) && state.openEntry),
+      background: !isSameComposerSession,
+      skipUrlSync: !isSameComposerSession,
+    });
     if (prevObjRef) {
       const [freshObj] = await Promise.all([
         client.show(prevObjRef, {}, { revalidate: true }).catch(() => null),
@@ -23172,13 +24919,16 @@ async function submitComposer() {
         }
       }
     }
-    if (res?.record?.id) {
+    if (isSameComposerSession && state.modal !== "write" && res?.record?.id) {
       await openEntryInCenter(res.record.id, { fromObject: Boolean(prevObjRef) });
     } else if (prevObjRef) {
       render();
     }
   } catch (err) {
+    if (opSessionSeq !== (state.composerSessionSeq || 0)) return;
     state.writeSubmitting = false;
+    const isRuleOp = typeof isRuleComposerOperation === "function" && isRuleComposerOperation(state.composerOperation);
+    if ((state.modal !== undefined && state.modal !== "write") || isRuleOp) return;
     const secretNotice = parseSecretGuardError(err);
     if (secretNotice) {
       state.writeError = { kind: "secret", text: secretNotice };
@@ -23192,6 +24942,1282 @@ async function submitComposer() {
     }
     renderModalLayer();
   }
+}
+
+function formatRuleBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function renderRuleComposerModal(panel) {
+  const rc = state.ruleComposer;
+  if (!rc) return;
+
+  const isApprove = rc.operation === "approve-rule";
+  const isRevise = rc.operation === "revise-rule";
+  const isPromote = rc.operation === "promote-decision";
+  const isAdd = rc.operation === "add-rule";
+  const isMeth = isRuleSubtypeMeth(rc.subtype);
+  const canWriteHere = typeof isPulseRealmWritable === "function" ? isPulseRealmWritable(rc.targetRealmPath) : false;
+  const governableRealms = typeof getGovernableRealms === "function" ? getGovernableRealms() : [];
+  const descendantCount =
+    typeof rc.preview?.affectedDescendantCount === "number"
+      ? rc.preview.affectedDescendantCount
+      : (typeof countActiveVisibleDescendantsInUi === "function"
+          ? countActiveVisibleDescendantsInUi(rc.targetRealmPath)
+          : 0);
+
+  // ---- 1. Header ----
+  const head = document.createElement("div");
+  head.className = "composer-header";
+  const ctx = document.createElement("span");
+  ctx.className = "composer-context";
+  ctx.dataset.ui = "composer-context";
+  if (isApprove) {
+    const realmLabel = rc.targetRealmPath !== rc.sourceRealmPath
+      ? (rc.sourceRealmPath + " → " + rc.targetRealmPath)
+      : rc.targetRealmPath;
+    ctx.textContent = st("composerRuleTitleApprove", realmLabel);
+  } else if (isRevise) {
+    ctx.textContent = st("composerRuleTitleRevise", rc.targetRealmPath);
+  } else if (isPromote) {
+    ctx.textContent = st("composerRuleTitlePromote", rc.targetRealmPath);
+  } else {
+    ctx.textContent = st("composerRuleTitleAdd", rc.targetRealmPath);
+  }
+  head.appendChild(ctx);
+  const closeBtn = makeIconBtn(ICONS.close(), st("composerClose"), () => {
+    closeModal({ restoreFocus: true });
+  });
+  closeBtn.dataset.ui = "composer-close-btn";
+  head.appendChild(closeBtn);
+  panel.appendChild(head);
+
+  // ---- 2. Body ----
+  const body = document.createElement("div");
+  body.className = "composer-body rule-composer-body";
+
+  // Context bar for revise / approve / promote
+  if (isRevise || isApprove || isPromote) {
+    const ctxBar = document.createElement("div");
+    ctxBar.className = "composer-supersedes-bar rule-source-bar";
+    ctxBar.dataset.ui = "rule-source-context";
+
+    const ctxText = document.createElement("span");
+    ctxText.className = "composer-supersedes-text";
+    const srcLabel = document.createElement("span");
+    if (isRevise) {
+      srcLabel.textContent = st("ruleReviseSourceLabel", rc.sourceEntryTitle || rc.targetRealmPath);
+    } else if (isApprove) {
+      srcLabel.textContent = st("ruleApproveSourceLabel", rc.sourceEntryTitle || rc.sourceRealmPath);
+    } else {
+      srcLabel.textContent = st("rulePromoteSourceLabel", rc.sourceEntryTitle || rc.targetRealmPath);
+    }
+    ctxText.appendChild(srcLabel);
+    ctxBar.appendChild(ctxText);
+
+    const attList = Array.isArray(rc.preview?.reviewedAttachments)
+      ? rc.preview.reviewedAttachments
+      : (Array.isArray(rc.reviewedAttachments) ? rc.reviewedAttachments : []);
+    if (isApprove && attList.length > 0) {
+      const attToggle = document.createElement("button");
+      attToggle.type = "button";
+      attToggle.className = "rule-inline-chip-btn";
+      attToggle.dataset.ui = "rule-review-attachments-btn";
+      attToggle.appendChild(ICONS.paperclip(12));
+      const attTxt = document.createElement("span");
+      attTxt.textContent = st("ruleReviewedAttachments", attList.length) + " · " + (rc.attachmentsExpanded ? st("ruleHideAttachments") : st("ruleViewAttachments"));
+      attToggle.appendChild(attTxt);
+      attToggle.addEventListener("click", () => {
+        rc.attachmentsExpanded = !rc.attachmentsExpanded;
+        renderModalLayer(true);
+      });
+      ctxBar.appendChild(attToggle);
+    }
+    body.appendChild(ctxBar);
+
+    if (isApprove && attList.length > 0 && rc.attachmentsExpanded) {
+      const attBox = document.createElement("div");
+      attBox.className = "rule-attachments-list";
+      attBox.dataset.ui = "rule-reviewed-attachments";
+      for (const att of attList) {
+        const row = document.createElement("div");
+        row.className = "rule-attachment-row";
+        const nameEl = document.createElement("span");
+        nameEl.className = "rule-attachment-name";
+        nameEl.textContent = String(att.filename || att.id || "");
+        const sizeEl = document.createElement("span");
+        sizeEl.className = "rule-attachment-size";
+        sizeEl.textContent = formatRuleBytes(att.bytes);
+        row.appendChild(nameEl);
+        row.appendChild(sizeEl);
+        attBox.appendChild(row);
+      }
+      body.appendChild(attBox);
+    }
+  }
+
+  // ---- Controls Strip: Subtype + Scope (+ Target Realm in approve-rule) ----
+  const controlsRow = document.createElement("div");
+  controlsRow.className = "rule-controls-strip";
+  controlsRow.dataset.ui = "rule-controls-strip";
+
+  // Subtype segmented control: [ 硬规矩 | 方法论 ]
+  const subtypeGroup = document.createElement("div");
+  subtypeGroup.className = "meru-choice-group rule-segmented-group";
+  subtypeGroup.dataset.ui = "rule-subtype-switcher";
+  subtypeGroup.dataset.segContext = "rule-subtype:" + rc.operation;
+  subtypeGroup.setAttribute("role", "radiogroup");
+  subtypeGroup.setAttribute("aria-label", st("ruleSubtypeLabel"));
+
+  const subtypeOptions = [
+    { key: "binding", label: st("ruleSubtypeBinding"), icon: ICONS.kindRule },
+    { key: RULE_SUBTYPE_METHODOLOGY, label: st("ruleSubtypeMethodology"), icon: ICONS.kindMethodology },
+  ];
+  for (const opt of subtypeOptions) {
+    const active = isRuleSubtypeMeth(opt.key) ? isMeth : !isMeth;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "meru-choice-btn" + (active ? " active" : "");
+    btn.dataset.choice = opt.key;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", String(active));
+    btn.tabIndex = active ? 0 : -1;
+    btn.disabled = rc.phase === "committing";
+    btn.appendChild(opt.icon(13));
+    const lbl = document.createElement("span");
+    lbl.textContent = opt.label;
+    btn.appendChild(lbl);
+    btn.addEventListener("click", () => {
+      if (rc.phase === "committing") return;
+      const nextIsMeth = isRuleSubtypeMeth(opt.key);
+      if (nextIsMeth === isRuleSubtypeMeth(rc.subtype)) return;
+      rc.subtype = nextIsMeth ? RULE_SUBTYPE_METHODOLOGY : "binding";
+      // Auto-insert 4-section template ONLY when actively switching to methodology AND body is blank!
+      if (nextIsMeth && !String(rc.body || "").trim()) {
+        rc.body = getMethodologyTemplate(state.lang);
+      }
+      if (!hasClientReclassifyMismatch(rc)) {
+        rc.reclassify = false;
+      }
+      invalidateRulePreview(rc);
+      renderModalLayer(true);
+    });
+    subtypeGroup.appendChild(btn);
+  }
+  if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(subtypeGroup);
+  if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(subtypeGroup);
+  controlsRow.appendChild(subtypeGroup);
+
+  // Scope segmented control: [ 全识界继承（含 N 个子识界） | 按对象关联 ]
+  const scopeGroup = document.createElement("div");
+  scopeGroup.className = "meru-choice-group rule-segmented-group";
+  scopeGroup.dataset.ui = "rule-scope-switcher";
+  scopeGroup.dataset.segContext = "rule-scope:" + rc.operation;
+  scopeGroup.setAttribute("role", "radiogroup");
+  scopeGroup.setAttribute("aria-label", st("ruleScopeLabel"));
+
+  const realmWideLabel = descendantCount > 0
+    ? st("ruleScopeRealmSub", fmtNum(descendantCount))
+    : st("ruleScopeRealm");
+  const scopeOptions = [
+    { key: "realm", label: realmWideLabel },
+    { key: "bound", label: st("ruleScopeBound") },
+  ];
+  for (const opt of scopeOptions) {
+    const active = rc.scopeUi === opt.key;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "meru-choice-btn" + (active ? " active" : "");
+    btn.dataset.choice = opt.key;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", String(active));
+    btn.tabIndex = active ? 0 : -1;
+    btn.disabled = rc.phase === "committing";
+    btn.textContent = opt.label;
+    btn.addEventListener("click", () => {
+      if (rc.phase === "committing") return;
+      if (rc.scopeUi === opt.key) return;
+      rc.scopeUi = opt.key;
+      if (opt.key === "realm") {
+        rc.objectPickerOpen = false;
+        if ((isRevise || isApprove) && !rc.sourceBindings.hasBindings) {
+          rc.bindingMode = "preserve";
+        } else {
+          rc.bindingMode = "realm";
+        }
+      } else {
+        if ((isRevise || isApprove) && rc.sourceBindings.hasBindings && !rc.bindingsCustomized) {
+          rc.bindingMode = "preserve";
+        } else {
+          rc.bindingMode = "explicit";
+          if (rc.explicitAbout.length === 0) {
+            rc.objectPickerOpen = true;
+          }
+        }
+      }
+      invalidateRulePreview(rc);
+      renderModalLayer(true);
+    });
+    scopeGroup.appendChild(btn);
+  }
+  if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(scopeGroup);
+  if (typeof attachSegmentedKeyboardNav === "function") attachSegmentedKeyboardNav(scopeGroup);
+  controlsRow.appendChild(scopeGroup);
+
+  // Target Realm selector (approve-rule when user can govern multiple realms; zero native OS <select>)
+  if (isApprove && governableRealms.length > 1) {
+    const realmWrap = document.createElement("div");
+    realmWrap.className = "rule-target-realm-wrap";
+    const rLbl = document.createElement("span");
+    rLbl.className = "rule-field-mini-label";
+    rLbl.textContent = st("ruleTargetRealmLabel");
+    const realmBtn = document.createElement("button");
+    realmBtn.type = "button";
+    realmBtn.className = "rule-target-realm-btn" + (rc.targetRealmPickerOpen ? " active" : "");
+    realmBtn.dataset.ui = "rule-target-realm-select";
+    realmBtn.setAttribute("aria-haspopup", "listbox");
+    realmBtn.setAttribute("aria-expanded", String(Boolean(rc.targetRealmPickerOpen)));
+    realmBtn.disabled = rc.phase === "committing";
+    const rVal = document.createElement("span");
+    rVal.textContent = rc.targetRealmPath;
+    realmBtn.appendChild(rVal);
+    realmBtn.appendChild(ICONS.chevronDown(12));
+    realmBtn.addEventListener("click", () => {
+      rc.targetRealmPickerOpen = !rc.targetRealmPickerOpen;
+      renderModalLayer(true);
+    });
+    realmWrap.appendChild(rLbl);
+    realmWrap.appendChild(realmBtn);
+    if (rc.targetRealmPath !== rc.sourceRealmPath) {
+      const routeBadge = document.createElement("span");
+      routeBadge.className = "rule-realm-route-chip";
+      routeBadge.dataset.ui = "rule-realm-route";
+      routeBadge.textContent = rc.sourceRealmPath + " → " + rc.targetRealmPath;
+      realmWrap.appendChild(routeBadge);
+    }
+    controlsRow.appendChild(realmWrap);
+  }
+
+  body.appendChild(controlsRow);
+
+  if (isApprove && governableRealms.length > 1 && rc.targetRealmPickerOpen) {
+    const realmPicker = document.createElement("div");
+    realmPicker.className = "rule-inline-picker";
+    realmPicker.dataset.ui = "rule-target-realm-picker";
+    realmPicker.setAttribute("role", "listbox");
+    const listEl = document.createElement("div");
+    listEl.className = "rule-inline-picker-list";
+    for (const r of governableRealms) {
+      const isSelected = r.path === rc.targetRealmPath;
+      const optBtn = document.createElement("button");
+      optBtn.type = "button";
+      optBtn.setAttribute("role", "option");
+      optBtn.setAttribute("aria-selected", String(isSelected));
+      optBtn.className = "rule-inline-picker-option" + (isSelected ? " active" : "");
+      optBtn.dataset.ui = "rule-target-realm-option";
+      optBtn.dataset.realmPath = r.path;
+      const pathSpan = document.createElement("span");
+      pathSpan.className = "rule-picker-ref";
+      pathSpan.textContent = r.path;
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "rule-picker-meta";
+      nameSpan.textContent = typeof realmDisplayName === "function" ? realmDisplayName(r) : (r.name || r.path);
+      optBtn.appendChild(pathSpan);
+      optBtn.appendChild(nameSpan);
+      optBtn.addEventListener("click", () => {
+        rc.targetRealmPickerOpen = false;
+        if (r.path === rc.targetRealmPath) {
+          renderModalLayer(true);
+          return;
+        }
+        rc.targetRealmPath = r.path;
+        rc.supersedes = [];
+        rc.reclassify = false;
+        rc.sourceClosureNeutralFromServer = false;
+        invalidateRulePreview(rc);
+        void loadSupersedesCandidatesForRealm(rc, r.path);
+        renderModalLayer(true);
+      });
+      listEl.appendChild(optBtn);
+    }
+    realmPicker.appendChild(listEl);
+    body.appendChild(realmPicker);
+  }
+
+  // ---- Bound Objects Bar (when scopeUi === "bound") ----
+  if (rc.scopeUi === "bound") {
+    const bindBar = document.createElement("div");
+    bindBar.className = "rule-bindings-bar";
+    bindBar.dataset.ui = "rule-bindings-bar";
+
+    const chipsRow = document.createElement("div");
+    chipsRow.className = "rule-bindings-chips";
+
+    const displayRefs = rc.bindingMode === "preserve" && !rc.bindingsCustomized
+      ? rc.sourceBindings.combinedAbout
+      : rc.explicitAbout;
+
+    for (const ref of displayRefs) {
+      const chip = document.createElement("span");
+      chip.className = "rule-binding-chip";
+      chip.dataset.ui = "rule-binding-chip";
+      chip.dataset.objectRef = ref;
+      const chipTxt = document.createElement("span");
+      chipTxt.textContent = ref;
+      chip.appendChild(chipTxt);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "rule-binding-remove-btn";
+      rmBtn.dataset.ui = "rule-binding-remove-btn";
+      rmBtn.setAttribute("aria-label", ref);
+      rmBtn.disabled = rc.phase === "committing";
+      rmBtn.appendChild(ICONS.close(11));
+      rmBtn.addEventListener("click", () => {
+        if (rc.phase === "committing") return;
+        if (!rc.bindingsCustomized && rc.bindingMode === "preserve") {
+          rc.explicitAbout = rc.sourceBindings.combinedAbout.slice();
+        }
+        rc.bindingsCustomized = true;
+        rc.bindingMode = "explicit";
+        rc.explicitAbout = rc.explicitAbout.filter((x) => x.toLowerCase() !== ref.toLowerCase());
+        invalidateRulePreview(rc);
+        renderModalLayer(true);
+      });
+      chip.appendChild(rmBtn);
+      chipsRow.appendChild(chip);
+    }
+
+    const addObjBtn = document.createElement("button");
+    addObjBtn.type = "button";
+    addObjBtn.className = "rule-inline-chip-btn";
+    addObjBtn.dataset.ui = "rule-binding-add-btn";
+    addObjBtn.disabled = rc.phase === "committing";
+    addObjBtn.appendChild(ICONS.plus(12));
+    const addLbl = document.createElement("span");
+    addLbl.textContent = st("ruleBindingsAddBtn");
+    addObjBtn.appendChild(addLbl);
+    addObjBtn.addEventListener("click", () => {
+      rc.objectPickerOpen = !rc.objectPickerOpen;
+      renderModalLayer(true);
+      if (rc.objectPickerOpen) {
+        requestAnimationFrame(() => {
+          const fi = panel.querySelector('[data-ui="rule-binding-filter-input"]');
+          if (fi && typeof fi.focus === "function") fi.focus();
+        });
+      }
+    });
+    chipsRow.appendChild(addObjBtn);
+    bindBar.appendChild(chipsRow);
+
+    if (rc.bindingMode === "explicit" && rc.explicitAbout.length === 0) {
+      const emptyBindHint = document.createElement("div");
+      emptyBindHint.className = "rule-field-hint";
+      emptyBindHint.dataset.ui = "rule-bindings-empty-hint";
+      emptyBindHint.textContent = st("ruleBindingsEmptyHint");
+      bindBar.appendChild(emptyBindHint);
+    }
+
+    if (rc.objectPickerOpen) {
+      const pickerWrap = document.createElement("div");
+      pickerWrap.className = "rule-inline-picker";
+      pickerWrap.dataset.ui = "rule-object-inline-picker";
+
+      const filterInp = document.createElement("input");
+      filterInp.type = "search";
+      filterInp.className = "rule-inline-picker-input";
+      filterInp.dataset.ui = "rule-binding-filter-input";
+      filterInp.placeholder = st("ruleBindingsFilterPlaceholder");
+      filterInp.value = rc.objectPickerQuery || "";
+      pickerWrap.appendChild(filterInp);
+
+      const listEl = document.createElement("div");
+      listEl.className = "rule-inline-picker-list";
+      const renderObjOptions = () => {
+        clearEl(listEl);
+        const matches = typeof filterVisibleObjects === "function"
+          ? filterVisibleObjects(rc.objectPickerQuery || "")
+          : (state.visibleObjects || []);
+        const currentLower = new Set(
+          (rc.bindingMode === "preserve" && !rc.bindingsCustomized
+            ? rc.sourceBindings.combinedAbout
+            : rc.explicitAbout).map((x) => x.toLowerCase()),
+        );
+        if (matches.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "rule-field-hint";
+          empty.textContent = st("ruleBindingsNoneMatch");
+          listEl.appendChild(empty);
+          return;
+        }
+        for (const obj of matches.slice(0, 30)) {
+          const ref = obj.canonicalRef || (obj.kind + ":" + obj.name);
+          const selected = currentLower.has(ref.toLowerCase());
+          const optBtn = document.createElement("button");
+          optBtn.type = "button";
+          optBtn.className = "rule-inline-picker-option" + (selected ? " active" : "");
+          optBtn.dataset.ui = "rule-binding-option";
+          optBtn.dataset.objectRef = ref;
+          const refSpan = document.createElement("span");
+          refSpan.className = "rule-picker-ref";
+          refSpan.textContent = ref;
+          const metaSpan = document.createElement("span");
+          metaSpan.className = "rule-picker-meta";
+          metaSpan.textContent = obj.realmPath || "/";
+          optBtn.appendChild(refSpan);
+          optBtn.appendChild(metaSpan);
+          optBtn.addEventListener("click", () => {
+            if (!rc.bindingsCustomized && rc.bindingMode === "preserve") {
+              rc.explicitAbout = rc.sourceBindings.combinedAbout.slice();
+            }
+            rc.bindingsCustomized = true;
+            rc.bindingMode = "explicit";
+            if (selected) {
+              rc.explicitAbout = rc.explicitAbout.filter((x) => x.toLowerCase() !== ref.toLowerCase());
+            } else {
+              rc.explicitAbout = [...rc.explicitAbout, ref];
+            }
+            invalidateRulePreview(rc);
+            renderModalLayer(true);
+          });
+          listEl.appendChild(optBtn);
+        }
+      };
+      filterInp.addEventListener("input", () => {
+        rc.objectPickerQuery = filterInp.value;
+        renderObjOptions();
+      });
+      renderObjOptions();
+      pickerWrap.appendChild(listEl);
+      bindBar.appendChild(pickerWrap);
+    }
+
+    body.appendChild(bindBar);
+  }
+
+  // ---- Title Input + Live Unicode Code-Point Counter ----
+  const titleRow = document.createElement("div");
+  titleRow.className = "rule-title-row";
+  const titleInp = document.createElement("input");
+  titleInp.id = "composer-title-input";
+  titleInp.type = "text";
+  titleInp.className = "composer-title-input";
+  titleInp.dataset.ui = "composer-title-input";
+  titleInp.placeholder = isMeth ? st("composerRulePlaceholderMethodology") : st("composerRulePlaceholderBinding");
+  titleInp.value = rc.title;
+  titleInp.autocomplete = "off";
+  titleInp.disabled = rc.phase === "committing";
+
+  const titleCounterEl = document.createElement("span");
+  titleCounterEl.className = "rule-counter";
+  titleCounterEl.dataset.ui = "rule-title-counter";
+  titleRow.appendChild(titleInp);
+  titleRow.appendChild(titleCounterEl);
+  body.appendChild(titleRow);
+
+  // ---- Body Textarea + Meta Row (Methodology Helpers + Body Counter) ----
+  const bodyTa = document.createElement("textarea");
+  bodyTa.id = "composer-body-textarea";
+  bodyTa.className = "composer-body-textarea rule-body-textarea";
+  bodyTa.dataset.ui = "composer-body-textarea";
+  bodyTa.placeholder = isMeth ? st("composerRuleBodyPlaceholderMethodology") : st("composerRuleBodyPlaceholderBinding");
+  bodyTa.value = rc.body;
+  bodyTa.disabled = rc.phase === "committing";
+  body.appendChild(bodyTa);
+
+  const bodyMetaRow = document.createElement("div");
+  bodyMetaRow.className = "rule-body-meta-row";
+  const methHelperSlot = document.createElement("div");
+  methHelperSlot.className = "rule-meth-helper-slot";
+  const bodyCounterEl = document.createElement("span");
+  bodyCounterEl.className = "rule-counter";
+  bodyCounterEl.dataset.ui = "rule-body-counter";
+  bodyMetaRow.appendChild(methHelperSlot);
+  bodyMetaRow.appendChild(bodyCounterEl);
+  body.appendChild(bodyMetaRow);
+
+  // ---- Optional Approve-Rule Controls (Supersedes selector + Approval note) ----
+  if (isApprove && !rc.rejectOpen) {
+    const optRow = document.createElement("div");
+    optRow.className = "rule-approve-optional";
+
+    // Optional supersedes selector
+    const supToggleBtn = document.createElement("button");
+    supToggleBtn.type = "button";
+    supToggleBtn.className = "rule-inline-chip-btn";
+    supToggleBtn.dataset.ui = "rule-supersedes-toggle-btn";
+    supToggleBtn.disabled = rc.phase === "committing";
+    supToggleBtn.textContent =
+      st("ruleSupersedesOptionalLabel") +
+      (rc.supersedes.length > 0 ? " (" + rc.supersedes.length + ")" : "");
+    supToggleBtn.addEventListener("click", () => {
+      rc.supersedesPickerOpen = !rc.supersedesPickerOpen;
+      if (rc.supersedesPickerOpen && rc.supersedesCandidates.length === 0 && !rc.supersedesLoading) {
+        void loadSupersedesCandidatesForRealm(rc, rc.targetRealmPath);
+      }
+      renderModalLayer(true);
+    });
+    optRow.appendChild(supToggleBtn);
+
+    if (rc.supersedesPickerOpen) {
+      const supBox = document.createElement("div");
+      supBox.className = "rule-inline-picker";
+      supBox.dataset.ui = "rule-supersedes-picker";
+      const missingSelectedIds = !rc.supersedesLoading
+        ? rc.supersedes.filter((id) => !rc.supersedesCandidates.some((c) => c.id === id))
+        : [];
+      if (rc.supersedesLoading) {
+        const loadingHint = document.createElement("div");
+        loadingHint.className = "rule-field-hint";
+        loadingHint.textContent = st("rulePreviewLoading");
+        supBox.appendChild(loadingHint);
+      } else if (rc.supersedesCandidates.length === 0 && missingSelectedIds.length === 0) {
+        const emptyHint = document.createElement("div");
+        emptyHint.className = "rule-field-hint";
+        emptyHint.textContent = st("ruleSupersedesEmpty");
+        supBox.appendChild(emptyHint);
+      } else {
+        const listEl = document.createElement("div");
+        listEl.className = "rule-inline-picker-list";
+        for (const staleId of missingSelectedIds) {
+          const optBtn = document.createElement("button");
+          optBtn.type = "button";
+          optBtn.className = "rule-inline-picker-option active";
+          optBtn.dataset.ui = "rule-supersedes-option";
+          optBtn.dataset.ruleId = staleId;
+          const tSpan = document.createElement("span");
+          tSpan.className = "rule-picker-ref";
+          tSpan.textContent = staleId;
+          const kSpan = document.createElement("span");
+          kSpan.className = "rule-picker-meta";
+          kSpan.textContent = st("ruleRejectCancelBtn");
+          optBtn.appendChild(tSpan);
+          optBtn.appendChild(kSpan);
+          optBtn.addEventListener("click", () => {
+            rc.supersedes = rc.supersedes.filter((id) => id !== staleId);
+            if (!hasClientReclassifyMismatch(rc)) {
+              rc.reclassify = false;
+            }
+            invalidateRulePreview(rc);
+            renderModalLayer(true);
+          });
+          listEl.appendChild(optBtn);
+        }
+        for (const cand of rc.supersedesCandidates) {
+          const picked = rc.supersedes.includes(cand.id);
+          const optBtn = document.createElement("button");
+          optBtn.type = "button";
+          optBtn.className = "rule-inline-picker-option" + (picked ? " active" : "");
+          optBtn.dataset.ui = "rule-supersedes-option";
+          optBtn.dataset.ruleId = cand.id;
+          const tSpan = document.createElement("span");
+          tSpan.className = "rule-picker-ref";
+          tSpan.textContent = cand.title;
+          const kSpan = document.createElement("span");
+          kSpan.className = "rule-picker-meta";
+          kSpan.textContent = isRuleSubtypeMeth(cand.subtype) ? st("ruleSubtypeMethodology") : st("ruleSubtypeBinding");
+          optBtn.appendChild(tSpan);
+          optBtn.appendChild(kSpan);
+          optBtn.addEventListener("click", () => {
+            if (picked) {
+              rc.supersedes = rc.supersedes.filter((id) => id !== cand.id);
+            } else {
+              rc.supersedes = [...rc.supersedes, cand.id];
+            }
+            if (!hasClientReclassifyMismatch(rc)) {
+              rc.reclassify = false;
+            }
+            invalidateRulePreview(rc);
+            renderModalLayer(true);
+          });
+          listEl.appendChild(optBtn);
+        }
+        supBox.appendChild(listEl);
+      }
+      optRow.appendChild(supBox);
+    }
+
+    // Optional approval note (verdictBody) — disabled & omitted for ALL cross-realm approvals
+    const crossRealmNeutral = isApproveTargetCrossRealmNeutral(rc);
+    const noteInp = document.createElement("input");
+    noteInp.type = "text";
+    noteInp.className = "rule-verdict-input";
+    noteInp.dataset.ui = "rule-verdict-body-input";
+    noteInp.placeholder = crossRealmNeutral ? st("ruleCrossRealmNeutralHint") : st("ruleApprovalNotePlaceholder");
+    noteInp.setAttribute("aria-label", st("ruleApprovalNoteLabel"));
+    noteInp.value = crossRealmNeutral ? "" : (rc.verdictBody || "");
+    noteInp.disabled = rc.phase === "committing" || crossRealmNeutral;
+    noteInp.addEventListener("input", () => {
+      if (isApproveTargetCrossRealmNeutral(rc)) return;
+      rc.verdictBody = noteInp.value;
+      handleLiveDraftMutation();
+    });
+    optRow.appendChild(noteInp);
+    if (crossRealmNeutral) {
+      const neutralHint = document.createElement("div");
+      neutralHint.className = "rule-field-hint";
+      neutralHint.dataset.ui = "rule-cross-realm-verdict-hint";
+      neutralHint.textContent = st("ruleCrossRealmNeutralHint");
+      optRow.appendChild(neutralHint);
+    }
+    body.appendChild(optRow);
+  }
+
+  // ---- Calm Inline Notice / Error Alerts ----
+  const alertSlot = document.createElement("div");
+  alertSlot.className = "rule-alert-slot";
+  if (rc.notice) {
+    const noticeBox = document.createElement("div");
+    noticeBox.className = "rule-warn-box";
+    noticeBox.dataset.ui = "rule-inline-notice";
+    noticeBox.setAttribute("role", "status");
+    noticeBox.appendChild(ICONS.alertTriangle(14));
+    const nSpan = document.createElement("span");
+    nSpan.textContent = rc.notice;
+    noticeBox.appendChild(nSpan);
+    alertSlot.appendChild(noticeBox);
+  }
+  if (rc.error) {
+    const alertBox = document.createElement("div");
+    alertBox.className = "composer-inline-alert" + (rc.error.kind === "secret" ? " is-secret" : "");
+    alertBox.setAttribute("role", "alert");
+    alertBox.dataset.ui = rc.error.kind === "secret" ? "composer-secret-warning" : "rule-inline-error";
+    alertBox.textContent = rc.error.text;
+    alertSlot.appendChild(alertBox);
+  }
+  body.appendChild(alertSlot);
+
+  // ---- Reclassify Gate (also shown pre-preview when approve-rule detected subtype mismatch) ----
+  const prePreviewReclassify =
+    !rc.preview &&
+    !rc.rejectOpen &&
+    (rc.reclassifyNeededFromServer || (isApprove && hasClientReclassifyMismatch(rc)));
+  if (prePreviewReclassify) {
+    const rcBox = document.createElement("div");
+    rcBox.className = "rule-warn-box is-reclassify";
+    rcBox.dataset.ui = "rule-reclassify-warning";
+    const rcHead = document.createElement("div");
+    rcHead.className = "rule-warn-line";
+    rcHead.appendChild(ICONS.alertTriangle(14));
+    const rcMsg = document.createElement("span");
+    rcMsg.textContent = st("ruleReclassifyWarning");
+    rcHead.appendChild(rcMsg);
+    rcBox.appendChild(rcHead);
+    const rcLbl = document.createElement("label");
+    rcLbl.className = "rule-reclassify-check";
+    const rcCb = document.createElement("input");
+    rcCb.type = "checkbox";
+    rcCb.dataset.ui = "rule-reclassify-confirm";
+    rcCb.checked = Boolean(rc.reclassify);
+    rcCb.addEventListener("change", () => {
+      rc.reclassify = rcCb.checked;
+      invalidateRulePreview(rc);
+      if (rc.reclassify) {
+        void runRulePreview();
+      } else {
+        renderModalLayer(true);
+      }
+    });
+    const rcTxt = document.createElement("span");
+    rcTxt.textContent = st("ruleReclassifyConfirmLabel");
+    rcLbl.appendChild(rcCb);
+    rcLbl.appendChild(rcTxt);
+    rcBox.appendChild(rcLbl);
+    body.appendChild(rcBox);
+  }
+
+  // ---- Server Preview & Raw Plain-Text Review Surface ----
+  const reviewSlot = document.createElement("div");
+  reviewSlot.className = "rule-review-slot";
+
+  const renderReviewSurfaceIntoSlot = () => {
+    clearEl(reviewSlot);
+    if (rc.rejectOpen) return;
+    if (rc.phase === "previewing") {
+      const loading = document.createElement("div");
+      loading.className = "rule-preview-loading";
+      loading.dataset.ui = "rule-preview-loading";
+      loading.setAttribute("role", "status");
+      loading.textContent = st("rulePreviewLoading");
+      reviewSlot.appendChild(loading);
+      return;
+    }
+    const pv = rc.preview;
+    if (!pv || (rc.phase !== "ready" && rc.phase !== "committing")) return;
+
+    const surface = document.createElement("div");
+    surface.className = "rule-review-surface";
+    surface.dataset.ui = "rule-review-surface";
+    surface.dataset.reviewReady = "true";
+
+    // 1. Canonical raw plain-text review (NEVER rendered Markdown HTML!)
+    const rawBox = document.createElement("div");
+    rawBox.className = "rule-review-raw";
+    rawBox.dataset.ui = "rule-review-raw";
+    const rawHead = document.createElement("div");
+    rawHead.className = "rule-review-raw-head";
+    rawHead.textContent = st("ruleReviewRawHeading");
+    rawBox.appendChild(rawHead);
+    const rawTitle = document.createElement("div");
+    rawTitle.className = "rule-review-raw-title";
+    rawTitle.dataset.ui = "rule-review-raw-title";
+    rawTitle.textContent = String(pv.title || "");
+    rawBox.appendChild(rawTitle);
+    const rawBody = document.createElement("pre");
+    rawBody.className = "rule-review-raw-body";
+    rawBody.dataset.ui = "rule-review-raw-body";
+    rawBody.textContent = String(pv.body || "");
+    rawBox.appendChild(rawBody);
+    surface.appendChild(rawBox);
+
+    // 2. Reclassification warning + required checkbox (ONLY when subtype changed!)
+    if (pv.reclassifyRequired === true) {
+      const rcBox = document.createElement("div");
+      rcBox.className = "rule-warn-box is-reclassify";
+      rcBox.dataset.ui = "rule-reclassify-warning";
+      const rcHead = document.createElement("div");
+      rcHead.className = "rule-warn-line";
+      rcHead.appendChild(ICONS.alertTriangle(14));
+      const rcMsg = document.createElement("span");
+      rcMsg.textContent = st("ruleReclassifyWarning");
+      rcHead.appendChild(rcMsg);
+      rcBox.appendChild(rcHead);
+
+      const rcLbl = document.createElement("label");
+      rcLbl.className = "rule-reclassify-check";
+      const rcCb = document.createElement("input");
+      rcCb.type = "checkbox";
+      rcCb.dataset.ui = "rule-reclassify-confirm";
+      rcCb.checked = Boolean(rc.reclassify && pv.reclassify);
+      rcCb.disabled = rc.phase === "committing";
+      rcCb.addEventListener("change", () => {
+        rc.reclassify = rcCb.checked;
+        invalidateRulePreview(rc);
+        void runRulePreview();
+      });
+      const rcTxt = document.createElement("span");
+      rcTxt.textContent = st("ruleReclassifyConfirmLabel");
+      rcLbl.appendChild(rcCb);
+      rcLbl.appendChild(rcTxt);
+      rcBox.appendChild(rcLbl);
+      surface.appendChild(rcBox);
+    }
+
+    // 3. Scope widening / binding diff (ONLY when changed!)
+    const bDiff = pv.bindingDiff || null;
+    if (bDiff && bDiff.scopeExpanded === true) {
+      const expBox = document.createElement("div");
+      expBox.className = "rule-warn-box";
+      expBox.dataset.ui = "rule-scope-expanded-warning";
+      expBox.appendChild(ICONS.alertTriangle(14));
+      const expTxt = document.createElement("span");
+      expTxt.textContent = st(
+        "ruleScopeExpandedNote",
+        pv.targetRealmPath || rc.targetRealmPath,
+        typeof pv.affectedDescendantCount === "number" ? pv.affectedDescendantCount : descendantCount,
+      );
+      expBox.appendChild(expTxt);
+      surface.appendChild(expBox);
+    } else if (bDiff && (bDiff.scopeNarrowed || bDiff.bindingsChanged)) {
+      const prevDesc = bDiff.previousMode === "realm"
+        ? st("ruleBindingScopeRealmShort")
+        : ([...(bDiff.previousObjectRefs || []), ...(bDiff.previousResourceTags || [])].join(", ") || st("ruleScopeBound"));
+      const nextDesc = bDiff.nextMode === "realm"
+        ? st("ruleBindingScopeRealmShort")
+        : ([...(bDiff.nextObjectRefs || []), ...(bDiff.nextResourceTags || [])].join(", ") || st("ruleScopeBound"));
+      const diffLine = document.createElement("div");
+      diffLine.className = "rule-diff-line";
+      diffLine.dataset.ui = "rule-binding-diff";
+      diffLine.textContent = st("ruleBindingDiffLine", prevDesc, nextDesc);
+      surface.appendChild(diffLine);
+    }
+
+    // 4. Dead rule warning (ONLY when present!)
+    if (pv.deadRuleWarning) {
+      const deadBox = document.createElement("div");
+      deadBox.className = "rule-warn-box";
+      deadBox.dataset.ui = "rule-dead-warning";
+      deadBox.appendChild(ICONS.alertTriangle(14));
+      const dTxt = document.createElement("span");
+      dTxt.textContent = String(pv.deadRuleWarning);
+      deadBox.appendChild(dTxt);
+      surface.appendChild(deadBox);
+    }
+
+    // 5. Hidden / deceptive content warnings (ONLY when non-empty!)
+    const hiddenWarns = Array.isArray(pv.hiddenContentWarnings) ? pv.hiddenContentWarnings : [];
+    if (hiddenWarns.length > 0) {
+      const hBox = document.createElement("div");
+      hBox.className = "rule-warn-box is-hidden-content";
+      hBox.dataset.ui = "rule-hidden-content-warning";
+      const hHead = document.createElement("div");
+      hHead.className = "rule-warn-line";
+      hHead.appendChild(ICONS.alertTriangle(14));
+      const hTitle = document.createElement("span");
+      hTitle.textContent = st("ruleHiddenContentHeading");
+      hHead.appendChild(hTitle);
+      hBox.appendChild(hHead);
+      const hList = document.createElement("ul");
+      hList.className = "rule-warn-list";
+      for (const hw of hiddenWarns) {
+        const li = document.createElement("li");
+        li.textContent = String(hw.message || hw.code || "");
+        hList.appendChild(li);
+      }
+      hBox.appendChild(hList);
+      surface.appendChild(hBox);
+    }
+
+    // 6. Budget & advisory warnings (SILENT when normal — zero green banners!)
+    const rawWarnings = [
+      ...(Array.isArray(pv.warnings) ? pv.warnings : []),
+      ...(Array.isArray(pv.budgetWarnings) ? pv.budgetWarnings : []),
+    ];
+    const filteredWarnings = [];
+    const seenWarn = new Set();
+    for (const w of rawWarnings) {
+      const s = String(w || "").trim();
+      if (!s) continue;
+      if (pv.deadRuleWarning && s === String(pv.deadRuleWarning).trim()) continue;
+      if (pv.reclassifyRequired && /reclassification required/i.test(s)) continue;
+      if (seenWarn.has(s)) continue;
+      seenWarn.add(s);
+      filteredWarnings.push(s);
+    }
+    if (filteredWarnings.length > 0) {
+      const wBox = document.createElement("div");
+      wBox.className = "rule-warn-box";
+      wBox.dataset.ui = "rule-budget-warning";
+      const wList = document.createElement("ul");
+      wList.className = "rule-warn-list";
+      for (const msg of filteredWarnings) {
+        const li = document.createElement("li");
+        li.textContent = msg;
+        wList.appendChild(li);
+      }
+      wBox.appendChild(wList);
+      surface.appendChild(wBox);
+    }
+
+    // 7. Quiet suggestion if methodology 4 sections detected while subtype is binding
+    if (!isRuleSubtypeMeth(pv.subtype) && isRuleSubtypeMeth(pv.suggestedSubtype)) {
+      const sugRow = document.createElement("div");
+      sugRow.className = "rule-diff-line";
+      const sugBtn = document.createElement("button");
+      sugBtn.type = "button";
+      sugBtn.className = "rule-inline-chip-btn";
+      sugBtn.dataset.ui = "rule-suggested-methodology-btn";
+      sugBtn.textContent = st("ruleSuggestedMethodology");
+      sugBtn.addEventListener("click", () => {
+        rc.subtype = RULE_SUBTYPE_METHODOLOGY;
+        invalidateRulePreview(rc);
+        void runRulePreview();
+      });
+      sugRow.appendChild(sugBtn);
+      surface.appendChild(sugRow);
+    }
+
+    reviewSlot.appendChild(surface);
+  };
+  renderReviewSurfaceIntoSlot();
+  body.appendChild(reviewSlot);
+
+  // ---- Inline Reject Area inside the SAME panel (approve-rule only, zero second modal!) ----
+  if (isApprove && rc.rejectOpen) {
+    const rejBox = document.createElement("div");
+    rejBox.className = "rule-reject-inline";
+    rejBox.dataset.ui = "rule-reject-inline";
+
+    const rejLbl = document.createElement("label");
+    rejLbl.className = "rule-field-mini-label";
+    rejLbl.setAttribute("for", "rule-reject-reason-input");
+    rejLbl.textContent = st("ruleRejectReasonLabel");
+    rejBox.appendChild(rejLbl);
+
+    const rejTa = document.createElement("textarea");
+    rejTa.id = "rule-reject-reason-input";
+    rejTa.className = "rule-reject-textarea";
+    rejTa.dataset.ui = "rule-reject-reason-input";
+    rejTa.placeholder = st("ruleRejectReasonPlaceholder");
+    rejTa.value = rc.rejectReason || "";
+    rejTa.disabled = rc.rejectPhase === "committing";
+    rejBox.appendChild(rejTa);
+
+    if (rc.rejectError) {
+      const rErr = document.createElement("div");
+      rErr.className = "composer-inline-alert";
+      rErr.setAttribute("role", "alert");
+      rErr.textContent = rc.rejectError;
+      rejBox.appendChild(rErr);
+    }
+
+    const rejPreviewSlot = document.createElement("div");
+    rejPreviewSlot.className = "rule-reject-preview-slot";
+    const renderRejectPreviewSlot = () => {
+      clearEl(rejPreviewSlot);
+      if (!rc.rejectPreview || (rc.rejectPhase !== "ready" && rc.rejectPhase !== "committing")) return;
+      const pre = document.createElement("pre");
+      pre.className = "rule-review-raw-body";
+      pre.dataset.ui = "rule-reject-raw-preview";
+      pre.textContent = String(rc.rejectPreview.reason || "");
+      rejPreviewSlot.appendChild(pre);
+      const rHidden = Array.isArray(rc.rejectPreview.hiddenContentWarnings) ? rc.rejectPreview.hiddenContentWarnings : [];
+      if (rHidden.length > 0) {
+        const hw = document.createElement("div");
+        hw.className = "rule-warn-box";
+        hw.textContent = rHidden.map((x) => x.message || x.code).join(" ");
+        rejPreviewSlot.appendChild(hw);
+      }
+    };
+    renderRejectPreviewSlot();
+    rejBox.appendChild(rejPreviewSlot);
+
+    const rejActions = document.createElement("div");
+    rejActions.className = "rule-reject-actions";
+    const cancelRejBtn = document.createElement("button");
+    cancelRejBtn.type = "button";
+    cancelRejBtn.className = "meru-btn";
+    cancelRejBtn.dataset.ui = "rule-reject-cancel-btn";
+    cancelRejBtn.disabled = rc.rejectPhase === "committing";
+    cancelRejBtn.textContent = st("ruleRejectCancelBtn");
+    cancelRejBtn.addEventListener("click", () => {
+      invalidateRuleRejectPreview(rc);
+      rc.rejectOpen = false;
+      renderModalLayer(true);
+    });
+    rejActions.appendChild(cancelRejBtn);
+
+    const rejActionSlot = document.createElement("span");
+    rejActionSlot.className = "rule-reject-cta-slot";
+    const renderRejectCta = () => {
+      clearEl(rejActionSlot);
+      const hasReason = Boolean(String(rc.rejectReason || "").trim());
+      if (rc.rejectPhase === "ready" || rc.rejectPhase === "committing") {
+        const confirmRejBtn = document.createElement("button");
+        confirmRejBtn.type = "button";
+        confirmRejBtn.className = "meru-btn rule-danger-btn";
+        confirmRejBtn.dataset.ui = "rule-reject-confirm-btn";
+        confirmRejBtn.disabled = rc.rejectPhase === "committing" || !rc.rejectPreview;
+        confirmRejBtn.textContent = rc.rejectPhase === "committing" ? st("ruleRejectCommitting") : st("ruleRejectConfirmBtn");
+        confirmRejBtn.addEventListener("click", () => { void commitRejectRuleFromPreview(); });
+        rejActionSlot.appendChild(confirmRejBtn);
+      } else {
+        const prevRejBtn = document.createElement("button");
+        prevRejBtn.type = "button";
+        prevRejBtn.className = "meru-btn primary";
+        prevRejBtn.dataset.ui = "rule-reject-preview-btn";
+        prevRejBtn.disabled = !hasReason || rc.rejectPhase === "previewing";
+        const rLbl = document.createElement("span");
+        rLbl.textContent = rc.rejectPhase === "previewing" ? st("ruleRejectPreviewing") : st("ruleRejectPreviewBtn");
+        prevRejBtn.appendChild(rLbl);
+        if (rc.rejectPhase !== "previewing") {
+          const rKbd = document.createElement("span");
+          rKbd.className = "composer-kbd";
+          rKbd.textContent = "⌘↵";
+          prevRejBtn.appendChild(rKbd);
+        }
+        prevRejBtn.addEventListener("click", () => { void runRejectRulePreview(); });
+        rejActionSlot.appendChild(prevRejBtn);
+      }
+    };
+    renderRejectCta();
+    rejActions.appendChild(rejActionSlot);
+    rejBox.appendChild(rejActions);
+
+    rejTa.addEventListener("input", () => {
+      rc.rejectReason = rejTa.value;
+      if (rc.rejectPreview || rc.rejectPhase !== "idle") {
+        invalidateRuleRejectPreview(rc);
+        renderRejectPreviewSlot();
+      }
+      renderRejectCta();
+    });
+
+    body.appendChild(rejBox);
+  }
+
+  panel.appendChild(body);
+
+  // ---- 3. Footer ----
+  const foot = document.createElement("div");
+  foot.className = "composer-footer";
+
+  const footLeft = document.createElement("div");
+  footLeft.className = "composer-footer-left";
+
+  if (isAdd) {
+    // 4th segment switcher (hides conclusion segments when !canWriteHere, e.g. root admin on sub-realm!)
+    const ruleKindSwitcher = document.createElement("div");
+    ruleKindSwitcher.className = "kind-switcher";
+    ruleKindSwitcher.dataset.ui = "composer-kind-switcher";
+    ruleKindSwitcher.dataset.segContext = "composer:write:" + String(rc.targetRealmPath || "/");
+    ruleKindSwitcher.setAttribute("role", "radiogroup");
+    ruleKindSwitcher.setAttribute("aria-label", st("composerKindLabel"));
+
+    const kindBtns = [];
+    const switchFromRuleMode = (nextKind) => {
+      if (nextKind === COMPOSER_RULE_SEGMENT) return;
+      if (!canWriteHere) return;
+      state.composerSessionSeq = (state.composerSessionSeq || 0) + 1;
+      state.writeTitle = rc.title;
+      state.writeBody = rc.body;
+      state.writeKind = nextKind;
+      state.writeTargetRealmPath = null;
+      state.writeSupersedes = [];
+      state.writeSupersedesMeta = null;
+      state.writeAbout = [];
+      invalidateRulePreview(rc);
+      state.ruleComposer = null;
+      state.composerOperation = "write";
+      renderModalLayer(true);
+    };
+    const wireRuleKindKeydown = (kb) => {
+      kb.addEventListener("keydown", (ev) => {
+        if (
+          ev.key !== "ArrowRight" &&
+          ev.key !== "ArrowDown" &&
+          ev.key !== "ArrowLeft" &&
+          ev.key !== "ArrowUp" &&
+          ev.key !== "Home" &&
+          ev.key !== "End"
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const eligible = kindBtns.filter((b) =>
+          typeof isSegButtonKeyboardEligible === "function"
+            ? isSegButtonKeyboardEligible(b)
+            : !b.disabled && !b.hidden,
+        );
+        const curIdx = eligible.indexOf(kb);
+        if (curIdx < 0 || eligible.length === 0) return;
+        let nextIdx = curIdx;
+        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") nextIdx = (curIdx + 1) % eligible.length;
+        else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") nextIdx = (curIdx - 1 + eligible.length) % eligible.length;
+        else if (ev.key === "Home") nextIdx = 0;
+        else if (ev.key === "End") nextIdx = eligible.length - 1;
+        const nextBtn = eligible[nextIdx];
+        if (!nextBtn || !nextBtn.dataset.kind) return;
+        if (typeof nextBtn.focus === "function") nextBtn.focus();
+        switchFromRuleMode(nextBtn.dataset.kind);
+      });
+    };
+
+    if (canWriteHere) {
+      for (const k of ["finding", "decision", "proposal"]) {
+        const km = kindMeta(k);
+        const kb = document.createElement("button");
+        kb.type = "button";
+        kb.className = "kind-switcher-btn";
+        kb.dataset.kind = k;
+        kb.setAttribute("role", "radio");
+        kb.setAttribute("aria-checked", "false");
+        kb.tabIndex = -1;
+        kb.appendChild(km.icon(14));
+        const lbl = document.createElement("span");
+        lbl.textContent = km.label;
+        kb.appendChild(lbl);
+        kb.addEventListener("click", () => switchFromRuleMode(k));
+        wireRuleKindKeydown(kb);
+        kindBtns.push(kb);
+        ruleKindSwitcher.appendChild(kb);
+      }
+      const divider = document.createElement("span");
+      divider.className = "kind-switcher-divider";
+      divider.setAttribute("aria-hidden", "true");
+      ruleKindSwitcher.appendChild(divider);
+    }
+
+    const rb = document.createElement("button");
+    rb.type = "button";
+    rb.className = "kind-switcher-btn active";
+    rb.dataset.kind = COMPOSER_RULE_SEGMENT;
+    rb.dataset.ui = "composer-kind-rule-btn";
+    rb.setAttribute("role", "radio");
+    rb.setAttribute("aria-checked", "true");
+    rb.tabIndex = 0;
+    rb.appendChild(ICONS.kindRule(14));
+    const rLbl = document.createElement("span");
+    rLbl.textContent = st("kindRule");
+    rb.appendChild(rLbl);
+    wireRuleKindKeydown(rb);
+    kindBtns.push(rb);
+    ruleKindSwitcher.appendChild(rb);
+
+    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(ruleKindSwitcher);
+    footLeft.appendChild(ruleKindSwitcher);
+  } else if (isApprove) {
+    const rejToggleBtn = document.createElement("button");
+    rejToggleBtn.type = "button";
+    rejToggleBtn.className = "meru-btn rule-reject-toggle-btn" + (rc.rejectOpen ? " active" : "");
+    rejToggleBtn.dataset.ui = "rule-reject-toggle-btn";
+    rejToggleBtn.disabled = rc.phase === "committing" || rc.rejectPhase === "committing";
+    rejToggleBtn.textContent = st("ruleRejectBtn");
+    rejToggleBtn.addEventListener("click", () => {
+      rc.rejectOpen = !rc.rejectOpen;
+      if (!rc.rejectOpen) {
+        invalidateRuleRejectPreview(rc);
+      }
+      renderModalLayer(true);
+      if (rc.rejectOpen) {
+        requestAnimationFrame(() => {
+          const inp = panel.querySelector('[data-ui="rule-reject-reason-input"]');
+          if (inp && typeof inp.focus === "function") inp.focus();
+        });
+      }
+    });
+    footLeft.appendChild(rejToggleBtn);
+  }
+
+  foot.appendChild(footLeft);
+
+  const footRight = document.createElement("div");
+  footRight.className = "composer-footer-right";
+
+  const renderFooterPrimaryAction = (check) => {
+    clearEl(footRight);
+    if (rc.rejectOpen) return;
+    const pv = rc.preview;
+    const snapshotMatches = Boolean(pv && rc.previewDraftSig === computeRuleDraftSignature(rc));
+    const isReadyOrCommitting = (rc.phase === "ready" || rc.phase === "committing") && snapshotMatches;
+
+    if (isReadyOrCommitting) {
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "meru-btn primary composer-submit-btn";
+      confirmBtn.dataset.ui = "rule-confirm-commit-btn";
+      const reclassifyBlocked = Boolean(pv.reclassifyRequired && !pv.reclassify);
+      const skeletonBlocked = Boolean(pv.methodologyEmptySkeleton || check.isEmptySkeleton);
+      confirmBtn.disabled =
+        rc.phase === "committing" ||
+        !check.canPreview ||
+        reclassifyBlocked ||
+        skeletonBlocked ||
+        !rc.previewFrozenRequest;
+      const lbl = document.createElement("span");
+      if (rc.phase === "committing") {
+        lbl.textContent = st("ruleCommittingBtn");
+      } else if (pv.bindingDiff?.scopeExpanded === true) {
+        lbl.textContent = st("ruleConfirmRealmWideBtn");
+      } else {
+        lbl.textContent = st("ruleConfirmBtn");
+      }
+      confirmBtn.appendChild(lbl);
+      confirmBtn.addEventListener("click", () => { void commitRuleFromPreview(); });
+      footRight.appendChild(confirmBtn);
+    } else {
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "meru-btn primary composer-submit-btn";
+      previewBtn.dataset.ui = "rule-preview-btn";
+      previewBtn.disabled = rc.phase === "previewing" || !check.canPreview;
+      const lbl = document.createElement("span");
+      lbl.textContent = rc.phase === "previewing" ? st("rulePreviewingBtn") : st("rulePreviewBtn");
+      previewBtn.appendChild(lbl);
+      if (rc.phase !== "previewing") {
+        const kbd = document.createElement("span");
+        kbd.className = "composer-kbd";
+        kbd.textContent = "⌘↵";
+        previewBtn.appendChild(kbd);
+      }
+      previewBtn.addEventListener("click", () => { void runRulePreview(); });
+      footRight.appendChild(previewBtn);
+    }
+  };
+
+  // ---- Live In-Place Counter / Methodology Helper / Invalidation Sync ----
+  const syncLiveRuleControls = () => {
+    const check = validateRuleComposerClient(rc);
+    const lim = check.limits;
+
+    titleCounterEl.textContent = check.titleCp + " / " + (check.titleWarn || check.titleOver ? lim.titleHard : lim.titleSoft);
+    titleCounterEl.className =
+      "rule-counter" + (check.titleOver ? " is-over" : (check.titleWarn ? " is-warn" : ""));
+
+    bodyCounterEl.textContent = check.bodyCp + " / " + (check.bodyWarn || check.bodyOver ? lim.bodyHard : lim.bodySoft);
+    bodyCounterEl.className =
+      "rule-counter" + (check.bodyOver ? " is-over" : (check.bodyWarn ? " is-warn" : ""));
+
+    clearEl(methHelperSlot);
+    if (isRuleSubtypeMeth(rc.subtype)) {
+      if (check.missingSections.length > 0 && String(rc.body || "").trim().length > 0) {
+        const fillBtn = document.createElement("button");
+        fillBtn.type = "button";
+        fillBtn.className = "rule-inline-chip-btn";
+        fillBtn.dataset.ui = "rule-fill-missing-sections-btn";
+        fillBtn.disabled = rc.phase === "committing";
+        fillBtn.textContent = st("ruleFillMissingSections");
+        fillBtn.addEventListener("click", () => {
+          const { nextBody, cursorOffset } = appendMissingMethodologySections(
+            rc.body,
+            check.missingSections,
+            state.lang,
+          );
+          rc.body = nextBody;
+          bodyTa.value = nextBody;
+          handleLiveDraftMutation();
+          bodyTa.focus();
+          if (typeof bodyTa.setSelectionRange === "function") {
+            try { bodyTa.setSelectionRange(cursorOffset, cursorOffset); } catch {}
+          }
+        });
+        methHelperSlot.appendChild(fillBtn);
+      } else if (check.isEmptySkeleton) {
+        const skHint = document.createElement("span");
+        skHint.className = "rule-field-hint";
+        skHint.dataset.ui = "rule-empty-skeleton-hint";
+        skHint.textContent = st("ruleEmptySkeletonHint");
+        methHelperSlot.appendChild(skHint);
+      }
+    }
+
+    renderFooterPrimaryAction(check);
+  };
+
+  const handleLiveDraftMutation = () => {
+    if (rc.preview || rc.phase !== "editing" || rc.error || rc.notice) {
+      invalidateRulePreview(rc);
+      renderReviewSurfaceIntoSlot();
+      clearEl(alertSlot);
+    }
+    syncLiveRuleControls();
+  };
+
+  titleInp.addEventListener("input", () => {
+    rc.title = titleInp.value;
+    handleLiveDraftMutation();
+  });
+  bodyTa.addEventListener("input", () => {
+    rc.body = bodyTa.value;
+    handleLiveDraftMutation();
+  });
+
+  syncLiveRuleControls();
+  foot.appendChild(footRight);
+  panel.appendChild(foot);
+
+  // ⌘/Ctrl + Enter in editing state triggers Preview ONLY (NEVER blind-commits! Respects IME!)
+  panel.addEventListener("keydown", (ev) => {
+    if (isImeComposingEvent(ev)) return;
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      if (rc.rejectOpen) {
+        if (
+          isApprove &&
+          rc.rejectPhase === "idle" &&
+          Boolean(String(rc.rejectReason || "").trim())
+        ) {
+          void runRejectRulePreview();
+        }
+      } else if (rc.phase === "editing") {
+        void runRulePreview();
+      }
+    }
+  });
 }
 
 function renderModal() {
@@ -23830,221 +26856,282 @@ function renderModal() {
     panel.appendChild(footer);
   } else if (state.modal === "write") {
     panel.dataset.ui = "composer-modal";
-    const composerRealm = state.writeTargetRealmPath || state.activeRealmPath;
-    const isResolvingProposal = Array.isArray(state.writeSupersedes) && state.writeSupersedes.length > 0;
+    if (
+      typeof isRuleComposerOperation === "function" &&
+      isRuleComposerOperation(state.composerOperation) &&
+      state.ruleComposer &&
+      typeof renderRuleComposerModal === "function"
+    ) {
+      panel.classList.add("is-rule-mode");
+      renderRuleComposerModal(panel);
+    } else {
+      const composerRealm = state.writeTargetRealmPath || state.activeRealmPath;
+      const isResolvingProposal = Array.isArray(state.writeSupersedes) && state.writeSupersedes.length > 0;
+      const canWriteHere = typeof isPulseRealmWritable === "function" ? isPulseRealmWritable(composerRealm) : true;
+      const canGovernHere = !isResolvingProposal && typeof canGovernRulesInRealm === "function" && canGovernRulesInRealm(composerRealm);
 
-    const head = document.createElement("div");
-    head.className = "composer-header";
-    const ctx = document.createElement("span");
-    ctx.className = "composer-context";
-    ctx.textContent = st("composerTitle", composerRealm);
-    head.appendChild(ctx);
-    head.appendChild(makeIconBtn(ICONS.close(), st("composerClose"), () => {
-      // Keep draft intact when dismissing
-      closeModal();
-    }));
-    panel.appendChild(head);
+      const head = document.createElement("div");
+      head.className = "composer-header";
+      const ctx = document.createElement("span");
+      ctx.className = "composer-context";
+      ctx.dataset.ui = "composer-context";
+      ctx.textContent = st("composerTitle", composerRealm);
+      head.appendChild(ctx);
+      const closeBtn = makeIconBtn(ICONS.close(), st("composerClose"), () => {
+        // Keep draft intact when dismissing
+        closeModal();
+      });
+      closeBtn.dataset.ui = "composer-close-btn";
+      head.appendChild(closeBtn);
+      panel.appendChild(head);
 
-    const body = document.createElement("div");
-    body.className = "composer-body";
+      const body = document.createElement("div");
+      body.className = "composer-body";
 
-    if (isResolvingProposal) {
-      const supBar = document.createElement("div");
-      supBar.className = "composer-supersedes-bar";
-      supBar.dataset.ui = "composer-supersedes-context";
+      if (isResolvingProposal) {
+        const supBar = document.createElement("div");
+        supBar.className = "composer-supersedes-bar";
+        supBar.dataset.ui = "composer-supersedes-context";
 
-      const supText = document.createElement("span");
-      supText.className = "composer-supersedes-text";
-      const supId = state.writeSupersedes[0];
-      const supTitle = state.writeSupersedesMeta?.title || "";
-      const supMain = document.createElement("span");
-      supMain.textContent = st("composerSupersedesLabel", supTitle, supId);
-      supText.appendChild(supMain);
+        const supText = document.createElement("span");
+        supText.className = "composer-supersedes-text";
+        const supId = state.writeSupersedes[0];
+        const supTitle = state.writeSupersedesMeta?.title || "";
+        const supMain = document.createElement("span");
+        supMain.textContent = st("composerSupersedesLabel", supTitle, supId);
+        supText.appendChild(supMain);
 
-      if (Array.isArray(state.writeAbout) && state.writeAbout.length > 0) {
-        const aboutSpan = document.createElement("span");
-        aboutSpan.className = "composer-supersedes-about";
-        aboutSpan.dataset.ui = "composer-supersedes-about";
-        aboutSpan.textContent = st("composerLinkedAboutLabel", state.writeAbout);
-        supText.appendChild(aboutSpan);
+        if (Array.isArray(state.writeAbout) && state.writeAbout.length > 0) {
+          const aboutSpan = document.createElement("span");
+          aboutSpan.className = "composer-supersedes-about";
+          aboutSpan.dataset.ui = "composer-supersedes-about";
+          aboutSpan.textContent = st("composerLinkedAboutLabel", state.writeAbout);
+          supText.appendChild(aboutSpan);
+        }
+        supBar.appendChild(supText);
+
+        const clearSupBtn = makeIconBtn(
+          ICONS.close(),
+          st("composerClearSupersedes"),
+          () => {
+            state.writeSupersedes = [];
+            state.writeSupersedesMeta = null;
+            state.writeAbout = [];
+            state.writeTargetRealmPath = null;
+            state.composerOperation = "write";
+            renderModalLayer(true);
+          },
+          "composer-supersedes-clear",
+        );
+        clearSupBtn.dataset.ui = "composer-clear-supersedes";
+        supBar.appendChild(clearSupBtn);
+        body.appendChild(supBar);
       }
-      supBar.appendChild(supText);
 
-      const clearSupBtn = makeIconBtn(
-        ICONS.close(),
-        st("composerClearSupersedes"),
-        () => {
-          state.writeSupersedes = [];
-          state.writeSupersedesMeta = null;
-          state.writeAbout = [];
-          state.writeTargetRealmPath = null;
+      const titleInp = document.createElement("input");
+      titleInp.id = "composer-title-input";
+      titleInp.type = "text";
+      titleInp.className = "composer-title-input";
+      titleInp.dataset.ui = "composer-title-input";
+      titleInp.placeholder = composerTitlePlaceholderForKind(state.writeKind);
+      titleInp.value = state.writeTitle;
+      titleInp.autocomplete = "off";
+      titleInp.addEventListener("input", () => {
+        state.writeTitle = titleInp.value;
+        if (state.writeError) {
+          state.writeError = null;
+          const alertEl = panel.querySelector(".composer-inline-alert");
+          if (alertEl) alertEl.remove();
+        }
+      });
+      body.appendChild(titleInp);
+
+      const bodyTa = document.createElement("textarea");
+      bodyTa.id = "composer-body-textarea";
+      bodyTa.className = "composer-body-textarea";
+      bodyTa.dataset.ui = "composer-body-textarea";
+      bodyTa.placeholder = st("composerBodyPlaceholder");
+      bodyTa.value = state.writeBody;
+      bodyTa.addEventListener("input", () => {
+        state.writeBody = bodyTa.value;
+        if (state.writeError) {
+          state.writeError = null;
+          const alertEl = panel.querySelector(".composer-inline-alert");
+          if (alertEl) alertEl.remove();
+        }
+      });
+      body.appendChild(bodyTa);
+
+      if (state.writeError) {
+        const alertBox = document.createElement("div");
+        alertBox.className = "composer-inline-alert" + (state.writeError.kind === "secret" ? " is-secret" : "");
+        alertBox.setAttribute("role", "alert");
+        if (state.writeError.kind === "secret") {
+          alertBox.dataset.ui = "composer-secret-warning";
+        }
+        alertBox.textContent = state.writeError.text;
+        body.appendChild(alertBox);
+      }
+
+      panel.appendChild(body);
+
+      const foot = document.createElement("div");
+      foot.className = "composer-footer";
+
+      const kindSwitcher = document.createElement("div");
+      kindSwitcher.className = "kind-switcher";
+      kindSwitcher.dataset.ui = "composer-kind-switcher";
+      const composerSupKey = isResolvingProposal ? state.writeSupersedes.join(",") : "";
+      kindSwitcher.dataset.segContext =
+        (isResolvingProposal ? `composer:resolve:${composerSupKey}` : "composer:write") +
+        ":" +
+        String(composerRealm || "/");
+      kindSwitcher.setAttribute("role", "radiogroup");
+      kindSwitcher.setAttribute("aria-label", st("composerKindLabel"));
+
+      const showConclusions = typeof canWriteHere === "boolean" ? canWriteHere : true;
+      const showRuleSeg = typeof canGovernHere === "boolean" ? canGovernHere : false;
+      const ruleSegKey = typeof COMPOSER_RULE_SEGMENT === "string" ? COMPOSER_RULE_SEGMENT : "add-rule";
+      const kindOptions = isResolvingProposal
+        ? ["decision", "finding"]
+        : (showConclusions ? ["finding", "decision", "proposal"] : []);
+      if (isResolvingProposal && !kindOptions.includes(state.writeKind)) {
+        state.writeKind = "decision";
+      }
+      const kindBtns = [];
+      const applyKindSelection = (nextKind) => {
+        if (nextKind === ruleSegKey) {
+          if (!showRuleSeg) return;
+          state.composerSessionSeq = (state.composerSessionSeq || 0) + 1;
+          state.composerOperation = "add-rule";
+          state.ruleComposer = createInitialRuleComposerState({
+            operation: "add-rule",
+            realmPath: composerRealm,
+            title: state.writeTitle,
+            body: state.writeBody,
+          });
           renderModalLayer(true);
-        },
-        "composer-supersedes-clear",
-      );
-      clearSupBtn.dataset.ui = "composer-clear-supersedes";
-      supBar.appendChild(clearSupBtn);
-      body.appendChild(supBar);
-    }
-
-    const titleInp = document.createElement("input");
-    titleInp.id = "composer-title-input";
-    titleInp.type = "text";
-    titleInp.className = "composer-title-input";
-    titleInp.dataset.ui = "composer-title-input";
-    titleInp.placeholder = composerTitlePlaceholderForKind(state.writeKind);
-    titleInp.value = state.writeTitle;
-    titleInp.autocomplete = "off";
-    titleInp.addEventListener("input", () => {
-      state.writeTitle = titleInp.value;
-      if (state.writeError) {
-        state.writeError = null;
-        const alertEl = panel.querySelector(".composer-inline-alert");
-        if (alertEl) alertEl.remove();
-      }
-    });
-    body.appendChild(titleInp);
-
-    const bodyTa = document.createElement("textarea");
-    bodyTa.id = "composer-body-textarea";
-    bodyTa.className = "composer-body-textarea";
-    bodyTa.dataset.ui = "composer-body-textarea";
-    bodyTa.placeholder = st("composerBodyPlaceholder");
-    bodyTa.value = state.writeBody;
-    bodyTa.addEventListener("input", () => {
-      state.writeBody = bodyTa.value;
-      if (state.writeError) {
-        state.writeError = null;
-        const alertEl = panel.querySelector(".composer-inline-alert");
-        if (alertEl) alertEl.remove();
-      }
-    });
-    body.appendChild(bodyTa);
-
-    if (state.writeError) {
-      const alertBox = document.createElement("div");
-      alertBox.className = "composer-inline-alert" + (state.writeError.kind === "secret" ? " is-secret" : "");
-      alertBox.setAttribute("role", "alert");
-      if (state.writeError.kind === "secret") {
-        alertBox.dataset.ui = "composer-secret-warning";
-      }
-      alertBox.textContent = state.writeError.text;
-      body.appendChild(alertBox);
-    }
-
-    panel.appendChild(body);
-
-    const foot = document.createElement("div");
-    foot.className = "composer-footer";
-
-    // Quiet 3-way certainty-family icon segmented selector (zero native OS <select>)
-    const kindSwitcher = document.createElement("div");
-    kindSwitcher.className = "kind-switcher";
-    kindSwitcher.dataset.ui = "composer-kind-switcher";
-    const composerSupKey = isResolvingProposal ? state.writeSupersedes.join(",") : "";
-    kindSwitcher.dataset.segContext =
-      (isResolvingProposal ? `composer:resolve:${composerSupKey}` : "composer:write") +
-      ":" +
-      String(composerRealm || "/");
-    kindSwitcher.setAttribute("role", "radiogroup");
-    kindSwitcher.setAttribute("aria-label", st("composerKindLabel"));
-
-    const kindOptions = isResolvingProposal
-      ? ["decision", "finding"]
-      : ["finding", "decision", "proposal"];
-    if (isResolvingProposal && !kindOptions.includes(state.writeKind)) {
-      state.writeKind = "decision";
-    }
-    const kindBtns = [];
-    const applyKindSelection = (nextKind) => {
-      state.writeKind = nextKind;
-      titleInp.placeholder = composerTitlePlaceholderForKind(nextKind);
-      for (const kb of kindBtns) {
-        const active = kb.dataset.kind === nextKind;
-        kb.classList.toggle("active", active);
-        kb.setAttribute("aria-checked", String(active));
-        kb.tabIndex = active ? 0 : -1;
-      }
-      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
-    };
-
-    kindOptions.forEach((k) => {
-      const km = kindMeta(k);
-      const kb = document.createElement("button");
-      kb.type = "button";
-      const isAct = state.writeKind === k;
-      kb.className = "kind-switcher-btn" + (isAct ? " active" : "");
-      kb.dataset.kind = k;
-      kb.setAttribute("role", "radio");
-      kb.setAttribute("aria-checked", String(isAct));
-      kb.tabIndex = isAct ? 0 : -1;
-      kb.appendChild(km.icon(14));
-      const lbl = document.createElement("span");
-      lbl.textContent = km.label;
-      kb.appendChild(lbl);
-      kb.addEventListener("click", () => applyKindSelection(k));
-      kb.addEventListener("keydown", (ev) => {
-        if (
-          ev.key !== "ArrowRight" &&
-          ev.key !== "ArrowDown" &&
-          ev.key !== "ArrowLeft" &&
-          ev.key !== "ArrowUp" &&
-          ev.key !== "Home" &&
-          ev.key !== "End"
-        ) {
           return;
         }
-        ev.preventDefault();
-        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
-        const eligible = kindBtns.filter((b) =>
-          typeof isSegButtonKeyboardEligible === "function"
-            ? isSegButtonKeyboardEligible(b)
-            : !b.disabled && !b.hidden,
-        );
-        const curIdx = eligible.indexOf(kb);
-        if (curIdx < 0 || eligible.length === 0) return;
-        let nextIdx = curIdx;
-        if (ev.key === "ArrowRight" || ev.key === "ArrowDown") nextIdx = (curIdx + 1) % eligible.length;
-        else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") nextIdx = (curIdx - 1 + eligible.length) % eligible.length;
-        else if (ev.key === "Home") nextIdx = 0;
-        else if (ev.key === "End") nextIdx = eligible.length - 1;
-        const nextBtn = eligible[nextIdx];
-        if (!nextBtn || !nextBtn.dataset.kind) return;
-        if (typeof nextBtn.focus === "function") nextBtn.focus();
-        applyKindSelection(nextBtn.dataset.kind);
+        state.writeKind = nextKind;
+        titleInp.placeholder = composerTitlePlaceholderForKind(nextKind);
+        for (const kb of kindBtns) {
+          const active = kb.dataset.kind === nextKind;
+          kb.classList.toggle("active", active);
+          kb.setAttribute("aria-checked", String(active));
+          kb.tabIndex = active ? 0 : -1;
+        }
+        if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
+      };
+
+      const wireKindBtnKeydown = (kb) => {
+        kb.addEventListener("keydown", (ev) => {
+          if (
+            ev.key !== "ArrowRight" &&
+            ev.key !== "ArrowDown" &&
+            ev.key !== "ArrowLeft" &&
+            ev.key !== "ArrowUp" &&
+            ev.key !== "Home" &&
+            ev.key !== "End"
+          ) {
+            return;
+          }
+          ev.preventDefault();
+          if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+          const eligible = kindBtns.filter((b) =>
+            typeof isSegButtonKeyboardEligible === "function"
+              ? isSegButtonKeyboardEligible(b)
+              : !b.disabled && !b.hidden,
+          );
+          const curIdx = eligible.indexOf(kb);
+          if (curIdx < 0 || eligible.length === 0) return;
+          let nextIdx = curIdx;
+          if (ev.key === "ArrowRight" || ev.key === "ArrowDown") nextIdx = (curIdx + 1) % eligible.length;
+          else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") nextIdx = (curIdx - 1 + eligible.length) % eligible.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = eligible.length - 1;
+          const nextBtn = eligible[nextIdx];
+          if (!nextBtn || !nextBtn.dataset.kind) return;
+          if (typeof nextBtn.focus === "function") nextBtn.focus();
+          applyKindSelection(nextBtn.dataset.kind);
+        });
+      };
+
+      kindOptions.forEach((k) => {
+        const km = kindMeta(k);
+        const kb = document.createElement("button");
+        kb.type = "button";
+        const isAct = state.writeKind === k;
+        kb.className = "kind-switcher-btn" + (isAct ? " active" : "");
+        kb.dataset.kind = k;
+        kb.setAttribute("role", "radio");
+        kb.setAttribute("aria-checked", String(isAct));
+        kb.tabIndex = isAct ? 0 : -1;
+        kb.appendChild(km.icon(14));
+        const lbl = document.createElement("span");
+        lbl.textContent = km.label;
+        kb.appendChild(lbl);
+        kb.addEventListener("click", () => applyKindSelection(k));
+        wireKindBtnKeydown(kb);
+        kindBtns.push(kb);
+        kindSwitcher.appendChild(kb);
       });
-      kindBtns.push(kb);
-      kindSwitcher.appendChild(kb);
-    });
-    if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
-    foot.appendChild(kindSwitcher);
 
-    const saveBtn = document.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.className = "meru-btn primary composer-submit-btn";
-    saveBtn.dataset.ui = "composer-submit";
-    saveBtn.disabled = state.writeSubmitting;
-    const saveText = document.createElement("span");
-    saveText.textContent = state.writeSubmitting ? st("composerSaving") : st("composerSave");
-    saveBtn.appendChild(saveText);
-    if (!state.writeSubmitting) {
-      const kbd = document.createElement("span");
-      kbd.className = "composer-kbd";
-      kbd.textContent = "⌘↵";
-      saveBtn.appendChild(kbd);
-    }
-    saveBtn.addEventListener("click", () => { void submitComposer(); });
-    foot.appendChild(saveBtn);
-
-    panel.appendChild(foot);
-
-    panel.addEventListener("keydown", (ev) => {
-      if (isImeComposingEvent(ev)) return;
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-        ev.preventDefault();
-        void submitComposer();
+      if (showRuleSeg) {
+        if (kindOptions.length > 0) {
+          const divider = document.createElement("span");
+          divider.className = "kind-switcher-divider";
+          divider.setAttribute("aria-hidden", "true");
+          kindSwitcher.appendChild(divider);
+        }
+        const rb = document.createElement("button");
+        rb.type = "button";
+        rb.className = "kind-switcher-btn";
+        rb.dataset.kind = ruleSegKey;
+        rb.dataset.ui = "composer-kind-rule-btn";
+        rb.setAttribute("role", "radio");
+        rb.setAttribute("aria-checked", "false");
+        rb.tabIndex = -1;
+        rb.appendChild(ICONS.kindRule(14));
+        const rLbl = document.createElement("span");
+        rLbl.textContent = st("kindRule");
+        rb.appendChild(rLbl);
+        rb.addEventListener("click", () => applyKindSelection(ruleSegKey));
+        wireKindBtnKeydown(rb);
+        kindBtns.push(rb);
+        kindSwitcher.appendChild(rb);
       }
-    });
+
+      if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
+      foot.appendChild(kindSwitcher);
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "meru-btn primary composer-submit-btn";
+      saveBtn.dataset.ui = "composer-submit";
+      saveBtn.disabled = state.writeSubmitting;
+      const saveText = document.createElement("span");
+      saveText.textContent = state.writeSubmitting ? st("composerSaving") : st("composerSave");
+      saveBtn.appendChild(saveText);
+      if (!state.writeSubmitting) {
+        const kbd = document.createElement("span");
+        kbd.className = "composer-kbd";
+        kbd.textContent = "⌘↵";
+        saveBtn.appendChild(kbd);
+      }
+      saveBtn.addEventListener("click", () => { void submitComposer(); });
+      foot.appendChild(saveBtn);
+
+      panel.appendChild(foot);
+
+      panel.addEventListener("keydown", (ev) => {
+        if (isImeComposingEvent(ev)) return;
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+          ev.preventDefault();
+          void submitComposer();
+        }
+      });
+    }
   } else if (state.modal === "create-object") {
     panel.dataset.ui = "create-object-modal";
     panel.classList.add("create-object-modal");

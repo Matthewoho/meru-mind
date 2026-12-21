@@ -1,3 +1,4 @@
+import { isInternalIdempotentReplay } from "../engine/ledger.js";
 import { resolveVisibleRealm } from "../engine/objects.js";
 import { parseRefSyntax, resolveUnifiedObjectRead } from "../engine/refs.js";
 import { createVisibilityHelpers } from "../engine/visibility.js";
@@ -588,8 +589,18 @@ export function withLivePulse(
 
     getEntryChain: (entryId) => inner.getEntryChain(entryId),
 
-    async addRule(params) {
+    addRule: (async (params: Parameters<MindSurface["addRule"]>[0]) => {
       const out = await inner.addRule(params);
+      if ("preview" in out) {
+        return out;
+      }
+      if (params.mode === "preview") {
+        return out;
+      }
+      if (isInternalIdempotentReplay(out)) {
+        safeObserve();
+        return out;
+      }
       const safe = isPublicOrInternal(out.sensitivity);
       const ruleKeys = safe
         ? collectSafeEntryPulseKeys(out, params.about)
@@ -603,11 +614,14 @@ export function withLivePulse(
         targetRef: safe ? out.id : undefined,
       });
       return out;
-    },
+    }) as MindSurface["addRule"],
 
     async approveRule(params) {
       const out = await inner.approveRule(params);
-      if (out.preview || out.replayed) {
+      if (params.mode === "preview" || out.preview) {
+        return out;
+      }
+      if (out.replayed) {
         safeObserve();
         return out;
       }
@@ -624,8 +638,14 @@ export function withLivePulse(
       return out;
     },
 
-    async rejectRule(params) {
+    rejectRule: (async (params: Parameters<MindSurface["rejectRule"]>[0]) => {
       const out = await inner.rejectRule(params);
+      if ("preview" in out) {
+        return out;
+      }
+      if (params.mode === "preview") {
+        return out;
+      }
       if (out.replayed) {
         safeObserve();
         return out;
@@ -641,7 +661,7 @@ export function withLivePulse(
         targetRef: safe ? out.closure.id : undefined,
       });
       return out;
-    },
+    }) as MindSurface["rejectRule"],
 
     async redact(params) {
       let priorRecord: { orgId: string; title: string } | null = null;
