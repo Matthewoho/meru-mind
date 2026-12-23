@@ -670,6 +670,7 @@ describe("v0.6.0 Standard OIDC SSO, Single-Use Invites, Self-Issued Device-Code 
       actor: { id: "founder", kind: "human" },
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Founder decision",
       payload: { body: "Written locally before OIDC existed." },
     });

@@ -122,6 +122,7 @@ describe("v0.8.2 C5 — Server Cookie Focus Guard, Studio Heartbeat 403 Fix & Mi
     const rootWrite = await admin.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When governing root-portal access across org realms",
       title: "Root org portal decision",
       body: "Root owned entry.",
       about: ["service:root-portal"],

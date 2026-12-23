@@ -142,6 +142,7 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
       actor: humanAlice,
       viewerRealmId: C1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Secret payroll formula ${siblingCanary} slow response latency`,
     });
     const c1Sea = await engine.ledger.captureSeabed({
@@ -161,6 +162,7 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
       actor: humanAlice,
       viewerRealmId: C2.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Reduce p99 tail delay in API gateway ${selfCanary}`,
     });
     await engine.ledger.writeDriveFile({
@@ -173,6 +175,7 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
       actor: humanAlice,
       viewerRealmId: otherOrgRoot.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Other org decision ${otherOrgCanary}`,
     });
 
@@ -294,7 +297,8 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
       }),
     ).rejects.toThrow(MindError);
 
-    // 9. Parent B2 sees C2 ledger by default, NOT C2 seabed until explicit includeDescendantSeabed=true
+    // 9. v0.10.0: Parent B2 discovers active non-archived C2 seabed on default text search,
+    //    excludes C2 seabed when includeDescendantSeabed=false, and NEVER sees sibling C1 seabed
     const c2Chat = await engine.ledger.captureSeabed({
       actor: agentWorker,
       viewerRealmId: C2.id,
@@ -307,7 +311,15 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
       viewerRealmId: B2.id,
       query: "CHILD_CHAT_ONLY_881",
     });
-    expect(b2Default.items).toHaveLength(0);
+    expect(b2Default.items.some((i) => i.id === c2Chat.id)).toBe(true);
+
+    const b2NoDive = await engine.sea.recall({
+      actor: humanAlice,
+      viewerRealmId: B2.id,
+      query: "CHILD_CHAT_ONLY_881",
+      includeDescendantSeabed: false,
+    });
+    expect(b2NoDive.items).toHaveLength(0);
 
     const b2Dive = await engine.sea.recall({
       actor: humanAlice,
@@ -333,6 +345,7 @@ describe("MindRealm visibility & MindSea 4-stage hybrid recall", () => {
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `决策 ${i}: 接入 PostgreSQL 数据库连接池`,
       });
     }

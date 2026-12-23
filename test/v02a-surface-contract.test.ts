@@ -261,6 +261,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       actor: humanAlice,
       viewerRealmId: c1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Billing idempotency policy",
       payload: buildWriteRecordPayload("Always enforce idempotency keys."),
       objectIds: [objC1.id],
@@ -290,6 +291,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       actor: humanAlice,
       viewerRealmId: b1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "HIDDEN_B1_SECRET_DECISION",
       payload: buildWriteRecordPayload("TOP_SECRET_B1_PAYLOAD"),
     });
@@ -321,7 +323,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       next: string;
     };
     expect(whoamiBefore.bound.realmPath).toBe("/team-b2/app-c2");
-    expect(whoamiBefore.schemaVersion).toBe(18);
+    expect(whoamiBefore.schemaVersion).toBe(19);
     expect(whoamiBefore.next).toBe("meru-mind tree /team-b2/app-c2");
     // Visible realms for C2: root `/`, `/team-b2`, `/team-b2/app-c2`, `@mounted/shared-c1` = 4 (excludes hidden B1!)
     expect(whoamiBefore.corpus.realms).toBe(4);
@@ -544,6 +546,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       actor: agentBot,
       viewerRealmId: ops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Payments retry policy",
       payload: buildWriteRecordPayload("3 retries with exponential backoff."),
       objectIds: [objPay.id],
@@ -872,6 +875,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When selecting primary relational database for services",
       title: "Use PostgreSQL",
       body: "Selected PG 16 for primary store.",
       now: t0,
@@ -886,6 +890,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When selecting primary relational database for services",
       title: "Use PostgreSQL",
       body: "Selected PG 16 for primary store.",
       now: tSameMin,
@@ -903,6 +908,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When selecting primary relational database for services",
       title: "Use PostgreSQL",
       body: "Selected PG 16 for primary store.",
       sensitivity: "confidential",
@@ -922,6 +928,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When running single-node local persistence",
       title: "Use SQLite instead",
       body: "Switched to SQLite.",
       supersedes: [w1.id],
@@ -939,6 +946,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When selecting primary relational database for services",
       title: "Use PostgreSQL",
       body: "Selected PG 16 for primary store.",
       now: tSameMin,
@@ -1204,7 +1212,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
     });
     engines.push(upgraded);
     expect(upgraded.db.listSchemaMigrations().map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ]);
 
     // Attempt to re-write identical record via CLI `write` -> MUST be blocked with wire `forbidden`!
@@ -1307,6 +1315,8 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       "/a",
       "--kind",
       "decision",
+      "--when",
+      "When evaluating realm /a baseline",
       "--title",
       "Initial",
       "--body",
@@ -1405,6 +1415,8 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
         "/a",
         "--kind",
         "decision",
+        "--when",
+        "When evaluating realm /a baseline",
         "--title",
         "Different title",
         "--body",
@@ -1423,6 +1435,8 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       "/a",
       "--kind",
       "decision",
+      "--when",
+      "When evaluating realm /a v2 baseline",
       "--title",
       "V2",
       "--body",
@@ -1438,6 +1452,8 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
         "/a",
         "--kind",
         "decision",
+        "--when",
+        "When evaluating realm /a v3 baseline",
         "--title",
         "V3 conflict",
         "--body",

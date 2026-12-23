@@ -119,7 +119,46 @@ const EN_STOPWORDS = new Set([
   "me",
   "a",
   "an",
+  "how",
+  "why",
+  "when",
+  "where",
+  "who",
+  "which",
+  "can",
+  "could",
+  "should",
+  "would",
+  "may",
+  "do",
+  "does",
+  "did",
+  "was",
+  "were",
+  "be",
+  "been",
+  "being",
+  "i",
+  "we",
+  "you",
+  "my",
+  "our",
+  "this",
+  "that",
+  "it",
+  "its",
 ]);
+
+/** Unambiguous CJK question modal patterns stripped BEFORE bigram generation (longest-first; never strips standalone negations like 不能/不要). */
+const CJK_QUESTION_MODALS: readonly string[] = [
+  "可不可以",
+  "能不能",
+  "要不要",
+  "是不是",
+  "行不行",
+  "有没有",
+  "是否",
+];
 
 /** Standalone length-1 CJK particles dropped ONLY when separated and >=1 concrete concept remains */
 const CJK_STANDALONE_PARTICLES = new Set([
@@ -189,6 +228,8 @@ export interface SearchConcept {
   ftsPhrase: string;
   /** Retained terms for matching (2-char bigrams for CJK len>=3, [raw] for len 1-2 or non-CJK) */
   terms: string[];
+  /** Present on CJK concepts: intact non-filler character runs (after stopword/modal masking) used for coherence & absent-span detection. */
+  cjkRuns?: string[];
   /** Optional branch-and-bound pre-filter needles (e.g. longest subtoken for multi-word snake_case concepts) */
   prefilterTerms?: string[];
   /** Boundary-aware regex for non-CJK concepts (reused by snippet span matcher so display matches scoring) */
@@ -197,12 +238,24 @@ export interface SearchConcept {
   ftsGroupExpr: string;
   isCjk: boolean;
   isIdentifier: boolean;
-  /** Continuous coverage score in [0, 1]; optional pre-lowercased text avoids repeated .toLowerCase() */
-  scoreText(text: string, lowerText?: string): number;
+  /** Continuous coverage score in [0, 1]; optional pre-lowercased text and per-term IDF*coh weights */
+  scoreText(
+    text: string,
+    lowerText?: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): number;
   /** Single-pass evaluation returning both continuous ratio and unified coverage verdict */
-  evaluateText(text: string, lowerText?: string): ConceptTextEvaluation;
+  evaluateText(
+    text: string,
+    lowerText?: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): ConceptTextEvaluation;
   /** Covered per unified coverage rule (>= 0.75 or ordered CJK compound for intact L>=4 runs; 1.0 for non-CJK) */
-  matchText(text: string, lowerText?: string): boolean;
+  matchText(
+    text: string,
+    lowerText?: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): boolean;
   /** Present on identifier concepts: true iff the identifier pattern occurs without strict boundaries (used to reject vector lookalike collisions). */
   matchesUnbounded?(text: string): boolean;
 }
@@ -550,27 +603,69 @@ function generateOverlappingBigrams(segment: string): string[] {
   return bigrams;
 }
 
+interface CjkExtractedInfo {
+  terms: string[];
+  runs: string[];
+  hasMask: boolean;
+}
+
 /**
- * Splits a contiguous CJK run on stopword bigrams before generating overlapping bigrams
- * so stopword removal never leaves cross-boundary seam garbage (e.g. `"怎么发生产"` -> `["发生", "生产"]`,
- * never `"么发"`). Single-character leftover runs are kept unless they are standalone particles.
+ * Splits a contiguous CJK run on unambiguous question modals and stopword bigrams before generating
+ * overlapping bigrams so stopword/modal removal never leaves cross-boundary seam garbage
+ * (e.g. `"怎么发生产"` -> `["发生", "生产"]`, `"能不能开海外加速"` -> `["开海", "海外", "外加", "加速"]`,
+ * never `"么发"` or `"能开"`). Single-character leftover runs are kept unless they are standalone particles.
  */
-function extractCjkNonFillerTerms(segment: string): string[] {
+function extractCjkNonFillerInfo(segment: string): CjkExtractedInfo {
   const chars = Array.from(segment);
   if (chars.length === 1) {
-    return CJK_STANDALONE_PARTICLES.has(segment) ? [] : [segment];
-  }
-  if (chars.length === 2) {
-    return CJK_BIGRAM_STOPWORDS.has(segment) ? [] : [segment];
+    if (CJK_STANDALONE_PARTICLES.has(segment)) {
+      return { terms: [], runs: [], hasMask: true };
+    }
+    return { terms: [segment], runs: [segment], hasMask: false };
   }
   const masked = new Array<boolean>(chars.length).fill(false);
-  for (let i = 0; i <= chars.length - 2; i += 1) {
-    if (CJK_BIGRAM_STOPWORDS.has(`${chars[i]!}${chars[i + 1]!}`)) {
-      masked[i] = true;
-      masked[i + 1] = true;
+  let hasMask = false;
+
+  // 1. Mask unambiguous CJK question modal patterns (longest-first, e.g. 可不可以, 能不能, 是否)
+  for (let i = 0; i < chars.length; i += 1) {
+    for (const modal of CJK_QUESTION_MODALS) {
+      const mChars = Array.from(modal);
+      const mLen = mChars.length;
+      if (i + mLen > chars.length) continue;
+      let match = true;
+      for (let k = 0; k < mLen; k += 1) {
+        if (chars[i + k] !== mChars[k]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        for (let k = 0; k < mLen; k += 1) {
+          masked[i + k] = true;
+        }
+        hasMask = true;
+        break;
+      }
     }
   }
+
+  // 2. Mask 2-char CJK stopword bigrams
+  if (chars.length === 2) {
+    if (!hasMask && CJK_BIGRAM_STOPWORDS.has(segment)) {
+      return { terms: [], runs: [], hasMask: true };
+    }
+  } else {
+    for (let i = 0; i <= chars.length - 2; i += 1) {
+      if (CJK_BIGRAM_STOPWORDS.has(`${chars[i]!}${chars[i + 1]!}`)) {
+        masked[i] = true;
+        masked[i + 1] = true;
+        hasMask = true;
+      }
+    }
+  }
+
   const terms: string[] = [];
+  const runs: string[] = [];
   const seen = new Set<string>();
   let runStart = -1;
   const flushRun = (end: number): void => {
@@ -578,11 +673,15 @@ function extractCjkNonFillerTerms(segment: string): string[] {
     const len = end - runStart;
     if (len === 1) {
       const ch = chars[runStart]!;
-      if (!CJK_STANDALONE_PARTICLES.has(ch) && !seen.has(ch)) {
-        seen.add(ch);
-        terms.push(ch);
+      if (!CJK_STANDALONE_PARTICLES.has(ch)) {
+        runs.push(ch);
+        if (!seen.has(ch)) {
+          seen.add(ch);
+          terms.push(ch);
+        }
       }
     } else if (len >= 2) {
+      runs.push(chars.slice(runStart, end).join(""));
       for (let j = runStart; j <= end - 2; j += 1) {
         const bg = `${chars[j]!}${chars[j + 1]!}`;
         if (!seen.has(bg)) {
@@ -601,7 +700,11 @@ function extractCjkNonFillerTerms(segment: string): string[] {
     }
   }
   flushRun(chars.length);
-  return terms;
+  return { terms, runs, hasMask };
+}
+
+function extractCjkNonFillerTerms(segment: string): string[] {
+  return extractCjkNonFillerInfo(segment).terms;
 }
 
 function isCjkCodePoint(cp: number, ch: string): boolean {
@@ -834,25 +937,20 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   if (!trimmed) return null;
   const chars = Array.from(trimmed);
 
-  let hasStopwordMask = false;
-  if (chars.length >= 3) {
-    for (let i = 0; i <= chars.length - 2; i += 1) {
-      if (CJK_BIGRAM_STOPWORDS.has(`${chars[i]!}${chars[i + 1]!}`)) {
-        hasStopwordMask = true;
-        break;
-      }
-    }
-  }
+  const extracted = extractCjkNonFillerInfo(trimmed);
+  const hasStopwordMask = extracted.hasMask;
 
   let terms: string[];
+  let cjkRuns: string[];
   if (chars.length <= 2) {
     terms = [trimmed];
+    cjkRuns = [trimmed];
+  } else if (extracted.terms.length > 0) {
+    terms = extracted.terms;
+    cjkRuns = extracted.runs;
   } else {
-    const nonFiller = extractCjkNonFillerTerms(trimmed);
-    terms =
-      nonFiller.length > 0
-        ? nonFiller
-        : Array.from(new Set(generateOverlappingBigrams(trimmed)));
+    terms = Array.from(new Set(generateOverlappingBigrams(trimmed)));
+    cjkRuns = [trimmed];
   }
 
   const ftsPhrase = terms.join(" ");
@@ -882,13 +980,30 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   const ftsGroupExpr =
     ftsTokens.length === 1 ? ftsTokens[0]! : `(${ftsTokens.join(" OR ")})`;
 
-  const scoreText = (text: string, preLower?: string): number => {
+  const scoreText = (
+    text: string,
+    preLower?: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): number => {
     const lowerText = preLower ?? text.toLowerCase();
     if (lowerText.includes(lowerRaw)) {
       return 1.0;
     }
     if (lowerTerms.length === 1) {
       return lowerText.includes(lowerTerms[0]!) ? 1.0 : 0.0;
+    }
+    if (termWeights && termWeights.size > 0) {
+      let matchedWeight = 0;
+      let totalWeight = 0;
+      for (let i = 0; i < lowerTerms.length; i += 1) {
+        const bg = lowerTerms[i]!;
+        const w = termWeights.get(terms[i]!) ?? termWeights.get(bg) ?? 1;
+        totalWeight += w;
+        if (lowerText.includes(bg)) {
+          matchedWeight += w;
+        }
+      }
+      return totalWeight > 0 ? matchedWeight / totalWeight : 0.0;
     }
     let matched = 0;
     for (const bg of lowerTerms) {
@@ -902,13 +1017,42 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   const evaluateText = (
     text: string,
     preLower?: string,
+    termWeights?: ReadonlyMap<string, number>,
   ): ConceptTextEvaluation => {
     const lowerText = preLower ?? text.toLowerCase();
-    const ratio = scoreText(text, lowerText);
-    if (ratio >= CJK_COVERAGE_THRESHOLD) {
+    if (lowerText.includes(lowerRaw)) {
+      return { ratio: 1.0, covered: true };
+    }
+    if (lowerTerms.length === 1) {
+      const hit = lowerText.includes(lowerTerms[0]!);
+      return { ratio: hit ? 1.0 : 0.0, covered: hit };
+    }
+    let matchedCount = 0;
+    let matchedWeight = 0;
+    let totalWeight = 0;
+    const useWeights = Boolean(termWeights && termWeights.size > 0);
+    for (let i = 0; i < lowerTerms.length; i += 1) {
+      const bg = lowerTerms[i]!;
+      const w = useWeights
+        ? (termWeights!.get(terms[i]!) ?? termWeights!.get(bg) ?? 1)
+        : 1;
+      totalWeight += w;
+      if (lowerText.includes(bg)) {
+        matchedCount += 1;
+        matchedWeight += w;
+      }
+    }
+    const structuralRatio = matchedCount / lowerTerms.length;
+    const ratio =
+      useWeights && totalWeight > 0
+        ? matchedWeight / totalWeight
+        : structuralRatio;
+    // Full-concept `covered` status stays structural (unweighted bigram coverage or ordered
+    // compound match) so interior coherence down-weighting never promotes reverse-order partial hits.
+    if (structuralRatio >= CJK_COVERAGE_THRESHOLD) {
       return { ratio, covered: true };
     }
-    if (canTryCompoundCoverage && ratio > 0) {
+    if (canTryCompoundCoverage && matchedCount > 0) {
       return {
         ratio,
         covered: matchesOrderedCjkCompound(
@@ -929,13 +1073,17 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     raw: trimmed,
     ftsPhrase,
     terms,
+    cjkRuns,
     ftsGroupExpr,
     isCjk: true,
     isIdentifier: false,
     scoreText,
     evaluateText,
-    matchText: (text: string, preLower?: string) =>
-      evaluateText(text, preLower).covered,
+    matchText: (
+      text: string,
+      preLower?: string,
+      termWeights?: ReadonlyMap<string, number>,
+    ) => evaluateText(text, preLower, termWeights).covered,
   };
 }
 

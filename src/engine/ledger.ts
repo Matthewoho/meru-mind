@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import { assertSafeIdentifier } from "../adapters/local-drive.js";
 import { buildRecordFtsBody } from "../format/snippet.js";
-import { validateStrictOccurredAt } from "../query/params.js";
+import {
+  validateAppliesWhen,
+  validateStrictOccurredAt,
+} from "../query/params.js";
 import {
   assertAccess,
   assertRuleGovernancePermission,
@@ -25,6 +28,9 @@ import type {
   EmbedderPort,
 } from "../ports.js";
 import {
+  ALL_RECORD_KINDS_SET,
+  EVERYDAY_WRITABLE_RECORD_KINDS_SET,
+  RECORD_STATUS_META,
   analyzeMethodologyStructure,
   detectHiddenRuleContent,
   getRuleGuidanceKind,
@@ -37,6 +43,7 @@ import {
   type ApproveRuleCommitResult,
   type ApproveRulePreviewResult,
   type ApproveRuleResult,
+  type ArchiveSeabedEntriesResult,
   type AttachmentInput,
   type AttachmentSweepSummary,
   type DriveFileContent,
@@ -54,6 +61,9 @@ import {
   type RealmMount,
   type RealmUnarchiveResult,
   type RecordKind,
+  type ReclassifyManifestItem,
+  type ReclassifyRecordChange,
+  type ReclassifyRecordsResult,
   type RedactInput,
   type RedactResult,
   type ReferencingRecord,
@@ -81,9 +91,12 @@ import {
 import {
   appendAttachmentText,
   attachmentBlocklistKey,
+  classifyAndExtractAttachmentBodyText,
+  isIndexableAttachmentCandidate,
   normalizeAttachmentMime,
   OPAQUE_UPLOAD_NOT_FOUND,
   PENDING_UPLOAD_TTL_MS,
+  readBoundedAttachmentBuffer,
   validateAttachmentInputs,
 } from "./attachments.js";
 import {
@@ -127,6 +140,7 @@ import {
   parseDriveSourceRef,
   RECORD_PAYLOAD_REF_KEYS,
   sanitizeRealmsForScope,
+  type VisibilityHelpers,
 } from "./visibility.js";
 import {
   buildWriteRecordPayload,
@@ -153,15 +167,7 @@ const VALID_SEABED_KINDS = new Set<string>([
   "evidence",
   "signal",
 ]);
-const VALID_RECORD_KINDS = new Set<string>([
-  "thing",
-  "claim",
-  "proposal",
-  "verdict",
-  "finding",
-  "decision",
-  "rule",
-]);
+const VALID_RECORD_KINDS = ALL_RECORD_KINDS_SET;
 const VALID_MOUNT_SCOPES = new Set<string>(["all", "ledger", "drive"]);
 const VALID_ACTOR_KINDS = new Set<string>(["human", "agent", "system"]);
 const VALID_ORG_POLICIES = new Set<string>(["open", "tree"]);
@@ -344,7 +350,12 @@ export function isInternalIdempotentReplay(value: unknown): boolean {
 
 type VerifiedPromotionProofMap = Map<
   string,
-  { storageKey: string; expectedBytes: number; sha256: string }
+  {
+    storageKey: string;
+    expectedBytes: number;
+    sha256: string;
+    bodyText: string | null;
+  }
 >;
 
 interface VerdictProposalClosureProof {
@@ -357,14 +368,109 @@ interface VerdictProposalClosureProof {
   readonly freshRuleInsertProof?: symbol;
 }
 
+/**
+ * Package-internal capability token allowing ONLY `src/engine/importer.ts` to ingest
+ * historical `kind = "decision"` records without `appliesWhen`.
+ * NEVER re-export from `src/index.ts`.
+ */
+export const INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN = Symbol(
+  "meru.internal.legacyImportAllowNullAppliesWhen",
+);
+
 interface AttachmentTxInternalContext {
   readonly fromAsync?: true;
   readonly [VERIFIED_PROMOTION_PROOF]?: VerifiedPromotionProofMap;
   readonly [VERDICT_PROPOSAL_CLOSURE_PROOF]?: VerdictProposalClosureProof;
+  readonly [INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN]?: true;
   readonly mintFreshRuleInsertProof?: true;
   idempotentHit: boolean;
   freshRuleInsertProof?: symbol;
   semanticRetryPendingRows: PendingUploadRecord[];
+}
+
+function buildMixedLifecycleConflictHint(params: {
+  targetRealmPath: string;
+  kind: RecordKind;
+  isRule: boolean;
+  validatedAppliesWhen: string | null;
+  supersedesList: readonly string[];
+  retiresList: readonly string[];
+  replaceIn: "supersedes" | "retires";
+  staleId: string;
+  currentHeadId: string;
+  refs: readonly string[];
+  objectIds: readonly string[];
+  resourceTags: readonly string[];
+  retryAboutRefs?: readonly string[];
+  thingId?: string | null;
+}): string {
+  const dedup = (ids: readonly string[]): string[] =>
+    Array.from(new Set(ids.filter(Boolean)));
+  const nextSupersedes = dedup(
+    params.replaceIn === "supersedes"
+      ? params.supersedesList.map((id) =>
+          id === params.staleId ? params.currentHeadId : id,
+        )
+      : params.supersedesList,
+  );
+  const nextRetires = dedup(
+    params.replaceIn === "retires"
+      ? params.retiresList.map((id) =>
+          id === params.staleId ? params.currentHeadId : id,
+        )
+      : params.retiresList,
+  );
+  const nextRetiresSet = new Set(nextRetires);
+  const overlap = nextSupersedes.filter((id) => nextRetiresSet.has(id));
+  if (overlap.length > 0) {
+    const overlapJoined = overlap.join(", ");
+    return `Replacing stale ${params.staleId} with ${params.currentHeadId} causes --supersedes / --retires overlap on ${overlapJoined}; run \`meru-mind show ${formatShellSafeArg(params.currentHeadId)}\` and choose either --supersedes or --retires without duplicating ${overlapJoined}.`;
+  }
+  const realmSafe = formatShellSafeArg(params.targetRealmPath);
+  const supParts = nextSupersedes.map(
+    (id) => `--supersedes ${formatShellSafeArg(id)}`,
+  );
+  if (params.isRule) {
+    const supSegment = supParts.length > 0 ? ` ${supParts.join(" ")}` : "";
+    return `meru-mind rule add --in ${realmSafe}${supSegment} --title "<title>" --body "<body>" --as-human`;
+  }
+  const whenPart =
+    params.kind === "decision"
+      ? params.validatedAppliesWhen
+        ? ` --when ${formatLosslessShellArg(params.validatedAppliesWhen)}`
+        : ' --when "<when it applies>"'
+      : "";
+  const lifecycleParts: string[] = [
+    ...supParts,
+    ...nextRetires.map((id) => `--retires ${formatShellSafeArg(id)}`),
+  ];
+  if (params.kind === "receipt") {
+    let hasReceiptAnchor = false;
+    for (const refId of params.refs) {
+      lifecycleParts.push(`--because ${formatShellSafeArg(refId)}`);
+      hasReceiptAnchor = true;
+    }
+    const rawAboutArgs =
+      params.retryAboutRefs && params.retryAboutRefs.length > 0
+        ? params.retryAboutRefs.filter(
+            (a) => a.trim().toLowerCase() !== "none",
+          )
+        : [...params.objectIds, ...params.resourceTags];
+    for (const aboutArg of rawAboutArgs) {
+      lifecycleParts.push(`--about ${formatLosslessShellArg(aboutArg)}`);
+      hasReceiptAnchor = true;
+    }
+    if (!hasReceiptAnchor) {
+      const fallbackAnchor =
+        typeof params.thingId === "string" && params.thingId.trim()
+          ? params.thingId.trim()
+          : "<rec_id>";
+      lifecycleParts.push(`--because ${formatShellSafeArg(fallbackAnchor)}`);
+    }
+  }
+  const lifecycleSuffix =
+    lifecycleParts.length > 0 ? ` ${lifecycleParts.join(" ")}` : "";
+  return `meru-mind write --in ${realmSafe} --kind ${params.kind}${whenPart}${lifecycleSuffix} --title "<title>" --body "<body>"`;
 }
 
 const RULE_REVIEW_IDEM_HASH_RE =
@@ -794,6 +900,9 @@ export async function prepareAndPromoteAttachments(
 
   const tmpKeysToCleanup: string[] = [];
   const promotionProof: VerifiedPromotionProofMap = new Map();
+  const captionByUploadId = new Map(
+    normalizedAttachments.map((a) => [a.uploadId, a.caption]),
+  );
   for (const row of toPromote) {
     // Promote FIRST: local staging only publishes <tmpKey> after SHA-256 verification,
     // so succeeding here proves possession of the real plaintext bytes before checking blocklist.
@@ -803,10 +912,32 @@ export async function prepareAndPromoteAttachments(
       expectBytes: row.expectedBytes,
       expectSha256: row.declaredSha256,
     });
+    let extractedBodyText: string | null = null;
+    if (
+      isIndexableAttachmentCandidate(row.filename, row.mime) &&
+      typeof params.storage.openReadStream === "function"
+    ) {
+      const { buffer, streamTruncated } = await readBoundedAttachmentBuffer(
+        params.storage.openReadStream(row.storageKey),
+      );
+      const classified = classifyAndExtractAttachmentBodyText({
+        filename: row.filename,
+        mime: row.mime,
+        buffer,
+        streamTruncated,
+      });
+      extractedBodyText =
+        classified.status === "extracted"
+          ? classified.text
+          : classified.status === "empty_text"
+            ? ""
+            : null;
+    }
     promotionProof.set(row.uploadId, {
       storageKey: row.storageKey,
       expectedBytes: row.expectedBytes,
       sha256: row.declaredSha256,
+      bodyText: extractedBodyText,
     });
     tmpKeysToCleanup.push(row.tmpKey);
   }
@@ -826,6 +957,22 @@ export async function prepareAndPromoteAttachments(
         });
       }
     }
+  }
+
+  // Pre-index secret guard: scan attachment filenames, captions, and extracted .md/.txt body text
+  // BEFORE committing or indexing any non-secret attachment.
+  for (const row of toPromote) {
+    const proof = promotionProof.get(row.uploadId);
+    assertNoAccidentalSecret({
+      texts: [
+        row.filename,
+        captionByUploadId.get(row.uploadId),
+        proof?.bodyText,
+      ],
+      sensitivity: params.sensitivity,
+      surfaceHint:
+        "Remove the plaintext credential from the attachment filename, caption, or file contents before attaching",
+    });
   }
 
   return {
@@ -1209,6 +1356,7 @@ export class LedgerEngine {
         bytes: pending.expectedBytes,
         sha256: pending.declaredSha256,
         companionText: attInput.caption,
+        ...(proof.bodyText != null ? { bodyText: proof.bodyText } : {}),
         createdBy: params.actorId,
         createdAt: params.now,
         redactedAt: null,
@@ -2696,6 +2844,7 @@ export class LedgerEngine {
         redactedAt: null,
         redactedBy: null,
         redactedReason: null,
+        archivedAt: null,
         createdAt: now,
       };
 
@@ -2875,6 +3024,10 @@ export class LedgerEngine {
     retryLocalActor?: LocalActorRetryFlags;
     supersedesId?: string | null;
     supersedesIds?: string[];
+    /** Optional applicability condition for `kind = "decision"` (`--when` / `--from-now-on`). */
+    appliesWhen?: string | null;
+    /** Optional active record IDs to retire atomically without replacement (`--retires`). */
+    retiresIds?: string[];
     /** Explicit human opt-in to supersede a rule with a different subtype (binding <-> methodology). */
     reclassify?: boolean;
     /** Optional rule binding mode (`"preserve" | "realm" | "explicit"`) for rule writes. */
@@ -2901,6 +3054,35 @@ export class LedgerEngine {
     return this.appendRecordSyncInternal(params, undefined);
   }
 
+  /**
+   * @internal Package-private legacy-import entry point allowing historical
+   * `kind = "decision"` records without `appliesWhen`. Imported ONLY by `src/engine/importer.ts`;
+   * never exposed on public `appendRecord`/`appendRecordSync` or `src/index.ts`.
+   */
+  [INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN](
+    params: Parameters<LedgerEngine["appendRecordSync"]>[0],
+  ): LedgerRecord {
+    return this.appendRecordSyncInternal(params, {
+      [INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN]: true,
+      idempotentHit: false,
+      semanticRetryPendingRows: [],
+    });
+  }
+
+  private resolveVisibleNonRedactedRecordId(
+    targetId: string | null | undefined,
+    orgId: string,
+    vis: VisibilityHelpers | null | undefined,
+  ): string | null {
+    if (!targetId || !vis) return null;
+    const rec = this.db.getRecord(targetId);
+    if (!rec || rec.orgId !== orgId) return null;
+    if (rec.sensitivity === "secret") return null;
+    if (rec.redactedAt !== null || rec.status === "retracted") return null;
+    if (!vis.canSeeRecord(rec)) return null;
+    return rec.id;
+  }
+
   private appendRecordSyncInternal(
     params: {
       actor: Actor;
@@ -2923,6 +3105,8 @@ export class LedgerEngine {
       retryLocalActor?: LocalActorRetryFlags;
       supersedesId?: string | null;
       supersedesIds?: string[];
+      appliesWhen?: string | null;
+      retiresIds?: string[];
       reclassify?: boolean;
       bindingMode?: RuleBindingMode;
       reviewSha?: string;
@@ -2979,6 +3163,11 @@ export class LedgerEngine {
     }
 
     const extKind = params.extKind?.trim() || null;
+    const rawThingId = params.thingId ?? null;
+    const normalizedThingId =
+      typeof params.thingId === "string" && params.thingId.trim()
+        ? params.thingId.trim()
+        : null;
     const rawPayload = params.payload ?? {};
     let payload = rawPayload;
     let payloadNormalized = false;
@@ -3027,6 +3216,64 @@ export class LedgerEngine {
           .filter(Boolean),
       ),
     );
+    const retiresList = Array.from(
+      new Set((params.retiresIds ?? []).map((s) => s.trim()).filter(Boolean)),
+    ).sort();
+    if (retiresList.length > 0) {
+      const supersedesSet = new Set(supersedesList);
+      const overlapId = retiresList.find((id) => supersedesSet.has(id));
+      if (overlapId) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Record "${overlapId}" cannot appear in both --supersedes and --retires`,
+          {
+            try: `Pass either --supersedes ${formatShellSafeArg(overlapId)} or --retires ${formatShellSafeArg(overlapId)}`,
+          },
+        );
+      }
+      if (isRuleAsset(params)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Rule writes cannot use --retires; use rule governance supersede or redact instead.",
+        );
+      }
+    }
+    let validatedAppliesWhen: string | null = null;
+    if (params.kind === "decision") {
+      if (
+        internalCtx?.[INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN] ===
+          true &&
+        (params.appliesWhen === undefined || params.appliesWhen === null)
+      ) {
+        validatedAppliesWhen = null;
+      } else {
+        validatedAppliesWhen = validateAppliesWhen(params.appliesWhen, title, {
+          becauseRef: refs[0],
+        });
+      }
+    } else if (params.appliesWhen !== undefined && params.appliesWhen !== null) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Only kind=decision accepts --when / appliesWhen",
+      );
+    }
+    if (params.kind === "receipt") {
+      const hasAnchor =
+        refs.some((r) => typeof r === "string" && r.trim().length > 0) ||
+        objectIds.length > 0 ||
+        resourceTags.length > 0 ||
+        normalizedThingId !== null;
+      if (!hasAnchor) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "kind=receipt requires at least one --because <id> or --about <object> anchor",
+          {
+            reason: "receipt_anchor_required",
+            try: 'meru-mind write --kind receipt --because <rec_id> --title "<title>" --body "<body>" (or pass --about <kind>:<name>)',
+          },
+        );
+      }
+    }
     const explicitBindingMode = parseOptionalRuleBindingMode(params.bindingMode);
     if (explicitBindingMode !== undefined && !isRuleAsset(params)) {
       throw new MindError(
@@ -3072,13 +3319,13 @@ export class LedgerEngine {
       UNFILED_RECORD_KINDS_SET.has(params.kind) &&
       objectIds.length === 0 &&
       resourceTags.length === 0 &&
-      !params.thingId;
+      normalizedThingId === null;
 
     const basePayloadForHash = idempotencyKey
       ? {
           targetTable: "records",
           targetRealmId,
-          thingId: params.thingId ?? null,
+          thingId: normalizedThingId,
           kind: params.kind,
           extKind,
           title,
@@ -3102,6 +3349,10 @@ export class LedgerEngine {
             : {}),
           supersedesId: supersedesList[0] ?? null,
           ...(supersedesList.length > 1 ? { supersedesIds: supersedesList } : {}),
+          ...(validatedAppliesWhen !== null
+            ? { appliesWhen: validatedAppliesWhen }
+            : {}),
+          ...(retiresList.length > 0 ? { retiresIds: retiresList } : {}),
           ...(params.reclassify ? { reclassify: true } : {}),
           ...(initialStatus !== "active" ? { initialStatus } : {}),
           occurredAt: explicitOccurredAt,
@@ -3274,6 +3525,74 @@ export class LedgerEngine {
             !hasExplicitNullOccurredAt &&
             explicitOccurredAt === null &&
             existingRecord.occurredAt === null;
+          const existingNormalizedThingId =
+            typeof existingRecord.thingId === "string" &&
+            existingRecord.thingId.trim()
+              ? existingRecord.thingId.trim()
+              : null;
+          const legacyThingIdCandidates: Array<string | null> = [];
+          const pushLegacyThingIdCandidate = (val: string | null): void => {
+            if (val === normalizedThingId) return;
+            if (!legacyThingIdCandidates.includes(val)) {
+              legacyThingIdCandidates.push(val);
+            }
+          };
+          if (rawThingId !== normalizedThingId) {
+            pushLegacyThingIdCandidate(rawThingId);
+          }
+          if (
+            typeof existingRecord.thingId === "string" &&
+            existingRecord.thingId !== normalizedThingId &&
+            existingNormalizedThingId === normalizedThingId
+          ) {
+            pushLegacyThingIdCandidate(existingRecord.thingId);
+          }
+          const matchesLegacyThingIdPayloadHash = (
+            targetHash: string,
+            allowNullOccurredAtBaseFallback: boolean,
+          ): boolean => {
+            if (!basePayloadForHash || legacyThingIdCandidates.length === 0) {
+              return false;
+            }
+            for (const candidateThingId of legacyThingIdCandidates) {
+              const legacyAboutExplicitNone =
+                params.aboutExplicitNone === true &&
+                UNFILED_RECORD_KINDS_SET.has(params.kind) &&
+                objectIds.length === 0 &&
+                resourceTags.length === 0 &&
+                !candidateThingId;
+              const legacyBase: Record<string, unknown> = {
+                ...basePayloadForHash,
+                thingId: candidateThingId,
+              };
+              if (legacyAboutExplicitNone) {
+                legacyBase.aboutExplicitNone = true;
+              } else {
+                delete legacyBase.aboutExplicitNone;
+              }
+              const legacyFull: Record<string, unknown> = {
+                ...legacyBase,
+                ...(hasExplicitNullOccurredAt
+                  ? { occurredAtExplicitNull: true }
+                  : {}),
+              };
+              if (
+                !isLegacyOmittedCollisionOnExplicitNull &&
+                targetHash === computePayloadHash(legacyFull)
+              ) {
+                return true;
+              }
+              if (
+                allowNullOccurredAtBaseFallback &&
+                hasExplicitNullOccurredAt &&
+                existingRecord.occurredAt === null &&
+                targetHash === computePayloadHash(legacyBase)
+              ) {
+                return true;
+              }
+            }
+            return false;
+          };
 
           // Reviewed rule-add replay: verify caller's reviewSha (both full 64-hex and 12..63-char
           // prefixes) directly against the immutable committed review digest stored in
@@ -3289,7 +3608,13 @@ export class LedgerEngine {
               existingKey.payloadHash,
             );
             if (parsedRuleIdem !== null) {
-              if (parsedRuleIdem.basePayloadHash !== payloadHash) {
+              if (
+                parsedRuleIdem.basePayloadHash !== payloadHash &&
+                !matchesLegacyThingIdPayloadHash(
+                  parsedRuleIdem.basePayloadHash,
+                  false,
+                )
+              ) {
                 throw new MindError(
                   "IDEMPOTENCY_MISMATCH",
                   `Idempotency key "${idempotencyKey}" already exists with a different payload`,
@@ -3374,14 +3699,10 @@ export class LedgerEngine {
                 });
               }
               if (allOldHeadsFound) {
-                const normalizedInputThingId =
-                  typeof params.thingId === "string"
-                    ? params.thingId.trim() || null
-                    : null;
                 const hasExplicitInput =
                   objectIds.length > 0 ||
                   resourceTags.length > 0 ||
-                  normalizedInputThingId !== null;
+                  normalizedThingId !== null;
                 const replayBindingMode: RuleBindingMode =
                   explicitBindingMode ??
                   (hasExplicitInput
@@ -3450,6 +3771,12 @@ export class LedgerEngine {
             existingKey.payloadHash === payloadHash &&
             !isLegacyOmittedCollisionOnExplicitNull
           ) {
+            if (internalCtx) internalCtx.idempotentHit = true;
+            return projectReplayRecord(existingRecord);
+          }
+          // Backwards-compatibility fallback for pre-Cycle-2 writes that hashed an unnormalized
+          // (padded/whitespace) `thingId` into `idempotency_keys.payload_hash`.
+          if (matchesLegacyThingIdPayloadHash(existingKey.payloadHash, true)) {
             if (internalCtx) internalCtx.idempotentHit = true;
             return projectReplayRecord(existingRecord);
           }
@@ -3534,10 +3861,16 @@ export class LedgerEngine {
               const existingTags = this.db
                 .listResourceTagsForEntry(existingRecord.id, existingRecord.orgId)
                 .sort();
+              const existingRetiredIds = this.db
+                .listRetiredRecordIdsByRetirer(
+                  existingRecord.id,
+                  viewerRealm.orgId,
+                )
+                .sort();
               const expectedThingId =
                 params.kind === "thing"
-                  ? (params.thingId ?? existingRecord.id)
-                  : (params.thingId ?? null);
+                  ? (normalizedThingId ?? existingRecord.id)
+                  : normalizedThingId;
               const existingInitialStatus =
                 existingRecord.status === "superseded" &&
                 existingRecord.supersededById === null
@@ -3550,7 +3883,7 @@ export class LedgerEngine {
                   : existingRecord.occurredAt === existingRecord.createdAt;
               const fieldsMatch =
                 existingKey.realmId === targetRealmId &&
-                (existingRecord.thingId ?? null) === expectedThingId &&
+                existingNormalizedThingId === expectedThingId &&
                 existingRecord.kind === params.kind &&
                 (existingRecord.extKind ?? null) === extKind &&
                 existingRecord.title === title &&
@@ -3569,6 +3902,11 @@ export class LedgerEngine {
                 existingRecord.supersedesIds.every(
                   (id, idx) => id === supersedesList[idx],
                 ) &&
+                existingRetiredIds.length === retiresList.length &&
+                existingRetiredIds.every(
+                  (id, idx) => id === retiresList[idx],
+                ) &&
+                (existingRecord.appliesWhen ?? null) === validatedAppliesWhen &&
                 existingInitialStatus === initialStatus &&
                 occurredAtMatches &&
                 existingRecord.sensitivity === sensitivity;
@@ -3849,7 +4187,67 @@ export class LedgerEngine {
       // - tree mode: enforces strict same-realm supersedes
       // Order: (a) existence & visibility for ALL IDs first (zero blind-ID oracle),
       //        (b) active status check before kind hint generation (so stale predecessors never get unusable kind-change retries),
-      //        (c) kind compatibility check with full-intent retry hint.
+      //        (c) human-authored decision protection,
+      //        (d) kind compatibility check with full-intent retry hint.
+      const needsReceiptThingAnchorCheck =
+        params.kind === "receipt" &&
+        !refs.some((r) => typeof r === "string" && r.trim().length > 0) &&
+        objectIds.length === 0 &&
+        resourceTags.length === 0;
+      const callerBaseScope =
+        supersedesList.length > 0 ||
+        retiresList.length > 0 ||
+        needsReceiptThingAnchorCheck
+          ? resolveAccessScope({
+              realms,
+              mounts,
+              viewerRealmId: params.viewerRealmId,
+              orgPolicy,
+              includeDescendantSeabed: false,
+            })
+          : null;
+      const callerScope =
+        callerBaseScope && params.scopeCeiling
+          ? intersectAccessScopes(callerBaseScope, params.scopeCeiling)
+          : callerBaseScope;
+      const callerVis = callerScope
+        ? createVisibilityHelpers({
+            db: this.db,
+            realms,
+            mounts,
+            actor,
+            viewerRealmId: params.viewerRealmId,
+            scope: callerScope,
+            excludeSensitivities: ["secret"],
+          })
+        : null;
+
+      if (needsReceiptThingAnchorCheck) {
+        const thingRec = normalizedThingId
+          ? this.db.getRecord(normalizedThingId)
+          : null;
+        const validThingAnchor = Boolean(
+          thingRec &&
+            viewerRealm &&
+            thingRec.kind === "thing" &&
+            thingRec.orgId === viewerRealm.orgId &&
+            thingRec.redactedAt === null &&
+            thingRec.status !== "retracted" &&
+            thingRec.sensitivity !== "secret" &&
+            callerVis?.canSeeRecord(thingRec),
+        );
+        if (!validThingAnchor) {
+          throw new MindError(
+            "INVALID_INPUT",
+            "kind=receipt requires at least one --because <id> or --about <object> anchor",
+            {
+              reason: "receipt_anchor_required",
+              try: 'meru-mind write --kind receipt --because <rec_id> --title "<title>" --body "<body>" (or pass --about <kind>:<name>)',
+            },
+          );
+        }
+      }
+
       const oldRecords: LedgerRecord[] = [];
       for (const supId of supersedesList) {
         const oldRec = this.db.getRecord(supId);
@@ -3869,16 +4267,95 @@ export class LedgerEngine {
 
       for (const oldRec of oldRecords) {
         if (
-          oldRec.status !== "active" ||
+          !RECORD_STATUS_META[oldRec.status].allowedAsSupersedeTarget ||
           oldRec.supersededById !== null ||
+          oldRec.retiredById != null ||
           oldRec.redactedAt !== null
         ) {
+          const isRuleReview = isRuleAsset(params) && callerRuleReviewSha !== null;
+          if (oldRec.status === "superseded" && oldRec.redactedAt === null) {
+            const currentHeadId = callerVis?.resolveCurrentHeadId(oldRec) ?? null;
+            const tryHint = currentHeadId
+              ? buildMixedLifecycleConflictHint({
+                  targetRealmPath: targetRealm.path,
+                  kind: params.kind,
+                  isRule: isRuleAsset(params),
+                  validatedAppliesWhen,
+                  supersedesList,
+                  retiresList,
+                  replaceIn: "supersedes",
+                  staleId: oldRec.id,
+                  currentHeadId,
+                  refs,
+                  objectIds,
+                  resourceTags,
+                  retryAboutRefs: params.retryAboutRefs,
+                  thingId: normalizedThingId,
+                })
+              : undefined;
+            throw new MindError(
+              "CONFLICT",
+              `Record "${oldRec.id}" is already superseded (currentHead=${currentHeadId ?? "none"})`,
+              {
+                reason: isRuleReview ? "review_stale" : "already_superseded",
+                ...(currentHeadId ? { currentHeadId } : {}),
+                ...(tryHint ? { try: tryHint } : {}),
+              },
+            );
+          }
+          if (oldRec.status === "retired" && oldRec.redactedAt === null) {
+            const visibleRetiredBy = this.resolveVisibleNonRedactedRecordId(
+              oldRec.retiredById,
+              targetRealm.orgId,
+              callerVis,
+            );
+            throw new MindError(
+              "CONFLICT",
+              visibleRetiredBy
+                ? `Record "${oldRec.id}" is already retired (retiredBy=${visibleRetiredBy})`
+                : `Record "${oldRec.id}" is already retired`,
+              {
+                reason: isRuleReview ? "review_stale" : "already_retired",
+                ...(visibleRetiredBy ? { retiredById: visibleRetiredBy } : {}),
+              },
+            );
+          }
+          if (oldRec.redactedAt !== null || oldRec.status === "retracted") {
+            throw new MindError(
+              "CONFLICT",
+              `Record "${oldRec.id}" is already ${oldRec.status}`,
+              isRuleReview ? { reason: "review_stale" } : undefined,
+            );
+          }
+          const visibleSupersededBy = this.resolveVisibleNonRedactedRecordId(
+            oldRec.supersededById,
+            targetRealm.orgId,
+            callerVis,
+          );
           throw new MindError(
             "CONFLICT",
-            `Record "${oldRec.id}" is already ${oldRec.status} (supersededBy=${oldRec.supersededById ?? "none"})`,
-            isRuleAsset(params) && callerRuleReviewSha !== null
-              ? { reason: "review_stale" }
-              : undefined,
+            visibleSupersededBy
+              ? `Record "${oldRec.id}" is already ${oldRec.status} (supersededBy=${visibleSupersededBy})`
+              : `Record "${oldRec.id}" is already ${oldRec.status}`,
+            isRuleReview ? { reason: "review_stale" } : undefined,
+          );
+        }
+      }
+
+      for (const oldRec of oldRecords) {
+        if (
+          oldRec.kind === "decision" &&
+          oldRec.confirmedByHuman === true &&
+          actor.kind !== "human"
+        ) {
+          throw new MindError(
+            "ACCESS_DENIED",
+            `Agent cannot supersede human-authored decision "${oldRec.id}". Propose a change with --kind proposal --because ${oldRec.id} for human review.`,
+            {
+              reason: "human_decision_protected",
+              targetId: oldRec.id,
+              try: `meru-mind write --kind proposal --because ${oldRec.id} --title "<proposed change>" --body "<rationale>"`,
+            },
           );
         }
       }
@@ -3931,6 +4408,16 @@ export class LedgerEngine {
         }
         const extraContextSuffix =
           extraContextParts.length > 0 ? ` ${extraContextParts.join(" ")}` : "";
+        const supIdSet = new Set(oldRecords.map((r) => r.id));
+        const independentRetires = retiresList.filter((id) => !supIdSet.has(id));
+        const writeExtraContextParts = [
+          ...extraContextParts,
+          ...independentRetires.map((id) => `--retires ${formatShellSafeArg(id)}`),
+        ];
+        const writeExtraContextSuffix =
+          writeExtraContextParts.length > 0
+            ? ` ${writeExtraContextParts.join(" ")}`
+            : "";
         const strictSuffix =
           params.retryStrictAbout === true
             ? " --strict-about"
@@ -3969,6 +4456,7 @@ export class LedgerEngine {
 
         const EVERYDAY_SUPERSEDE_ORDER: RecordKind[] = [
           "finding",
+          "receipt",
           "claim",
           "proposal",
           "decision",
@@ -3981,6 +4469,9 @@ export class LedgerEngine {
         const allRules = oldRecords.every((r) => isRuleAsset(r));
         const hasRule = oldRecords.some((r) => isRuleAsset(r));
         const hasThing = oldRecords.some((r) => r.kind === "thing");
+        const hasDecisionPredecessor = oldRecords.some(
+          (r) => r.kind === "decision",
+        );
         const entryWord = oldRecords.length === 1 ? "entry" : "entries";
 
         let tryHint: string;
@@ -3991,7 +4482,9 @@ export class LedgerEngine {
             "Rules can only be superseded by rules and cannot be combined with non-rule predecessors; supersede rules separately with 'meru-mind rule add --as-human'";
         } else if (isRuleAsset(params)) {
           tryHint = sharedEverydayKind
-            ? `Rules can only supersede other rules; drop --supersedes to add a new rule, or supersede the existing ${entryWord} with: meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind} ${allSupFlags}${extraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`
+            ? sharedEverydayKind === "decision"
+              ? `Rules can only supersede other rules; drop --supersedes to add a new rule, or supersede the existing ${entryWord} with: meru-mind write --in ${realmSafe} --kind decision --when "<when it applies>" ${allSupFlags}${writeExtraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`
+              : `Rules can only supersede other rules; drop --supersedes to add a new rule, or supersede the existing ${entryWord} with: meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind} ${allSupFlags}${writeExtraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`
             : "Rules can only supersede other rules; drop --supersedes to add a new rule";
         } else if (hasThing) {
           const becauseFlags = oldRecords
@@ -3999,8 +4492,48 @@ export class LedgerEngine {
             .map((r) => `--because ${formatShellSafeArg(r.id)}`)
             .join(" ");
           tryHint = `Thing records cannot be superseded via everyday write; drop --supersedes (optionally cite it with ${becauseFlags})`;
+        } else if (hasDecisionPredecessor && sharedEverydayKind === "decision") {
+          const decIdSet = new Set(oldRecords.map((r) => r.id));
+          const receiptBecauseFlags = oldRecords
+            .map((r) => `--because ${formatShellSafeArg(r.id)}`)
+            .join(" ");
+          const receiptExtraParts: string[] = [];
+          if (sensitivity !== "internal") {
+            receiptExtraParts.push(`--sensitivity ${sensitivity}`);
+          }
+          for (const refId of refs) {
+            if (!decIdSet.has(refId)) {
+              receiptExtraParts.push(`--because ${formatShellSafeArg(refId)}`);
+            }
+          }
+          if (hasExplicitNullOccurredAt) {
+            receiptExtraParts.push("--occurred-at none");
+          } else if (explicitOccurredAt) {
+            receiptExtraParts.push(
+              `--occurred-at ${formatShellSafeArg(explicitOccurredAt)}`,
+            );
+          }
+          if (retryIdemKey) {
+            receiptExtraParts.push(
+              `--idempotency-key ${formatLosslessShellArg(retryIdemKey)}`,
+            );
+          }
+          for (const retId of independentRetires) {
+            receiptExtraParts.push(`--retires ${formatShellSafeArg(retId)}`);
+          }
+          const receiptExtraSuffix =
+            receiptExtraParts.length > 0
+              ? ` ${receiptExtraParts.join(" ")}`
+              : "";
+          tryHint =
+            `Execution result/evidence -> meru-mind write --in ${realmSafe} --kind receipt ${receiptBecauseFlags}${receiptExtraSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix} | ` +
+            `Change standing choice -> meru-mind write --in ${realmSafe} --kind decision --when "<when it applies>" ${allSupFlags}${writeExtraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`;
         } else if (sharedEverydayKind) {
-          tryHint = `meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind} ${allSupFlags}${extraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`;
+          const whenFlag =
+            sharedEverydayKind === "decision"
+              ? ' --when "<when it applies>"'
+              : "";
+          tryHint = `meru-mind write --in ${realmSafe} --kind ${sharedEverydayKind}${whenFlag} ${allSupFlags}${writeExtraContextSuffix}${writeAboutSuffix} --title "<title>" --body "<body>"${strictSuffix}${writeLocalSuffix}`;
         } else {
           tryHint =
             "These predecessors have incompatible kinds and cannot be superseded in one write; supersede them separately with matching --kind values";
@@ -4083,11 +4616,145 @@ export class LedgerEngine {
         }
       }
 
+      // 3b. Validate all `--retires` targets inside BEGIN IMMEDIATE (all-or-nothing CAS retire)
+      const retireTargets: LedgerRecord[] = [];
+      if (retiresList.length > 0) {
+        const retireVis = createVisibilityHelpers({
+          db: this.db,
+          realms,
+          mounts,
+          actor,
+          viewerRealmId: params.viewerRealmId,
+          scope: callerScope!,
+        });
+        for (const retId of retiresList) {
+          const prev = this.db.getRecord(retId);
+          if (
+            !prev ||
+            prev.orgId !== targetRealm.orgId ||
+            !retireVis.canSeeRecord(prev)
+          ) {
+            throw new MindError(
+              "NOT_FOUND",
+              `Entry not found in visible scope: ${retId}`,
+            );
+          }
+          retireTargets.push(prev);
+        }
+        for (const prev of retireTargets) {
+          if (prev.sensitivity === "secret") {
+            throw new MindError(
+              "ACCESS_DENIED",
+              `Secret record "${prev.id}" cannot be retired via --retires; use redact instead.`,
+            );
+          }
+          if (isRuleAsset(prev)) {
+            throw new MindError(
+              "ACCESS_DENIED",
+              "Rules cannot be retired via everyday write --retires; use the dedicated rule governance workflow.",
+              {
+                reason: "rule_retire_requires_governance",
+                targetId: prev.id,
+              },
+            );
+          }
+          assertWriteAccess({
+            realms,
+            mounts,
+            actor,
+            viewerRealmId: params.viewerRealmId,
+            targetRealmId: prev.realmId,
+            assetKind: "ledger",
+            orgPolicy,
+            writeScope: params.writeScope ?? "self",
+            category: "content",
+          });
+          if (prev.redactedAt !== null) {
+            throw new MindError(
+              "CONFLICT",
+              `Record "${prev.id}" is redacted and cannot be retired`,
+            );
+          }
+          if (
+            !RECORD_STATUS_META[prev.status].allowedAsRetireTarget ||
+            prev.supersededById !== null ||
+            prev.retiredById != null
+          ) {
+            if (prev.status === "retired") {
+              const visibleRetiredBy = this.resolveVisibleNonRedactedRecordId(
+                prev.retiredById,
+                targetRealm.orgId,
+                callerVis,
+              );
+              throw new MindError(
+                "CONFLICT",
+                visibleRetiredBy
+                  ? `Record "${prev.id}" is already retired (retiredBy=${visibleRetiredBy})`
+                  : `Record "${prev.id}" is already retired`,
+                {
+                  reason: "already_retired",
+                  ...(visibleRetiredBy ? { retiredById: visibleRetiredBy } : {}),
+                },
+              );
+            }
+            if (prev.status === "superseded") {
+              const currentHeadId = callerVis?.resolveCurrentHeadId(prev) ?? null;
+              const tryHint = currentHeadId
+                ? buildMixedLifecycleConflictHint({
+                    targetRealmPath: targetRealm.path,
+                    kind: params.kind,
+                    isRule: false,
+                    validatedAppliesWhen,
+                    supersedesList,
+                    retiresList,
+                    replaceIn: "retires",
+                    staleId: prev.id,
+                    currentHeadId,
+                    refs,
+                    objectIds,
+                    resourceTags,
+                    retryAboutRefs: params.retryAboutRefs,
+                    thingId: normalizedThingId,
+                  })
+                : undefined;
+              throw new MindError(
+                "CONFLICT",
+                `Record "${prev.id}" is already superseded (currentHead=${currentHeadId ?? "none"})`,
+                {
+                  reason: "already_superseded",
+                  ...(currentHeadId ? { currentHeadId } : {}),
+                  ...(tryHint ? { try: tryHint } : {}),
+                },
+              );
+            }
+            throw new MindError(
+              "CONFLICT",
+              `Record "${prev.id}" has status "${prev.status}" and cannot be retired`,
+            );
+          }
+          if (
+            prev.kind === "decision" &&
+            prev.confirmedByHuman === true &&
+            actor.kind !== "human"
+          ) {
+            throw new MindError(
+              "ACCESS_DENIED",
+              `Agent cannot retire human-authored decision "${prev.id}". Propose a change with --kind proposal --because ${prev.id} for human review.`,
+              {
+                reason: "human_decision_protected",
+                targetId: prev.id,
+                try: `meru-mind write --kind proposal --because ${prev.id} --title "<proposed change>" --body "<rationale>"`,
+              },
+            );
+          }
+        }
+      }
+
       // Resolve effective bindings & verify preview reviewSha atomically inside BEGIN IMMEDIATE
       // whenever rule bindingMode or reviewSha is supplied.
       let effectiveObjectIds = objectIds;
       let effectiveResourceTags = resourceTags;
-      let effectiveThingId: string | null = params.thingId ?? null;
+      let effectiveThingId: string | null = normalizedThingId;
       let committedRuleReviewSha: string | null = null;
       if (
         isRuleAsset(params) &&
@@ -4129,14 +4796,10 @@ export class LedgerEngine {
           });
         }
 
-        const normalizedInputThingId =
-          typeof params.thingId === "string"
-            ? params.thingId.trim() || null
-            : null;
         const hasExplicitInput =
           objectIds.length > 0 ||
           resourceTags.length > 0 ||
-          normalizedInputThingId !== null;
+          normalizedThingId !== null;
         const effectiveBindingMode: RuleBindingMode =
           explicitBindingMode ??
           (hasExplicitInput
@@ -4192,8 +4855,8 @@ export class LedgerEngine {
               throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
             }
           }
-          if (normalizedInputThingId) {
-            const thingRec = this.db.getRecord(normalizedInputThingId);
+          if (normalizedThingId) {
+            const thingRec = this.db.getRecord(normalizedThingId);
             if (
               !thingRec ||
               thingRec.orgId !== targetRealm.orgId ||
@@ -4204,7 +4867,7 @@ export class LedgerEngine {
           }
           effectiveObjectIds = objectIds;
           effectiveResourceTags = resourceTags;
-          effectiveThingId = normalizedInputThingId;
+          effectiveThingId = normalizedThingId;
         }
 
         if (callerRuleReviewSha !== null) {
@@ -4263,7 +4926,7 @@ export class LedgerEngine {
       const id = makeId("rec");
       const thingId =
         params.kind === "thing"
-          ? (params.thingId ?? id)
+          ? (normalizedThingId ?? id)
           : effectiveThingId;
       const now = new Date().toISOString();
       const storedOriginSessionHash = resolveStoredOriginSession(
@@ -4284,6 +4947,9 @@ export class LedgerEngine {
         supersedesId: oldRecords[0]?.id ?? null,
         supersedesIds: oldRecords.map((r) => r.id),
         supersededById: null,
+        ...(validatedAppliesWhen !== null
+          ? { appliesWhen: validatedAppliesWhen }
+          : {}),
         authorId: actor.id,
         authorKind: actor.kind,
         authorFamily: actor.family ?? null,
@@ -4359,6 +5025,32 @@ export class LedgerEngine {
         }
         this.db.updateFtsStatus(oldRec.id, "superseded");
         this.db.updateVectorStatus(oldRec.id, "superseded");
+      }
+
+      // 4b. Atomic CAS on every retired target (assert changes === 1 with org_id guard, else rollback entire txn)
+      for (const prev of retireTargets) {
+        const casOk = this.db.markRecordRetired(
+          prev.id,
+          record.id,
+          targetRealm.orgId,
+        );
+        if (!casOk) {
+          throw new MindError(
+            "CONFLICT",
+            `Concurrent retire conflict on record "${prev.id}"`,
+          );
+        }
+        this.db.updateFtsStatus(prev.id, "retired");
+        this.db.updateVectorStatus(prev.id, "retired");
+        this.db.appendChangeLog({
+          orgId: record.orgId,
+          realmId: prev.realmId,
+          entityType: "record",
+          entityId: prev.id,
+          op: "retire",
+          actorId: actor.id,
+          createdAt: now,
+        });
       }
 
       if (idempotencyKey) {
@@ -4439,6 +5131,10 @@ export class LedgerEngine {
     retryLocalActor?: LocalActorRetryFlags;
     supersedesId?: string | null;
     supersedesIds?: string[];
+    /** Optional applicability condition for `kind = "decision"` (`--when` / `--from-now-on`). */
+    appliesWhen?: string | null;
+    /** Optional active record IDs to retire atomically without replacement (`--retires`). */
+    retiresIds?: string[];
     /** Explicit human opt-in to supersede a rule with a different subtype (binding <-> methodology). */
     reclassify?: boolean;
     /** Optional rule binding mode (`"preserve" | "realm" | "explicit"`) for rule writes. */
@@ -4814,9 +5510,22 @@ export class LedgerEngine {
         oldRec.supersededById !== null ||
         oldRec.redactedAt !== null
       ) {
+        if (oldRec.redactedAt !== null || oldRec.status === "retracted") {
+          throw new MindError(
+            "CONFLICT",
+            `Record "${oldRec.id}" is already ${oldRec.status}`,
+          );
+        }
+        const visibleSupersededBy = this.resolveVisibleNonRedactedRecordId(
+          oldRec.supersededById,
+          targetRealm.orgId,
+          vis,
+        );
         throw new MindError(
           "CONFLICT",
-          `Record "${oldRec.id}" is already ${oldRec.status} (supersededBy=${oldRec.supersededById ?? "none"})`,
+          visibleSupersededBy
+            ? `Record "${oldRec.id}" is already ${oldRec.status} (supersededBy=${visibleSupersededBy})`
+            : `Record "${oldRec.id}" is already ${oldRec.status}`,
         );
       }
       if (!isRuleAsset(oldRec)) {
@@ -5861,9 +6570,16 @@ export class LedgerEngine {
             }
           }
         }
+        const visibleProposalSup = this.resolveVisibleNonRedactedRecordId(
+          proposal.supersededById,
+          proposal.orgId,
+          vis,
+        );
         throw new MindError(
           "CONFLICT",
-          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById})`,
+          visibleProposalSup
+            ? `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${visibleProposalSup})`
+            : `Proposal "${proposal.id}" is already ${proposal.status}`,
           { reason: "proposal_already_settled" },
         );
       }
@@ -5871,9 +6587,16 @@ export class LedgerEngine {
       // 3. Verify proposal is active, unsuperseded, and not settled by a legacy human verdict
       //    (unified single settlement truth shared with pending queues)
       if (proposal.status !== "active" || proposal.supersededById !== null) {
+        const visibleProposalSup = this.resolveVisibleNonRedactedRecordId(
+          proposal.supersededById,
+          proposal.orgId,
+          vis,
+        );
         throw new MindError(
           "CONFLICT",
-          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById ?? "none"})`,
+          visibleProposalSup
+            ? `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${visibleProposalSup})`
+            : `Proposal "${proposal.id}" is already ${proposal.status}`,
           { reason: "proposal_already_settled" },
         );
       }
@@ -5905,9 +6628,16 @@ export class LedgerEngine {
           oldRec.supersededById !== null ||
           oldRec.redactedAt !== null
         ) {
+          const visibleOldSup = this.resolveVisibleNonRedactedRecordId(
+            oldRec.supersededById,
+            oldRec.orgId,
+            vis,
+          );
           throw new MindError(
             "CONFLICT",
-            `Superseded rule "${oldRec.id}" is already ${oldRec.status} (supersededBy=${oldRec.supersededById ?? "none"})`,
+            visibleOldSup
+              ? `Superseded rule "${oldRec.id}" is already ${oldRec.status} (supersededBy=${visibleOldSup})`
+              : `Superseded rule "${oldRec.id}" is already ${oldRec.status}`,
             callerCommitSha !== null
               ? { reason: "review_stale", try: buildCliCommand(null) }
               : undefined,
@@ -6369,9 +7099,16 @@ export class LedgerEngine {
     });
 
     if (proposal.status !== "active" || proposal.supersededById !== null) {
+      const visibleProposalSup = this.resolveVisibleNonRedactedRecordId(
+        proposal.supersededById,
+        proposal.orgId,
+        vis,
+      );
       throw new MindError(
         "CONFLICT",
-        `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById ?? "none"})`,
+        visibleProposalSup
+          ? `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${visibleProposalSup})`
+          : `Proposal "${proposal.id}" is already ${proposal.status}`,
         { reason: "proposal_already_settled" },
       );
     }
@@ -6664,18 +7401,32 @@ export class LedgerEngine {
             ...(storedReviewSha ? { reviewSha: storedReviewSha } : {}),
           };
         }
+        const visibleProposalSup = this.resolveVisibleNonRedactedRecordId(
+          proposal.supersededById,
+          proposal.orgId,
+          vis,
+        );
         throw new MindError(
           "CONFLICT",
-          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById})`,
+          visibleProposalSup
+            ? `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${visibleProposalSup})`
+            : `Proposal "${proposal.id}" is already ${proposal.status}`,
           { reason: "proposal_already_settled" },
         );
       }
 
       // 3. Verify proposal is active, unsuperseded, and not settled by a legacy human verdict
       if (proposal.status !== "active" || proposal.supersededById !== null) {
+        const visibleProposalSup = this.resolveVisibleNonRedactedRecordId(
+          proposal.supersededById,
+          proposal.orgId,
+          vis,
+        );
         throw new MindError(
           "CONFLICT",
-          `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${proposal.supersededById ?? "none"})`,
+          visibleProposalSup
+            ? `Proposal "${proposal.id}" is already ${proposal.status} (supersededBy=${visibleProposalSup})`
+            : `Proposal "${proposal.id}" is already ${proposal.status}`,
           { reason: "proposal_already_settled" },
         );
       }
@@ -7042,7 +7793,12 @@ export class LedgerEngine {
             kind: citing.kind,
             ...(citing.extKind ? { extKind: citing.extKind } : {}),
             title: citing.title,
-            status: citing.status === "superseded" ? "superseded" : "active",
+            status:
+              citing.status === "superseded"
+                ? "superseded"
+                : citing.status === "retired"
+                  ? "retired"
+                  : "active",
             realmPath: params.resolveRealmPath(citing.realmId),
             occurredAt: citing.occurredAt,
           });
@@ -7437,5 +8193,608 @@ export class LedgerEngine {
     }
 
     return this.drive.listFiles(targetRealmId);
+  }
+
+  /**
+   * Human-only reversible archival/unarchival of seabed entries matching an explicit
+   * provenance selector (`ids`, `sourceRefPrefix`, or `sourceRefPattern`).
+   * Bare-date-only bulk archiving is strictly refused.
+   */
+  archiveSeabedEntries(params: {
+    actor: Actor;
+    orgId: string;
+    action?: "archive" | "unarchive";
+    ids?: string[];
+    sourceRefPrefix?: string;
+    sourceRefPattern?: string;
+    kind?: SeabedKind;
+    realmId?: string;
+    createdBefore?: string;
+    occurredBefore?: string;
+    reason?: string;
+    dryRun?: boolean;
+  }): ArchiveSeabedEntriesResult {
+    const actor = validateActor(params.actor);
+    if (actor.kind !== "human") {
+      throw new MindError(
+        "ACCESS_DENIED",
+        `Only human actors can archive or unarchive seabed entries (actor "${actor.id}" is "${actor.kind}")`,
+        {
+          try: "meru-mind admin archive-seabed --source-ref-prefix <prefix> --dry-run --as-human",
+        },
+      );
+    }
+    const org = this.db.getOrg(params.orgId);
+    if (!org) {
+      throw new MindError("NOT_FOUND", `Organization not found: ${params.orgId}`);
+    }
+    const action = params.action ?? "archive";
+    if (action !== "archive" && action !== "unarchive") {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid archive action "${String(action)}": expected "archive" or "unarchive"`,
+      );
+    }
+    if (params.kind !== undefined && !VALID_SEABED_KINDS.has(params.kind)) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid seabed kind "${String(params.kind)}". Allowed: message, artifact, evidence, signal`,
+      );
+    }
+    if (params.realmId) {
+      const realm = this.db.getRealm(params.realmId);
+      if (!realm || realm.orgId !== org.id) {
+        throw new MindError("NOT_FOUND", `Realm not found: ${params.realmId}`);
+      }
+    }
+    const reason = (params.reason ?? "").trim() || `${action} seabed entries`;
+    return this.db.archiveSeabedEntries({
+      orgId: org.id,
+      action,
+      ids: params.ids,
+      sourceRefPrefix: params.sourceRefPrefix,
+      sourceRefPattern: params.sourceRefPattern,
+      kind: params.kind,
+      realmId: params.realmId,
+      createdBefore: params.createdBefore,
+      occurredBefore: params.occurredBefore,
+      reason,
+      dryRun: Boolean(params.dryRun),
+      actorId: actor.id,
+    });
+  }
+
+  /**
+   * Human-only atomic, content-hash CAS-guarded, reversible batch reclassification of
+   * non-rule record kinds (`records.kind` + `fts_docs.kind`), validating post-batch
+   * supersede-edge compatibility across all affected neighbors.
+   */
+  reclassifyRecords(params: {
+    actor: Actor;
+    orgId: string;
+    items: ReclassifyManifestItem[];
+    dryRun?: boolean;
+  }): ReclassifyRecordsResult & { idempotentReplay?: boolean } {
+    const actor = validateActor(params.actor);
+    if (actor.kind !== "human") {
+      throw new MindError(
+        "ACCESS_DENIED",
+        `Only human actors can reclassify records (actor "${actor.id}" is "${actor.kind}")`,
+        {
+          try: "meru-mind admin reclassify --manifest <file.jsonl> --dry-run --as-human",
+        },
+      );
+    }
+    const org = this.db.getOrg(params.orgId);
+    if (!org) {
+      throw new MindError("NOT_FOUND", `Organization not found: ${params.orgId}`);
+    }
+    if (!Array.isArray(params.items) || params.items.length === 0) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Reclassify manifest must contain at least one entry",
+      );
+    }
+
+    const seenIds = new Set<string>();
+    const normalizedItems: ReclassifyManifestItem[] = [];
+    for (let idx = 0; idx < params.items.length; idx++) {
+      const raw = params.items[idx];
+      if (!raw || typeof raw !== "object") {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Invalid manifest entry at line ${idx + 1}: expected JSON object`,
+        );
+      }
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      const expectedKind =
+        typeof raw.expectedKind === "string"
+          ? (raw.expectedKind.trim().toLowerCase() as RecordKind)
+          : ("" as RecordKind);
+      const targetKind =
+        typeof raw.targetKind === "string"
+          ? (raw.targetKind.trim().toLowerCase() as RecordKind)
+          : ("" as RecordKind);
+      const expectedContentHash =
+        typeof raw.expectedContentHash === "string"
+          ? raw.expectedContentHash.trim().toLowerCase()
+          : "";
+      const reason = typeof raw.reason === "string" ? raw.reason.trim() : "";
+
+      if (!id) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Manifest line ${idx + 1} is missing a valid "id"`,
+        );
+      }
+      if (seenIds.has(id)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Duplicate record id "${id}" in reclassify manifest (line ${idx + 1})`,
+        );
+      }
+      seenIds.add(id);
+
+      if (!EVERYDAY_WRITABLE_RECORD_KINDS_SET.has(expectedKind)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Manifest line ${idx + 1} ("${id}"): expectedKind "${String(raw.expectedKind)}" is not a reclassifiable non-rule kind (rules and thing records cannot be reclassified)`,
+        );
+      }
+      if (!EVERYDAY_WRITABLE_RECORD_KINDS_SET.has(targetKind)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Manifest line ${idx + 1} ("${id}"): targetKind "${String(raw.targetKind)}" is not a reclassifiable non-rule kind (rules cannot be reclassified; thing records cannot be reclassified)`,
+        );
+      }
+      if (expectedKind === targetKind) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Manifest line ${idx + 1} ("${id}"): targetKind "${targetKind}" must differ from expectedKind`,
+        );
+      }
+      if (!expectedContentHash) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Manifest line ${idx + 1} ("${id}") is missing "expectedContentHash"`,
+        );
+      }
+      if (!reason) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Manifest line ${idx + 1} ("${id}") is missing a non-empty "reason"`,
+        );
+      }
+      let undoBatchHash: string | undefined;
+      if (raw.undoBatchHash !== undefined) {
+        if (typeof raw.undoBatchHash !== "string") {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Manifest line ${idx + 1} ("${id}"): "undoBatchHash" must be a string`,
+          );
+        }
+        const trimmedUndoHash = raw.undoBatchHash.trim().toLowerCase();
+        if (trimmedUndoHash) {
+          undoBatchHash = trimmedUndoHash;
+        }
+      }
+      let appliesWhen: string | null | undefined;
+      if (raw.appliesWhen !== undefined) {
+        if (raw.appliesWhen !== null && typeof raw.appliesWhen !== "string") {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Manifest line ${idx + 1} ("${id}"): "appliesWhen" must be a string or null`,
+          );
+        }
+        if (!undoBatchHash && targetKind !== "decision" && raw.appliesWhen !== null) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Manifest line ${idx + 1} ("${id}"): only targetKind="decision" accepts a non-null "appliesWhen"`,
+          );
+        }
+        appliesWhen = raw.appliesWhen;
+      }
+      normalizedItems.push({
+        id,
+        expectedKind,
+        expectedContentHash,
+        targetKind,
+        reason,
+        ...(appliesWhen !== undefined ? { appliesWhen } : {}),
+        ...(undoBatchHash ? { undoBatchHash } : {}),
+      });
+    }
+
+    const dryRun = Boolean(params.dryRun);
+    const manifestHash = crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ orgId: org.id, items: normalizedItems }))
+      .digest("hex");
+
+    const runBody = (): ReclassifyRecordsResult & {
+      idempotentReplay?: boolean;
+    } => {
+      if (!dryRun) {
+        const storedReceipt =
+          this.db.getReclassifyBatchReceipt<ReclassifyRecordsResult>(
+            manifestHash,
+          );
+        if (storedReceipt?.invalidatedByRedaction === true) {
+          throw new MindError(
+            "CONFLICT",
+            "Reclassify batch receipt was invalidated by a subsequent redaction and cannot be replayed.",
+            { reason: "reclassify_receipt_invalidated" },
+          );
+        }
+        if (
+          storedReceipt &&
+          !storedReceipt.invalidatedByRedaction &&
+          Array.isArray(storedReceipt.changes) &&
+          storedReceipt.changes.length === normalizedItems.length
+        ) {
+          const allMatchCommittedPostState = storedReceipt.changes.every(
+            (change, i) => {
+              const item = normalizedItems[i]!;
+              if (change.id !== item.id || change.toKind !== item.targetKind) {
+                return false;
+              }
+              const rec = this.db.getRecord(item.id);
+              if (
+                !rec ||
+                rec.orgId !== org.id ||
+                rec.redactedAt !== null ||
+                rec.status === "retracted"
+              ) {
+                return false;
+              }
+              if (rec.kind !== item.targetKind) {
+                return false;
+              }
+              if (
+                computeRecordContentSha256(rec.title, rec.payload) !==
+                item.expectedContentHash
+              ) {
+                return false;
+              }
+              const expectedPostAppliesWhen =
+                change.toAppliesWhen !== undefined
+                  ? (change.toAppliesWhen ?? null)
+                  : null;
+              return (rec.appliesWhen ?? null) === expectedPostAppliesWhen;
+            },
+          );
+          if (allMatchCommittedPostState) {
+            return { ...storedReceipt, idempotentReplay: true };
+          }
+        }
+      }
+
+      const plannedKindById = new Map<string, RecordKind>();
+      for (const item of normalizedItems) {
+        plannedKindById.set(item.id, item.targetKind);
+      }
+
+      const orgRealms = this.db.listRealms(org.id);
+
+      const loaded: Array<{
+        item: ReclassifyManifestItem;
+        rec: LedgerRecord;
+        contentHash: string;
+        nextAppliesWhen: string | null;
+      }> = [];
+
+      for (const item of normalizedItems) {
+        const rec = this.db.getRecord(item.id);
+        if (!rec || rec.orgId !== org.id) {
+          throw new MindError("NOT_FOUND", `Record not found: ${item.id}`);
+        }
+        const archivedRealm = findEffectiveArchivedRealm(orgRealms, rec.realmId);
+        if (archivedRealm) {
+          throw new MindError(
+            "CONFLICT",
+            `Cannot reclassify record "${rec.id}" in archived realm "${archivedRealm.path}".`,
+            {
+              reason: "realm_archived",
+              realmId: rec.realmId,
+              archivedRealmId: archivedRealm.id,
+              recordId: rec.id,
+              try: `meru-mind realm unarchive ${archivedRealm.path} --as-human`,
+            },
+          );
+        }
+        if (rec.redactedAt !== null || rec.status === "retracted") {
+          throw new MindError(
+            "CONFLICT",
+            `Record "${rec.id}" is redacted/retracted and cannot be reclassified`,
+          );
+        }
+        if (rec.kind !== item.expectedKind) {
+          throw new MindError(
+            "CONFLICT",
+            `Record "${rec.id}" kind mismatch: expected "${item.expectedKind}", found "${rec.kind}"`,
+            { reason: "kind_mismatch", recordId: rec.id },
+          );
+        }
+        const actualHash = computeRecordContentSha256(rec.title, rec.payload);
+        if (actualHash !== item.expectedContentHash) {
+          throw new MindError(
+            "CONFLICT",
+            `Record "${rec.id}" content hash mismatch (CAS check failed): expected ${item.expectedContentHash}, actual ${actualHash}`,
+            { reason: "content_hash_mismatch", recordId: rec.id },
+          );
+        }
+        let matchedUndoChange: ReclassifyRecordChange | undefined;
+        if (
+          typeof item.undoBatchHash === "string" &&
+          item.undoBatchHash.length > 0
+        ) {
+          const prevBatch =
+            this.db.findReclassifyBatchReceiptByHash<ReclassifyRecordsResult>(
+              item.undoBatchHash,
+            );
+          if (
+            !prevBatch ||
+            prevBatch.invalidatedByRedaction === true ||
+            !Array.isArray(prevBatch.changes)
+          ) {
+            throw new MindError(
+              "CONFLICT",
+              `Undo batch receipt "${item.undoBatchHash}" for record "${rec.id}" is missing or invalidated by redaction`,
+              {
+                reason: "undo_receipt_invalid",
+                recordId: rec.id,
+                undoBatchHash: item.undoBatchHash,
+              },
+            );
+          }
+          matchedUndoChange = prevBatch.changes.find(
+            (c) =>
+              c.id === item.id &&
+              c.fromKind === item.targetKind &&
+              c.toKind === item.expectedKind &&
+              c.realmId === rec.realmId &&
+              c.contentHash === actualHash &&
+              c.redacted !== true,
+          );
+          if (!matchedUndoChange) {
+            throw new MindError(
+              "CONFLICT",
+              `Undo manifest item for record "${rec.id}" does not match committed reverse transition in batch "${item.undoBatchHash}"`,
+              {
+                reason: "undo_mismatch",
+                recordId: rec.id,
+                undoBatchHash: item.undoBatchHash,
+              },
+            );
+          }
+          if ((rec.appliesWhen ?? null) !== (matchedUndoChange.toAppliesWhen ?? null)) {
+            throw new MindError(
+              "CONFLICT",
+              `Record "${rec.id}" appliesWhen has changed since undo batch "${item.undoBatchHash}" was committed (stale undo rejected)`,
+              {
+                reason: "undo_stale_applies_when",
+                recordId: rec.id,
+                undoBatchHash: item.undoBatchHash,
+              },
+            );
+          }
+        }
+        let nextAppliesWhen: string | null = null;
+        if (matchedUndoChange) {
+          const originalAppliesWhen = matchedUndoChange.fromAppliesWhen ?? null;
+          if (item.appliesWhen !== undefined) {
+            if (item.appliesWhen !== originalAppliesWhen) {
+              throw new MindError(
+                "CONFLICT",
+                `Undo manifest item for record "${rec.id}" supplied appliesWhen that differs from original receipt value in batch "${item.undoBatchHash}"`,
+                {
+                  reason: "undo_applies_when_mismatch",
+                  recordId: rec.id,
+                  undoBatchHash: item.undoBatchHash,
+                },
+              );
+            }
+          }
+          nextAppliesWhen =
+            item.targetKind === "decision" ? originalAppliesWhen : null;
+        } else if (item.targetKind === "decision") {
+          const candidateAppliesWhen =
+            item.appliesWhen !== undefined ? item.appliesWhen : rec.appliesWhen;
+          nextAppliesWhen = validateAppliesWhen(
+            candidateAppliesWhen,
+            rec.title,
+            { becauseRef: rec.refs[0] },
+          );
+        } else {
+          nextAppliesWhen = null;
+        }
+        if (nextAppliesWhen !== null) {
+          assertNoAccidentalSecret({
+            texts: [nextAppliesWhen],
+            sensitivity: rec.sensitivity,
+            surfaceHint:
+              "Remove the credential value from appliesWhen before reclassifying",
+          });
+        }
+        if (item.targetKind === "receipt") {
+          const linkedObjIds = this.db.listObjectIdsForEntry(rec.id, org.id);
+          const linkedResourceTags = this.db.listResourceTagsForEntry(
+            rec.id,
+            org.id,
+          );
+          const hasValidThingAnchor = (() => {
+            const tid =
+              typeof rec.thingId === "string" ? rec.thingId.trim() : "";
+            if (!tid) return false;
+            const thingRec = this.db.getRecord(tid);
+            return Boolean(
+              thingRec &&
+                thingRec.kind === "thing" &&
+                thingRec.orgId === org.id &&
+                thingRec.redactedAt === null &&
+                thingRec.status !== "retracted" &&
+                thingRec.sensitivity !== "secret",
+            );
+          })();
+          const hasAnchor =
+            rec.refs.some((r) => typeof r === "string" && r.trim().length > 0) ||
+            linkedObjIds.length > 0 ||
+            linkedResourceTags.length > 0 ||
+            hasValidThingAnchor;
+          if (!hasAnchor) {
+            throw new MindError(
+              "INVALID_INPUT",
+              `Record "${rec.id}" cannot be reclassified to kind=receipt without at least one --because ref or --about object/tag anchor`,
+              {
+                reason: "receipt_anchor_required",
+                recordId: rec.id,
+              },
+            );
+          }
+        }
+        loaded.push({ item, rec, contentHash: actualHash, nextAppliesWhen });
+      }
+
+      const postKind = (r: LedgerRecord): RecordKind =>
+        plannedKindById.get(r.id) ?? r.kind;
+
+      for (const { item, rec } of loaded) {
+        const predIds =
+          rec.supersedesIds && rec.supersedesIds.length > 0
+            ? rec.supersedesIds
+            : rec.supersedesId
+              ? [rec.supersedesId]
+              : [];
+        for (const predId of predIds) {
+          const pred = this.db.getRecord(predId);
+          if (
+            !pred ||
+            pred.orgId !== org.id ||
+            pred.redactedAt !== null ||
+            pred.status === "retracted"
+          ) {
+            continue;
+          }
+          const nextRecKind = postKind(rec);
+          const nextPredKind = postKind(pred);
+          if (!isAllowedSupersedeKind(nextRecKind, nextPredKind)) {
+            throw new MindError(
+              "CONFLICT",
+              `Reclassifying "${rec.id}" (${rec.kind} -> ${item.targetKind}) breaks supersede edge ${rec.id} -> ${pred.id} ("${nextRecKind}" cannot supersede "${nextPredKind}")`,
+              {
+                reason: "supersede_edge_incompatible",
+                recordId: rec.id,
+                neighborId: pred.id,
+              },
+            );
+          }
+        }
+
+        const neighborIds = new Set<string>(
+          this.db.listRecordSupersedeNeighborIds(org.id, rec.id),
+        );
+        if (rec.supersededById) {
+          neighborIds.add(rec.supersededById);
+        }
+        for (const nId of neighborIds) {
+          const neighbor = this.db.getRecord(nId);
+          if (
+            !neighbor ||
+            neighbor.orgId !== org.id ||
+            neighbor.redactedAt !== null ||
+            neighbor.status === "retracted"
+          ) {
+            continue;
+          }
+          const neighborSupersedesRec =
+            neighbor.supersedesIds.includes(rec.id) ||
+            neighbor.supersedesId === rec.id ||
+            rec.supersededById === neighbor.id;
+          if (!neighborSupersedesRec) continue;
+          const nextSuccKind = postKind(neighbor);
+          const nextRecKind = postKind(rec);
+          if (!isAllowedSupersedeKind(nextSuccKind, nextRecKind)) {
+            throw new MindError(
+              "CONFLICT",
+              `Reclassifying "${rec.id}" (${rec.kind} -> ${item.targetKind}) breaks supersede edge ${neighbor.id} -> ${rec.id} ("${nextSuccKind}" cannot supersede "${nextRecKind}")`,
+              {
+                reason: "supersede_edge_incompatible",
+                recordId: rec.id,
+                neighborId: neighbor.id,
+              },
+            );
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+      const changes: ReclassifyRecordChange[] = [];
+      const undoManifest: ReclassifyManifestItem[] = [];
+
+      for (const { item, rec, contentHash, nextAppliesWhen } of loaded) {
+        if (!dryRun) {
+          const ok = this.db.reclassifyRecordKind({
+            id: rec.id,
+            orgId: org.id,
+            expectedKind: item.expectedKind,
+            targetKind: item.targetKind,
+            appliesWhen: nextAppliesWhen,
+          });
+          if (!ok) {
+            throw new MindError(
+              "CONFLICT",
+              `Concurrent reclassify conflict on record "${rec.id}"`,
+            );
+          }
+          this.db.appendChangeLog({
+            orgId: org.id,
+            realmId: rec.realmId,
+            entityType: "record",
+            entityId: rec.id,
+            op: "reclassify",
+            assetClass: "ledger",
+            actorId: actor.id,
+            createdAt: now,
+          });
+        }
+        changes.push({
+          id: rec.id,
+          realmId: rec.realmId,
+          fromKind: item.expectedKind,
+          toKind: item.targetKind,
+          contentHash,
+          reason: item.reason,
+          fromAppliesWhen: rec.appliesWhen ?? null,
+          toAppliesWhen: nextAppliesWhen,
+        });
+        undoManifest.push({
+          id: rec.id,
+          expectedKind: item.targetKind,
+          expectedContentHash: contentHash,
+          targetKind: item.expectedKind,
+          reason: `undo: ${item.reason}`,
+          ...(item.expectedKind === "decision" && rec.appliesWhen
+            ? { appliesWhen: rec.appliesWhen }
+            : {}),
+          undoBatchHash: manifestHash,
+        });
+      }
+
+      const result: ReclassifyRecordsResult = {
+        dryRun,
+        totalRequested: normalizedItems.length,
+        changedCount: dryRun ? 0 : changes.length,
+        changes,
+        undoManifest,
+      };
+      if (!dryRun) {
+        this.db.saveReclassifyBatchReceipt(manifestHash, result);
+      }
+      return result;
+    };
+
+    return dryRun
+      ? this.db.readTransaction(runBody)
+      : this.db.transaction(runBody);
   }
 }

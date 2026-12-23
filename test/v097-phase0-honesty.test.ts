@@ -314,6 +314,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       viewerRealmId: infra.id,
       targetRealmId: infra.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Migrate order-db",
       payload: { body: "Conditional approval" },
       refs: [sea.id],
@@ -423,7 +424,22 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
     const child = engine.ledger.createRealm({ actor: human, orgId: org.id, parentId: rootRealm.id, slug: "child", name: "Child" });
 
     // Zero-probe: empty message MUST be identical before and after adding a hidden child seabed entry
-    const emptyBefore = await engine.sea.search({ actor: human, viewerRealmId: rootRealm.id, query: "unicornneedle" });
+    // when descendant seabed is explicitly opted out (`includeDescendantSeabed: false`),
+    // while default search (v0.10.0) discovers active child seabed and only lists `--history` as excluded.
+    const emptyBefore = await engine.sea.search({
+      actor: human,
+      viewerRealmId: rootRealm.id,
+      query: "unicornneedle",
+      includeDescendantSeabed: false,
+    });
+    const emptyDefaultBefore = await engine.sea.search({
+      actor: human,
+      viewerRealmId: rootRealm.id,
+      query: "unicornneedle",
+    });
+    expect(emptyDefaultBefore.message).toContain("--history");
+    expect(emptyDefaultBefore.message).not.toContain("--include-descendant-seabed");
+
     await engine.ledger.captureSeabed({
       actor: human,
       viewerRealmId: child.id,
@@ -431,10 +447,22 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       kind: "evidence",
       text: "unicornneedle hidden in child seabed",
     });
-    const emptyAfter = await engine.sea.search({ actor: human, viewerRealmId: rootRealm.id, query: "unicornneedle" });
+    const emptyAfter = await engine.sea.search({
+      actor: human,
+      viewerRealmId: rootRealm.id,
+      query: "unicornneedle",
+      includeDescendantSeabed: false,
+    });
     expect(emptyAfter.message).toBe(emptyBefore.message);
     expect(emptyAfter.message).toContain("--history");
     expect(emptyAfter.message).toContain("--include-descendant-seabed");
+
+    const foundByDefault = await engine.sea.search({
+      actor: human,
+      viewerRealmId: rootRealm.id,
+      query: "unicornneedle",
+    });
+    expect(foundByDefault.items).toHaveLength(1);
 
     // When both switches are enabled, neither flag is listed as excluded
     const emptyFull = await engine.sea.search({
@@ -562,7 +590,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       label: "revoked-agent",
     });
     seedEngine.db.revokeToken(org.id, revokedTok.record.id, new Date().toISOString());
-    seedEngine.close();
+    await seedEngine.close();
 
     const srv = await startMindServer({ homeDir, host: "127.0.0.1", port: 0, enableVector: false });
     openServers.push(srv);
@@ -893,7 +921,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
     expect(page1.totalMatched).toBe(2);
     expect(page1.items.length).toBe(1);
     expect(page1.aboutSelector).toBe(replayObj.id);
-    expect(page1.nextCursor).toBe("1");
+    expect(page1.nextCursor).toMatch(/^s2:1:lexical:[0-9a-f]{16}$/);
     const page1Md = formatSearchMarkdown(page1);
     expect(page1Md).toContain(`--about ${replayObj.id}`);
     expect(page1Md).toContain("-- '--freshneedle'");
@@ -909,7 +937,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
         "--limit",
         "1",
         "--cursor",
-        "1",
+        page1.nextCursor!,
         "--json",
         "--home",
         homeDir,
@@ -1227,6 +1255,15 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       slug: "cap-500-plus-1",
       name: "Cap500Plus1",
     });
+    // Insert older bridge hit FIRST so the 500 newer strict hits fill the top-500 scan cap
+    await engine.ledger.appendRecord({
+      actor: human,
+      viewerRealmId: cap501Realm.id,
+      targetRealmId: cap501Realm.id,
+      kind: "finding",
+      title: "Unscanned prefilter hit agent-worker-bridge",
+      occurredAt: "2025-01-01T00:00:00.000Z",
+    });
     for (let i = 0; i < 500; i += 1) {
       await engine.ledger.appendRecord({
         actor: human,
@@ -1234,15 +1271,9 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
         targetRealmId: cap501Realm.id,
         kind: "finding",
         title: `Strict match ${i} agent-worker`,
+        occurredAt: `2026-11-29T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
       });
     }
-    await engine.ledger.appendRecord({
-      actor: human,
-      viewerRealmId: cap501Realm.id,
-      targetRealmId: cap501Realm.id,
-      kind: "finding",
-      title: "Unscanned prefilter hit agent-worker-bridge",
-    });
     const cap501Page1 = await engine.sea.search({
       actor: human,
       viewerRealmId: cap501Realm.id,
@@ -1291,7 +1322,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       limit: 1,
     });
     expect(zwPage1.totalMatched).toBe(2);
-    expect(zwPage1.nextCursor).toBe("1");
+    expect(zwPage1.nextCursor).toMatch(/^s2:1:lexical:[0-9a-f]{16}$/);
     const zwMd = formatSearchMarkdown(zwPage1);
     const nextMatch = /```+sh\n(meru-mind search [^\n]+)\n```+/.exec(zwMd);
     expect(nextMatch).not.toBeNull();
@@ -1666,6 +1697,7 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       actor: human,
       viewerRealmId: capRoot.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Authoritative low-TF decision",
       payload: {
         body: `${"background ".repeat(40)}zqrecovery`,
@@ -1751,10 +1783,11 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       boundRealmId: rootRealm.id,
     });
 
-    // Separate second SQLite WAL connection pointed at the exact same DB file
+    // Separate second SQLite WAL connection pointed at the exact same DB file (white-box concurrency probe)
     const writerDb = new SqliteDb({
       dbPath: path.join(raceHome, "mind.sqlite"),
       enableVector: false,
+      skipWriterLease: true,
     });
 
     const seedGenRecord = async (tag: string) => {
@@ -1992,25 +2025,36 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       return origLsUnified(p);
     };
     try {
-      const taggedEmpty = await probeEngine.sea.search({
+      // v0.10.0 (A-P1-10): when the query matches a visible superseded record on --about,
+      // automatic historical fallback surfaces it cleanly without touching lsEntriesByIdsUnified;
+      // when the query matches nothing, history-only and unused tags remain byte-identical!
+      const taggedFallback = await probeEngine.sea.search({
         actor: human,
         viewerRealmId: probeRoot.id,
         query: "zqhistoryprobe",
         about: "service:tag-only",
       });
       expect(lsTrace).toEqual([]);
-      expect(taggedEmpty.items).toEqual([]);
-      expect(taggedEmpty.totalMatched).toBe(0);
+      expect(taggedFallback.items.map((i) => i.id)).toEqual([oldTagged.id]);
+      expect(taggedFallback.fallbackHistoricalCount).toBe(1);
 
+      const taggedMiss = await probeEngine.sea.search({
+        actor: human,
+        viewerRealmId: probeRoot.id,
+        query: "zqnomatchanywhere",
+        about: "service:tag-only",
+      });
       const unusedEmpty = await probeEngine.sea.search({
         actor: human,
         viewerRealmId: probeRoot.id,
-        query: "zqhistoryprobe",
+        query: "zqnomatchanywhere",
         about: "service:unused-control",
       });
       expect(lsTrace).toEqual([]);
-      expect(taggedEmpty.message).toBe(unusedEmpty.message);
-      expect(formatSearchMarkdown(taggedEmpty).replace("service:tag-only", "service:unused-control")).toBe(
+      expect(taggedMiss.items).toEqual([]);
+      expect(taggedMiss.totalMatched).toBe(0);
+      expect(taggedMiss.message).toBe(unusedEmpty.message);
+      expect(formatSearchMarkdown(taggedMiss).replace("service:tag-only", "service:unused-control")).toBe(
         formatSearchMarkdown(unusedEmpty),
       );
     } finally {
@@ -2172,31 +2216,41 @@ describe("v0.9.7 — Phase 0 Honesty & Deterministic Fixes", () => {
       "Results capped at 500 walkable match(es) (additional unverified candidates may exist beyond scan cap)",
     );
 
-    // 12a. History-only tag vs unused tag without `--history` under 501 active vectors:
-    //      MUST short-circuit before FTS & vector (vectorUsed: false, resultsCapped omitted)
-    //      with byte-identical JSON and Markdown!
-    const histOnlySearch = await vecEngine.sea.search({
+    // 12a. v0.10.0 (A-P1-10): matching query on a visible history-only tag triggers automatic
+    //      historical fallback without running vectors (vectorUsed: false, resultsCapped omitted),
+    //      while a non-matching query keeps history-only vs unused tag byte-identical!
+    const histOnlyFallback = await vecEngine.sea.search({
       actor: human,
       viewerRealmId: vecRoot.id,
       query: "zqr6hist",
       about: "service:r6-history-only",
     });
+    expect(histOnlyFallback.items.map((i) => i.id)).toEqual([histTagged.id]);
+    expect(histOnlyFallback.vectorUsed).toBe(false);
+    expect(histOnlyFallback.fallbackHistoricalCount).toBe(1);
+
+    const histOnlyMiss = await vecEngine.sea.search({
+      actor: human,
+      viewerRealmId: vecRoot.id,
+      query: "zqr6nomatch",
+      about: "service:r6-history-only",
+    });
     const unusedTagSearch = await vecEngine.sea.search({
       actor: human,
       viewerRealmId: vecRoot.id,
-      query: "zqr6hist",
+      query: "zqr6nomatch",
       about: "service:r6-unused-ctrl",
     });
-    expect(histOnlySearch.items).toEqual([]);
-    expect(histOnlySearch.vectorUsed).toBe(false);
+    expect(histOnlyMiss.items).toEqual([]);
+    expect(histOnlyMiss.vectorUsed).toBe(false);
     expect(unusedTagSearch.vectorUsed).toBe(false);
-    expect("resultsCapped" in histOnlySearch).toBe(false);
+    expect("resultsCapped" in histOnlyMiss).toBe(false);
     expect("resultsCapped" in unusedTagSearch).toBe(false);
     expect(
-      JSON.stringify(histOnlySearch).replaceAll("service:r6-history-only", "service:r6-unused-ctrl"),
+      JSON.stringify(histOnlyMiss).replaceAll("service:r6-history-only", "service:r6-unused-ctrl"),
     ).toBe(JSON.stringify(unusedTagSearch));
     expect(
-      formatSearchMarkdown(histOnlySearch).replaceAll("service:r6-history-only", "service:r6-unused-ctrl"),
+      formatSearchMarkdown(histOnlyMiss).replaceAll("service:r6-history-only", "service:r6-unused-ctrl"),
     ).toBe(formatSearchMarkdown(unusedTagSearch));
 
     // With explicit `--history`, association IDs still return the superseded record

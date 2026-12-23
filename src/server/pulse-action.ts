@@ -1,14 +1,15 @@
 import { detectPlaintextSecret } from "../engine/secret-guard.js";
-import type {
-  DistillationLayer,
-  ObjectState,
-  PulseActionDetail,
-  PulseActionKind,
-  PulseActionOp,
-  PulseAssetClass,
-  PulseMode,
-  RecordKind,
-  SeabedKind,
+import {
+  ALL_RECORD_KINDS_SET,
+  type DistillationLayer,
+  type ObjectState,
+  type PulseActionDetail,
+  type PulseActionKind,
+  type PulseActionOp,
+  type PulseAssetClass,
+  type PulseMode,
+  type RecordKind,
+  type SeabedKind,
 } from "../types.js";
 
 export const MAX_ACTIVITY_CHARS = 96;
@@ -172,15 +173,7 @@ export const VALID_PULSE_ACTION_OPS: ReadonlySet<PulseActionOp> = new Set(
   Object.keys(PULSE_ACTION_OP_META) as PulseActionOp[],
 );
 
-const VALID_RECORD_KINDS = new Set<RecordKind>([
-  "thing",
-  "claim",
-  "proposal",
-  "verdict",
-  "finding",
-  "decision",
-  "rule",
-]);
+const VALID_RECORD_KINDS = ALL_RECORD_KINDS_SET as ReadonlySet<RecordKind>;
 
 const VALID_SEABED_KINDS = new Set<SeabedKind>([
   "message",

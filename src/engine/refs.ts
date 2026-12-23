@@ -6,6 +6,7 @@ import {
 } from "../format/inactive-badges.js";
 import type { ChangeLogAboutFilter, DbPort } from "../ports.js";
 import {
+  EVERYDAY_WRITABLE_RECORD_KINDS_SET,
   isObjectInactive,
   MindError,
   type AccessScope,
@@ -1193,6 +1194,8 @@ export interface WriteRetryContext {
   kind?: string;
   sensitivity?: string;
   supersedes?: string[];
+  retires?: string[];
+  appliesWhen?: string | null;
   because?: string[];
   occurredAt?: string | null;
   /** Optional raw seabed `--topic` preserved on `raw add` repair retries. */
@@ -1234,13 +1237,7 @@ export function formatLocalRetryFlagParts(
   return parts;
 }
 
-const VALID_RETRY_WRITE_KINDS = new Set([
-  "decision",
-  "finding",
-  "claim",
-  "proposal",
-  "verdict",
-]);
+const VALID_RETRY_WRITE_KINDS = EVERYDAY_WRITABLE_RECORD_KINDS_SET;
 const VALID_RETRY_RAW_KINDS = new Set([
   "message",
   "artifact",
@@ -1365,6 +1362,23 @@ export function formatAboutCommandTryHint(
     );
     for (const supId of supIds) {
       parts.push(`--supersedes ${formatShellSafeArg(supId)}`);
+    }
+
+    const retireIds = Array.from(
+      new Set((retryContext?.retires ?? []).map((s) => s.trim()).filter(Boolean)),
+    );
+    for (const retId of retireIds) {
+      parts.push(`--retires ${formatShellSafeArg(retId)}`);
+    }
+
+    if (
+      effectiveCmd === "write" &&
+      typeof retryContext?.appliesWhen === "string" &&
+      retryContext.appliesWhen.trim()
+    ) {
+      parts.push(
+        `--when ${formatLosslessShellArg(retryContext.appliesWhen.trim())}`,
+      );
     }
 
     const becauseIds = Array.from(

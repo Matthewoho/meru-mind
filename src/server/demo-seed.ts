@@ -361,6 +361,7 @@ export async function seedDemoOrg(
     viewerRealmId: root.id,
     targetRealmId: api.id,
     kind: "decision",
+    appliesWhen: "When configuring initial webhook dispatcher retries",
     objectIds: [paymentsObj.id],
     title: "Use 3-attempt linear retry with 500ms delay for webhook delivery",
     payload: {
@@ -374,6 +375,7 @@ export async function seedDemoOrg(
     viewerRealmId: root.id,
     targetRealmId: api.id,
     kind: "decision",
+    appliesWhen: "When configuring merchant webhook delivery retries on 5xx or timeout",
     objectIds: [paymentsObj.id],
     supersedesIds: [oldRetryDec.id],
     title: "Raise webhook retry ceiling to 5 attempts with exponential backoff and jitter",
@@ -389,6 +391,7 @@ export async function seedDemoOrg(
     viewerRealmId: root.id,
     targetRealmId: api.id,
     kind: "decision",
+    appliesWhen: "When handling mutating charge requests on POST /v1/charges",
     objectIds: [paymentsObj.id],
     title: "Enforce Idempotency-Key header with 24h replay window on POST /v1/charges",
     payload: {
@@ -428,6 +431,7 @@ export async function seedDemoOrg(
     viewerRealmId: root.id,
     targetRealmId: api.id,
     kind: "decision",
+    appliesWhen: "When configuring public edge upstream timeouts and request limits",
     objectIds: [gatewayObj.id],
     title: "Set default upstream read timeout to 15s and cap request body at 2 MB",
     payload: {
@@ -442,6 +446,7 @@ export async function seedDemoOrg(
     viewerRealmId: root.id,
     targetRealmId: ops.id,
     kind: "decision",
+    appliesWhen: "When rotating weekly primary and secondary on-call schedules",
     title: "Rotate on-call pager escalation every Monday at 09:00 UTC",
     payload: {
       body: "Hand off primary and secondary rotations at 09:00 UTC Mondays with a 10-minute active-incident review.",

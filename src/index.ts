@@ -13,7 +13,10 @@ import { ImporterEngine } from "./engine/importer.js";
 import { ObjectEngine } from "./engine/objects.js";
 import { SeaEngine } from "./engine/sea.js";
 import { SliceExporter } from "./engine/slice.js";
-import { assertNoLiveServeLock } from "./server/writer-lock.js";
+import {
+  acquireStoreWriterLease,
+  type StoreWriterLeaseHandle,
+} from "./server/writer-lock.js";
 import type {
   AttachmentStoragePort,
   BlobPort,
@@ -24,18 +27,22 @@ import type {
 import { MindError } from "./types.js";
 
 export * from "./types.js";
+export * from "./record-semantics.js";
 export * from "./rule-semantics.js";
 export * from "./policy.js";
 export * from "./ports.js";
 export {
   CURRENT_SCHEMA_VERSION,
   SqliteDb,
+  migrateV18StoreOffline,
   normalizeForFts,
   parseSearchQuery,
   buildFtsMatchExpression,
   buildDateLiteralFtsExpr,
   CJK_COVERAGE_THRESHOLD,
   type DateConcept,
+  type MigrateV18OfflineOptions,
+  type MigrateV18OfflineResult,
   type SearchConcept,
   type ParsedSearchQuery,
 } from "./adapters/sqlite-db.js";
@@ -44,7 +51,11 @@ export {
   MAX_IF_RULES_CHANGED_DIGESTS,
   GUIDANCE_DIGEST_RE,
   MAX_UNLINKED_BODY_MENTIONS,
+  MAX_APPLIES_WHEN_CHARS,
   compareByteOrder,
+  normalizeExactTitle,
+  buildDecisionAppliesWhenTryHint,
+  validateAppliesWhen,
   parseStrictInt,
   parseNonNegativeSafeInt,
   normalizeIsoBound,
@@ -234,11 +245,15 @@ export {
 } from "./credentials.js";
 export {
   SERVE_LOCK_FILENAME,
+  resolveLockControlDir,
   readLiveServeLock,
   assertNoLiveServeLock,
   acquireServeWriterLock,
+  acquireStoreWriterLease,
+  tryAcquireStoreWriterLease,
   type ServeLockInfo,
   type ServeWriterLockHandle,
+  type StoreWriterLeaseHandle,
 } from "./server/writer-lock.js";
 export {
   startMindServer,
@@ -400,6 +415,8 @@ export {
   NoopEmbedder,
   OpenAICompatibleEmbedder,
   createEmbedderFromEnv,
+  isLoopbackEmbedUrl,
+  normalizeAndValidateEmbedding,
 } from "./adapters/embedder.js";
 export {
   LocalFsDriveAdapter,
@@ -416,11 +433,14 @@ export {
   UPLOAD_TICKET_TTL_SEC,
   PENDING_UPLOAD_TTL_MS,
   MAX_ATTACHMENT_FILENAME_CHARS,
+  MAX_INDEXABLE_ATTACHMENT_BODY_CHARS,
   OPAQUE_ATTACHMENT_NOT_FOUND,
   OPAQUE_UPLOAD_NOT_FOUND,
   attachmentBlocklistKey,
   normalizeAttachmentMime,
   resolvePreviewMode,
+  isIndexableAttachmentCandidate,
+  extractIndexableAttachmentBodyText,
   downloadTicketTtlSec,
   resolveMaxAttachmentBytes,
   sanitizeAttachmentFilename,
@@ -470,13 +490,20 @@ export {
 export {
   collectDoctorGovernanceContext,
   runRealmDoctor,
+  type DoctorBackupFreshness,
+  type DoctorDecisionOnInactiveObjectItem,
   type DoctorFinding,
   type DoctorFindingCode,
   type DoctorGovernanceInput,
   type DoctorGovernanceRealmRow,
+  type DoctorIndexCoverageGaps,
+  type DoctorMissingAppliesWhenRealmRow,
   type DoctorReport,
   type DoctorRuleTextViolation,
+  type DoctorSensingOptions,
+  type DoctorSensingSignals,
   type DoctorSeverity,
+  type DoctorStaleCitationItem,
   type DoctorUntriggerableMethodology,
 } from "./engine/doctor.js";
 export {
@@ -548,6 +575,8 @@ export {
   type EffectiveWriteAboutResolution,
   type ExplicitWriteAboutValidation,
   type IgnoredDefaultAboutEntry,
+  type OpenProposalOnObjectItem,
+  type OpenProposalsOnObjectEcho,
   type RelatedActiveEcho,
   type SuggestedObjectEcho,
   type SurfaceWriteParams,
@@ -639,6 +668,24 @@ export {
 } from "./engine/importer.js";
 export { exportRecordsAsMarkdown } from "./engine/export-md.js";
 export {
+  createBackupBundle,
+  restoreBackupBundle,
+  verifyBackupBundle,
+  type BackupBundleAttachmentEntry,
+  type BackupBundleCoverage,
+  type BackupBundleDriveEntry,
+  type BackupBundleFormat,
+  type BackupBundleLegacyBlobEntry,
+  type BackupBundleManifest,
+  type BackupBundleResult,
+  type BackupBundleSurfaceCoverage,
+  type CreateBackupBundleParams,
+  type RestoreBackupBundleParams,
+  type RestoreBackupBundleResult,
+  type VerifyBackupBundleParams,
+  type VerifyBackupBundleResult,
+} from "./engine/backup-bundle.js";
+export {
   classifyRulesForViewer,
   collectActiveDecisionHeads,
   collectApplicableGuidance,
@@ -717,6 +764,13 @@ export {
 } from "./engine/proposals.js";
 export {
   SeaEngine,
+  MAX_EMBED_CHUNK_CHARS,
+  EMBED_CHUNK_OVERLAP,
+  MAX_EMBED_CHUNKS,
+  DEFAULT_EMBED_CANDIDATE_COSINE,
+  DEFAULT_EMBED_MIN_COSINE,
+  DEFAULT_EMBED_STRONG_COSINE,
+  chunkTextForEmbedding,
   type ResolveVisibleAttachmentResult,
 } from "./engine/sea.js";
 export {
@@ -849,69 +903,115 @@ export async function createMindEngine(
     );
   }
 
-  // Block direct local SQLite access whenever a live `meru-mind serve` holds the exclusive writer lock.
+  // Hold a lifetime OS-backed writer lease for standalone local engines so `meru-mind serve`
+  // and `migrateV18StoreOffline` cannot acquire an exclusive lock while this engine is open.
+  let writerLease: StoreWriterLeaseHandle | null = null;
   if (!options.isServerOwner && !options.db) {
-    assertNoLiveServeLock(homeDir);
+    writerLease = acquireStoreWriterLease({
+      homeDir,
+      url: "local://engine",
+    });
   }
 
-  fs.mkdirSync(homeDir, { recursive: true });
+  let openedDb: DbPort | null = null;
+  let openedDrive: DrivePort | null = null;
+  try {
+    fs.mkdirSync(homeDir, { recursive: true });
 
-  const embedder = options.embedder ?? createEmbedderFromEnv();
-  const vectorDimensions = options.vectorDimensions ?? embedder.dimensions;
+    const embedder = options.embedder ?? createEmbedderFromEnv();
+    const vectorDimensions = options.vectorDimensions ?? embedder.dimensions;
 
-  const db =
-    options.db ??
-    new SqliteDb({
-      dbPath: path.join(homeDir, "mind.sqlite"),
-      vectorDimensions,
-      enableVector: options.enableVector ?? true,
-    });
+    const db =
+      options.db ??
+      new SqliteDb({
+        dbPath: path.join(homeDir, "mind.sqlite"),
+        vectorDimensions,
+        enableVector: options.enableVector ?? true,
+        skipWriterLease: true,
+      });
+    if (!options.db) {
+      openedDb = db;
+    }
 
-  const blobs =
-    options.blobs ?? new LocalBlobStore(path.join(homeDir, "blobs"));
+    const blobs =
+      options.blobs ?? new LocalBlobStore(path.join(homeDir, "blobs"));
 
-  const drive: DrivePort =
-    options.drive ?? new LocalFsDriveAdapter(path.join(homeDir, "drive"));
+    const drive: DrivePort =
+      options.drive ?? new LocalFsDriveAdapter(path.join(homeDir, "drive"));
 
-  const maxAttachmentBytes = resolveMaxAttachmentBytes(
-    options.maxAttachmentBytes,
-  );
-  const attachmentStorage: AttachmentStoragePort =
-    options.attachmentStorage ??
-    new LocalSignedAttachmentAdapter({
-      rootDir: path.join(homeDir, "attachments"),
-    });
+    const maxAttachmentBytes = resolveMaxAttachmentBytes(
+      options.maxAttachmentBytes,
+    );
+    const attachmentStorage: AttachmentStoragePort =
+      options.attachmentStorage ??
+      new LocalSignedAttachmentAdapter({
+        rootDir: path.join(homeDir, "attachments"),
+      });
 
-  await drive.init();
+    await drive.init();
+    if (!options.drive) {
+      openedDrive = drive;
+    }
 
-  const ledger = new LedgerEngine(
-    db,
-    blobs,
-    drive,
-    embedder,
-    attachmentStorage,
-  );
-  const objects = new ObjectEngine(db);
-  const sea = new SeaEngine(db, blobs, drive, embedder);
-  const importer = new ImporterEngine(db, ledger, sea);
-  const slice = new SliceExporter(db, drive, ledger, sea, homeDir);
+    const ledger = new LedgerEngine(
+      db,
+      blobs,
+      drive,
+      embedder,
+      attachmentStorage,
+    );
+    const objects = new ObjectEngine(db);
+    const sea = new SeaEngine(db, blobs, drive, embedder, attachmentStorage);
+    const importer = new ImporterEngine(db, ledger, sea);
+    const slice = new SliceExporter(db, drive, ledger, sea, homeDir);
 
-  return {
-    homeDir,
-    db,
-    blobs,
-    drive,
-    embedder,
-    attachmentStorage,
-    maxAttachmentBytes,
-    ledger,
-    objects,
-    sea,
-    importer,
-    slice,
-    async close() {
-      await drive.close();
-      db.close();
-    },
-  };
+    return {
+      homeDir,
+      db,
+      blobs,
+      drive,
+      embedder,
+      attachmentStorage,
+      maxAttachmentBytes,
+      ledger,
+      objects,
+      sea,
+      importer,
+      slice,
+      async close() {
+        try {
+          await drive.close();
+        } finally {
+          try {
+            db.close();
+          } finally {
+            if (writerLease) {
+              writerLease.release();
+              writerLease = null;
+            }
+          }
+        }
+      },
+    };
+  } catch (err) {
+    if (openedDrive) {
+      try {
+        await openedDrive.close();
+      } catch {
+        // ignore close failure on aborted init
+      }
+    }
+    if (openedDb) {
+      try {
+        openedDb.close();
+      } catch {
+        // ignore close failure on aborted init
+      }
+    }
+    if (writerLease) {
+      writerLease.release();
+      writerLease = null;
+    }
+    throw err;
+  }
 }

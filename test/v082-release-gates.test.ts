@@ -70,9 +70,9 @@ describe("v0.8.2 C9 — Hard-Budget Release Gates & Version/Docs Parity", () => 
         )
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables.length).toBe(33);
-      expect(coreIndexes.length).toBe(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables.length).toBe(34);
+      expect(coreIndexes.length).toBe(39);
       expect(statTables.length).toBe(0);
     } finally {
       db.close();

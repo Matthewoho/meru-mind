@@ -108,6 +108,7 @@ describe("v0.5.1: Option X Underscore/Delimiter Boundary Alignment & Coverage-Fi
       actor: human,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "service:conversation-service — upstream_cutover_to_go_gateway_completed",
       payload: {
         body: "Stage conversation-service updated MODEL_MANAGER_SERVER_ADDRESS to model-manager-gateway.internal:443 on conversation-service-00087-ram.",
@@ -291,6 +292,7 @@ describe("v0.5.1: Option X Underscore/Delimiter Boundary Alignment & Coverage-Fi
       actor: human,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Architecture notes",
       payload: { body: scatteredBody },
     });

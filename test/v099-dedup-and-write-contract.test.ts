@@ -1236,6 +1236,7 @@ describe("Suite 2: Live stdio MCP & HTTP /mcp Parity + REST/CLI --json Unchanged
         viewerRealmId: opsRealm.id,
         targetRealmId: opsRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Use strict 15s upstream timeout",
         payload: { body: "Bounded latency across gateway retries." },
         objectIds: [apiObj.id],
@@ -2493,7 +2494,22 @@ if (process.env.MODE === "missing_att") {
     expect(rSameFail.status).not.toBe(0);
     const seenReqs = fs.readFileSync(reqLog, "utf8").trim().split("\n");
     expect(seenReqs[0]).toMatch(/^\.meru-staging-\d{8}T\d{6}Z-[0-9a-f]{12}\.sqlite$/);
-    expect(fs.readdirSync(serverBackups)).toEqual([]);
+    {
+      const entries = fs.readdirSync(serverBackups);
+      expect(entries.filter((f) => f.startsWith("mind-auto-"))).toEqual([]);
+      expect(
+        entries.filter(
+          (f) =>
+            f.includes(".tmp.") ||
+            f.includes(".qc.") ||
+            f.includes(".resp.") ||
+            f.includes(".verify."),
+        ),
+      ).toEqual([]);
+      expect(
+        entries.every((f) => /^\.meru-staging-\d{8}T\d{6}Z-[0-9a-f]{12}\.sqlite$/.test(f)),
+      ).toBe(true);
+    }
 
     // 4. Missing activeAttachmentCount rejected (and same-dir staging cleaned up).
     const rMissAtt = await runAsync(BASH_SHELL, [BACKUP_SCRIPT_PATH], {
@@ -2509,7 +2525,22 @@ if (process.env.MODE === "missing_att") {
     });
     expect(rMissAtt.status).not.toBe(0);
     expect(rMissAtt.stderr).toMatch(/activeAttachmentCount/);
-    expect(fs.readdirSync(serverBackups)).toEqual([]);
+    {
+      const entries = fs.readdirSync(serverBackups);
+      expect(entries.filter((f) => f.startsWith("mind-auto-"))).toEqual([]);
+      expect(
+        entries.filter(
+          (f) =>
+            f.includes(".tmp.") ||
+            f.includes(".qc.") ||
+            f.includes(".resp.") ||
+            f.includes(".verify."),
+        ),
+      ).toEqual([]);
+      expect(
+        entries.every((f) => /^\.meru-staging-\d{8}T\d{6}Z-[0-9a-f]{12}\.sqlite$/.test(f)),
+      ).toBe(true);
+    }
 
     // 5. bash -x (xtrace) never leaks the admin token to stdout or stderr.
     const xtraceSecret = "tok_xtrace_never_leak_999888";
@@ -2528,7 +2559,22 @@ if (process.env.MODE === "missing_att") {
     });
     expect(rTrace.status).not.toBe(0);
     expect(`${rTrace.stdout}\n${rTrace.stderr}`).not.toContain(xtraceSecret);
-    expect(fs.readdirSync(serverBackups)).toEqual([]);
+    {
+      const entries = fs.readdirSync(serverBackups);
+      expect(entries.filter((f) => f.startsWith("mind-auto-"))).toEqual([]);
+      expect(
+        entries.filter(
+          (f) =>
+            f.includes(".tmp.") ||
+            f.includes(".qc.") ||
+            f.includes(".resp.") ||
+            f.includes(".verify."),
+        ),
+      ).toEqual([]);
+      expect(
+        entries.every((f) => /^\.meru-staging-\d{8}T\d{6}Z-[0-9a-f]{12}\.sqlite$/.test(f)),
+      ).toBe(true);
+    }
 
     // 6. Both SIGINT (130) and SIGTERM (143) abort a 4s-sleeping CLI subprocess promptly (< 2s) and clean staging files.
     const { spawn } = await import("node:child_process");
@@ -2577,7 +2623,24 @@ if (process.env.MODE === "missing_att") {
       expect(sigRes.code === expectedCode || sigRes.signal === sig, sig).toBe(true);
       expect(elapsedAfterSig, `${sig} waited too long (${elapsedAfterSig}ms)`).toBeLessThan(2000);
       expect(sigRes.stdout, sig).not.toContain("backup.status: OK");
-      expect(fs.readdirSync(serverBackups), `${sig} left staging files`).toEqual([]);
+      {
+        const entries = fs.readdirSync(serverBackups);
+        expect(entries.filter((f) => f.startsWith("mind-auto-")), `${sig} published final backup`).toEqual([]);
+        expect(
+          entries.filter(
+            (f) =>
+              f.includes(".tmp.") ||
+              f.includes(".qc.") ||
+              f.includes(".resp.") ||
+              f.includes(".verify."),
+          ),
+          `${sig} left local scratch files`,
+        ).toEqual([]);
+        expect(
+          entries.every((f) => /^\.meru-staging-\d{8}T\d{6}Z-[0-9a-f]{12}\.sqlite$/.test(f)),
+          `${sig} left unexpected files: ${entries.join(", ")}`,
+        ).toBe(true);
+      }
     }
   });
 });

@@ -1031,7 +1031,7 @@ describe("v0.9.5 Slice 1a — Dual-Predicate Refactor & Static Anti-Leak Gate", 
     const expectedKindsRule: Record<string, number> = {
       "src/engine/object-rules.ts::fetchActiveRuleAssetsInRealms": 1,
       "src/engine/sea.ts::brief": 1,
-      "src/engine/sea.ts::recallInternal": 1,
+      "src/engine/sea.ts::recallInternalSync": 1,
       "src/engine/slice.ts::exportRealmData": 1,
     };
 
@@ -1754,6 +1754,7 @@ describe("v0.9.5 Slice 1a — Dual-Predicate Refactor & Static Anti-Leak Gate", 
       actor: agent,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Zephyr architecture choice",
       payload: { body: "zephyr decision details" },
       occurredAt: "2026-12-01",

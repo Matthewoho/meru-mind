@@ -63,6 +63,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
       actor: agentBob,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Notifications are append-only readable timelines",
       payload: { body: "Replaces mailbox proposal." },
       supersedesIds: [prop.id],
@@ -95,6 +96,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Bypass CI once",
         supersedesIds: [rule.id],
       }),
@@ -119,6 +121,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
       actor: agentBob,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Notification contract delivery readable timeline",
       payload: { body: "Use append-only timeline instead of mailbox." },
     });
@@ -274,6 +277,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `Root Decision #${i}`,
       });
     }
@@ -282,6 +286,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
         actor: agentBob,
         viewerRealmId: child.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `Payments Decision #${i}`,
       });
     }
@@ -328,6 +333,7 @@ describe("v0.2.1 Kernel Upgrades: Cross-Kind Supersedes, Neutral Write Echo, Exa
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Verified backup record",
     });
 

@@ -1,7 +1,13 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import * as sqliteVec from "sqlite-vec";
+import {
+  appendAttachmentText,
+  isIndexableAttachmentCandidate,
+} from "../engine/attachments.js";
 import { normalizeAlias } from "../format/inactive-badges.js";
 import {
   parseStrictSqlCompatibleIsoMs,
@@ -22,6 +28,7 @@ import {
 } from "../query/fts-query.js";
 import type {
   ActorActivityCandidateRow,
+  ArchiveSeabedEntriesDbParams,
   ChangeLogAboutFilter,
   DateWindowMatch,
   DateWindowQueryParams,
@@ -38,8 +45,18 @@ import type {
   UnifiedFtsSearchParams,
   UnifiedFtsSearchResult,
   VectorMatch,
+  VisibleTermStatsParams,
+  VisibleTermStatsResult,
+  VisibleVectorStats,
 } from "../ports.js";
 import { sanitizeDisplayName } from "../server/tokens.js";
+import {
+  acquireServeWriterLock,
+  acquireStoreWriterLease,
+  assertNoLiveServeLock,
+  type ServeWriterLockHandle,
+  type StoreWriterLeaseHandle,
+} from "../server/writer-lock.js";
 import {
   validateWorkBindingConfig,
   type WorkBindingRecord,
@@ -47,9 +64,12 @@ import {
 import {
   isRuleAsset,
   MindError,
+  REVERSE_REF_ACTIVE_RECORD_STATUSES,
+  REVERSE_REF_HISTORY_RECORD_STATUSES,
   RULE_SUBTYPE_METHODOLOGY,
   type ActorRecord,
   type ActorRole,
+  type ArchiveSeabedEntriesResult,
   type AttachmentChannel,
   type AuthTokenRecord,
   type ChangeAssetClass,
@@ -67,6 +87,8 @@ import {
   type IdempotencyRecord,
   type InviteRecord,
   type LedgerRecord,
+  type MigrateV18OfflineOptions,
+  type MigrateV18OfflineResult,
   type MindObject,
   type ObjectAlias,
   type ObjectState,
@@ -78,9 +100,12 @@ import {
   type Realm,
   type RealmMount,
   type RecordKind,
+  type RecordRestoreVerificationInput,
+  type RecordRestoreVerificationResult,
   type RedactedBlocklistEntry,
   type ResourceTag,
   type ResourceTagSummary,
+  type RestoreVerificationRecord,
   type SchemaMigrationRecord,
   type SeabedEntry,
   type SeabedKind,
@@ -96,6 +121,8 @@ export {
   parseSearchQuery,
   placeholders,
   type DateConcept,
+  type MigrateV18OfflineOptions,
+  type MigrateV18OfflineResult,
   type ParsedSearchQuery,
   type SearchConcept,
 };
@@ -104,9 +131,13 @@ export interface SqliteDbOptions {
   dbPath: string;
   vectorDimensions?: number;
   enableVector?: boolean;
+  /** Optional test hook overriding native `sqlite-vec` extension loading. */
+  sqliteVecLoader?: (rawDb: DatabaseSync) => void;
+  /** Internal flag set when caller already holds an exclusive lock or shared writer lease. */
+  skipWriterLease?: boolean;
 }
 
-export const CURRENT_SCHEMA_VERSION = 18;
+export const CURRENT_SCHEMA_VERSION = 19;
 
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
@@ -227,6 +258,2169 @@ function toVecBlob(embedding: Float32Array): Uint8Array {
   return new Uint8Array(unit.buffer, unit.byteOffset, unit.byteLength);
 }
 
+function l2DistanceFloat32Blob(
+  queryUnit: Float32Array,
+  blob: Uint8Array,
+): number | null {
+  const dims = queryUnit.length;
+  if (!blob || blob.byteLength !== dims * 4) return null;
+  const vec =
+    blob.byteOffset % 4 === 0
+      ? new Float32Array(blob.buffer, blob.byteOffset, dims)
+      : new Float32Array(
+          blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength),
+        );
+  let sumSq = 0;
+  for (let i = 0; i < dims; i += 1) {
+    const d = queryUnit[i]! - vec[i]!;
+    sumSq += d * d;
+  }
+  if (!Number.isFinite(sumSq) || sumSq < 0) return null;
+  return Math.sqrt(sumSq);
+}
+
+function fsyncFileStrict(filePath: string): void {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new MindError(
+        "CONFLICT",
+        `Expected regular file for fsync at ${filePath}`,
+      );
+    }
+    fs.fsyncSync(fd);
+  } catch (err) {
+    if (err instanceof MindError) throw err;
+    throw new MindError(
+      "CONFLICT",
+      `Failed to fsync file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+const VECTOR_HISTORICAL_RECORD_STATUSES = [
+  "active",
+  "superseded",
+  "retired",
+] as const;
+const VECTOR_HISTORICAL_DISTILLATION_STATUSES = [
+  "active",
+  "superseded",
+] as const;
+
+/**
+ * Single authoritative SQL eligibility predicate on `fts_docs` shared across:
+ * - `enqueueMissingVectorsForModel` (`includeHistorical = true`)
+ * - `getVectorCoverageStats` (`includeHistorical !== false`)
+ * - `searchVectors` (`includeSuperseded`)
+ *
+ * Active eligibility:
+ *   - records: `status = 'active'`
+ *   - seabed: `status = 'evidence'` (non-archived)
+ *   - distillations: `status = 'active'`
+ * Historical eligibility:
+ *   - records: `status IN ('active', 'superseded', 'retired')`
+ *   - seabed: `status IN ('evidence', 'archived')`
+ *   - distillations: `status IN ('active', 'superseded')`
+ * (All rows in `fts_docs` are non-secret, non-redacted, non-retracted, non-card_object.)
+ */
+function buildVectorFtsEligibilitySql(
+  alias: string,
+  includeHistorical: boolean,
+): string {
+  if (!includeHistorical) {
+    return `((${alias}.source_type = 'record' AND ${alias}.status = 'active') OR (${alias}.source_type = 'seabed' AND ${alias}.status = 'evidence') OR (${alias}.source_type = 'distillation' AND ${alias}.status = 'active'))`;
+  }
+  return `((${alias}.source_type = 'record' AND ${alias}.status IN (${VECTOR_HISTORICAL_RECORD_STATUSES.map((s) => `'${s}'`).join(", ")})) OR (${alias}.source_type = 'seabed' AND ${alias}.status IN ('evidence', 'archived')) OR (${alias}.source_type = 'distillation' AND ${alias}.status IN (${VECTOR_HISTORICAL_DISTILLATION_STATUSES.map((s) => `'${s}'`).join(", ")})))`;
+}
+
+function fsyncDirWithErrno(dirPath: string, noFollow = false): void {
+  const openFlags =
+    fs.constants.O_RDONLY | (noFollow ? (fs.constants.O_NOFOLLOW ?? 0) : 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(dirPath, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isDirectory()) {
+      throw new MindError(
+        "CONFLICT",
+        `Expected directory for fsync at ${dirPath}`,
+      );
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+function fsyncDirStrict(dirPath: string, noFollow = false): void {
+  try {
+    fsyncDirWithErrno(dirPath, noFollow);
+  } catch (err) {
+    if (err instanceof MindError) throw err;
+    throw new MindError(
+      "CONFLICT",
+      `Failed to fsync directory ${dirPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function isAncestorPermissionError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return code === "EACCES" || code === "EPERM";
+}
+
+function buildAncestorPathList(realTarget: string): string[] {
+  const ancestors: string[] = [];
+  let cur = realTarget;
+  while (true) {
+    ancestors.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return ancestors;
+}
+
+function findPhysicalAncestorIndex(
+  physicalAncestors: readonly string[],
+  candidateDir: string,
+): number {
+  let realCandidate: string;
+  try {
+    realCandidate = fs.realpathSync(path.resolve(candidateDir));
+  } catch {
+    return -1;
+  }
+  return physicalAncestors.indexOf(realCandidate);
+}
+
+function fsyncSameDeviceAncestorChain(params: {
+  targetDir: string;
+  newlyCreatedSet?: ReadonlySet<string>;
+  nearestExistingAncestor?: string;
+  durableRoot?: string;
+}): string[] {
+  const resolved = path.resolve(params.targetDir);
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(resolved);
+  } catch (err) {
+    throw new MindError(
+      "CONFLICT",
+      `Failed to resolve physical directory path for durable sync at ${resolved}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let targetStat: fs.Stats;
+  try {
+    targetStat = fs.statSync(realTarget);
+  } catch (err) {
+    throw new MindError(
+      "CONFLICT",
+      `Failed to stat directory for durable sync at ${realTarget}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!targetStat.isDirectory()) {
+    throw new MindError(
+      "CONFLICT",
+      `Expected directory for durable sync at ${realTarget}`,
+    );
+  }
+  const targetDev = targetStat.dev;
+  const allAncestors = buildAncestorPathList(realTarget);
+  const newlyCreatedSet = new Set<string>();
+  if (params.newlyCreatedSet) {
+    for (const d of params.newlyCreatedSet) {
+      try {
+        newlyCreatedSet.add(fs.realpathSync(path.resolve(d)));
+      } catch {
+        newlyCreatedSet.add(path.resolve(d));
+      }
+    }
+  }
+
+  // Required (always-fatal) prefix on the physical ancestor chain:
+  // - realTarget (index 0)
+  // - immediate physical parent (index 1, when distinct)
+  // - every newly created directory through realNearestExisting
+  // - every directory at or below realDurableRoot (when durableRoot is a physical ancestor)
+  let requiredEndIdx = Math.min(1, allAncestors.length - 1);
+  if (params.nearestExistingAncestor !== undefined) {
+    const nearestIdx = findPhysicalAncestorIndex(
+      allAncestors,
+      params.nearestExistingAncestor,
+    );
+    if (nearestIdx > requiredEndIdx) {
+      requiredEndIdx = nearestIdx;
+    }
+  }
+  const hasDurableRoot = params.durableRoot !== undefined;
+  let durableRootIdx = -1;
+  if (params.durableRoot !== undefined) {
+    durableRootIdx = findPhysicalAncestorIndex(
+      allAncestors,
+      params.durableRoot,
+    );
+    if (durableRootIdx > requiredEndIdx) {
+      requiredEndIdx = durableRootIdx;
+    }
+  }
+
+  // Build the same-device physical chain, checking `st.dev !== targetDev` at EVERY step i >= 1
+  // (never skipping device boundary checks even for required ancestors!). Retain fs.Stats so
+  // caller-owned same-device ancestors keep fatal permission-error enforcement when no explicit
+  // durableRoot bounds the walk.
+  const sameDeviceChain: Array<{ dir: string; stat: fs.Stats }> = [
+    { dir: realTarget, stat: targetStat },
+  ];
+  for (let i = 1; i < allAncestors.length; i += 1) {
+    const candidate = allAncestors[i]!;
+    const isRequired = i <= requiredEndIdx;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(candidate);
+    } catch (err) {
+      if (!isRequired && isAncestorPermissionError(err)) {
+        break;
+      }
+      throw new MindError(
+        "CONFLICT",
+        `Failed to stat ancestor directory ${candidate}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (st.dev !== targetDev) {
+      break;
+    }
+    sameDeviceChain.push({ dir: candidate, stat: st });
+  }
+
+  const effectiveStrictEndIdx = Math.min(
+    requiredEndIdx,
+    sameDeviceChain.length - 1,
+  );
+  const currentUid =
+    typeof process.getuid === "function" ? process.getuid() : null;
+  const syncedChain: string[] = [];
+
+  for (let i = 0; i < sameDeviceChain.length; i += 1) {
+    const entry = sameDeviceChain[i]!;
+    const dir = entry.dir;
+    const isStrict = i <= effectiveStrictEndIdx;
+    try {
+      fsyncDirWithErrno(dir, newlyCreatedSet.has(dir));
+      syncedChain.push(dir);
+    } catch (err) {
+      const canStopOnPermDenied =
+        !isStrict &&
+        isAncestorPermissionError(err) &&
+        ((hasDurableRoot && durableRootIdx !== -1 && i > durableRootIdx) ||
+          currentUid === null ||
+          entry.stat.uid !== currentUid);
+      if (canStopOnPermDenied) {
+        break;
+      }
+      if (err instanceof MindError) throw err;
+      throw new MindError(
+        "CONFLICT",
+        `Failed to fsync directory ${dir}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return syncedChain;
+}
+
+/**
+ * Walks upward BEFORE `mkdirSync` to locate the nearest pre-existing ancestor,
+ * resolves the physical path via `realpathSync`, creates any missing directory segments,
+ * and on EVERY attempt (including retries when `targetDir` already exists) walks ALL
+ * physical ancestors upward on the same filesystem device (`st.dev === targetDev` at every
+ * step) through `durableRoot` / filesystem mount boundary, fsyncing every directory bottom-up.
+ * Any stat/open/fsync error on `targetDir`, newly created dirs, immediate physical parent, or
+ * any dir at/below `durableRoot` is fatal; upward traversal stops only on `EACCES`/`EPERM`
+ * strictly above the required prefix (never ignoring `EIO`/`EROFS`).
+ */
+export function ensureDirDurable(
+  targetDir: string,
+  mode?: number,
+  durableRoot?: string,
+): string[] {
+  const resolved = path.resolve(targetDir);
+  const missingChain: string[] = [];
+  let cur = resolved;
+  let nearestExistingAncestor = "";
+  while (true) {
+    const lst = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (lst) {
+      const st = lst.isSymbolicLink()
+        ? fs.statSync(cur, { throwIfNoEntry: false })
+        : lst;
+      if (!st || !st.isDirectory()) {
+        throw new MindError("CONFLICT", `Expected directory at ${cur}`);
+      }
+      nearestExistingAncestor = cur;
+      break;
+    }
+    missingChain.push(cur);
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      throw new MindError(
+        "CONFLICT",
+        `Filesystem root does not exist while creating directory: ${resolved}`,
+      );
+    }
+    cur = parent;
+  }
+
+  const realNearestExisting = fs.realpathSync(nearestExistingAncestor);
+  if (missingChain.length > 0) {
+    fs.mkdirSync(
+      resolved,
+      mode !== undefined ? { recursive: true, mode } : { recursive: true },
+    );
+    if (mode !== undefined && (mode & 0o077) === 0) {
+      for (const dir of missingChain) {
+        fs.chmodSync(dir, mode);
+      }
+    }
+  }
+
+  const realTarget = fs.realpathSync(resolved);
+  const realCreatedSet = new Set(
+    missingChain.map((d) => fs.realpathSync(d)),
+  );
+  const realDurableRoot =
+    durableRoot !== undefined && fs.existsSync(path.resolve(durableRoot))
+      ? fs.realpathSync(path.resolve(durableRoot))
+      : durableRoot;
+
+  return fsyncSameDeviceAncestorChain({
+    targetDir: realTarget,
+    newlyCreatedSet: realCreatedSet,
+    nearestExistingAncestor:
+      missingChain.length > 0 ? realNearestExisting : undefined,
+    durableRoot: realDurableRoot,
+  });
+}
+
+/**
+ * Re-fsyncs `parentDir` and its full same-device ancestor chain bottom-up after an
+ * atomic rename/link publication so every directory entry along the chain is durable.
+ */
+export function fsyncParentChainAfterPublish(
+  parentDir: string,
+  durableRoot?: string,
+): string[] {
+  return fsyncSameDeviceAncestorChain({
+    targetDir: parentDir,
+    durableRoot,
+  });
+}
+
+function safeRunRawStatement(
+  stmt: ReturnType<DatabaseSync["prepare"]>,
+  ...args: SQLInputValue[]
+): { changes: number | bigint; lastInsertRowid: number | bigint } {
+  const canToggleBigInts = typeof stmt.setReadBigInts === "function";
+  if (canToggleBigInts) stmt.setReadBigInts(true);
+  try {
+    const res = stmt.run(...args);
+    const rawChanges = res.changes;
+    const rawRowid = res.lastInsertRowid;
+    const changes =
+      typeof rawChanges === "bigint" &&
+      rawChanges >= -9007199254740991n &&
+      rawChanges <= 9007199254740991n
+        ? Number(rawChanges)
+        : rawChanges;
+    const lastInsertRowid =
+      typeof rawRowid === "bigint" &&
+      rawRowid >= -9007199254740991n &&
+      rawRowid <= 9007199254740991n
+        ? Number(rawRowid)
+        : rawRowid;
+    return { changes, lastInsertRowid };
+  } finally {
+    if (canToggleBigInts) stmt.setReadBigInts(false);
+  }
+}
+
+function rawTableExists(rawDb: DatabaseSync, name: string): boolean {
+  const row = rawDb
+    .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE name = ? LIMIT 1`)
+    .get(name) as { ok: number } | undefined;
+  return Boolean(row);
+}
+
+function rawHasColumn(
+  rawDb: DatabaseSync,
+  table: string,
+  column: string,
+): boolean {
+  const rows = rawDb
+    .prepare(`PRAGMA table_info(${table})`)
+    .all() as Array<{ name: string }>;
+  return rows.some((r) => String(r.name) === column);
+}
+
+function rawEnsureColumn(
+  rawDb: DatabaseSync,
+  table: string,
+  column: string,
+  definition: string,
+): void {
+  if (!rawHasColumn(rawDb, table, column)) {
+    rawDb.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+function enqueueHistorySearchableCanonicalItemsOnDb(
+  rawDb: DatabaseSync,
+  nowIso: string,
+): void {
+  if (!rawTableExists(rawDb, "vec_pending")) return;
+  if (rawTableExists(rawDb, "records")) {
+    const recStatusesSql = VECTOR_HISTORICAL_RECORD_STATUSES.map(
+      (s) => `'${s}'`,
+    ).join(", ");
+    safeRunRawStatement(
+      rawDb.prepare(
+        `INSERT INTO vec_pending
+           (item_id, source_type, org_id, realm_id, status, text, queued_at, attempts, retry_after, last_error)
+         SELECT id, 'record', org_id, realm_id, status, '', ?, 0, NULL, NULL
+         FROM records
+         WHERE status IN (${recStatusesSql}) AND redacted_at IS NULL AND sensitivity != 'secret'
+         ON CONFLICT(item_id) DO UPDATE SET
+           source_type = excluded.source_type,
+           org_id = excluded.org_id,
+           realm_id = excluded.realm_id,
+           status = excluded.status,
+           text = '',
+           queued_at = excluded.queued_at,
+           attempts = 0,
+           retry_after = NULL,
+           last_error = NULL`,
+      ),
+      nowIso,
+    );
+  }
+  if (rawTableExists(rawDb, "seabed_entries")) {
+    const hasArchivedCol = rawHasColumn(rawDb, "seabed_entries", "archived_at");
+    const seabedStatusExpr = hasArchivedCol
+      ? `CASE WHEN archived_at IS NOT NULL THEN 'archived' ELSE 'evidence' END`
+      : `'evidence'`;
+    safeRunRawStatement(
+      rawDb.prepare(
+        `INSERT INTO vec_pending
+           (item_id, source_type, org_id, realm_id, status, text, queued_at, attempts, retry_after, last_error)
+         SELECT id, 'seabed', org_id, realm_id, ${seabedStatusExpr}, '', ?, 0, NULL, NULL
+         FROM seabed_entries
+         WHERE redacted_at IS NULL AND sensitivity != 'secret'
+         ON CONFLICT(item_id) DO UPDATE SET
+           source_type = excluded.source_type,
+           org_id = excluded.org_id,
+           realm_id = excluded.realm_id,
+           status = excluded.status,
+           text = '',
+           queued_at = excluded.queued_at,
+           attempts = 0,
+           retry_after = NULL,
+           last_error = NULL`,
+      ),
+      nowIso,
+    );
+  }
+  if (
+    rawTableExists(rawDb, "distillations") &&
+    rawTableExists(rawDb, "realms")
+  ) {
+    const distStatusesSql = VECTOR_HISTORICAL_DISTILLATION_STATUSES.map(
+      (s) => `'${s}'`,
+    ).join(", ");
+    safeRunRawStatement(
+      rawDb.prepare(
+        `INSERT INTO vec_pending
+           (item_id, source_type, org_id, realm_id, status, text, queued_at, attempts, retry_after, last_error)
+         SELECT d.id, 'distillation', r.org_id, d.realm_id, d.status, '', ?, 0, NULL, NULL
+         FROM distillations d
+         INNER JOIN realms r ON r.id = d.realm_id
+         WHERE d.status IN (${distStatusesSql}) AND d.layer != 'card_object'
+         ON CONFLICT(item_id) DO UPDATE SET
+           source_type = excluded.source_type,
+           org_id = excluded.org_id,
+           realm_id = excluded.realm_id,
+           status = excluded.status,
+           text = '',
+           queued_at = excluded.queued_at,
+           attempts = 0,
+           retry_after = NULL,
+           last_error = NULL`,
+      ),
+      nowIso,
+    );
+  }
+  if (rawTableExists(rawDb, "meta")) {
+    const maxRow = rawDb
+      .prepare(`SELECT COALESCE(MAX(rowid), 0) AS m FROM vec_pending`)
+      .get() as { m?: number } | undefined;
+    const existingSeqRow = rawDb
+      .prepare(`SELECT value FROM meta WHERE key = 'vec_pending_seq'`)
+      .get() as { value?: string } | undefined;
+    const prevSeq = existingSeqRow?.value
+      ? Number.parseInt(String(existingSeqRow.value), 10)
+      : 0;
+    const nextSeq = Math.max(
+      Number(maxRow?.m ?? 0),
+      Number.isSafeInteger(prevSeq) && prevSeq > 0 ? prevSeq : 0,
+    );
+    if (nextSeq > 0) {
+      safeRunRawStatement(
+        rawDb.prepare(
+          `INSERT INTO meta (key, value) VALUES ('vec_pending_seq', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        ),
+        String(nextSeq),
+      );
+    }
+  }
+}
+
+function rebuildFtsOnRawDb(rawDb: DatabaseSync): void {
+  rawDb.exec(`
+    CREATE TABLE IF NOT EXISTS fts_docs (
+      docid INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id TEXT NOT NULL UNIQUE,
+      org_id TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      realm_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      occurred_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_fts_docs_realm_type_status
+      ON fts_docs(realm_id, source_type, status);
+    CREATE INDEX IF NOT EXISTS idx_fts_docs_org
+      ON fts_docs(org_id);
+    DELETE FROM fts_docs;
+
+    DROP TABLE IF EXISTS fts_index;
+    CREATE VIRTUAL TABLE fts_index USING fts5(
+      title,
+      body,
+      content='',
+      contentless_delete=1,
+      tokenize='unicode61'
+    );
+    INSERT INTO fts_index(fts_index, rank) VALUES('secure-delete', 1);
+  `);
+
+  const hasEntryBlobs = rawTableExists(rawDb, "entry_blobs");
+  const hasBodyTextCol =
+    hasEntryBlobs && rawHasColumn(rawDb, "entry_blobs", "body_text");
+  const loadBlobsForIds = (
+    entryIds: string[],
+  ): Map<
+    string,
+    Array<{
+      filename: string;
+      companionText: string;
+      bodyText?: string;
+      redactedAt: string | null;
+    }>
+  > => {
+    const out = new Map<
+      string,
+      Array<{
+        filename: string;
+        companionText: string;
+        bodyText?: string;
+        redactedAt: string | null;
+      }>
+    >();
+    if (!hasEntryBlobs || entryIds.length === 0) return out;
+    const bodyExpr = hasBodyTextCol ? "body_text" : "NULL AS body_text";
+    const rows = rawDb
+      .prepare(
+        `SELECT entry_id, filename, companion_text, ${bodyExpr}, redacted_at
+         FROM entry_blobs
+         WHERE entry_id IN (SELECT value FROM json_each(?))
+           AND redacted_at IS NULL
+         ORDER BY entry_id ASC, ordinal ASC`,
+      )
+      .all(JSON.stringify(entryIds)) as Array<{
+      entry_id: string;
+      filename: string;
+      companion_text: string;
+      body_text: string | null;
+      redacted_at: string | null;
+    }>;
+    for (const r of rows) {
+      const eid = String(r.entry_id);
+      let list = out.get(eid);
+      if (!list) {
+        list = [];
+        out.set(eid, list);
+      }
+      list.push({
+        filename: String(r.filename),
+        companionText: String(r.companion_text),
+        ...(r.body_text != null ? { bodyText: String(r.body_text) } : {}),
+        redactedAt: r.redacted_at != null ? String(r.redacted_at) : null,
+      });
+    }
+    return out;
+  };
+
+  const insertDocStmt = rawDb.prepare(
+    `INSERT INTO fts_docs (item_id, org_id, source_type, realm_id, status, kind, occurred_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertFtsStmt = rawDb.prepare(
+    `INSERT INTO fts_index (rowid, title, body) VALUES (?, ?, ?)`,
+  );
+  const BATCH = 500;
+
+  if (rawTableExists(rawDb, "records")) {
+    const selectRecBatch = rawDb.prepare(
+      `SELECT r.id, COALESCE(r.org_id, rl.org_id, '') AS org_id, r.realm_id, r.status, r.kind, r.occurred_at, r.title, r.payload_json
+       FROM records r
+       LEFT JOIN realms rl ON rl.id = r.realm_id
+       WHERE r.id > ? AND r.sensitivity != 'secret' AND r.status != 'retracted' AND r.redacted_at IS NULL
+       ORDER BY r.id ASC
+       LIMIT ?`,
+    );
+    let lastId = "";
+    while (true) {
+      const rows = selectRecBatch.all(lastId, BATCH) as Array<{
+        id: string;
+        org_id: string;
+        realm_id: string;
+        status: string;
+        kind: string;
+        occurred_at: string | null;
+        title: string;
+        payload_json: string;
+      }>;
+      if (rows.length === 0) break;
+      const attMap = loadBlobsForIds(rows.map((r) => String(r.id)));
+      for (const r of rows) {
+        let payload: Record<string, unknown> = {};
+        try {
+          payload = JSON.parse(String(r.payload_json)) as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          payload = {};
+        }
+        const body = appendAttachmentText(
+          buildRecordFtsBody(payload),
+          attMap.get(String(r.id)) ?? [],
+        );
+        const info = safeRunRawStatement(
+          insertDocStmt,
+          String(r.id),
+          String(r.org_id ?? ""),
+          "record",
+          String(r.realm_id),
+          String(r.status),
+          String(r.kind),
+          r.occurred_at == null ? null : String(r.occurred_at),
+        );
+        safeRunRawStatement(
+          insertFtsStmt,
+          Number(info.lastInsertRowid),
+          normalizeForFts(String(r.title)),
+          normalizeForFts(body),
+        );
+      }
+      lastId = String(rows[rows.length - 1]!.id);
+      if (rows.length < BATCH) break;
+    }
+  }
+
+  if (rawTableExists(rawDb, "seabed_entries")) {
+    const hasArchivedCol = rawHasColumn(rawDb, "seabed_entries", "archived_at");
+    const archivedSel = hasArchivedCol
+      ? "s.archived_at"
+      : "NULL AS archived_at";
+    const selectSeaBatch = rawDb.prepare(
+      `SELECT s.id, COALESCE(s.org_id, rl.org_id, '') AS org_id, s.realm_id, s.kind, s.topic_id, s.occurred_at, s.text, ${archivedSel}
+       FROM seabed_entries s
+       LEFT JOIN realms rl ON rl.id = s.realm_id
+       WHERE s.id > ? AND s.sensitivity != 'secret' AND s.redacted_at IS NULL
+       ORDER BY s.id ASC
+       LIMIT ?`,
+    );
+    let lastId = "";
+    while (true) {
+      const rows = selectSeaBatch.all(lastId, BATCH) as Array<{
+        id: string;
+        org_id: string;
+        realm_id: string;
+        kind: string;
+        topic_id: string | null;
+        occurred_at: string | null;
+        text: string;
+        archived_at: string | null;
+      }>;
+      if (rows.length === 0) break;
+      const attMap = loadBlobsForIds(rows.map((r) => String(r.id)));
+      for (const s of rows) {
+        const title = `${String(s.kind)}:${s.topic_id ?? s.realm_id}`;
+        const status = s.archived_at != null ? "archived" : "evidence";
+        const body = appendAttachmentText(
+          String(s.text),
+          attMap.get(String(s.id)) ?? [],
+        );
+        const info = safeRunRawStatement(
+          insertDocStmt,
+          String(s.id),
+          String(s.org_id ?? ""),
+          "seabed",
+          String(s.realm_id),
+          status,
+          String(s.kind),
+          s.occurred_at == null ? null : String(s.occurred_at),
+        );
+        safeRunRawStatement(
+          insertFtsStmt,
+          Number(info.lastInsertRowid),
+          normalizeForFts(title),
+          normalizeForFts(body),
+        );
+      }
+      lastId = String(rows[rows.length - 1]!.id);
+      if (rows.length < BATCH) break;
+    }
+  }
+
+  if (rawTableExists(rawDb, "distillations")) {
+    const selectDistBatch = rawDb.prepare(
+      `SELECT d.id, COALESCE(rl.org_id, '') AS org_id, d.realm_id, d.status, d.layer, d.period_key, d.created_at, d.narrative_md
+       FROM distillations d
+       LEFT JOIN realms rl ON rl.id = d.realm_id
+       WHERE d.id > ? AND d.status != 'retracted' AND d.layer != 'card_object'
+       ORDER BY d.id ASC
+       LIMIT ?`,
+    );
+    let lastId = "";
+    while (true) {
+      const rows = selectDistBatch.all(lastId, BATCH) as Array<{
+        id: string;
+        org_id: string;
+        realm_id: string;
+        status: string;
+        layer: string;
+        period_key: string;
+        created_at: string;
+        narrative_md: string;
+      }>;
+      if (rows.length === 0) break;
+      for (const d of rows) {
+        const title = `${String(d.layer)}:${String(d.period_key)}`;
+        const info = safeRunRawStatement(
+          insertDocStmt,
+          String(d.id),
+          String(d.org_id ?? ""),
+          "distillation",
+          String(d.realm_id),
+          String(d.status),
+          String(d.layer),
+          String(d.created_at),
+        );
+        safeRunRawStatement(
+          insertFtsStmt,
+          Number(info.lastInsertRowid),
+          normalizeForFts(title),
+          normalizeForFts(String(d.narrative_md)),
+        );
+      }
+      lastId = String(rows[rows.length - 1]!.id);
+      if (rows.length < BATCH) break;
+    }
+  }
+}
+
+function resolveCanonicalPathWithoutCreate(rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  const trailing: string[] = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return trailing.length > 0 ? path.join(real, ...trailing) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return resolved;
+      }
+      trailing.unshift(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function copyFileNoSymlinkStrict(
+  srcFile: string,
+  dstFile: string,
+  mode: number,
+): void {
+  const openSrcFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let srcFd: number | undefined;
+  let dstFd: number | undefined;
+  try {
+    srcFd = fs.openSync(srcFile, openSrcFlags);
+    const st = fs.fstatSync(srcFd);
+    if (!st.isFile()) {
+      throw new MindError(
+        "CONFLICT",
+        `Refusing to copy non-regular file during offline migration: ${srcFile}`,
+        { reason: "invalid_source_asset" },
+      );
+    }
+    const cleanMode = mode & 0o777;
+    dstFd = fs.openSync(
+      dstFile,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+      cleanMode,
+    );
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      let offset = 0;
+      while (offset < bytesRead) {
+        offset += fs.writeSync(dstFd, buf, offset, bytesRead - offset);
+      }
+    }
+    fs.fchmodSync(dstFd, cleanMode);
+    fs.fsyncSync(dstFd);
+  } finally {
+    if (dstFd !== undefined) fs.closeSync(dstFd);
+    if (srcFd !== undefined) fs.closeSync(srcFd);
+  }
+}
+
+function copyDirectoryTreeNoSymlinks(srcDir: string, dstDir: string): number {
+  const srcLstat = fs.lstatSync(srcDir);
+  if (srcLstat.isSymbolicLink()) {
+    throw new MindError(
+      "CONFLICT",
+      `Refusing to copy symlinked directory during offline migration: ${srcDir}`,
+      { reason: "symlink_in_source_store" },
+    );
+  }
+  if (!srcLstat.isDirectory()) {
+    throw new MindError(
+      "CONFLICT",
+      `Expected directory in source store during offline migration: ${srcDir}`,
+      { reason: "invalid_source_asset" },
+    );
+  }
+  const origDirMode = srcLstat.mode & 0o777;
+  // Ensure owner rwx while populating; restore exact mode after copying children
+  fs.mkdirSync(dstDir, { mode: origDirMode | 0o700 });
+
+  let copiedFiles = 0;
+  const entries = fs.readdirSync(srcDir);
+  for (const name of entries) {
+    const srcEntry = path.join(srcDir, name);
+    const dstEntry = path.join(dstDir, name);
+    const st = fs.lstatSync(srcEntry);
+    if (st.isSymbolicLink()) {
+      throw new MindError(
+        "CONFLICT",
+        `Refusing to copy symlink during offline migration: ${srcEntry}`,
+        { reason: "symlink_in_source_store" },
+      );
+    }
+    if (st.isDirectory()) {
+      copiedFiles += copyDirectoryTreeNoSymlinks(srcEntry, dstEntry);
+    } else if (st.isFile()) {
+      copyFileNoSymlinkStrict(srcEntry, dstEntry, st.mode);
+      copiedFiles += 1;
+    } else {
+      throw new MindError(
+        "CONFLICT",
+        `Refusing to copy special filesystem entry during offline migration: ${srcEntry}`,
+        { reason: "invalid_source_asset" },
+      );
+    }
+  }
+  if ((origDirMode | 0o700) !== origDirMode) {
+    fs.chmodSync(dstDir, origDirMode);
+  }
+  return copiedFiles;
+}
+
+function fsyncTreeBottomUpLocal(rootDir: string): void {
+  const st = fs.lstatSync(rootDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new MindError(
+      "CONFLICT",
+      `Expected non-symlink directory for bottom-up fsync at ${rootDir}`,
+    );
+  }
+  const entries = fs.readdirSync(rootDir);
+  for (const name of entries) {
+    const entryPath = path.join(rootDir, name);
+    const est = fs.lstatSync(entryPath);
+    if (est.isSymbolicLink()) {
+      throw new MindError(
+        "CONFLICT",
+        `Unexpected symlink in migration staging tree: ${entryPath}`,
+      );
+    }
+    if (est.isDirectory()) {
+      fsyncTreeBottomUpLocal(entryPath);
+    } else if (est.isFile()) {
+      fsyncFileStrict(entryPath);
+    }
+  }
+  fsyncDirStrict(rootDir, true);
+}
+
+const SAFE_MIGRATION_ATTACHMENT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_MIGRATION_SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_MIGRATION_REALM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+interface StagedReferencedAssets {
+  entryBlobs: Array<{
+    id: string;
+    storageKey: string;
+    bytes: number;
+    sha256: string;
+  }>;
+  blobDigests: Array<{
+    sha256: string;
+    allowFlatFallback: boolean;
+  }>;
+  driveFiles: Array<{
+    realmId: string;
+    relPath: string;
+    sha256: string;
+    bytes?: number;
+  }>;
+}
+
+function collectStagedReferencedAssets(
+  stagingDb: DatabaseSync,
+): StagedReferencedAssets {
+  const entryBlobs: StagedReferencedAssets["entryBlobs"] = [];
+  if (rawTableExists(stagingDb, "entry_blobs")) {
+    const rows = stagingDb
+      .prepare(
+        `SELECT id, storage_key, bytes, sha256
+         FROM entry_blobs
+         WHERE redacted_at IS NULL AND purged_at IS NULL
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      storage_key: string;
+      bytes: number;
+      sha256: string;
+    }>;
+    for (const r of rows) {
+      entryBlobs.push({
+        id: String(r.id),
+        storageKey: String(r.storage_key),
+        bytes: Number(r.bytes),
+        sha256: String(r.sha256),
+      });
+    }
+  }
+
+  const digestMap = new Map<string, boolean>();
+  if (
+    rawTableExists(stagingDb, "seabed_entries") &&
+    rawHasColumn(stagingDb, "seabed_entries", "blob_sha256")
+  ) {
+    const rows = stagingDb
+      .prepare(
+        `SELECT DISTINCT blob_sha256
+         FROM seabed_entries
+         WHERE blob_sha256 IS NOT NULL AND redacted_at IS NULL
+         ORDER BY blob_sha256 ASC`,
+      )
+      .all() as Array<{ blob_sha256: string }>;
+    for (const r of rows) {
+      const d = String(r.blob_sha256).trim().toLowerCase();
+      if (!digestMap.has(d)) digestMap.set(d, false);
+    }
+  }
+
+  const driveFiles: StagedReferencedAssets["driveFiles"] = [];
+  if (rawTableExists(stagingDb, "drive_files")) {
+    const hasDeletedAt = rawHasColumn(stagingDb, "drive_files", "deleted_at");
+    const hasBytes = rawHasColumn(stagingDb, "drive_files", "bytes");
+    const whereClause = hasDeletedAt ? `WHERE deleted_at IS NULL` : "";
+    const bytesSelect = hasBytes ? `, bytes` : "";
+    const rows = stagingDb
+      .prepare(
+        `SELECT realm_id, rel_path, sha256${bytesSelect}
+         FROM drive_files
+         ${whereClause}
+         ORDER BY realm_id ASC, rel_path ASC`,
+      )
+      .all() as Array<{
+      realm_id: string;
+      rel_path: string;
+      sha256: string;
+      bytes?: number | null;
+    }>;
+    for (const r of rows) {
+      const sha = String(r.sha256).trim().toLowerCase();
+      if (!digestMap.has(sha)) digestMap.set(sha, false);
+      driveFiles.push({
+        realmId: String(r.realm_id),
+        relPath: String(r.rel_path),
+        sha256: sha,
+        ...(hasBytes && r.bytes !== null && r.bytes !== undefined
+          ? { bytes: Number(r.bytes) }
+          : {}),
+      });
+    }
+  }
+
+  if (rawTableExists(stagingDb, "blobs")) {
+    const digestCol = rawHasColumn(stagingDb, "blobs", "sha256")
+      ? "sha256"
+      : rawHasColumn(stagingDb, "blobs", "digest")
+        ? "digest"
+        : null;
+    if (digestCol) {
+      const rows = stagingDb
+        .prepare(
+          `SELECT DISTINCT ${digestCol} AS digest FROM blobs WHERE ${digestCol} IS NOT NULL`,
+        )
+        .all() as Array<{ digest: string }>;
+      for (const r of rows) {
+        const d = String(r.digest).trim().toLowerCase();
+        digestMap.set(d, true);
+      }
+    }
+  }
+
+  const blobDigests = Array.from(digestMap.entries()).map(
+    ([sha256, allowFlatFallback]) => ({ sha256, allowFlatFallback }),
+  );
+  return { entryBlobs, blobDigests, driveFiles };
+}
+
+function verifyStagedRegularFileIntegrity(params: {
+  stagingRoot: string;
+  filePath: string;
+  expectedSha256: string;
+  expectedBytes?: number;
+  label: string;
+}): void {
+  const rel = path.relative(params.stagingRoot, params.filePath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new MindError(
+      "CONFLICT",
+      `Referenced ${params.label} escapes migration staging directory: ${params.filePath}`,
+      { reason: "staged_asset_verification_failed" },
+    );
+  }
+  const normalizedSha = params.expectedSha256.trim().toLowerCase();
+  if (!SAFE_MIGRATION_SHA256_RE.test(normalizedSha)) {
+    throw new MindError(
+      "CONFLICT",
+      `Referenced ${params.label} has invalid sha256 digest: ${params.expectedSha256}`,
+      { reason: "staged_asset_verification_failed" },
+    );
+  }
+  if (
+    params.expectedBytes !== undefined &&
+    (!Number.isSafeInteger(params.expectedBytes) || params.expectedBytes < 0)
+  ) {
+    throw new MindError(
+      "CONFLICT",
+      `Referenced ${params.label} has invalid byte size: ${String(params.expectedBytes)}`,
+      { reason: "staged_asset_verification_failed" },
+    );
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(params.filePath, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced ${params.label} is not a regular file: ${params.filePath}`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    if (
+      params.expectedBytes !== undefined &&
+      st.size !== params.expectedBytes
+    ) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced ${params.label} byte size mismatch: expected ${params.expectedBytes}, got ${st.size} (${params.filePath})`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    const hash = crypto.createHash("sha256");
+    const buf = Buffer.allocUnsafe(65536);
+    let totalBytes = 0;
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      totalBytes += n;
+      hash.update(buf.subarray(0, n));
+    }
+    if (
+      params.expectedBytes !== undefined &&
+      totalBytes !== params.expectedBytes
+    ) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced ${params.label} read byte count mismatch: expected ${params.expectedBytes}, got ${totalBytes} (${params.filePath})`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    const actualSha = hash.digest("hex");
+    if (actualSha !== normalizedSha) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced ${params.label} sha256 mismatch: expected ${normalizedSha}, got ${actualSha} (${params.filePath})`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+  } catch (err) {
+    if (err instanceof MindError) throw err;
+    throw new MindError(
+      "CONFLICT",
+      `Referenced ${params.label} failed verification at ${params.filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      { reason: "staged_asset_verification_failed" },
+    );
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+function verifyStagedReferencedAssets(
+  stagingDir: string,
+  assets: StagedReferencedAssets,
+): void {
+  const attBlobsRoot = path.join(stagingDir, "attachments", "blobs");
+  for (const att of assets.entryBlobs) {
+    if (
+      !att.storageKey ||
+      att.storageKey === "." ||
+      att.storageKey === ".." ||
+      att.storageKey.includes("..") ||
+      att.storageKey.includes("/") ||
+      att.storageKey.includes("\\") ||
+      !SAFE_MIGRATION_ATTACHMENT_KEY_RE.test(att.storageKey)
+    ) {
+      throw new MindError(
+        "CONFLICT",
+        `Active attachment "${att.id}" has unsafe storage_key "${att.storageKey}"`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    verifyStagedRegularFileIntegrity({
+      stagingRoot: stagingDir,
+      filePath: path.join(attBlobsRoot, att.storageKey),
+      expectedBytes: att.bytes,
+      expectedSha256: att.sha256,
+      label: `attachment ${att.id} (${att.storageKey})`,
+    });
+  }
+
+  const blobsRoot = path.join(stagingDir, "blobs");
+  for (const blob of assets.blobDigests) {
+    if (!SAFE_MIGRATION_SHA256_RE.test(blob.sha256)) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced blob has invalid sha256 digest "${blob.sha256}"`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    const shardedPath = path.join(blobsRoot, blob.sha256.slice(0, 2), blob.sha256);
+    let targetBlobPath = shardedPath;
+    if (blob.allowFlatFallback && !fs.existsSync(shardedPath)) {
+      const flatPath = path.join(blobsRoot, blob.sha256);
+      if (fs.existsSync(flatPath)) {
+        targetBlobPath = flatPath;
+      }
+    }
+    verifyStagedRegularFileIntegrity({
+      stagingRoot: stagingDir,
+      filePath: targetBlobPath,
+      expectedSha256: blob.sha256,
+      label: `blob ${blob.sha256}`,
+    });
+  }
+
+  const driveRealmsRoot = path.join(stagingDir, "drive", "realms");
+  for (const df of assets.driveFiles) {
+    if (
+      !df.realmId ||
+      df.realmId === "." ||
+      df.realmId === ".." ||
+      df.realmId.includes("..") ||
+      !SAFE_MIGRATION_REALM_ID_RE.test(df.realmId)
+    ) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced drive file has invalid realm_id "${df.realmId}"`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    if (typeof df.relPath !== "string" || /[\x00-\x1f]/.test(df.relPath)) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced drive file has invalid rel_path "${df.relPath}"`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    const cleaned = df.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    const segments = cleaned.split("/");
+    if (
+      !cleaned ||
+      cleaned.endsWith("/") ||
+      segments.some((s) => !s || s === "." || s === "..")
+    ) {
+      throw new MindError(
+        "CONFLICT",
+        `Referenced drive file has unsafe rel_path "${df.relPath}"`,
+        { reason: "staged_asset_verification_failed" },
+      );
+    }
+    const driveFilePath = path.join(driveRealmsRoot, df.realmId, ...segments);
+    verifyStagedRegularFileIntegrity({
+      stagingRoot: stagingDir,
+      filePath: driveFilePath,
+      expectedSha256: df.sha256,
+      ...(df.bytes !== undefined ? { expectedBytes: df.bytes } : {}),
+      label: `drive file ${df.realmId}/${cleaned}`,
+    });
+  }
+}
+
+/**
+ * Standalone offline staged v18 -> v19 migration that builds a clean v19 store
+ * in a brand-new target directory WITHOUT mutating or replacing files in the source
+ * store directory. Safe when native `sqlite-vec` cannot be loaded to drop `vec_items`.
+ */
+export function migrateV18StoreOffline(
+  options: MigrateV18OfflineOptions,
+): MigrateV18OfflineResult {
+  if (
+    typeof options.sourceHomeDir !== "string" ||
+    !options.sourceHomeDir.trim()
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "sourceHomeDir must be a non-empty directory path",
+    );
+  }
+  if (typeof options.intoDir !== "string" || !options.intoDir.trim()) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "intoDir must be a non-empty directory path",
+    );
+  }
+
+  const resolvedSource = path.resolve(options.sourceHomeDir);
+  const resolvedInto = path.resolve(options.intoDir);
+
+  let srcStat: fs.Stats;
+  try {
+    srcStat = fs.lstatSync(resolvedSource);
+  } catch {
+    throw new MindError(
+      "NOT_FOUND",
+      `Source store directory does not exist: ${resolvedSource}`,
+    );
+  }
+  if (srcStat.isSymbolicLink()) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Source store directory must not be a symlink: ${resolvedSource}`,
+      { reason: "symlink_in_source_store" },
+    );
+  }
+  if (!srcStat.isDirectory()) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Source store path is not a directory: ${resolvedSource}`,
+    );
+  }
+
+  // Refuse if a live meru-mind serve daemon holds mind.serve.lock on sourceHomeDir
+  assertNoLiveServeLock(resolvedSource);
+
+  const sourceDbPath = path.join(resolvedSource, "mind.sqlite");
+  let srcDbStat: fs.Stats;
+  try {
+    srcDbStat = fs.lstatSync(sourceDbPath);
+  } catch {
+    throw new MindError(
+      "NOT_FOUND",
+      `Source SQLite database not found: ${sourceDbPath}`,
+    );
+  }
+  if (srcDbStat.isSymbolicLink() || !srcDbStat.isFile()) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Source mind.sqlite must be a regular file (not a symlink): ${sourceDbPath}`,
+      { reason: "symlink_in_source_store" },
+    );
+  }
+  for (const sidecar of [`${sourceDbPath}-wal`, `${sourceDbPath}-shm`]) {
+    try {
+      const sst = fs.lstatSync(sidecar);
+      if (sst.isSymbolicLink()) {
+        throw new MindError(
+          "CONFLICT",
+          `Source SQLite sidecar must not be a symlink: ${sidecar}`,
+          { reason: "symlink_in_source_store" },
+        );
+      }
+    } catch (err) {
+      if (err instanceof MindError) throw err;
+    }
+  }
+
+  // Validate target directory is distinct, non-overlapping, non-symlink, and strictly absent
+  try {
+    const intoLstat = fs.lstatSync(resolvedInto);
+    if (intoLstat.isSymbolicLink()) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Target migration path must not be a symlink: ${resolvedInto}`,
+        { reason: "invalid_target_dir" },
+      );
+    }
+    if (!intoLstat.isDirectory()) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Target migration path already exists and is not a directory: ${resolvedInto}`,
+        { reason: "invalid_target_dir" },
+      );
+    }
+    throw new MindError(
+      "CONFLICT",
+      `Destination directory already exists: ${resolvedInto}`,
+      { reason: "target_dir_exists" },
+    );
+  } catch (err) {
+    if (err instanceof MindError) throw err;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") throw err;
+  }
+
+  const realSource = fs.realpathSync(resolvedSource);
+  const canonicalInto = resolveCanonicalPathWithoutCreate(resolvedInto);
+  if (
+    canonicalInto === realSource ||
+    canonicalInto.startsWith(`${realSource}${path.sep}`) ||
+    realSource.startsWith(`${canonicalInto}${path.sep}`)
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Target migration directory "${resolvedInto}" must be distinct from and outside source store "${resolvedSource}"`,
+      { reason: "invalid_target_dir" },
+    );
+  }
+
+  let sourceLock: ServeWriterLockHandle | null = null;
+  let stagingDir: string | null = null;
+  let sourceDb: DatabaseSync | null = null;
+  let stagingDb: DatabaseSync | null = null;
+  let published = false;
+
+  try {
+    // Acquire source-wide exclusive writer lock in the writable control directory BEFORE
+    // WAL checkpoint and hold continuously through WAL quiesce, SQLite snapshot, asset copy,
+    // staged asset verification, and atomic publish (supports read-only source directories).
+    sourceLock = acquireServeWriterLock({
+      homeDir: resolvedSource,
+      url: "offline://admin-migrate",
+      allowReadOnlyHome: true,
+    });
+
+    // Quiesce source WAL cleanly without ever unlinking live source -wal/-shm files
+    let canWriteSource = false;
+    try {
+      fs.accessSync(sourceDbPath, fs.constants.R_OK | fs.constants.W_OK);
+      fs.accessSync(resolvedSource, fs.constants.W_OK);
+      canWriteSource = true;
+    } catch {
+      canWriteSource = false;
+    }
+
+    if (canWriteSource) {
+      const ckptDb = new DatabaseSync(sourceDbPath, { allowExtension: false });
+      try {
+        ckptDb.exec(`PRAGMA busy_timeout = 5000;`);
+        const ckpt = ckptDb
+          .prepare(`PRAGMA wal_checkpoint(TRUNCATE);`)
+          .get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+        if (ckpt && Number(ckpt.busy ?? 0) !== 0) {
+          throw new MindError(
+            "CONFLICT",
+            `Source SQLite database has active readers or writers (WAL checkpoint busy); stop all processes accessing "${resolvedSource}" before running offline migration.`,
+            { reason: "source_db_busy" },
+          );
+        }
+      } finally {
+        ckptDb.close();
+      }
+    } else {
+      try {
+        const walStat = fs.lstatSync(`${sourceDbPath}-wal`);
+        if (walStat.size > 0) {
+          throw new MindError(
+            "CONFLICT",
+            `Source store has a non-empty WAL file on a read-only path and cannot be quiesced safely before offline migration: ${sourceDbPath}-wal`,
+            { reason: "source_wal_not_quiesced" },
+          );
+        }
+      } catch (err) {
+        if (err instanceof MindError) throw err;
+      }
+    }
+
+    const parentDir = path.dirname(resolvedInto);
+    ensureDirDurable(parentDir, 0o700);
+
+    const sourceOpenTarget = canWriteSource
+      ? sourceDbPath
+      : `${pathToFileURL(sourceDbPath).href}?immutable=1`;
+    sourceDb = new DatabaseSync(sourceOpenTarget, { readOnly: true });
+    sourceDb.exec(`PRAGMA busy_timeout = 5000;`);
+    sourceDb.exec(`BEGIN DEFERRED;`);
+    sourceDb.prepare(`SELECT 1 FROM sqlite_master LIMIT 1`).get();
+
+    const sourceMaxVRow = rawTableExists(sourceDb, "schema_migrations")
+      ? (sourceDb
+          .prepare(`SELECT MAX(version) AS max_v FROM schema_migrations`)
+          .get() as { max_v: number | null } | undefined)
+      : undefined;
+    const sourceMaxV = Number(sourceMaxVRow?.max_v ?? 0);
+    if (sourceMaxV > CURRENT_SCHEMA_VERSION) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Source database schema version v${sourceMaxV} is newer than this meru-mind binary supports (max v${CURRENT_SCHEMA_VERSION}).`,
+      );
+    }
+    if (sourceMaxV < 18) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Offline v18 -> v19 migration requires a schema v18+ source store; found schema v${sourceMaxV}.`,
+      );
+    }
+
+    const legacyVecRows = sourceDb
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE name = 'vec_items' OR name LIKE 'vec_items_%'`,
+      )
+      .all() as Array<{ name: string }>;
+    const hadLegacyVecItems = legacyVecRows.length > 0;
+
+    const tableDefs = sourceDb
+      .prepare(
+        `SELECT name, sql FROM sqlite_master
+         WHERE type = 'table'
+           AND sql IS NOT NULL
+           AND name NOT LIKE 'sqlite_%'
+           AND name != 'vec_items'
+           AND name NOT LIKE 'vec_items_%'
+           AND name != 'fts_index'
+           AND name NOT LIKE 'fts_index_%'
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{ name: string; sql: string }>;
+    const regularTables = tableDefs.filter(
+      (t) => !/^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(String(t.sql)),
+    );
+    const copiedTableNames = new Set(regularTables.map((t) => String(t.name)));
+
+    const derivedUpgradedTables = new Set<string>([
+      "fts_docs",
+      "vec_pending",
+      "schema_migrations",
+      "vec_embeddings",
+    ]);
+    const expectedCounts = new Map<string, number>();
+    for (const tbl of regularTables) {
+      const name = String(tbl.name);
+      if (derivedUpgradedTables.has(name)) continue;
+      const quotedTbl = `"${name.replace(/"/g, '""')}"`;
+      const cntRow = sourceDb
+        .prepare(`SELECT COUNT(*) AS c FROM ${quotedTbl}`)
+        .get() as { c: number };
+      expectedCounts.set(name, Number(cntRow.c));
+    }
+    const sourceMetaNonSeqCount = copiedTableNames.has("meta")
+      ? Number(
+          (
+            sourceDb
+              .prepare(
+                `SELECT COUNT(*) AS c FROM meta WHERE key != 'vec_pending_seq'`,
+              )
+              .get() as { c: number }
+          ).c,
+        )
+      : 0;
+    const sourceHadVecPendingSeq = copiedTableNames.has("meta")
+      ? Boolean(
+          sourceDb
+            .prepare(
+              `SELECT 1 AS ok FROM meta WHERE key = 'vec_pending_seq' LIMIT 1`,
+            )
+            .get(),
+        )
+      : false;
+
+    const indexDefs = sourceDb
+      .prepare(
+        `SELECT name, tbl_name, sql FROM sqlite_master
+         WHERE type = 'index'
+           AND sql IS NOT NULL
+           AND tbl_name NOT LIKE 'sqlite_%'
+           AND tbl_name != 'vec_items'
+           AND tbl_name NOT LIKE 'vec_items_%'
+           AND tbl_name != 'fts_index'
+           AND tbl_name NOT LIKE 'fts_index_%'
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{ name: string; tbl_name: string; sql: string }>;
+
+    const triggerAndViewDefs = sourceDb
+      .prepare(
+        `SELECT type, name, tbl_name, sql FROM sqlite_master
+         WHERE type IN ('view', 'trigger')
+           AND sql IS NOT NULL
+           AND tbl_name NOT LIKE 'sqlite_%'
+           AND tbl_name != 'vec_items'
+           AND tbl_name NOT LIKE 'vec_items_%'
+           AND tbl_name != 'fts_index'
+           AND tbl_name NOT LIKE 'fts_index_%'
+         ORDER BY rowid ASC`,
+      )
+      .all() as Array<{
+      type: string;
+      name: string;
+      tbl_name: string;
+      sql: string;
+    }>;
+
+    const sourceSeqRows = rawTableExists(sourceDb, "sqlite_sequence")
+      ? (sourceDb
+          .prepare(`SELECT name, seq FROM sqlite_sequence`)
+          .all() as Array<{ name: string; seq: number }>)
+      : [];
+
+    stagingDir = fs.mkdtempSync(path.join(parentDir, ".meru-migrate-v19-"));
+    fs.chmodSync(stagingDir, 0o700);
+    const stagingDbPath = path.join(stagingDir, "mind.sqlite");
+
+    // Pre-create staging mind.sqlite exclusively with 0600 (zero group/other/exec bits) BEFORE opening DatabaseSync
+    const sourceMode = srcDbStat.mode & 0o777;
+    const safeMode = (sourceMode & 0o600) | 0o600;
+    const preFd = fs.openSync(
+      stagingDbPath,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR,
+      safeMode,
+    );
+    try {
+      fs.fchmodSync(preFd, safeMode);
+    } finally {
+      fs.closeSync(preFd);
+    }
+
+    stagingDb = new DatabaseSync(stagingDbPath);
+    stagingDb.function(
+      "unicode_lower",
+      { deterministic: true },
+      (v: SQLInputValue) =>
+        v == null ? null : String(v).trim().normalize("NFC").toLowerCase(),
+    );
+    registerMeruIsoMsFunction(stagingDb);
+    stagingDb.exec(`PRAGMA journal_mode = DELETE;`);
+    stagingDb.exec(`PRAGMA foreign_keys = OFF;`);
+    stagingDb.exec(`PRAGMA secure_delete = ON;`);
+
+    const nowIso = (options.now ?? new Date()).toISOString();
+
+    stagingDb.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const tbl of regularTables) {
+        stagingDb.exec(`${String(tbl.sql)};`);
+      }
+
+      for (const tbl of regularTables) {
+        const tableName = String(tbl.name);
+        const quotedTbl = `"${tableName.replace(/"/g, '""')}"`;
+        const colInfos = sourceDb
+          .prepare(`PRAGMA table_info(${quotedTbl})`)
+          .all() as Array<{ name: string }>;
+        if (colInfos.length === 0) continue;
+        const colNames = colInfos.map((c) => String(c.name));
+        const quotedCols = colNames
+          .map((c) => `"${c.replace(/"/g, '""')}"`)
+          .join(", ");
+        const srcStmt = sourceDb.prepare(
+          `SELECT ${quotedCols} FROM ${quotedTbl}`,
+        );
+        const dstStmt = stagingDb.prepare(
+          `INSERT INTO ${quotedTbl} (${quotedCols}) VALUES (${placeholders(colNames.length)})`,
+        );
+        for (const row of srcStmt.iterate() as Iterable<
+          Record<string, SQLInputValue>
+        >) {
+          const vals = colNames.map((col) => row[col] ?? null);
+          safeRunRawStatement(dstStmt, ...vals);
+        }
+      }
+
+      if (
+        sourceSeqRows.length > 0 &&
+        rawTableExists(stagingDb, "sqlite_sequence")
+      ) {
+        stagingDb.exec(`DELETE FROM sqlite_sequence;`);
+        const seqInsert = stagingDb.prepare(
+          `INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`,
+        );
+        for (const sr of sourceSeqRows) {
+          if (copiedTableNames.has(String(sr.name))) {
+            safeRunRawStatement(seqInsert, String(sr.name), Number(sr.seq));
+          }
+        }
+      }
+
+      for (const idx of indexDefs) {
+        if (copiedTableNames.has(String(idx.tbl_name))) {
+          stagingDb.exec(`${String(idx.sql)};`);
+        }
+      }
+      for (const tv of triggerAndViewDefs) {
+        if (
+          tv.type === "view" ||
+          copiedTableNames.has(String(tv.tbl_name))
+        ) {
+          stagingDb.exec(`${String(tv.sql)};`);
+        }
+      }
+
+      // Apply v19 DDL idempotently
+      rawEnsureColumn(stagingDb, "records", "applies_when", "TEXT");
+      rawEnsureColumn(
+        stagingDb,
+        "records",
+        "retired_by_id",
+        "TEXT REFERENCES records(id)",
+      );
+      rawEnsureColumn(stagingDb, "seabed_entries", "archived_at", "TEXT");
+      rawEnsureColumn(stagingDb, "entry_blobs", "body_text", "TEXT");
+      rawEnsureColumn(
+        stagingDb,
+        "vec_pending",
+        "attempts",
+        "INTEGER NOT NULL DEFAULT 0",
+      );
+      rawEnsureColumn(stagingDb, "vec_pending", "retry_after", "TEXT");
+      rawEnsureColumn(stagingDb, "vec_pending", "last_error", "TEXT");
+      stagingDb.exec(`
+        DROP INDEX IF EXISTS idx_seabed_live_ls;
+        CREATE INDEX IF NOT EXISTS idx_seabed_live_ls ON seabed_entries(
+          realm_id, (occurred_at IS NULL), occurred_at DESC, created_at DESC, id DESC, kind, org_id, sensitivity, redacted_at, archived_at
+        ) WHERE redacted_at IS NULL AND sensitivity != 'secret' AND archived_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS vec_embeddings (
+          item_id TEXT NOT NULL,
+          chunk_no INTEGER NOT NULL DEFAULT 0 CHECK (chunk_no >= 0),
+          model TEXT NOT NULL,
+          dims INTEGER NOT NULL CHECK (dims > 0),
+          content_sha256 TEXT NOT NULL,
+          embedding BLOB NOT NULL,
+          indexed_at TEXT NOT NULL,
+          PRIMARY KEY (item_id, model, chunk_no)
+        );
+        CREATE INDEX IF NOT EXISTS idx_vec_embeddings_model_item
+          ON vec_embeddings(model, item_id);
+      `);
+      rebuildFtsOnRawDb(stagingDb);
+      enqueueHistorySearchableCanonicalItemsOnDb(stagingDb, nowIso);
+      safeRunRawStatement(
+        stagingDb.prepare(
+          `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+           VALUES (19, 'v19_v0100_lifecycle_attachments_vec_embeddings', ?)`,
+        ),
+        nowIso,
+      );
+
+      stagingDb.exec("COMMIT;");
+    } catch (innerErr) {
+      try {
+        stagingDb.exec("ROLLBACK;");
+      } catch {
+        // ignore rollback error
+      }
+      throw innerErr;
+    }
+
+    // Verification gates on staging DB before publishing
+    stagingDb.exec("PRAGMA foreign_keys = ON;");
+    const icRows = stagingDb
+      .prepare(`PRAGMA integrity_check;`)
+      .all() as Array<{ integrity_check: string }>;
+    if (
+      icRows.length !== 1 ||
+      String(icRows[0]?.integrity_check) !== "ok"
+    ) {
+      throw new Error(
+        `Offline v19 migration integrity_check failed: ${icRows.map((r) => r.integrity_check).join("; ") || "empty"}`,
+      );
+    }
+
+    const fkRows = stagingDb.prepare(`PRAGMA foreign_key_check;`).all();
+    if (fkRows.length > 0) {
+      throw new Error(
+        `Offline v19 migration foreign_key_check failed with ${fkRows.length} violation(s)`,
+      );
+    }
+
+    const vecLeftover = stagingDb
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE name = 'vec_items' OR name LIKE 'vec_items_%'`,
+      )
+      .all() as Array<{ name: string }>;
+    if (vecLeftover.length > 0) {
+      throw new Error(
+        `Offline v19 migration still contains legacy vec_items objects: ${vecLeftover.map((r) => r.name).join(", ")}`,
+      );
+    }
+
+    const canonicalRowCounts: Record<string, number> = {};
+    for (const [tbl, expected] of expectedCounts.entries()) {
+      const quotedTbl = `"${tbl.replace(/"/g, '""')}"`;
+      const gotRow = stagingDb
+        .prepare(`SELECT COUNT(*) AS c FROM ${quotedTbl}`)
+        .get() as { c: number };
+      const got = Number(gotRow.c);
+      if (tbl === "meta") {
+        // v19 migration legitimately seeds `meta['vec_pending_seq']` when enqueuing
+        // historical canonical items on a real v18 store that predates vec_pending_seq.
+        const gotNonSeqRow = stagingDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM meta WHERE key != 'vec_pending_seq'`,
+          )
+          .get() as { c: number };
+        const gotNonSeq = Number(gotNonSeqRow.c);
+        const stagingHasVecPendingSeq = Boolean(
+          stagingDb
+            .prepare(
+              `SELECT 1 AS ok FROM meta WHERE key = 'vec_pending_seq' LIMIT 1`,
+            )
+            .get(),
+        );
+        const expectedMetaTotal =
+          expected + (!sourceHadVecPendingSeq && stagingHasVecPendingSeq ? 1 : 0);
+        if (gotNonSeq !== sourceMetaNonSeqCount || got !== expectedMetaTotal) {
+          throw new Error(
+            `Offline v19 migration row count mismatch on meta: expected ${expectedMetaTotal} (non-seq ${sourceMetaNonSeqCount}), got ${got} (non-seq ${gotNonSeq})`,
+          );
+        }
+      } else if (got !== expected) {
+        throw new Error(
+          `Offline v19 migration row count mismatch on ${tbl}: expected ${expected}, got ${got}`,
+        );
+      }
+      canonicalRowCounts[tbl] = got;
+    }
+
+    const targetVerRow = stagingDb
+      .prepare(`SELECT MAX(version) AS max_v FROM schema_migrations`)
+      .get() as { max_v: number | null } | undefined;
+    const targetSchemaVersion = Number(targetVerRow?.max_v ?? 0);
+    if (targetSchemaVersion !== CURRENT_SCHEMA_VERSION) {
+      throw new Error(
+        `Offline v19 migration target schema version mismatch: expected v${CURRENT_SCHEMA_VERSION}, got v${targetSchemaVersion}`,
+      );
+    }
+
+    const vpRow = stagingDb
+      .prepare(`SELECT COUNT(*) AS c FROM vec_pending`)
+      .get() as { c: number } | undefined;
+    const vecPendingCount = Number(vpRow?.c ?? 0);
+
+    const referencedAssets = collectStagedReferencedAssets(stagingDb);
+
+    stagingDb.close();
+    stagingDb = null;
+
+    sourceDb.exec("COMMIT;");
+    sourceDb.close();
+    sourceDb = null;
+
+    // Verify strict 0600 permissions before publish
+    const stagedDbStat = fs.statSync(stagingDbPath);
+    if ((stagedDbStat.mode & 0o177) !== 0) {
+      throw new MindError(
+        "CONFLICT",
+        `Staged v19 mind.sqlite has unsafe permissions ${(stagedDbStat.mode & 0o777).toString(8)} (expected 0600)`,
+        { reason: "unsafe_db_permissions" },
+      );
+    }
+
+    // Copy optional asset directories (attachments/, blobs/, drive/) without symlinks
+    const copiedAssetDirs: string[] = [];
+    let copiedAssetFiles = 0;
+    for (const assetDirName of ["attachments", "blobs", "drive"] as const) {
+      const srcAssetDir = path.join(resolvedSource, assetDirName);
+      if (!fs.existsSync(srcAssetDir)) continue;
+      const dstAssetDir = path.join(stagingDir, assetDirName);
+      copiedAssetFiles += copyDirectoryTreeNoSymlinks(srcAssetDir, dstAssetDir);
+      copiedAssetDirs.push(assetDirName);
+    }
+
+    // Verify every active entry_blobs, blob digest, and drive_files reference exists in stagingDir
+    // as a regular non-symlink file with exact byte size and SHA-256 BEFORE atomic publish.
+    verifyStagedReferencedAssets(stagingDir, referencedAssets);
+
+    // Bottom-up recursive fsync of entire staging tree
+    fsyncTreeBottomUpLocal(stagingDir);
+
+    // Single-step atomic directory publish into uncontested target path (resolvedInto never
+    // appears on disk until it holds the complete, verified, fsynced v19 store).
+    // Offline migration is a single-operator quiesced maintenance operation; pure Node.js
+    // has no portable renameat2(RENAME_NOREPLACE)/renamex_np(RENAME_EXCL) syscall, so we
+    // re-check strict absence immediately before renameSync and map ENOTEMPTY/EEXIST to CONFLICT.
+    let destAlreadyExists = false;
+    try {
+      fs.lstatSync(resolvedInto);
+      destAlreadyExists = true;
+    } catch (lstatErr) {
+      const code = (lstatErr as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") {
+        throw lstatErr;
+      }
+    }
+    if (destAlreadyExists) {
+      throw new MindError(
+        "CONFLICT",
+        `Destination directory already exists: ${resolvedInto}`,
+        { reason: "target_dir_exists" },
+      );
+    }
+
+    try {
+      fs.renameSync(stagingDir, resolvedInto);
+      published = true;
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      if (code === "ENOTEMPTY" || code === "EEXIST") {
+        throw new MindError(
+          "CONFLICT",
+          `Destination directory already exists: ${resolvedInto}`,
+          { reason: "target_dir_exists" },
+        );
+      }
+      throw renameErr;
+    }
+
+    fsyncDirStrict(resolvedInto, true);
+    fsyncParentChainAfterPublish(parentDir);
+
+    return {
+      sourceHomeDir: resolvedSource,
+      intoDir: resolvedInto,
+      sourceSchemaVersion: sourceMaxV,
+      targetSchemaVersion,
+      hadLegacyVecItems,
+      copiedTables: regularTables.length,
+      canonicalRowCounts,
+      copiedAssetDirs,
+      copiedAssetFiles,
+      vecPendingCount,
+      migratedAt: nowIso,
+    };
+  } catch (err) {
+    if (err instanceof MindError) throw err;
+    throw new MindError(
+      "CONFLICT",
+      `Offline v18 -> v19 migration failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    if (stagingDb) {
+      try {
+        stagingDb.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    if (sourceDb) {
+      try {
+        sourceDb.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    if (!published && stagingDir) {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore staging cleanup failure
+      }
+    }
+    if (sourceLock) {
+      sourceLock.release();
+    }
+  }
+}
+
+function parseRestoreVerificationMetaRecord(
+  rawJson: string | null,
+  legacyAt: string | null,
+  legacySha: string | null,
+): RestoreVerificationRecord | null {
+  let jsonRec: RestoreVerificationRecord | null = null;
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        typeof parsed.verifiedAt === "string" &&
+        Number.isFinite(Date.parse(parsed.verifiedAt))
+      ) {
+        jsonRec = {
+          verifiedAt: parsed.verifiedAt.trim(),
+          bundleId:
+            typeof parsed.bundleId === "string" && parsed.bundleId.trim()
+              ? parsed.bundleId.trim()
+              : null,
+          bundleSha256:
+            typeof parsed.bundleSha256 === "string" &&
+            parsed.bundleSha256.trim()
+              ? parsed.bundleSha256.trim()
+              : null,
+        };
+      }
+    } catch {
+      jsonRec = null;
+    }
+  }
+
+  let legacyRec: RestoreVerificationRecord | null = null;
+  if (legacyAt && Number.isFinite(Date.parse(legacyAt))) {
+    legacyRec = {
+      verifiedAt: legacyAt.trim(),
+      bundleId: null,
+      bundleSha256: legacySha?.trim() || null,
+    };
+  }
+
+  if (jsonRec && legacyRec) {
+    return Date.parse(legacyRec.verifiedAt) > Date.parse(jsonRec.verifiedAt)
+      ? legacyRec
+      : jsonRec;
+  }
+  return jsonRec ?? legacyRec;
+}
+
+/**
+ * Atomically records monotonic restore-verification metadata onto a raw `DatabaseSync`
+ * handle (used by both `SqliteDb.recordRestoreVerification` and CLI raw DB flows).
+ * Updates `meta['last_restore_verified']`, `meta['last_restore_verified_at']`, and
+ * sets/deletes `meta['last_restore_verified_bundle_sha256']` inside one transaction,
+ * ignoring delayed reports whose `verifiedAt` is older than or equal to the current record.
+ */
+export function recordRestoreVerificationOnRawDb(
+  rawDb: DatabaseSync,
+  input: RecordRestoreVerificationInput,
+  opts?: { manageTransaction?: boolean },
+): RecordRestoreVerificationResult {
+  const verifiedAt =
+    typeof input.verifiedAt === "string" ? input.verifiedAt.trim() : "";
+  const incomingMs = Date.parse(verifiedAt);
+  if (!verifiedAt || !Number.isFinite(incomingMs)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `verifiedAt must be a valid ISO-8601 timestamp, got "${String(input.verifiedAt)}"`,
+    );
+  }
+  const bundleId =
+    typeof input.bundleId === "string" && input.bundleId.trim()
+      ? input.bundleId.trim()
+      : null;
+  const bundleSha256 =
+    typeof input.bundleSha256 === "string" && input.bundleSha256.trim()
+      ? input.bundleSha256.trim()
+      : null;
+
+  const runBody = (): RecordRestoreVerificationResult => {
+    const getVal = (key: string): string | null => {
+      const row = rawDb
+        .prepare(`SELECT value FROM meta WHERE key = ?`)
+        .get(key) as { value: string } | undefined;
+      return row ? String(row.value) : null;
+    };
+    const existing = parseRestoreVerificationMetaRecord(
+      getVal("last_restore_verified"),
+      getVal("last_restore_verified_at"),
+      getVal("last_restore_verified_bundle_sha256"),
+    );
+    if (existing !== null) {
+      const existingMs = Date.parse(existing.verifiedAt);
+      if (Number.isFinite(existingMs) && incomingMs <= existingMs) {
+        return { updated: false, current: existing };
+      }
+    }
+    const next: RestoreVerificationRecord = {
+      verifiedAt,
+      bundleId,
+      bundleSha256,
+    };
+    const upsertStmt = rawDb.prepare(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+    safeRunRawStatement(upsertStmt, "last_restore_verified", JSON.stringify(next));
+    safeRunRawStatement(upsertStmt, "last_restore_verified_at", next.verifiedAt);
+    if (next.bundleSha256 !== null) {
+      safeRunRawStatement(
+        upsertStmt,
+        "last_restore_verified_bundle_sha256",
+        next.bundleSha256,
+      );
+    } else {
+      safeRunRawStatement(
+        rawDb.prepare(`DELETE FROM meta WHERE key = ?`),
+        "last_restore_verified_bundle_sha256",
+      );
+    }
+    return { updated: true, current: next };
+  };
+
+  const manageTx = opts?.manageTransaction !== false;
+  if (!manageTx) {
+    return runBody();
+  }
+  rawDb.exec("BEGIN IMMEDIATE;");
+  try {
+    const result = runBody();
+    rawDb.exec("COMMIT;");
+    return result;
+  } catch (err) {
+    try {
+      rawDb.exec("ROLLBACK;");
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  }
+}
+
+function canonicalizeTargetPath(
+  rawPath: string,
+  createParentDir: boolean,
+): string {
+  const resolved = path.resolve(rawPath);
+  const parentDir = path.dirname(resolved);
+  if (createParentDir) {
+    fs.mkdirSync(parentDir, { recursive: true });
+  }
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    // Check for dangling symlink so symlink-to-nonexistent-sidecar still resolves to its real target
+    try {
+      const lst = fs.lstatSync(resolved);
+      if (lst.isSymbolicLink()) {
+        const linkTarget = path.resolve(parentDir, fs.readlinkSync(resolved));
+        return canonicalizeTargetPath(linkTarget, false);
+      }
+    } catch {
+      // Target does not exist yet
+    }
+    let realParent = parentDir;
+    try {
+      realParent = fs.realpathSync(parentDir);
+    } catch {
+      // Parent directory does not exist yet (only possible when createParentDir === false)
+    }
+    return path.join(realParent, path.basename(resolved));
+  }
+}
+
+function validateLikePatternHasLiteral(pattern: string): {
+  valid: boolean;
+  hasLiteral: boolean;
+} {
+  let hasLiteral = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      if (i + 1 >= pattern.length) {
+        return { valid: false, hasLiteral: false };
+      }
+      // Escaped literal character (`\%`, `\_`, `\\`, `\x`)
+      hasLiteral = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "%" || ch === "_") {
+      continue;
+    }
+    hasLiteral = true;
+  }
+  return { valid: true, hasLiteral };
+}
+
+function validateGlobPatternHasLiteral(pattern: string): boolean {
+  let hasLiteral = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "*" || ch === "?") {
+      continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      if (j < pattern.length && (pattern[j] === "^" || pattern[j] === "!")) {
+        j += 1;
+      }
+      if (j < pattern.length && pattern[j] === "]") {
+        j += 1;
+      }
+      while (j < pattern.length && pattern[j] !== "]") {
+        j += 1;
+      }
+      if (j < pattern.length) {
+        i = j;
+        continue;
+      }
+      // Unclosed `[` bracket class is never treated as literal characters
+      break;
+    }
+    hasLiteral = true;
+  }
+  return hasLiteral;
+}
+
 function sleepSyncMs(ms: number): void {
   const sab = new SharedArrayBuffer(4);
   const view = new Int32Array(sab);
@@ -239,14 +2433,18 @@ function isSqliteBusyError(err: unknown): boolean {
 }
 
 export class SqliteDb implements DbPort {
-  private readonly rawDb: DatabaseSync;
+  private rawDb: DatabaseSync;
   readonly dbPath: string;
+  private readonly wantVec: boolean;
   private readonly db: {
     prepare: DatabaseSync["prepare"];
     exec: DatabaseSync["exec"];
     close: DatabaseSync["close"];
   };
   readonly vecEnabled: boolean;
+  private sqliteVecLoaded = false;
+  private sqliteVecLoadedForLegacyDrop = false;
+  private readonly sqliteVecLoader: (rawDb: DatabaseSync) => void;
   readonly vectorDimensions: number;
   private inTransaction = false;
   private inReadTransaction = false;
@@ -255,6 +2453,7 @@ export class SqliteDb implements DbPort {
   private ftsProbeDb: DatabaseSync | null = null;
   private ftsProbeInsertStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
   private ftsProbeMatchStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
+  private writerLease: StoreWriterLeaseHandle | null = null;
   private pendingCommitEvents: ChangeCommittedEvent[] = [];
   private readonly changeCommittedListeners = new Set<
     (events: ChangeCommittedEvent[]) => void
@@ -273,31 +2472,50 @@ export class SqliteDb implements DbPort {
       );
     }
 
+    let openTargetDbPath = options.dbPath;
     if (options.dbPath !== ":memory:") {
-      fs.mkdirSync(path.dirname(options.dbPath), { recursive: true });
+      const absDbPath = path.resolve(options.dbPath);
+      const rawDir = path.dirname(absDbPath);
+      let canonicalDbPath: string;
+      let canonicalHomeDir: string;
+      const existingDbStat = fs.lstatSync(absDbPath, { throwIfNoEntry: false });
+      if (existingDbStat) {
+        canonicalDbPath = fs.realpathSync(absDbPath);
+        canonicalHomeDir = path.dirname(canonicalDbPath);
+      } else {
+        fs.mkdirSync(rawDir, { recursive: true });
+        canonicalHomeDir = fs.realpathSync(rawDir);
+        canonicalDbPath = path.join(canonicalHomeDir, path.basename(absDbPath));
+      }
+      openTargetDbPath = canonicalDbPath;
+      if (!options.skipWriterLease) {
+        this.writerLease = acquireStoreWriterLease({
+          homeDir: canonicalHomeDir,
+          url: "local://sqlite-db",
+        });
+      }
     }
 
-    const wantVec = options.enableVector ?? true;
-    const rawDb = new DatabaseSync(options.dbPath, {
-      allowExtension: wantVec,
-    });
-    this.rawDb = rawDb;
-    // Register deterministic Unicode-aware normalizer matching TS `normalizeObjectTagKey`
-    // (SQLite's built-in LOWER() is ASCII-only).
-    this.rawDb.function(
-      "unicode_lower",
-      { deterministic: true },
-      (v: SQLInputValue) =>
-        v == null ? null : String(v).trim().normalize("NFC").toLowerCase(),
-    );
-    registerMeruIsoMsFunction(this.rawDb);
+    this.wantVec = options.enableVector ?? true;
+    this.sqliteVecLoader = options.sqliteVecLoader ?? sqliteVec.load;
+    try {
+      this.rawDb = this.openRawDbHandle(openTargetDbPath);
+    } catch (err) {
+      if (this.writerLease) {
+        this.writerLease.release();
+        this.writerLease = null;
+      }
+      throw err;
+    }
     const self = this;
     this.db = {
       prepare(sql: string) {
-        const stmt = rawDb.prepare(sql);
+        const stmt = self.rawDb.prepare(sql);
         const origGet = stmt.get.bind(stmt);
         const origAll = stmt.all.bind(stmt);
         const origRun = stmt.run.bind(stmt);
+        const origIterate =
+          typeof stmt.iterate === "function" ? stmt.iterate.bind(stmt) : null;
         const isFts = sql.includes("fts_index");
         stmt.get = ((...args: SQLInputValue[]) => {
           self.queryCount += 1;
@@ -309,36 +2527,115 @@ export class SqliteDb implements DbPort {
           if (isFts) self.ftsQueryCount += 1;
           return origAll(...args);
         }) as typeof stmt.all;
+        if (origIterate) {
+          stmt.iterate = ((...args: SQLInputValue[]) => {
+            self.queryCount += 1;
+            if (isFts) self.ftsQueryCount += 1;
+            return origIterate(...args);
+          }) as typeof stmt.iterate;
+        }
         stmt.run = ((...args: SQLInputValue[]) => {
           self.queryCount += 1;
-          return origRun(...args);
+          // SQLite FTS5 internal shadow tables (fts_index_data) use 64-bit
+          // composite block rowids >= 2^53. Because sqlite3_last_insert_rowid()
+          // is connection-wide, any FTS5 write or subsequent DELETE/UPDATE on
+          // the same connection crashes node:sqlite with ERR_OUT_OF_RANGE unless
+          // run() reads BigInts and safely narrows values within JS safe range.
+          const canToggleBigInts = typeof stmt.setReadBigInts === "function";
+          if (canToggleBigInts) stmt.setReadBigInts(true);
+          try {
+            const res = origRun(...args);
+            const rawChanges = res.changes;
+            const rawRowid = res.lastInsertRowid;
+            const changes =
+              typeof rawChanges === "bigint" &&
+              rawChanges >= -9007199254740991n &&
+              rawChanges <= 9007199254740991n
+                ? Number(rawChanges)
+                : rawChanges;
+            const lastInsertRowid =
+              typeof rawRowid === "bigint" &&
+              rawRowid >= -9007199254740991n &&
+              rawRowid <= 9007199254740991n
+                ? Number(rawRowid)
+                : rawRowid;
+            return { changes, lastInsertRowid };
+          } finally {
+            if (canToggleBigInts) stmt.setReadBigInts(false);
+          }
         }) as typeof stmt.run;
         return stmt;
       },
       exec(sql: string) {
-        return rawDb.exec(sql);
+        return self.rawDb.exec(sql);
       },
       close() {
-        return rawDb.close();
+        return self.rawDb.close();
       },
     };
 
+    try {
+      this.configureOpenConnection();
+      // v19 stores normalized Float32 BLOBs in `vec_embeddings`; portable JS L2 distance works
+      // even when native `sqlite-vec` cannot be loaded at runtime.
+      this.vecEnabled = this.wantVec;
+      this.initSchema();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore close failure on aborted init
+      }
+      if (this.writerLease) {
+        this.writerLease.release();
+        this.writerLease = null;
+      }
+      throw err;
+    }
+  }
+
+  private openRawDbHandle(dbPath: string): DatabaseSync {
+    const rawDb = new DatabaseSync(dbPath, {
+      allowExtension: true,
+    });
+    // Register deterministic Unicode-aware normalizer matching TS `normalizeObjectTagKey`
+    // (SQLite's built-in LOWER() is ASCII-only).
+    rawDb.function(
+      "unicode_lower",
+      { deterministic: true },
+      (v: SQLInputValue) =>
+        v == null ? null : String(v).trim().normalize("NFC").toLowerCase(),
+    );
+    registerMeruIsoMsFunction(rawDb);
+    return rawDb;
+  }
+
+  private configureOpenConnection(): void {
     this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
     this.execPragmaWithBusyRetry("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA secure_delete = ON;");
 
     let loadedVec = false;
-    if (wantVec) {
+    if (this.wantVec) {
       try {
-        sqliteVec.load(this.rawDb);
+        this.sqliteVecLoader(this.rawDb);
         loadedVec = true;
       } catch {
         loadedVec = false;
       }
     }
-    this.vecEnabled = loadedVec;
-    this.initSchema();
+    try {
+      this.rawDb.enableLoadExtension(false);
+    } catch {
+      // ignore if unsupported
+    }
+    this.sqliteVecLoaded = loadedVec;
+    this.sqliteVecLoadedForLegacyDrop = loadedVec;
+  }
+
+  get isSqliteVecLoaded(): boolean {
+    return this.sqliteVecLoaded;
   }
 
   getQueryCount(): number {
@@ -395,17 +2692,83 @@ export class SqliteDb implements DbPort {
     return Boolean(row);
   }
 
-  private createVecItemsTable(): void {
-    if (!this.vecEnabled) return;
-    this.db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS vec_items USING vec0(
-        item_id TEXT PRIMARY KEY,
-        realm_id TEXT PARTITION KEY,
-        status TEXT,
-        source_type TEXT,
-        embedding FLOAT[${this.vectorDimensions}]
+  private listLegacyVecItemsObjects(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE name = 'vec_items' OR name LIKE 'vec_items_%'`,
+      )
+      .all() as Array<{ name: string }>;
+    return rows.map((r) => String(r.name));
+  }
+
+  private tryLoadSqliteVecForLegacyDrop(): { ok: true } | { ok: false; message: string } {
+    if (this.sqliteVecLoaded || this.sqliteVecLoadedForLegacyDrop) {
+      return { ok: true };
+    }
+    let enabledExt = false;
+    try {
+      try {
+        this.rawDb.enableLoadExtension(true);
+        enabledExt = true;
+      } catch {
+        // ignore if enableLoadExtension is unavailable
+      }
+      this.sqliteVecLoader(this.rawDb);
+      this.sqliteVecLoadedForLegacyDrop = true;
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (enabledExt) {
+        try {
+          this.rawDb.enableLoadExtension(false);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private migrateAndDropLegacyVecItems(nowIso: string): void {
+    const legacyTables = this.listLegacyVecItemsObjects();
+    if (legacyTables.length === 0) return;
+
+    const hasVecItemsVirtual = legacyTables.includes("vec_items");
+    if (hasVecItemsVirtual && !this.sqliteVecLoaded && !this.sqliteVecLoadedForLegacyDrop) {
+      const loaded = this.tryLoadSqliteVecForLegacyDrop();
+      if (!loaded.ok) {
+        throw new MindError(
+          "CONFLICT",
+          "Cannot drop legacy vec_items without native sqlite-vec during automatic open; run offline migration into a new directory first.",
+          {
+            reason: "v18_vec_items_requires_offline_migration",
+            try: "meru-mind admin migrate --home <v18_store_dir> --into <new_v19_store_dir>",
+            loaderError: loaded.message,
+          },
+        );
+      }
+    }
+
+    // Legacy `vec_items` carried no model identity or L2-norm guarantee; never strand rows
+    // under a fake "default" model label. Re-enqueue ALL history-searchable canonical items
+    // (`active` + `superseded` records/distillations, non-archived seabed) with their canonical
+    // status so `sync-embeddings` rebuilds verified vectors under the configured model.
+    enqueueHistorySearchableCanonicalItemsOnDb(this.rawDb, nowIso);
+
+    if (hasVecItemsVirtual) {
+      this.db.exec(`DROP TABLE IF EXISTS vec_items;`);
+    }
+
+    const leftover = this.listLegacyVecItemsObjects();
+    if (leftover.length > 0) {
+      throw new MindError(
+        "CONFLICT",
+        `Failed to remove legacy vec_items tables cleanly during v19 migration; leftover objects: ${leftover.join(", ")}`,
       );
-    `);
+    }
   }
 
   private assertMinSqliteVersion(minMajor: number, minMinor: number): void {
@@ -425,52 +2788,232 @@ export class SqliteDb implements DbPort {
   }
 
   /**
-   * Creates an atomic, self-contained SQLite backup snapshot using VACUUM INTO.
-   * Safe to run while WAL readers are active; never copies transient -wal/-shm files.
+   * Creates an atomic, durable, self-contained SQLite backup snapshot using VACUUM INTO
+   * via a private sibling staging file + fsync + atomic publish.
+   * Refuses destinations resolving to the active database or its -wal/-shm sidecars,
+   * and NEVER unlinks the destination before VACUUM INTO succeeds.
    */
-  vacuumInto(destPath: string): void {
-    const resolved = path.resolve(destPath);
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
+  vacuumInto(destPath: string, opts?: { noOverwrite?: boolean }): void {
+    if (typeof destPath !== "string" || !destPath.trim()) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "vacuumInto destination path must be a non-empty string",
+      );
     }
-    const escaped = resolved.replace(/'/g, "''");
-    this.db.exec(`VACUUM INTO '${escaped}';`);
+    const resolved = path.resolve(destPath);
+    const parentDir = path.dirname(resolved);
+    ensureDirDurable(parentDir);
+
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isDirectory()) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `vacuumInto destination "${destPath}" is a directory`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof MindError) throw err;
+    }
+
+    const canonicalDest = canonicalizeTargetPath(resolved, true);
+    if (this.dbPath !== ":memory:") {
+      const canonicalDb = canonicalizeTargetPath(this.dbPath, false);
+      const forbidden = new Set<string>([
+        canonicalDb,
+        `${canonicalDb}-wal`,
+        `${canonicalDb}-shm`,
+        canonicalizeTargetPath(`${this.dbPath}-wal`, false),
+        canonicalizeTargetPath(`${this.dbPath}-shm`, false),
+      ]);
+      if (forbidden.has(canonicalDest)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Refusing to VACUUM INTO active SQLite database or sidecar file "${destPath}"`,
+        );
+      }
+    }
+
+    if (opts?.noOverwrite && fs.existsSync(resolved)) {
+      throw new MindError(
+        "CONFLICT",
+        `Refusing to overwrite existing destination "${destPath}"`,
+      );
+    }
+
+    const stagingPath = path.join(
+      parentDir,
+      `.meru-vacuum-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.sqlite`,
+    );
+    let published = false;
+    try {
+      const escaped = stagingPath.replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${escaped}';`);
+      const st = fs.statSync(stagingPath);
+      if (!st.isFile() || st.size <= 0) {
+        throw new MindError(
+          "CONFLICT",
+          `VACUUM INTO produced an empty snapshot at ${stagingPath}`,
+        );
+      }
+      fsyncFileStrict(stagingPath);
+      if (opts?.noOverwrite) {
+        try {
+          fs.linkSync(stagingPath, resolved);
+          published = true;
+        } catch (linkErr) {
+          const code = (linkErr as NodeJS.ErrnoException)?.code;
+          if (code === "EEXIST") {
+            throw new MindError(
+              "CONFLICT",
+              `Refusing to overwrite existing destination "${destPath}"`,
+            );
+          }
+          throw linkErr;
+        }
+        try {
+          fs.unlinkSync(stagingPath);
+        } catch {
+          // best-effort cleanup of linked staging name
+        }
+      } else {
+        fs.renameSync(stagingPath, resolved);
+        published = true;
+      }
+      fsyncParentChainAfterPublish(parentDir);
+    } finally {
+      if (!published) {
+        try {
+          if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+        } catch {
+          // ignore staging cleanup failure
+        }
+      }
+    }
+  }
+
+  private assertSchemaCompatible(latestVersion: number): void {
+    const tbl = this.db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`,
+      )
+      .get() as { name: string } | undefined;
+    if (!tbl) return;
+    const row = this.db
+      .prepare(`SELECT MAX(version) AS max_v FROM schema_migrations`)
+      .get() as { max_v: number | null } | undefined;
+    const maxV = Number(row?.max_v ?? 0);
+    if (maxV > latestVersion) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Database schema version v${maxV} is newer than this meru-mind binary supports (max v${latestVersion}). Upgrade meru-mind or restore a compatible backup.`,
+      );
+    }
   }
 
   private maybeBackupBeforeMigration(latestVersion: number): void {
     if (this.dbPath === ":memory:") return;
-    try {
-      const tbl = this.db
-        .prepare(
-          `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`,
-        )
-        .get() as { name: string } | undefined;
-      if (!tbl) return;
-      const row = this.db
-        .prepare(`SELECT MAX(version) AS max_v FROM schema_migrations`)
-        .get() as { max_v: number | null } | undefined;
-      const maxV = Number(row?.max_v ?? 0);
-      if (maxV > 0 && maxV < latestVersion) {
-        const backupDir = path.join(path.dirname(this.dbPath), "backups");
-        const prefix = `pre-v${latestVersion}-from-v${maxV}-`;
-        if (fs.existsSync(backupDir)) {
-          const existing = fs
-            .readdirSync(backupDir)
-            .find((name) => name.startsWith(prefix) && name.endsWith(".sqlite"));
-          if (existing) return;
+    const tbl = this.db
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`,
+      )
+      .get() as { name: string } | undefined;
+    if (!tbl) return;
+    const row = this.db
+      .prepare(`SELECT MAX(version) AS max_v FROM schema_migrations`)
+      .get() as { max_v: number | null } | undefined;
+    const maxV = Number(row?.max_v ?? 0);
+    if (maxV > 0 && maxV < latestVersion) {
+      const backupDir = path.join(path.dirname(this.dbPath), "backups");
+      const prefix = `pre-v${latestVersion}-from-v${maxV}-`;
+      let stagingPath: string | null = null;
+      let published = false;
+      try {
+        const homeRoot = path.dirname(path.resolve(this.dbPath));
+        ensureDirDurable(backupDir, 0o700, homeRoot);
+        const suffix = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+        stagingPath = path.join(backupDir, `.meru-premig-${suffix}.sqlite`);
+        const finalPath = path.join(backupDir, `${prefix}${suffix}.sqlite`);
+        const escaped = stagingPath.replace(/'/g, "''");
+        this.db.exec(`VACUUM INTO '${escaped}';`);
+
+        const st = fs.statSync(stagingPath);
+        if (!st.isFile() || st.size <= 0) {
+          throw new Error("VACUUM INTO produced an empty pre-migration snapshot");
         }
-        const suffix = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
-        const backupPath = path.join(backupDir, `${prefix}${suffix}.sqlite`);
-        this.vacuumInto(backupPath);
+
+        // Verify staged pre-migration snapshot integrity and source schema version before publishing
+        const verifyDb = new DatabaseSync(stagingPath, { readOnly: true });
+        try {
+          const qcRows = verifyDb
+            .prepare(`PRAGMA quick_check;`)
+            .all() as Array<{ quick_check: string }>;
+          if (
+            qcRows.length !== 1 ||
+            String(qcRows[0]?.quick_check) !== "ok"
+          ) {
+            throw new Error(
+              `PRAGMA quick_check failed: ${qcRows.map((r) => r.quick_check).join("; ") || "empty"}`,
+            );
+          }
+          const verRow = verifyDb
+            .prepare(`SELECT MAX(version) AS max_v FROM schema_migrations`)
+            .get() as { max_v: number | null } | undefined;
+          const snapMaxV = Number(verRow?.max_v ?? -1);
+          if (snapMaxV !== maxV) {
+            throw new Error(
+              `Snapshot schema version mismatch: expected v${maxV}, got v${snapMaxV}`,
+            );
+          }
+        } finally {
+          verifyDb.close();
+        }
+
+        fsyncFileStrict(stagingPath);
+        fs.renameSync(stagingPath, finalPath);
+        published = true;
+        fsyncParentChainAfterPublish(backupDir, homeRoot);
+      } catch (err) {
+        if (stagingPath && !published) {
+          try {
+            if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+          } catch {
+            // ignore partial staging cleanup failure
+          }
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        throw new MindError(
+          "INVALID_INPUT",
+          `Pre-migration backup failed before migrating v${maxV} -> v${latestVersion}: ${errMsg}`,
+        );
       }
-    } catch {
-      // Never block opening an older DB if backup dir is read-only; migration transaction still protects integrity
     }
   }
 
   private initSchema(): void {
     this.assertMinSqliteVersion(3, 43);
+    this.assertSchemaCompatible(CURRENT_SCHEMA_VERSION);
+    const legacyVecPre = this.listLegacyVecItemsObjects();
+    if (
+      legacyVecPre.includes("vec_items") &&
+      !this.sqliteVecLoaded &&
+      !this.sqliteVecLoadedForLegacyDrop
+    ) {
+      const loaded = this.tryLoadSqliteVecForLegacyDrop();
+      if (!loaded.ok) {
+        // NEVER perform automatic in-place file replacement during `new SqliteDb(...)`.
+        // Refuse cleanly and instruct the operator to run offline migration into a new directory.
+        throw new MindError(
+          "CONFLICT",
+          "Cannot drop legacy vec_items without native sqlite-vec during automatic open; run offline migration into a new directory first.",
+          {
+            reason: "v18_vec_items_requires_offline_migration",
+            try: "meru-mind admin migrate --home <v18_store_dir> --into <new_v19_store_dir>",
+            loaderError: loaded.message,
+          },
+        );
+      }
+    }
     this.maybeBackupBeforeMigration(CURRENT_SCHEMA_VERSION);
     let reclaimedVecPendingText = false;
     this.transaction(() => {
@@ -491,6 +3034,11 @@ export class SqliteDb implements DbPort {
       this.db
         .prepare(
           `INSERT OR IGNORE INTO meta (key, value) VALUES ('change_log_generation', '1')`,
+        )
+        .run();
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO meta (key, value) VALUES ('retrieval_rev', '1')`,
         )
         .run();
 
@@ -612,8 +3160,6 @@ export class SqliteDb implements DbPort {
             text TEXT NOT NULL
           );
         `);
-
-        this.createVecItemsTable();
 
         this.db
           .prepare(
@@ -1870,8 +4416,56 @@ export class SqliteDb implements DbPort {
           .run(nowV18);
       }
 
-      if (this.vecEnabled && !this.tableExists("vec_items")) {
-        this.createVecItemsTable();
+      // Migration v19: v0.10.0 lifecycle semantics (applies_when, retired_by_id, seabed archived_at),
+      // attachment body_text, vec_pending retry columns, and ordinary BLOB vec_embeddings table
+      if (!applied.has(19)) {
+        const nowV19 = new Date().toISOString();
+        this.ensureColumn("records", "applies_when", "TEXT");
+        this.ensureColumn(
+          "records",
+          "retired_by_id",
+          "TEXT REFERENCES records(id)",
+        );
+        this.ensureColumn("seabed_entries", "archived_at", "TEXT");
+        this.ensureColumn("entry_blobs", "body_text", "TEXT");
+        this.ensureColumn(
+          "vec_pending",
+          "attempts",
+          "INTEGER NOT NULL DEFAULT 0",
+        );
+        this.ensureColumn("vec_pending", "retry_after", "TEXT");
+        this.ensureColumn("vec_pending", "last_error", "TEXT");
+        this.db.exec(`
+          DROP INDEX IF EXISTS idx_seabed_live_ls;
+          CREATE INDEX IF NOT EXISTS idx_seabed_live_ls ON seabed_entries(
+            realm_id, (occurred_at IS NULL), occurred_at DESC, created_at DESC, id DESC, kind, org_id, sensitivity, redacted_at, archived_at
+          ) WHERE redacted_at IS NULL AND sensitivity != 'secret' AND archived_at IS NULL;
+
+          CREATE TABLE IF NOT EXISTS vec_embeddings (
+            item_id TEXT NOT NULL,
+            chunk_no INTEGER NOT NULL DEFAULT 0 CHECK (chunk_no >= 0),
+            model TEXT NOT NULL,
+            dims INTEGER NOT NULL CHECK (dims > 0),
+            content_sha256 TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            indexed_at TEXT NOT NULL,
+            PRIMARY KEY (item_id, model, chunk_no)
+          );
+          CREATE INDEX IF NOT EXISTS idx_vec_embeddings_model_item
+            ON vec_embeddings(model, item_id);
+        `);
+        if (this.listLegacyVecItemsObjects().length > 0) {
+          this.migrateAndDropLegacyVecItems(nowV19);
+        }
+        this.db
+          .prepare(
+            `INSERT INTO schema_migrations (version, name, applied_at) VALUES (19, 'v19_v0100_lifecycle_attachments_vec_embeddings', ?)`,
+          )
+          .run(nowV19);
+      }
+
+      if (this.listLegacyVecItemsObjects().length > 0) {
+        this.migrateAndDropLegacyVecItems(now);
       }
 
       const currentGen = this.getChangeLogGeneration();
@@ -1898,17 +4492,24 @@ export class SqliteDb implements DbPort {
   }
 
   close(): void {
-    if (this.ftsProbeDb) {
-      try {
-        this.ftsProbeDb.close();
-      } catch {
-        // ignore probe close error
+    try {
+      if (this.ftsProbeDb) {
+        try {
+          this.ftsProbeDb.close();
+        } catch {
+          // ignore probe close error
+        }
+        this.ftsProbeDb = null;
+        this.ftsProbeInsertStmt = null;
+        this.ftsProbeMatchStmt = null;
       }
-      this.ftsProbeDb = null;
-      this.ftsProbeInsertStmt = null;
-      this.ftsProbeMatchStmt = null;
+      this.db.close();
+    } finally {
+      if (this.writerLease) {
+        this.writerLease.release();
+        this.writerLease = null;
+      }
     }
-    this.db.close();
   }
 
   onChangeCommitted(
@@ -2117,6 +4718,325 @@ export class SqliteDb implements DbPort {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
       .run(key, value);
+  }
+
+  getMetaJson<T = unknown>(key: string): T | null {
+    const raw = this.getMeta(key);
+    if (raw === null) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  setMetaJson(key: string, value: unknown): void {
+    this.setMeta(key, JSON.stringify(value));
+  }
+
+  getReclassifyBatchReceipt<T = unknown>(manifestHash: string): T | null {
+    if (!manifestHash) return null;
+    return this.getMetaJson<T>(`reclassify_batch:${manifestHash}`);
+  }
+
+  findReclassifyBatchReceiptByHash<T = unknown>(
+    manifestHash: string,
+  ): T | null {
+    return this.getReclassifyBatchReceipt<T>(manifestHash);
+  }
+
+  saveReclassifyBatchReceipt(manifestHash: string, receipt: unknown): void {
+    if (!manifestHash) {
+      throw new MindError("INVALID_INPUT", "manifestHash is required");
+    }
+    this.setMetaJson(`reclassify_batch:${manifestHash}`, receipt);
+  }
+
+  scrubReclassifyBatchReceiptsForRecord(recordId: string): number {
+    if (!recordId) return 0;
+    const rows = this.db
+      .prepare(`SELECT key, value FROM meta WHERE key LIKE 'reclassify_batch:%'`)
+      .all() as Array<{ key: string; value: string }>;
+    const nowIso = new Date().toISOString();
+    const jsonReferencesRecordId = (val: unknown): boolean => {
+      if (typeof val === "string") {
+        return val === recordId || val.includes(recordId);
+      }
+      if (Array.isArray(val)) {
+        return val.some((el) => jsonReferencesRecordId(el));
+      }
+      if (val && typeof val === "object") {
+        return Object.values(val as Record<string, unknown>).some((v) =>
+          jsonReferencesRecordId(v),
+        );
+      }
+      return false;
+    };
+    let scrubbedReceipts = 0;
+    for (const row of rows) {
+      const key = String(row.key);
+      const rawVal = String(row.value);
+      let matched = false;
+      try {
+        const parsed: unknown = JSON.parse(rawVal);
+        matched = jsonReferencesRecordId(parsed);
+      } catch {
+        matched = rawVal.includes(recordId);
+      }
+      if (matched) {
+        const manifestHash = key.slice("reclassify_batch:".length);
+        // Zero-plaintext redaction tombstone: remove ALL changes, undoManifest, reason, and appliesWhen strings.
+        const tombstone = {
+          manifestHash,
+          invalidatedByRedaction: true,
+          invalidatedAt: nowIso,
+        };
+        this.setMeta(key, JSON.stringify(tombstone));
+        scrubbedReceipts += 1;
+      }
+    }
+    return scrubbedReceipts;
+  }
+
+  recordRestoreVerification(
+    input: RecordRestoreVerificationInput,
+  ): RecordRestoreVerificationResult {
+    return this.transaction(() =>
+      recordRestoreVerificationOnRawDb(this.rawDb, input, {
+        manageTransaction: false,
+      }),
+    );
+  }
+
+  getRetrievalRev(): number {
+    const raw = this.getMeta("retrieval_rev");
+    const parsed = raw ? Number.parseInt(raw, 10) : 1;
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1;
+  }
+
+  bumpRetrievalRev(): void {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES ('retrieval_rev', '2')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`,
+      )
+      .run();
+  }
+
+  private bumpScopedRevKey(key: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES (?, '2')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`,
+      )
+      .run(key);
+  }
+
+  private bumpLedgerRev(realmId: string | null | undefined): void {
+    if (!realmId) return;
+    this.bumpScopedRevKey(`rev:L:${realmId}`);
+  }
+
+  private bumpSeabedRev(realmId: string | null | undefined): void {
+    if (!realmId) return;
+    this.bumpScopedRevKey(`rev:S:${realmId}`);
+  }
+
+  private bumpVectorLedgerRev(realmId: string | null | undefined): void {
+    if (!realmId) return;
+    this.bumpScopedRevKey(`rev:VL:${realmId}`);
+  }
+
+  private bumpVectorSeabedRev(realmId: string | null | undefined): void {
+    if (!realmId) return;
+    this.bumpScopedRevKey(`rev:VS:${realmId}`);
+  }
+
+  private resolveEntryRealmAndSourceType(
+    entryId: string,
+  ): {
+    realmId: string;
+    sourceType: "record" | "seabed" | "distillation";
+    sensitivity: Sensitivity | null;
+  } | null {
+    const fts = this.db
+      .prepare(`SELECT realm_id, source_type FROM fts_docs WHERE item_id = ?`)
+      .get(entryId) as { realm_id: string; source_type: string } | undefined;
+    if (fts) {
+      return {
+        realmId: String(fts.realm_id),
+        sourceType: String(fts.source_type) as
+          | "record"
+          | "seabed"
+          | "distillation",
+        sensitivity: null,
+      };
+    }
+    const rec = this.db
+      .prepare(`SELECT realm_id, sensitivity FROM records WHERE id = ?`)
+      .get(entryId) as { realm_id: string; sensitivity: string } | undefined;
+    if (rec) {
+      return {
+        realmId: String(rec.realm_id),
+        sourceType: "record",
+        sensitivity: String(rec.sensitivity) as Sensitivity,
+      };
+    }
+    const sea = this.db
+      .prepare(`SELECT realm_id, sensitivity FROM seabed_entries WHERE id = ?`)
+      .get(entryId) as { realm_id: string; sensitivity: string } | undefined;
+    if (sea) {
+      return {
+        realmId: String(sea.realm_id),
+        sourceType: "seabed",
+        sensitivity: String(sea.sensitivity) as Sensitivity,
+      };
+    }
+    const dist = this.db
+      .prepare(`SELECT realm_id FROM distillations WHERE id = ?`)
+      .get(entryId) as { realm_id: string } | undefined;
+    if (dist) {
+      return {
+        realmId: String(dist.realm_id),
+        sourceType: "distillation",
+        sensitivity: null,
+      };
+    }
+    return null;
+  }
+
+  private bumpRevForEntryId(entryId: string): boolean {
+    const info = this.resolveEntryRealmAndSourceType(entryId);
+    if (!info || info.sensitivity === "secret") return false;
+    if (info.sourceType === "seabed") {
+      this.bumpSeabedRev(info.realmId);
+    } else {
+      this.bumpLedgerRev(info.realmId);
+    }
+    return true;
+  }
+
+  private collectRealmsForObjectAndLinkedEntries(objectId: string): {
+    ledgerRealms: Set<string>;
+    seabedRealms: Set<string>;
+  } {
+    const ledgerRealms = new Set<string>();
+    const seabedRealms = new Set<string>();
+    const obj = this.db
+      .prepare(`SELECT realm_id FROM objects WHERE id = ?`)
+      .get(objectId) as { realm_id: string } | undefined;
+    if (obj) {
+      ledgerRealms.add(String(obj.realm_id));
+    }
+    const recRealms = this.db
+      .prepare(
+        `SELECT DISTINCT r.realm_id
+         FROM entry_objects eo
+         INNER JOIN records r ON r.id = eo.entry_id
+         WHERE eo.object_id = ? AND r.sensitivity != 'secret'`,
+      )
+      .all(objectId) as Array<{ realm_id: string }>;
+    for (const r of recRealms) {
+      ledgerRealms.add(String(r.realm_id));
+    }
+    const seaRealms = this.db
+      .prepare(
+        `SELECT DISTINCT s.realm_id
+         FROM entry_objects eo
+         INNER JOIN seabed_entries s ON s.id = eo.entry_id
+         WHERE eo.object_id = ? AND s.sensitivity != 'secret'`,
+      )
+      .all(objectId) as Array<{ realm_id: string }>;
+    for (const s of seaRealms) {
+      seabedRealms.add(String(s.realm_id));
+    }
+    return { ledgerRealms, seabedRealms };
+  }
+
+  private bumpCollectedRealms(collected: {
+    ledgerRealms: Set<string>;
+    seabedRealms: Set<string>;
+  }): void {
+    for (const rid of collected.ledgerRealms) {
+      this.bumpLedgerRev(rid);
+    }
+    for (const rid of collected.seabedRealms) {
+      this.bumpSeabedRev(rid);
+    }
+  }
+
+  bumpEntryLexicalRev(
+    entryId: string,
+    realmId?: string,
+    sourceType?: "record" | "seabed" | "distillation",
+  ): void {
+    const info = this.resolveEntryRealmAndSourceType(entryId);
+    if (info?.sensitivity === "secret") {
+      return;
+    }
+    if (realmId) {
+      if (sourceType === "seabed") {
+        this.bumpSeabedRev(realmId);
+      } else {
+        this.bumpLedgerRev(realmId);
+      }
+    } else if (info) {
+      if (info.sourceType === "seabed") {
+        this.bumpSeabedRev(info.realmId);
+      } else {
+        this.bumpLedgerRev(info.realmId);
+      }
+    } else {
+      return;
+    }
+    this.bumpRetrievalRev();
+  }
+
+  getScopedRetrievalFingerprint(params: {
+    orgId: string;
+    ledgerRealmIds: readonly string[];
+    seabedRealmIds: readonly string[];
+    includeVectors: boolean;
+  }): string {
+    const sortedLedger = Array.from(new Set(params.ledgerRealmIds.filter(Boolean))).sort();
+    const sortedSeabed = Array.from(new Set(params.seabedRealmIds.filter(Boolean))).sort();
+    const keys: string[] = [];
+    // Strictly caller-scoped asset revisions ONLY (ZERO org-wide `rev:T:<orgId>`).
+    // Visible topology changes are bound separately in `visibleTopologyHash`.
+    for (const rid of sortedLedger) {
+      keys.push(`rev:L:${rid}`);
+      if (params.includeVectors) {
+        keys.push(`rev:VL:${rid}`);
+      }
+    }
+    for (const rid of sortedSeabed) {
+      keys.push(`rev:S:${rid}`);
+      if (params.includeVectors) {
+        keys.push(`rev:VS:${rid}`);
+      }
+    }
+    const vals = new Map<string, string>();
+    const CHUNK = 400;
+    for (let i = 0; i < keys.length; i += CHUNK) {
+      const slice = keys.slice(i, i + CHUNK);
+      const rows = this.db
+        .prepare(
+          `SELECT key, value FROM meta WHERE key IN (${placeholders(slice.length)})`,
+        )
+        .all(...slice) as Array<{ key: string; value: string }>;
+      for (const r of rows) {
+        vals.set(String(r.key), String(r.value));
+      }
+    }
+    const hash = crypto.createHash("sha256");
+    hash.update(params.includeVectors ? "srev1:vec\0" : "srev1:lex\0");
+    for (const k of keys) {
+      hash.update(k);
+      hash.update("=");
+      hash.update(vals.get(k) ?? "1");
+      hash.update("\0");
+    }
+    return hash.digest("hex");
   }
 
   getTopologyVersion(): number {
@@ -2515,6 +5435,7 @@ export class SqliteDb implements DbPort {
   bumpTopologyVersion(orgId?: string): number {
     const next = this.getTopologyVersion() + 1;
     this.setMeta("topology_version", String(next));
+    this.bumpRetrievalRev();
     if (orgId) {
       this.recordCommittedEvent({ orgId, realmId: "__org__" });
     }
@@ -2735,8 +5656,8 @@ export class SqliteDb implements DbPort {
     this.db
       .prepare(
         `INSERT INTO seabed_entries
-         (id, org_id, realm_id, topic_id, kind, author_id, author_kind, author_family, text, blob_sha256, source_ref, metadata_json, occurred_at, origin_session_id, sensitivity, redacted_at, redacted_by, redacted_reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, org_id, realm_id, topic_id, kind, author_id, author_kind, author_family, text, blob_sha256, source_ref, metadata_json, occurred_at, origin_session_id, sensitivity, redacted_at, redacted_by, redacted_reason, archived_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         entry.id,
@@ -2757,8 +5678,12 @@ export class SqliteDb implements DbPort {
         entry.redactedAt,
         entry.redactedBy,
         entry.redactedReason,
+        entry.archivedAt ?? null,
         entry.createdAt,
       );
+    if (entry.sensitivity !== "secret") {
+      this.bumpSeabedRev(entry.realmId);
+    }
   }
 
   getSeabedEntry(id: string): SeabedEntry | null {
@@ -2794,6 +5719,7 @@ export class SqliteDb implements DbPort {
     topicId?: string;
     since?: string;
     until?: string;
+    includeArchived?: boolean;
     excludeSensitivities?: Sensitivity[];
     limit?: number | null;
     offset?: number;
@@ -2804,6 +5730,7 @@ export class SqliteDb implements DbPort {
     const where: string[] = [
       `realm_id IN (${placeholders(filter.realmIds.length)})`,
       `redacted_at IS NULL`,
+      ...(filter.includeArchived ? [] : [`archived_at IS NULL`]),
     ];
     const params: SQLInputValue[] = [...filter.realmIds];
 
@@ -2878,6 +5805,225 @@ export class SqliteDb implements DbPort {
     return rows.map((r) => this.mapSeabed(r));
   }
 
+  archiveSeabedEntries(
+    params: ArchiveSeabedEntriesDbParams,
+  ): ArchiveSeabedEntriesResult {
+    const rawIds = params.ids ?? [];
+    if (
+      rawIds.some((s) => typeof s === "string" && s.includes("\0")) ||
+      (typeof params.sourceRefPrefix === "string" &&
+        params.sourceRefPrefix.includes("\0")) ||
+      (typeof params.sourceRefPattern === "string" &&
+        params.sourceRefPattern.includes("\0")) ||
+      (typeof params.reason === "string" && params.reason.includes("\0"))
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "Provenance selectors must not contain NUL bytes",
+      );
+    }
+    const ids = Array.from(
+      new Set(rawIds.map((s) => s.trim()).filter(Boolean)),
+    );
+    const sourceRefPrefix = params.sourceRefPrefix?.trim() || undefined;
+    const sourceRefPattern = params.sourceRefPattern?.trim() || undefined;
+    if (ids.length === 0 && !sourceRefPrefix && !sourceRefPattern) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "archiveSeabedEntries requires at least one explicit provenance selector (ids, sourceRefPrefix, or sourceRefPattern)",
+      );
+    }
+    let sourceRefGrammar: "like" | "glob" | null = null;
+    if (sourceRefPattern) {
+      const hasGlobMeta = /[*?[]/.test(sourceRefPattern);
+      const useLike =
+        !hasGlobMeta &&
+        (sourceRefPattern.includes("%") || sourceRefPattern.includes("_"));
+      if (useLike) {
+        sourceRefGrammar = "like";
+        const check = validateLikePatternHasLiteral(sourceRefPattern);
+        if (!check.valid) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `sourceRefPattern "${sourceRefPattern}" has an invalid trailing escape backslash`,
+          );
+        }
+        if (!check.hasLiteral) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `sourceRefPattern "${sourceRefPattern}" must contain at least one literal character`,
+          );
+        }
+      } else {
+        sourceRefGrammar = "glob";
+        if (!validateGlobPatternHasLiteral(sourceRefPattern)) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `sourceRefPattern "${sourceRefPattern}" must contain at least one literal character`,
+          );
+        }
+      }
+    }
+    if (params.action !== "archive" && params.action !== "unarchive") {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid archive action "${String(params.action)}": expected "archive" or "unarchive"`,
+      );
+    }
+
+    const where: string[] = [`org_id = ?`, `redacted_at IS NULL`];
+    const sqlParams: SQLInputValue[] = [params.orgId];
+
+    if (ids.length > 0) {
+      where.push(`id IN (${placeholders(ids.length)})`);
+      sqlParams.push(...ids);
+    }
+    if (sourceRefPrefix) {
+      where.push(
+        `source_ref IS NOT NULL AND substr(source_ref, 1, length(?)) = ?`,
+      );
+      sqlParams.push(sourceRefPrefix, sourceRefPrefix);
+    }
+    if (sourceRefPattern && sourceRefGrammar) {
+      if (sourceRefGrammar === "like") {
+        where.push(`source_ref IS NOT NULL AND source_ref LIKE ? ESCAPE '\\'`);
+        sqlParams.push(sourceRefPattern);
+      } else {
+        where.push(`source_ref IS NOT NULL AND source_ref GLOB ?`);
+        sqlParams.push(sourceRefPattern);
+      }
+    }
+    if (params.kind) {
+      where.push(`kind = ?`);
+      sqlParams.push(params.kind);
+    }
+    if (params.realmId) {
+      where.push(`realm_id = ?`);
+      sqlParams.push(params.realmId);
+    }
+    if (params.createdBefore !== undefined) {
+      const cutoffMs = parseStrictSqlCompatibleIsoMs(params.createdBefore);
+      if (cutoffMs === null) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `createdBefore must be a valid ISO-8601 date or timestamp, got "${params.createdBefore}"`,
+        );
+      }
+      where.push(`meru_iso_ms(created_at) < ?`);
+      sqlParams.push(cutoffMs);
+    }
+    if (params.occurredBefore !== undefined) {
+      const cutoffMs = parseStrictSqlCompatibleIsoMs(params.occurredBefore);
+      if (cutoffMs === null) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `occurredBefore must be a valid ISO-8601 date or timestamp, got "${params.occurredBefore}"`,
+        );
+      }
+      where.push(`occurred_at IS NOT NULL AND meru_iso_ms(occurred_at) < ?`);
+      sqlParams.push(cutoffMs);
+    }
+
+    const whereSql = where.join(" AND ");
+    const reason = params.reason.trim();
+    const runBody = (): ArchiveSeabedEntriesResult => {
+      const matched = this.db
+        .prepare(
+          `SELECT id, realm_id, archived_at, sensitivity
+           FROM seabed_entries
+           WHERE ${whereSql}
+           ORDER BY created_at DESC, id DESC`,
+        )
+        .all(...sqlParams) as Array<{
+        id: string;
+        realm_id: string;
+        archived_at: string | null;
+        sensitivity: string;
+      }>;
+
+      const toChange =
+        params.action === "archive"
+          ? matched.filter((r) => r.archived_at === null)
+          : matched.filter((r) => r.archived_at !== null);
+
+      if (params.dryRun) {
+        return {
+          dryRun: true,
+          action: params.action,
+          matchedCount: matched.length,
+          changedCount: 0,
+          sampleIds: toChange.slice(0, 20).map((r) => String(r.id)),
+          reason,
+        };
+      }
+
+      const nowIso = params.nowIso ?? new Date().toISOString();
+      const nextArchivedAt = params.action === "archive" ? nowIso : null;
+      const nextFtsStatus =
+        params.action === "archive" ? "archived" : "evidence";
+
+      const updateSeabedStmt = this.db.prepare(
+        `UPDATE seabed_entries
+         SET archived_at = ?
+         WHERE id = ? AND org_id = ? AND redacted_at IS NULL`,
+      );
+      const updateFtsStmt = this.db.prepare(
+        `UPDATE fts_docs SET status = ? WHERE item_id = ?`,
+      );
+      const updateVecPendingStmt = this.db.prepare(
+        `UPDATE vec_pending SET status = ? WHERE item_id = ?`,
+      );
+
+      let changedCount = 0;
+      const changedIds: string[] = [];
+      const changedSeabedRealms = new Set<string>();
+      for (const row of toChange) {
+        const res = updateSeabedStmt.run(nextArchivedAt, row.id, params.orgId);
+        if (Number(res.changes) === 1) {
+          changedCount += 1;
+          if (String(row.sensitivity) !== "secret") {
+            changedSeabedRealms.add(String(row.realm_id));
+          }
+          if (changedIds.length < 20) {
+            changedIds.push(String(row.id));
+          }
+          updateFtsStmt.run(nextFtsStatus, row.id);
+          updateVecPendingStmt.run(nextFtsStatus, row.id);
+          this.appendChangeLog({
+            orgId: params.orgId,
+            realmId: String(row.realm_id),
+            entityType: "seabed",
+            entityId: String(row.id),
+            op: params.action,
+            assetClass: "seabed",
+            actorId: params.actorId,
+            createdAt: nowIso,
+          });
+        }
+      }
+
+      if (changedSeabedRealms.size > 0) {
+        for (const rid of changedSeabedRealms) {
+          this.bumpSeabedRev(rid);
+        }
+        this.bumpRetrievalRev();
+      }
+
+      return {
+        dryRun: false,
+        action: params.action,
+        matchedCount: matched.length,
+        changedCount,
+        sampleIds: changedIds,
+        reason,
+      };
+    };
+
+    return params.dryRun
+      ? this.readTransaction(runBody)
+      : this.transaction(runBody);
+  }
+
   private mapSeabed(row: Record<string, unknown>): SeabedEntry {
     let metadata: Record<string, unknown> = {};
     if (row.metadata_json) {
@@ -2914,6 +6060,7 @@ export class SqliteDb implements DbPort {
       redactedAt: row.redacted_at != null ? String(row.redacted_at) : null,
       redactedBy: row.redacted_by ? String(row.redacted_by) : null,
       redactedReason: row.redacted_reason ? String(row.redacted_reason) : null,
+      archivedAt: row.archived_at != null ? String(row.archived_at) : null,
       createdAt: String(row.created_at),
     };
   }
@@ -2933,8 +6080,8 @@ export class SqliteDb implements DbPort {
     this.db
       .prepare(
         `INSERT INTO records
-         (id, org_id, realm_id, thing_id, kind, ext_kind, status, supersedes_id, supersedes_ids_json, superseded_by_id, author_id, author_kind, author_family, confirmed_by_human, about_explicit_none, title, payload_json, refs_json, external_ref, source_ref, occurred_at, origin_session_id, sensitivity, redacted_at, redacted_by, redacted_reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, org_id, realm_id, thing_id, kind, ext_kind, status, supersedes_id, supersedes_ids_json, superseded_by_id, applies_when, retired_by_id, author_id, author_kind, author_family, confirmed_by_human, about_explicit_none, title, payload_json, refs_json, external_ref, source_ref, occurred_at, origin_session_id, sensitivity, redacted_at, redacted_by, redacted_reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -2947,6 +6094,8 @@ export class SqliteDb implements DbPort {
         supersedesId,
         supersedesIdsJson,
         record.supersededById,
+        record.appliesWhen ?? null,
+        record.retiredById ?? null,
         record.authorId,
         record.authorKind,
         record.authorFamily,
@@ -2965,6 +6114,9 @@ export class SqliteDb implements DbPort {
         record.redactedReason,
         record.createdAt,
       );
+    if (record.sensitivity !== "secret") {
+      this.bumpLedgerRev(record.realmId);
+    }
   }
 
   setRecordAboutExplicitNone(id: string, value: boolean): boolean {
@@ -2980,17 +6132,134 @@ export class SqliteDb implements DbPort {
           .prepare(
             `UPDATE records
              SET superseded_by_id = ?, status = 'superseded'
-             WHERE id = ? AND org_id = ? AND status = 'active' AND superseded_by_id IS NULL`,
+             WHERE id = ? AND org_id = ? AND status = 'active' AND superseded_by_id IS NULL AND retired_by_id IS NULL`,
           )
           .run(newId, oldId, orgId)
       : this.db
           .prepare(
             `UPDATE records
              SET superseded_by_id = ?, status = 'superseded'
-             WHERE id = ? AND status = 'active' AND superseded_by_id IS NULL`,
+             WHERE id = ? AND status = 'active' AND superseded_by_id IS NULL AND retired_by_id IS NULL`,
           )
           .run(newId, oldId);
-    return Number(res.changes) === 1;
+    const changed = Number(res.changes) === 1;
+    if (changed) {
+      this.bumpRevForEntryId(oldId);
+    }
+    return changed;
+  }
+
+  markRecordRetired(oldId: string, retiredById: string, orgId?: string): boolean {
+    const res = orgId
+      ? this.db
+          .prepare(
+            `UPDATE records
+             SET status = 'retired', retired_by_id = ?
+             WHERE id = ? AND org_id = ? AND status = 'active' AND superseded_by_id IS NULL AND retired_by_id IS NULL`,
+          )
+          .run(retiredById, oldId, orgId)
+      : this.db
+          .prepare(
+            `UPDATE records
+             SET status = 'retired', retired_by_id = ?
+             WHERE id = ? AND status = 'active' AND superseded_by_id IS NULL AND retired_by_id IS NULL`,
+          )
+          .run(retiredById, oldId);
+    const changed = Number(res.changes) === 1;
+    if (changed) {
+      this.bumpRevForEntryId(oldId);
+    }
+    return changed;
+  }
+
+  listRecordIdsRetiredBy(orgId: string, retiredById: string): string[] {
+    if (!orgId || !retiredById) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM records WHERE org_id = ? AND retired_by_id = ? ORDER BY id ASC`,
+      )
+      .all(orgId, retiredById) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
+  listRetiredRecordIdsByRetirer(retirerId: string, orgId?: string): string[] {
+    if (!retirerId) return [];
+    const rows = orgId
+      ? (this.db
+          .prepare(
+            `SELECT id FROM records WHERE org_id = ? AND retired_by_id = ? ORDER BY id ASC`,
+          )
+          .all(orgId, retirerId) as Array<{ id: string }>)
+      : (this.db
+          .prepare(
+            `SELECT id FROM records WHERE retired_by_id = ? ORDER BY id ASC`,
+          )
+          .all(retirerId) as Array<{ id: string }>);
+    return rows.map((r) => String(r.id));
+  }
+
+  reclassifyRecordKind(params: {
+    id: string;
+    orgId: string;
+    expectedKind: RecordKind;
+    targetKind: RecordKind;
+    appliesWhen?: string | null;
+  }): boolean {
+    const updateAppliesWhen = params.appliesWhen !== undefined;
+    return this.transaction(() => {
+      const res = updateAppliesWhen
+        ? this.db
+            .prepare(
+              `UPDATE records
+               SET kind = ?, applies_when = ?
+               WHERE id = ? AND org_id = ? AND kind = ? AND redacted_at IS NULL AND status != 'retracted'`,
+            )
+            .run(
+              params.targetKind,
+              params.appliesWhen ?? null,
+              params.id,
+              params.orgId,
+              params.expectedKind,
+            )
+        : this.db
+            .prepare(
+              `UPDATE records
+               SET kind = ?
+               WHERE id = ? AND org_id = ? AND kind = ? AND redacted_at IS NULL AND status != 'retracted'`,
+            )
+            .run(params.targetKind, params.id, params.orgId, params.expectedKind);
+      if (Number(res.changes) !== 1) {
+        return false;
+      }
+      this.db
+        .prepare(`UPDATE fts_docs SET kind = ? WHERE item_id = ?`)
+        .run(params.targetKind, params.id);
+      const rec = this.getRecord(params.id);
+      if (rec && rec.sensitivity !== "secret") {
+        this.bumpLedgerRev(rec.realmId);
+        if (updateAppliesWhen) {
+          const delVecRes = this.db
+            .prepare(`DELETE FROM vec_embeddings WHERE item_id = ?`)
+            .run(rec.id);
+          if (Number(delVecRes.changes) > 0) {
+            this.bumpVectorLedgerRev(rec.realmId);
+          }
+          if (rec.redactedAt === null && rec.status !== "retracted") {
+            this.markVectorPending({
+              itemId: rec.id,
+              sourceType: "record",
+              orgId: rec.orgId,
+              realmId: rec.realmId,
+              status: rec.status,
+              text: "",
+              queuedAt: new Date().toISOString(),
+            });
+          }
+        }
+        this.bumpRetrievalRev();
+      }
+      return true;
+    });
   }
 
   getRecord(id: string): LedgerRecord | null {
@@ -3252,7 +6521,7 @@ export class SqliteDb implements DbPort {
     if (seabedRealmIds.length > 0) {
       const seaRows = this.db
         .prepare(
-          `SELECT id, realm_id, source_ref
+          `SELECT id, realm_id, source_ref, archived_at
            FROM seabed_entries
            WHERE org_id = ?
              AND source_ref IS NOT NULL
@@ -3265,6 +6534,7 @@ export class SqliteDb implements DbPort {
         id: string;
         realm_id: string;
         source_ref: string;
+        archived_at: string | null;
       }>;
       for (const s of seaRows) {
         out.push({
@@ -3272,7 +6542,7 @@ export class SqliteDb implements DbPort {
           realmId: String(s.realm_id),
           layer: "seabed",
           entryId: String(s.id),
-          status: "evidence",
+          status: s.archived_at != null ? "archived" : "evidence",
         });
       }
     }
@@ -3291,7 +6561,7 @@ export class SqliteDb implements DbPort {
       `org_id = ?`,
       `external_ref = ?`,
       options?.includeSuperseded
-        ? `status IN ('active', 'superseded')`
+        ? `status IN ('active', 'superseded', 'retired')`
         : `status = 'active'`,
       `redacted_at IS NULL`,
     ];
@@ -3523,7 +6793,7 @@ export class SqliteDb implements DbPort {
         `realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
         `redacted_at IS NULL`,
         `sensitivity != 'secret'`,
-        `status IN ('active', 'superseded')`,
+        `status IN ('active', 'superseded', 'retired')`,
       ];
       sqlParams.push(params.orgId, params.authorId, ...params.ledgerRealmIds);
       if (kindFilter !== "all") {
@@ -3773,6 +7043,212 @@ export class SqliteDb implements DbPort {
     return counts;
   }
 
+  countRecentReceipts(filter: {
+    realmIds: string[];
+    sinceIso: string;
+    untilIso?: string;
+    excludeSensitivities?: Sensitivity[];
+  }): number {
+    if (filter.realmIds.length === 0) return 0;
+    const cutoffMs = parseStrictSqlCompatibleIsoMs(filter.sinceIso);
+    if (cutoffMs === null) return 0;
+    const upperMs =
+      filter.untilIso !== undefined
+        ? parseStrictSqlCompatibleIsoMs(filter.untilIso)
+        : null;
+    if (filter.untilIso !== undefined && upperMs === null) return 0;
+    const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    const where: string[] = [
+      `realm_id IN (${placeholders(filter.realmIds.length)})`,
+      `kind = 'receipt'`,
+      `status = 'active'`,
+      `redacted_at IS NULL`,
+      `COALESCE(meru_iso_ms(occurred_at), meru_iso_ms(created_at)) >= ?`,
+    ];
+    const params: SQLInputValue[] = [...filter.realmIds, cutoffMs];
+    if (upperMs !== null) {
+      where.push(
+        `COALESCE(meru_iso_ms(occurred_at), meru_iso_ms(created_at)) <= ?`,
+      );
+      params.push(upperMs);
+    }
+    appendSensitivityExclusion(where, params, "sensitivity", excludeSens);
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM records WHERE ${where.join(" AND ")}`)
+      .get(...params) as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  countActiveReferencingRecordsByTargetIds(params: {
+    orgId: string;
+    targetIds: string[];
+    ledgerRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): Map<string, number> {
+    const out = new Map<string, number>();
+    const uniqueTargets = Array.from(
+      new Set(params.targetIds.filter((id) => typeof id === "string" && id.length > 0)),
+    );
+    if (uniqueTargets.length === 0 || params.ledgerRealmIds.length === 0) {
+      return out;
+    }
+    const excludeSens = params.excludeSensitivities ?? ["secret"];
+    const CHUNK = 400;
+    for (let i = 0; i < uniqueTargets.length; i += CHUNK) {
+      const chunk = uniqueTargets.slice(i, i + CHUNK);
+      const where: string[] = [
+        `r.org_id = ?`,
+        `r.realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
+        `r.status = 'active'`,
+        `r.redacted_at IS NULL`,
+        `r.refs_json <> '[]'`,
+        `CASE WHEN json_valid(r.refs_json) = 1 THEN json_type(r.refs_json) END = 'array'`,
+        `j.type = 'text'`,
+        `j.value IN (${placeholders(chunk.length)})`,
+      ];
+      const sqlParams: SQLInputValue[] = [
+        params.orgId,
+        ...params.ledgerRealmIds,
+        ...chunk,
+      ];
+      appendSensitivityExclusion(where, sqlParams, "r.sensitivity", excludeSens);
+      const rows = this.db
+        .prepare(
+          `SELECT j.value AS target_id, COUNT(DISTINCT r.id) AS c
+           FROM records r,
+                json_each(
+                  CASE
+                    WHEN json_valid(r.refs_json) = 1 AND json_type(r.refs_json) = 'array' THEN r.refs_json
+                    ELSE '[]'
+                  END
+                ) AS j
+           WHERE ${where.join(" AND ")}
+           GROUP BY j.value`,
+        )
+        .all(...sqlParams) as Array<{ target_id: string; c: number }>;
+      for (const row of rows) {
+        const key = String(row.target_id);
+        out.set(key, (out.get(key) ?? 0) + Number(row.c ?? 0));
+      }
+    }
+    return out;
+  }
+
+  countActiveRecordsMissingFts(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): number {
+    if (params.ledgerRealmIds.length === 0) return 0;
+    const excludeSens = params.excludeSensitivities ?? ["secret"];
+    const where: string[] = [
+      `r.org_id = ?`,
+      `r.realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
+      `r.status = 'active'`,
+      `r.redacted_at IS NULL`,
+      `f.item_id IS NULL`,
+    ];
+    const sqlParams: SQLInputValue[] = [params.orgId, ...params.ledgerRealmIds];
+    appendSensitivityExclusion(where, sqlParams, "r.sensitivity", excludeSens);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c
+         FROM records r
+         LEFT JOIN fts_docs f ON f.item_id = r.id
+         WHERE ${where.join(" AND ")}`,
+      )
+      .get(...sqlParams) as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  listVisibleEntryBlobsMissingBodyText(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): EntryAttachmentRecord[] {
+    if (
+      params.ledgerRealmIds.length === 0 &&
+      params.seabedRealmIds.length === 0
+    ) {
+      return [];
+    }
+    const excludeSens = params.excludeSensitivities ?? ["secret"];
+    const out: EntryAttachmentRecord[] = [];
+    if (params.ledgerRealmIds.length > 0) {
+      const where: string[] = [
+        `b.org_id = ?`,
+        `b.body_text IS NULL`,
+        `b.redacted_at IS NULL`,
+        `b.purged_at IS NULL`,
+        `r.org_id = ?`,
+        `r.realm_id IN (${placeholders(params.ledgerRealmIds.length)})`,
+        `r.redacted_at IS NULL`,
+        `r.status != 'retracted'`,
+      ];
+      const sqlParams: SQLInputValue[] = [
+        params.orgId,
+        params.orgId,
+        ...params.ledgerRealmIds,
+      ];
+      appendSensitivityExclusion(where, sqlParams, "r.sensitivity", excludeSens);
+      const rows = this.db
+        .prepare(
+          `SELECT b.*
+           FROM entry_blobs b
+           INNER JOIN records r ON r.id = b.entry_id
+           WHERE ${where.join(" AND ")}
+           ORDER BY b.id ASC`,
+        )
+        .all(...sqlParams) as Array<Record<string, unknown>>;
+      for (const r of rows) out.push(this.mapEntryBlob(r));
+    }
+    if (params.seabedRealmIds.length > 0) {
+      const where: string[] = [
+        `b.org_id = ?`,
+        `b.body_text IS NULL`,
+        `b.redacted_at IS NULL`,
+        `b.purged_at IS NULL`,
+        `s.org_id = ?`,
+        `s.realm_id IN (${placeholders(params.seabedRealmIds.length)})`,
+        `s.redacted_at IS NULL`,
+      ];
+      const sqlParams: SQLInputValue[] = [
+        params.orgId,
+        params.orgId,
+        ...params.seabedRealmIds,
+      ];
+      appendSensitivityExclusion(where, sqlParams, "s.sensitivity", excludeSens);
+      const rows = this.db
+        .prepare(
+          `SELECT b.*
+           FROM entry_blobs b
+           INNER JOIN seabed_entries s ON s.id = b.entry_id
+           WHERE ${where.join(" AND ")}
+           ORDER BY b.id ASC`,
+        )
+        .all(...sqlParams) as Array<Record<string, unknown>>;
+      for (const r of rows) out.push(this.mapEntryBlob(r));
+    }
+    return out;
+  }
+
+  countMissingAttachmentBodyTexts(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): number {
+    const missing = this.listVisibleEntryBlobsMissingBodyText(params);
+    let count = 0;
+    for (const blob of missing) {
+      if (isIndexableAttachmentCandidate(blob.filename, blob.mime)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   countActiveRecordsByRealm(filter: {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];
@@ -3854,6 +7330,7 @@ export class SqliteDb implements DbPort {
     const where: string[] = [
       `realm_id IN (${placeholders(filter.realmIds.length)})`,
       `redacted_at IS NULL`,
+      `archived_at IS NULL`,
     ];
     const params: SQLInputValue[] = [...filter.realmIds];
     appendSensitivityExclusion(where, params, "sensitivity", excludeSens);
@@ -3973,6 +7450,7 @@ export class SqliteDb implements DbPort {
           AND o.realm_id IN (${placeholders(filter.realmIds.length)})
           AND s.realm_id != o.realm_id
           AND s.redacted_at IS NULL
+          AND s.archived_at IS NULL
           ${sensClauseSea}
       ) linked
       GROUP BY realm_id
@@ -4087,6 +7565,7 @@ export class SqliteDb implements DbPort {
         `+s.org_id = ?`,
         ...realmConditions,
         `s.redacted_at IS NULL`,
+        ...(params.includeSuperseded ? [] : [`s.archived_at IS NULL`]),
       ];
       const bParams: SQLInputValue[] = [...fromParams, params.orgId, ...condParams];
       appendSensitivityExclusion(where, bParams, "s.sensitivity", excludeSens);
@@ -4271,6 +7750,7 @@ export class SqliteDb implements DbPort {
         `s.id IN (${placeholders(uniqueIds.length)})`,
         `+s.realm_id IN (${placeholders(params.seabedRealmIds.length)})`,
         `s.redacted_at IS NULL`,
+        ...(params.includeSuperseded ? [] : [`s.archived_at IS NULL`]),
       ];
       const bParams: SQLInputValue[] = [
         params.orgId,
@@ -4599,27 +8079,41 @@ export class SqliteDb implements DbPort {
     redactedBy: string;
     redactedReason: string | null;
   }): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE records
-         SET status = 'retracted',
-             title = '[REDACTED]',
-             payload_json = '{}',
-             external_ref = NULL,
-             source_ref = NULL,
-             origin_session_id = NULL,
-             redacted_at = ?,
-             redacted_by = ?,
-             redacted_reason = ?
-         WHERE id = ?`,
-      )
-      .run(
-        params.redactedAt,
-        params.redactedBy,
-        params.redactedReason,
-        params.id,
-      );
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare(`SELECT realm_id, sensitivity FROM records WHERE id = ?`)
+        .get(params.id) as { realm_id: string; sensitivity: string } | undefined;
+      const res = this.db
+        .prepare(
+          `UPDATE records
+           SET status = 'retracted',
+               title = '[REDACTED]',
+               payload_json = '{}',
+               external_ref = NULL,
+               source_ref = NULL,
+               origin_session_id = NULL,
+               applies_when = NULL,
+               redacted_at = ?,
+               redacted_by = ?,
+               redacted_reason = ?
+           WHERE id = ?`,
+        )
+        .run(
+          params.redactedAt,
+          params.redactedBy,
+          params.redactedReason,
+          params.id,
+        );
+      const changed = Number(res.changes) > 0;
+      if (changed) {
+        this.scrubReclassifyBatchReceiptsForRecord(params.id);
+        if (existing && String(existing.sensitivity) !== "secret") {
+          this.bumpLedgerRev(String(existing.realm_id));
+          this.bumpRetrievalRev();
+        }
+      }
+      return changed;
+    });
   }
 
   redactSeabedRow(params: {
@@ -4628,25 +8122,37 @@ export class SqliteDb implements DbPort {
     redactedBy: string;
     redactedReason: string | null;
   }): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE seabed_entries
-         SET text = '[REDACTED]',
-             metadata_json = '{}',
-             blob_sha256 = NULL,
-             origin_session_id = NULL,
-             redacted_at = ?,
-             redacted_by = ?,
-             redacted_reason = ?
-         WHERE id = ?`,
-      )
-      .run(
-        params.redactedAt,
-        params.redactedBy,
-        params.redactedReason,
-        params.id,
-      );
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare(`SELECT realm_id, sensitivity FROM seabed_entries WHERE id = ?`)
+        .get(params.id) as { realm_id: string; sensitivity: string } | undefined;
+      const res = this.db
+        .prepare(
+          `UPDATE seabed_entries
+           SET text = '[REDACTED]',
+               metadata_json = '{}',
+               blob_sha256 = NULL,
+               origin_session_id = NULL,
+               redacted_at = ?,
+               redacted_by = ?,
+               redacted_reason = ?
+           WHERE id = ?`,
+        )
+        .run(
+          params.redactedAt,
+          params.redactedBy,
+          params.redactedReason,
+          params.id,
+        );
+      const changed = Number(res.changes) > 0;
+      if (changed) {
+        if (existing && String(existing.sensitivity) !== "secret") {
+          this.bumpSeabedRev(String(existing.realm_id));
+          this.bumpRetrievalRev();
+        }
+      }
+      return changed;
+    });
   }
 
   redactChangeLogForEntry(entryId: string): number {
@@ -4682,13 +8188,14 @@ export class SqliteDb implements DbPort {
     excludeSensitivities: Sensitivity[];
   }): LedgerRecord[] {
     if (!input.targetId || input.ledgerRealmIds.length === 0) return [];
+    const allowedStatuses = input.includeSuperseded
+      ? REVERSE_REF_HISTORY_RECORD_STATUSES
+      : REVERSE_REF_ACTIVE_RECORD_STATUSES;
     const where: string[] = [
       `r.org_id = ?`,
       `r.realm_id IN (${placeholders(input.ledgerRealmIds.length)})`,
       `r.redacted_at IS NULL`,
-      input.includeSuperseded
-        ? `r.status IN ('active', 'superseded')`
-        : `r.status = 'active'`,
+      `r.status IN (${placeholders(allowedStatuses.length)})`,
       `r.refs_json <> '[]'`,
       `CASE WHEN json_valid(r.refs_json) = 1 THEN json_type(r.refs_json) END = 'array'`,
       `EXISTS (
@@ -4707,6 +8214,7 @@ export class SqliteDb implements DbPort {
     const params: SQLInputValue[] = [
       input.orgId,
       ...input.ledgerRealmIds,
+      ...allowedStatuses,
       input.targetId,
     ];
     if (input.excludeSensitivities.length > 0) {
@@ -4730,6 +8238,9 @@ export class SqliteDb implements DbPort {
     id: string;
     hardFacts: Record<string, unknown>;
   }): boolean {
+    const existing = this.db
+      .prepare(`SELECT realm_id FROM distillations WHERE id = ?`)
+      .get(params.id) as { realm_id: string } | undefined;
     const res = this.db
       .prepare(
         `UPDATE distillations
@@ -4739,7 +8250,11 @@ export class SqliteDb implements DbPort {
          WHERE id = ?`,
       )
       .run(JSON.stringify(params.hardFacts), params.id);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed && existing) {
+      this.bumpLedgerRev(String(existing.realm_id));
+    }
+    return changed;
   }
 
   countBlobReferences(sha256: string): {
@@ -4889,6 +8404,12 @@ export class SqliteDb implements DbPort {
       supersedesIds,
       supersededById:
         row.superseded_by_id != null ? String(row.superseded_by_id) : null,
+      ...(row.applies_when != null
+        ? { appliesWhen: String(row.applies_when) }
+        : {}),
+      ...(row.retired_by_id != null
+        ? { retiredById: String(row.retired_by_id) }
+        : {}),
       authorId: String(row.author_id),
       authorKind: String(row.author_kind) as LedgerRecord["authorKind"],
       authorFamily: row.author_family ? String(row.author_family) : null,
@@ -4955,6 +8476,8 @@ export class SqliteDb implements DbPort {
           )
           .run(obj.orgId, obj.id, obj.name, norm);
       }
+      this.bumpLedgerRev(obj.realmId);
+      this.bumpRetrievalRev();
     });
   }
 
@@ -5046,17 +8569,33 @@ export class SqliteDb implements DbPort {
   }
 
   updateObjectParent(id: string, parentObjectId: string | null): boolean {
+    const existing = this.getObject(id);
+    const oldParent = existing?.parentObjectId
+      ? this.getObject(existing.parentObjectId)
+      : null;
+    const newParent = parentObjectId ? this.getObject(parentObjectId) : null;
     const res = this.db
       .prepare(`UPDATE objects SET parent_object_id = ? WHERE id = ?`)
       .run(parentObjectId, id);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.bumpCollectedRealms(this.collectRealmsForObjectAndLinkedEntries(id));
+      if (oldParent) this.bumpLedgerRev(oldParent.realmId);
+      if (newParent) this.bumpLedgerRev(newParent.realmId);
+      this.bumpRetrievalRev();
+    }
+    return changed;
   }
 
   updateObjectScope(id: string, scope: string | null): boolean {
     const res = this.db
       .prepare(`UPDATE objects SET scope = ? WHERE id = ?`)
       .run(scope, id);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.bumpCollectedRealms(this.collectRealmsForObjectAndLinkedEntries(id));
+    }
+    return changed;
   }
 
   updateObjectState(params: {
@@ -5082,7 +8621,14 @@ export class SqliteDb implements DbPort {
         params.stateEvidenceId,
         params.id,
       );
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.bumpCollectedRealms(
+        this.collectRealmsForObjectAndLinkedEntries(params.id),
+      );
+      this.bumpRetrievalRev();
+    }
+    return changed;
   }
 
   listInactiveObjects(orgId: string, realmIds: string[]): MindObject[] {
@@ -5138,6 +8684,10 @@ export class SqliteDb implements DbPort {
            is_name = excluded.is_name`,
       )
       .run(alias.orgId, alias.objectId, alias.alias, alias.aliasNorm, flag);
+    this.bumpCollectedRealms(
+      this.collectRealmsForObjectAndLinkedEntries(alias.objectId),
+    );
+    this.bumpRetrievalRev();
   }
 
   deleteObjectAlias(objectId: string, aliasNorm: string): boolean {
@@ -5146,7 +8696,14 @@ export class SqliteDb implements DbPort {
         `DELETE FROM object_aliases WHERE object_id = ? AND alias_norm = ?`,
       )
       .run(objectId, aliasNorm);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.bumpCollectedRealms(
+        this.collectRealmsForObjectAndLinkedEntries(objectId),
+      );
+      this.bumpRetrievalRev();
+    }
+    return changed;
   }
 
   countVisibleAliasOwners(params: {
@@ -5329,8 +8886,16 @@ export class SqliteDb implements DbPort {
   }
 
   deleteObject(id: string): boolean {
-    const res = this.db.prepare(`DELETE FROM objects WHERE id = ?`).run(id);
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      const affected = this.collectRealmsForObjectAndLinkedEntries(id);
+      const res = this.db.prepare(`DELETE FROM objects WHERE id = ?`).run(id);
+      const changed = Number(res.changes) > 0;
+      if (changed) {
+        this.bumpCollectedRealms(affected);
+        this.bumpRetrievalRev();
+      }
+      return changed;
+    });
   }
 
   private mapObject(row: Record<string, unknown>): MindObject {
@@ -5362,36 +8927,55 @@ export class SqliteDb implements DbPort {
 
   insertEntryObject(link: EntryObjectLink): void {
     this.transaction(() => {
-      this.db
+      const insRes = this.db
         .prepare(
           `INSERT OR IGNORE INTO entry_objects (entry_id, org_id, object_id)
            VALUES (?, ?, ?)`,
         )
         .run(link.entryId, link.orgId, link.objectId);
-      this.db
+      const updRes = this.db
         .prepare(
           `UPDATE records
            SET about_explicit_none = 0
            WHERE id = ? AND about_explicit_none != 0`,
         )
         .run(link.entryId);
+      if (Number(insRes.changes) > 0 || Number(updRes.changes) > 0) {
+        // Bump ONLY the entry's own `(asset, entry.realmId)` revision — NEVER `object.realmId`
+        // and NEVER for `secret` entries so linking hidden or secret entries never leaks.
+        if (this.bumpRevForEntryId(link.entryId)) {
+          this.bumpRetrievalRev();
+        }
+      }
     });
   }
 
   deleteEntryObject(entryId: string, objectId: string): boolean {
-    const res = this.db
-      .prepare(
-        `DELETE FROM entry_objects WHERE entry_id = ? AND object_id = ?`,
-      )
-      .run(entryId, objectId);
-    return Number(res.changes) > 0;
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(
+          `DELETE FROM entry_objects WHERE entry_id = ? AND object_id = ?`,
+        )
+        .run(entryId, objectId);
+      const changed = Number(res.changes) > 0;
+      if (changed && this.bumpRevForEntryId(entryId)) {
+        this.bumpRetrievalRev();
+      }
+      return changed;
+    });
   }
 
   deleteEntryObjectsByEntry(entryId: string): number {
-    const res = this.db
-      .prepare(`DELETE FROM entry_objects WHERE entry_id = ?`)
-      .run(entryId);
-    return Number(res.changes);
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(`DELETE FROM entry_objects WHERE entry_id = ?`)
+        .run(entryId);
+      const removed = Number(res.changes);
+      if (removed > 0 && this.bumpRevForEntryId(entryId)) {
+        this.bumpRetrievalRev();
+      }
+      return removed;
+    });
   }
 
   listObjectIdsForEntry(entryId: string, orgId?: string): string[] {
@@ -5504,26 +9088,37 @@ export class SqliteDb implements DbPort {
   }
 
   insertResourceTag(tag: ResourceTag): void {
-    this.db
+    const res = this.db
       .prepare(
         `INSERT OR IGNORE INTO resource_tags (entry_id, org_id, tag)
          VALUES (?, ?, ?)`,
       )
       .run(tag.entryId, tag.orgId, tag.tag);
+    if (Number(res.changes) > 0 && this.bumpRevForEntryId(tag.entryId)) {
+      this.bumpRetrievalRev();
+    }
   }
 
   deleteResourceTag(entryId: string, tag: string): boolean {
     const res = this.db
       .prepare(`DELETE FROM resource_tags WHERE entry_id = ? AND tag = ?`)
       .run(entryId, tag);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed && this.bumpRevForEntryId(entryId)) {
+      this.bumpRetrievalRev();
+    }
+    return changed;
   }
 
   deleteResourceTagsByEntry(entryId: string): number {
     const res = this.db
       .prepare(`DELETE FROM resource_tags WHERE entry_id = ?`)
       .run(entryId);
-    return Number(res.changes);
+    const removed = Number(res.changes);
+    if (removed > 0 && this.bumpRevForEntryId(entryId)) {
+      this.bumpRetrievalRev();
+    }
+    return removed;
   }
 
   listResourceTagsForEntry(entryId: string, orgId?: string): string[] {
@@ -5667,6 +9262,7 @@ export class SqliteDb implements DbPort {
         JSON.stringify(distillation.sourceIds),
         distillation.createdAt,
       );
+    this.bumpLedgerRev(distillation.realmId);
   }
 
   supersedeActiveDistillations(
@@ -5969,7 +9565,8 @@ export class SqliteDb implements DbPort {
 
   /**
    * Atomically updates every realm_id copy for a moved entry inside caller's transaction:
-   * records/seabed_entries, fts_docs, vec_pending, vec_items (delete + re-insert), and idempotency_keys.
+   * records/seabed_entries, fts_docs, vec_pending, and idempotency_keys.
+   * (`vec_embeddings` inherits realm via its join to `fts_docs`, so zero vector copy is needed.)
    */
   moveEntryRealm(params: {
     orgId: string;
@@ -5983,6 +9580,29 @@ export class SqliteDb implements DbPort {
         "moveEntryRealm must execute inside an active SQLite transaction",
       );
     }
+    const oldRealmRow =
+      params.targetTable === "records"
+        ? (this.db
+            .prepare(`SELECT realm_id, sensitivity FROM records WHERE id = ?`)
+            .get(params.entryId) as
+            | { realm_id: string; sensitivity: string }
+            | undefined)
+        : (this.db
+            .prepare(
+              `SELECT realm_id, sensitivity FROM seabed_entries WHERE id = ?`,
+            )
+            .get(params.entryId) as
+            | { realm_id: string; sensitivity: string }
+            | undefined);
+    const oldRealmId = oldRealmRow ? String(oldRealmRow.realm_id) : null;
+    const isSecret = oldRealmRow
+      ? String(oldRealmRow.sensitivity) === "secret"
+      : false;
+    const hasVec = Boolean(
+      this.db
+        .prepare(`SELECT 1 AS ok FROM vec_embeddings WHERE item_id = ? LIMIT 1`)
+        .get(params.entryId),
+    );
     if (params.targetTable === "records") {
       this.db
         .prepare(`UPDATE records SET realm_id = ? WHERE id = ?`)
@@ -5998,32 +9618,6 @@ export class SqliteDb implements DbPort {
     this.db
       .prepare(`UPDATE vec_pending SET realm_id = ? WHERE item_id = ?`)
       .run(params.newRealmId, params.entryId);
-    if (this.vecEnabled) {
-      const row = this.db
-        .prepare(
-          `SELECT status, source_type, embedding FROM vec_items WHERE item_id = ?`,
-        )
-        .get(params.entryId) as
-        | { status: string; source_type: string; embedding: Uint8Array }
-        | undefined;
-      if (row) {
-        this.db
-          .prepare(`DELETE FROM vec_items WHERE item_id = ?`)
-          .run(params.entryId);
-        this.db
-          .prepare(
-            `INSERT INTO vec_items (item_id, realm_id, status, source_type, embedding)
-             VALUES (?, ?, ?, ?, ?)`,
-          )
-          .run(
-            params.entryId,
-            params.newRealmId,
-            row.status,
-            row.source_type,
-            row.embedding,
-          );
-      }
-    }
     this.db
       .prepare(
         `UPDATE idempotency_keys
@@ -6031,6 +9625,24 @@ export class SqliteDb implements DbPort {
          WHERE org_id = ? AND target_table = ? AND target_id = ?`,
       )
       .run(params.newRealmId, params.orgId, params.targetTable, params.entryId);
+    if (!isSecret) {
+      if (params.targetTable === "records") {
+        this.bumpLedgerRev(oldRealmId);
+        this.bumpLedgerRev(params.newRealmId);
+        if (hasVec) {
+          this.bumpVectorLedgerRev(oldRealmId);
+          this.bumpVectorLedgerRev(params.newRealmId);
+        }
+      } else {
+        this.bumpSeabedRev(oldRealmId);
+        this.bumpSeabedRev(params.newRealmId);
+        if (hasVec) {
+          this.bumpVectorSeabedRev(oldRealmId);
+          this.bumpVectorSeabedRev(params.newRealmId);
+        }
+      }
+      this.bumpRetrievalRev();
+    }
   }
 
   listRecordSupersedeNeighborIds(orgId: string, recordId: string): string[] {
@@ -7951,8 +11563,10 @@ export class SqliteDb implements DbPort {
   }): void {
     this.transaction(() => {
       const existing = this.db
-        .prepare(`SELECT docid FROM fts_docs WHERE item_id = ?`)
-        .get(item.itemId) as { docid: number } | undefined;
+        .prepare(`SELECT docid, realm_id, source_type FROM fts_docs WHERE item_id = ?`)
+        .get(item.itemId) as
+        | { docid: number; realm_id: string; source_type: string }
+        | undefined;
       if (existing) {
         this.db
           .prepare(`DELETE FROM fts_index WHERE rowid = ?`)
@@ -7960,6 +11574,27 @@ export class SqliteDb implements DbPort {
         this.db
           .prepare(`DELETE FROM fts_docs WHERE docid = ?`)
           .run(existing.docid);
+        if (String(existing.source_type) === "seabed") {
+          this.bumpSeabedRev(String(existing.realm_id));
+        } else {
+          this.bumpLedgerRev(String(existing.realm_id));
+        }
+        // Overwriting an existing indexed entry's title/body invalidates all models' vectors
+        const delVecRes = this.db
+          .prepare(`DELETE FROM vec_embeddings WHERE item_id = ?`)
+          .run(item.itemId);
+        if (Number(delVecRes.changes) > 0) {
+          if (String(existing.source_type) === "seabed") {
+            this.bumpVectorSeabedRev(String(existing.realm_id));
+          } else {
+            this.bumpVectorLedgerRev(String(existing.realm_id));
+          }
+          if (item.sourceType === "seabed") {
+            this.bumpVectorSeabedRev(item.realmId);
+          } else {
+            this.bumpVectorLedgerRev(item.realmId);
+          }
+        }
       }
       const info = this.db
         .prepare(
@@ -7985,20 +11620,41 @@ export class SqliteDb implements DbPort {
           normalizeForFts(item.title),
           normalizeForFts(item.body),
         );
+      if (item.sourceType === "seabed") {
+        this.bumpSeabedRev(item.realmId);
+      } else {
+        this.bumpLedgerRev(item.realmId);
+      }
+      this.bumpRetrievalRev();
     });
   }
 
   updateFtsStatus(itemId: string, status: string): void {
-    this.db
+    const existing = this.db
+      .prepare(`SELECT realm_id, source_type FROM fts_docs WHERE item_id = ?`)
+      .get(itemId) as { realm_id: string; source_type: string } | undefined;
+    const res = this.db
       .prepare(`UPDATE fts_docs SET status = ? WHERE item_id = ?`)
       .run(status, itemId);
+    if (Number(res.changes) > 0) {
+      if (existing) {
+        if (String(existing.source_type) === "seabed") {
+          this.bumpSeabedRev(String(existing.realm_id));
+        } else {
+          this.bumpLedgerRev(String(existing.realm_id));
+        }
+      }
+      this.bumpRetrievalRev();
+    }
   }
 
   deleteFtsItem(itemId: string): void {
     this.transaction(() => {
       const existing = this.db
-        .prepare(`SELECT docid FROM fts_docs WHERE item_id = ?`)
-        .get(itemId) as { docid: number } | undefined;
+        .prepare(`SELECT docid, realm_id, source_type FROM fts_docs WHERE item_id = ?`)
+        .get(itemId) as
+        | { docid: number; realm_id: string; source_type: string }
+        | undefined;
       if (!existing) return;
       this.db
         .prepare(`DELETE FROM fts_index WHERE rowid = ?`)
@@ -8006,6 +11662,12 @@ export class SqliteDb implements DbPort {
       this.db
         .prepare(`DELETE FROM fts_docs WHERE docid = ?`)
         .run(existing.docid);
+      if (String(existing.source_type) === "seabed") {
+        this.bumpSeabedRev(String(existing.realm_id));
+      } else {
+        this.bumpLedgerRev(String(existing.realm_id));
+      }
+      this.bumpRetrievalRev();
     });
   }
 
@@ -8038,11 +11700,11 @@ export class SqliteDb implements DbPort {
 
     const rows = this.db
       .prepare(
-        `SELECT d.item_id, d.source_type, d.realm_id, d.status, bm25(fts_index) AS rank
+        `SELECT d.item_id, d.source_type, d.realm_id, d.status, 0 AS rank
          FROM fts_index
          CROSS JOIN fts_docs d ON d.docid = fts_index.rowid
          WHERE ${where.join(" AND ")}
-         ORDER BY rank ASC, d.item_id ASC
+         ORDER BY COALESCE(d.occurred_at, '') DESC, d.docid DESC, d.item_id ASC
          LIMIT ?`,
       )
       .all(...sqlParams, params.limit) as Array<Record<string, unknown>>;
@@ -8263,8 +11925,12 @@ export class SqliteDb implements DbPort {
       sqlParams.push(...params.seabedRealmIds);
     }
 
-    if (!params.includeSuperseded) {
+    if (params.historicalOnly) {
+      where.push(`d.status IN ('superseded', 'retired', 'archived')`);
+    } else if (!params.includeSuperseded) {
       where.push(`d.status IN ('active', 'evidence')`);
+    } else {
+      where.push(`d.status != 'retracted'`);
     }
 
     // Explicit --kind SQL pushdown matching Stage 2 & JS semantics
@@ -8320,23 +11986,29 @@ export class SqliteDb implements DbPort {
 
     const sql = `
       WITH m AS MATERIALIZED (
-        SELECT d.item_id, d.source_type, d.realm_id, d.status, bm25(fts_index) AS rank
+        SELECT d.item_id, d.source_type, d.realm_id, d.status, d.kind,
+               COALESCE(d.occurred_at, '') AS sort_occurred_at,
+               d.docid
         FROM fts_index
         CROSS JOIN fts_docs d ON d.docid = fts_index.rowid
         WHERE ${where.join(" AND ")}
       )
-      SELECT item_id, source_type, realm_id, status, rank,
+      SELECT item_id, source_type, realm_id, status, 0 AS rank,
              (SELECT COUNT(*) FROM m) AS total
       FROM (
         SELECT m.*,
                ROW_NUMBER() OVER (
-                 PARTITION BY CASE WHEN source_type = 'seabed' THEN 1 ELSE 0 END
-                 ORDER BY rank ASC, item_id ASC
+                 PARTITION BY CASE
+                   WHEN source_type = 'seabed' THEN 1
+                   WHEN source_type = 'record' AND kind = 'receipt' THEN 2
+                   ELSE 0
+                 END
+                 ORDER BY sort_occurred_at DESC, docid DESC, item_id ASC
                ) AS rn
         FROM m
       )
       WHERE rn <= ?
-      ORDER BY rank ASC, item_id ASC
+      ORDER BY sort_occurred_at DESC, docid DESC, item_id ASC
     `;
 
     const rawRows = this.db
@@ -8366,6 +12038,241 @@ export class SqliteDb implements DbPort {
     });
 
     return { rows, total, ledgerCount, seabedCount };
+  }
+
+  computeVisibleTermStats(
+    params: VisibleTermStatsParams,
+  ): VisibleTermStatsResult {
+    const termDf = new Map<string, number>();
+    if (
+      params.ledgerRealmIds.length === 0 &&
+      params.seabedRealmIds.length === 0
+    ) {
+      return { totalDocs: 0, termDf };
+    }
+    if (
+      params.allowedEntryIds !== undefined &&
+      params.allowedEntryIds.length === 0
+    ) {
+      return { totalDocs: 0, termDf };
+    }
+
+    const hasRecKinds = Boolean(
+      params.recordKinds && params.recordKinds.length > 0,
+    );
+    const hasSeaKinds = Boolean(
+      params.seabedKinds && params.seabedKinds.length > 0,
+    );
+    if (hasRecKinds && !hasSeaKinds && params.ledgerRealmIds.length === 0) {
+      return { totalDocs: 0, termDf };
+    }
+    if (hasSeaKinds && !hasRecKinds && params.seabedRealmIds.length === 0) {
+      return { totalDocs: 0, termDf };
+    }
+
+    const where: string[] = [];
+    const baseParams: SQLInputValue[] = [];
+    if (params.orgId) {
+      where.push(`d.org_id = ?`);
+      baseParams.push(params.orgId);
+    }
+
+    // Strict ledger vs seabed realm scope isolation (zero hidden-realm oracle).
+    // Uses json_each(?) so parameter counts stay O(1) even with hundreds of realms.
+    if (
+      params.ledgerRealmIds.length > 0 &&
+      params.seabedRealmIds.length > 0
+    ) {
+      where.push(
+        `((d.source_type IN ('record', 'distillation') AND d.realm_id IN (SELECT value FROM json_each(?))) OR (d.source_type = 'seabed' AND d.realm_id IN (SELECT value FROM json_each(?))))`,
+      );
+      baseParams.push(
+        JSON.stringify(params.ledgerRealmIds),
+        JSON.stringify(params.seabedRealmIds),
+      );
+    } else if (params.ledgerRealmIds.length > 0) {
+      where.push(
+        `d.source_type IN ('record', 'distillation') AND d.realm_id IN (SELECT value FROM json_each(?))`,
+      );
+      baseParams.push(JSON.stringify(params.ledgerRealmIds));
+    } else {
+      where.push(
+        `d.source_type = 'seabed' AND d.realm_id IN (SELECT value FROM json_each(?))`,
+      );
+      baseParams.push(JSON.stringify(params.seabedRealmIds));
+    }
+
+    if (!params.includeSuperseded) {
+      where.push(`d.status IN ('active', 'evidence')`);
+    } else {
+      where.push(`d.status != 'retracted'`);
+    }
+
+    if (hasRecKinds && hasSeaKinds) {
+      where.push(
+        `((d.source_type = 'record' AND d.kind IN (SELECT value FROM json_each(?))) OR (d.source_type = 'seabed' AND d.kind IN (SELECT value FROM json_each(?))))`,
+      );
+      baseParams.push(
+        JSON.stringify(params.recordKinds!),
+        JSON.stringify(params.seabedKinds!),
+      );
+    } else if (hasRecKinds) {
+      where.push(
+        `d.source_type = 'record' AND d.kind IN (SELECT value FROM json_each(?))`,
+      );
+      baseParams.push(JSON.stringify(params.recordKinds!));
+    } else if (hasSeaKinds) {
+      where.push(
+        `d.source_type = 'seabed' AND d.kind IN (SELECT value FROM json_each(?))`,
+      );
+      baseParams.push(JSON.stringify(params.seabedKinds!));
+    }
+
+    appendOccurredAtRangeFilter(
+      where,
+      baseParams,
+      "d.occurred_at",
+      params.since,
+      params.until,
+    );
+    if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
+      where.push(`d.item_id IN (SELECT value FROM json_each(?))`);
+      baseParams.push(JSON.stringify(params.allowedEntryIds));
+    }
+
+    const whereSql = where.join(" AND ");
+    const uniqueTerms: Array<{ key: string; ftsExpr: string }> = [];
+    const seenKeys = new Set<string>();
+    for (const t of params.terms) {
+      if (!t.key || !t.ftsExpr.trim() || seenKeys.has(t.key)) continue;
+      seenKeys.add(t.key);
+      uniqueTerms.push(t);
+    }
+
+    // Build non-OR index-backed total_docs expression using `idx_fts_docs_realm_type_status(realm_id, source_type, status)`
+    // (using `+d.org_id = ?` so SQLite cold planner NEVER falls back to single-column `idx_fts_docs_org`).
+    const totalBranches: string[] = [];
+    const totalBranchParams: SQLInputValue[] = [];
+    const statusPredicate = !params.includeSuperseded
+      ? `d.status IN ('active', 'evidence')`
+      : `d.status IN ('active', 'evidence', 'superseded', 'retired', 'archived')`;
+
+    const buildTotalBranch = (
+      branchRealms: string[],
+      sourceTypePred: string,
+      kinds?: string[],
+      kindSourceType?: "record" | "seabed",
+    ): void => {
+      const bWhere: string[] = [
+        `d.realm_id IN (SELECT value FROM json_each(?))`,
+        sourceTypePred,
+        statusPredicate,
+      ];
+      const bParams: SQLInputValue[] = [JSON.stringify(branchRealms)];
+      if (params.orgId) {
+        bWhere.push(`+d.org_id = ?`);
+        bParams.push(params.orgId);
+      }
+      if (kinds && kinds.length > 0 && kindSourceType) {
+        bWhere.push(`d.source_type = ? AND d.kind IN (SELECT value FROM json_each(?))`);
+        bParams.push(kindSourceType, JSON.stringify(kinds));
+      }
+      appendOccurredAtRangeFilter(
+        bWhere,
+        bParams,
+        "d.occurred_at",
+        params.since,
+        params.until,
+      );
+      if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
+        bWhere.push(`d.item_id IN (SELECT value FROM json_each(?))`);
+        bParams.push(JSON.stringify(params.allowedEntryIds));
+      }
+      totalBranches.push(
+        `(SELECT COUNT(*) FROM fts_docs d WHERE ${bWhere.join(" AND ")})`,
+      );
+      totalBranchParams.push(...bParams);
+    };
+
+    if (params.ledgerRealmIds.length > 0 && !(hasSeaKinds && !hasRecKinds)) {
+      buildTotalBranch(
+        params.ledgerRealmIds,
+        `d.source_type IN ('record', 'distillation')`,
+        hasRecKinds ? params.recordKinds : undefined,
+        hasRecKinds ? "record" : undefined,
+      );
+    }
+    if (params.seabedRealmIds.length > 0 && !(hasRecKinds && !hasSeaKinds)) {
+      buildTotalBranch(
+        params.seabedRealmIds,
+        `d.source_type = 'seabed'`,
+        hasSeaKinds ? params.seabedKinds : undefined,
+        hasSeaKinds ? "seabed" : undefined,
+      );
+    }
+    const totalDocsExpr =
+      totalBranches.length > 0 ? `(${totalBranches.join(" + ")})` : "0";
+
+    if (uniqueTerms.length === 0) {
+      const totalRow = this.db
+        .prepare(`SELECT ${totalDocsExpr} AS c`)
+        .get(...totalBranchParams) as { c?: number } | undefined;
+      return { totalDocs: Number(totalRow?.c ?? 0), termDf };
+    }
+
+    // Batch into a single SQLite statement per chunk (up to 16 terms) so typical queries
+    // run in ONE atomic SQL query using FTS5 posting lists directly.
+    const CHUNK = 16;
+    let totalDocs = 0;
+    for (let start = 0; start < uniqueTerms.length; start += CHUNK) {
+      const slice = uniqueTerms.slice(start, start + CHUNK);
+      const selectCols: string[] = [];
+      const stmtParams: SQLInputValue[] = [];
+      if (start === 0) {
+        selectCols.push(`${totalDocsExpr} AS total_docs`);
+        stmtParams.push(...totalBranchParams);
+      }
+      for (let i = 0; i < slice.length; i += 1) {
+        selectCols.push(
+          `(SELECT COUNT(*) FROM fts_index CROSS JOIN fts_docs d ON d.docid = fts_index.rowid WHERE fts_index MATCH ? AND ${whereSql}) AS df_${i}`,
+        );
+        stmtParams.push(slice[i]!.ftsExpr, ...baseParams);
+      }
+      try {
+        const row = this.db
+          .prepare(`SELECT ${selectCols.join(", ")}`)
+          .get(...stmtParams) as Record<string, unknown> | undefined;
+        if (start === 0) {
+          totalDocs = Number(row?.total_docs ?? 0);
+        }
+        for (let i = 0; i < slice.length; i += 1) {
+          termDf.set(slice[i]!.key, Number(row?.[`df_${i}`] ?? 0));
+        }
+      } catch {
+        // Fallback per-term so a single malformed expression never fails the whole batch
+        if (start === 0) {
+          const totalRow = this.db
+            .prepare(`SELECT ${totalDocsExpr} AS c`)
+            .get(...totalBranchParams) as { c?: number } | undefined;
+          totalDocs = Number(totalRow?.c ?? 0);
+        }
+        const singleStmt = this.db.prepare(
+          `SELECT COUNT(*) AS c FROM fts_index CROSS JOIN fts_docs d ON d.docid = fts_index.rowid WHERE fts_index MATCH ? AND ${whereSql}`,
+        );
+        for (const t of slice) {
+          try {
+            const r = singleStmt.get(t.ftsExpr, ...baseParams) as
+              | { c?: number }
+              | undefined;
+            termDf.set(t.key, Number(r?.c ?? 0));
+          } catch {
+            termDf.set(t.key, 0);
+          }
+        }
+      }
+    }
+
+    return { totalDocs, termDf };
   }
 
   searchFtsRecent(params: FtsRecentSearchParams): FtsRecentSearchResult {
@@ -8529,6 +12436,7 @@ export class SqliteDb implements DbPort {
       `s.id IS NOT NULL`,
       `s.redacted_at IS NULL`,
       `s.sensitivity != 'secret'`,
+      ...(params.includeSuperseded ? [] : [`s.archived_at IS NULL`]),
     ];
     const seaGuardParams: SQLInputValue[] = [];
     if (params.thingId) {
@@ -8706,8 +12614,12 @@ export class SqliteDb implements DbPort {
       sqlParams.push(...params.seabedRealmIds);
     }
 
-    if (!params.includeSuperseded) {
+    if (params.historicalOnly) {
+      where.push(`d.status IN ('superseded', 'retired', 'archived')`);
+    } else if (!params.includeSuperseded) {
       where.push(`d.status IN ('active', 'evidence')`);
+    } else {
+      where.push(`d.status != 'retracted'`);
     }
 
     if (hasRecKinds && hasSeaKinds) {
@@ -8810,12 +12722,23 @@ export class SqliteDb implements DbPort {
 
   clearFtsIndex(): void {
     this.transaction(() => {
+      const affected = this.db
+        .prepare(`SELECT DISTINCT realm_id, source_type FROM fts_docs`)
+        .all() as Array<{ realm_id: string; source_type: string }>;
       this.db.exec(`INSERT INTO fts_index(fts_index) VALUES('delete-all');`);
       this.db.exec(`DELETE FROM fts_docs;`);
+      for (const row of affected) {
+        if (String(row.source_type) === "seabed") {
+          this.bumpSeabedRev(String(row.realm_id));
+        } else {
+          this.bumpLedgerRev(String(row.realm_id));
+        }
+      }
+      this.bumpRetrievalRev();
     });
   }
 
-  // ---- Rebuildable sqlite-vec Index ----
+  // ---- Rebuildable sqlite-vec BLOB Embedding Index (`vec_embeddings` + `vec_pending`) ----
 
   upsertVectorItem(item: {
     itemId: string;
@@ -8823,62 +12746,255 @@ export class SqliteDb implements DbPort {
     realmId: string;
     status: string;
     embedding: Float32Array;
-  }): void {
-    if (!this.vecEnabled) return;
-    if (item.embedding.length !== this.vectorDimensions) {
+    chunkNo?: number;
+    model?: string;
+    contentSha256?: string;
+    replaceExistingChunks?: boolean;
+    indexedAt?: string;
+    expectedPendingRowid?: number;
+    keepPending?: boolean;
+  }): boolean {
+    if (item.embedding.length <= 0) {
       throw new MindError(
         "INVALID_INPUT",
-        `Embedding dimension mismatch: expected ${this.vectorDimensions}, got ${item.embedding.length}`,
+        "Embedding vector cannot be empty",
       );
     }
-    this.db.prepare(`DELETE FROM vec_items WHERE item_id = ?`).run(item.itemId);
-    this.db
-      .prepare(
-        `INSERT INTO vec_items (item_id, realm_id, status, source_type, embedding)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(
-        item.itemId,
-        item.realmId,
-        item.status,
-        item.sourceType,
-        toVecBlob(item.embedding),
+    const model = item.model?.trim() || "default";
+    const chunkNo = item.chunkNo ?? 0;
+    if (!Number.isInteger(chunkNo) || chunkNo < 0) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `chunkNo must be a non-negative integer, got ${String(chunkNo)}`,
       );
-    this.db
-      .prepare(`DELETE FROM vec_pending WHERE item_id = ?`)
-      .run(item.itemId);
+    }
+    const contentSha256 = item.contentSha256 ?? "";
+    const indexedAt = item.indexedAt ?? new Date().toISOString();
+    const shouldReplace =
+      item.replaceExistingChunks ?? item.chunkNo === undefined;
+    return this.transaction(() => {
+      if (item.expectedPendingRowid !== undefined) {
+        const liveRow = this.db
+          .prepare(`SELECT rowid FROM vec_pending WHERE item_id = ?`)
+          .get(item.itemId) as { rowid?: number } | undefined;
+        if (
+          !liveRow ||
+          Number(liveRow.rowid) !== item.expectedPendingRowid
+        ) {
+          return false;
+        }
+      }
+      if (shouldReplace) {
+        this.db
+          .prepare(
+            `DELETE FROM vec_embeddings WHERE item_id = ? AND model = ?`,
+          )
+          .run(item.itemId, model);
+        if (contentSha256) {
+          // Purge any other model's stale vectors generated from a different canonical text hash
+          this.db
+            .prepare(
+              `DELETE FROM vec_embeddings WHERE item_id = ? AND model != ? AND content_sha256 != ?`,
+            )
+            .run(item.itemId, model, contentSha256);
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO vec_embeddings (item_id, chunk_no, model, dims, content_sha256, embedding, indexed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(item_id, model, chunk_no) DO UPDATE SET
+             dims = excluded.dims,
+             content_sha256 = excluded.content_sha256,
+             embedding = excluded.embedding,
+             indexed_at = excluded.indexed_at`,
+        )
+        .run(
+          item.itemId,
+          chunkNo,
+          model,
+          item.embedding.length,
+          contentSha256,
+          toVecBlob(item.embedding),
+          indexedAt,
+        );
+      if (item.keepPending !== true) {
+        if (item.expectedPendingRowid !== undefined) {
+          this.db
+            .prepare(`DELETE FROM vec_pending WHERE item_id = ? AND rowid = ?`)
+            .run(item.itemId, item.expectedPendingRowid);
+        } else {
+          this.db
+            .prepare(`DELETE FROM vec_pending WHERE item_id = ?`)
+            .run(item.itemId);
+        }
+      }
+      if (item.sourceType === "seabed") {
+        this.bumpVectorSeabedRev(item.realmId);
+      } else {
+        this.bumpVectorLedgerRev(item.realmId);
+      }
+      this.bumpRetrievalRev();
+      return true;
+    });
+  }
+
+  completePendingVector(item: {
+    itemId: string;
+    sourceType: "record" | "seabed" | "distillation";
+    realmId: string;
+    status: string;
+    embeddings: Float32Array[];
+    model?: string;
+    contentSha256?: string;
+    indexedAt?: string;
+    expectedPendingRowid: number;
+  }): boolean {
+    if (item.embeddings.length === 0) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "completePendingVector requires at least one embedding chunk",
+      );
+    }
+    for (const vec of item.embeddings) {
+      if (vec.length <= 0) {
+        throw new MindError(
+          "INVALID_INPUT",
+          "Embedding vector cannot be empty",
+        );
+      }
+    }
+    const model = item.model?.trim() || "default";
+    const contentSha256 = item.contentSha256 ?? "";
+    const indexedAt = item.indexedAt ?? new Date().toISOString();
+    return this.transaction(() => {
+      const liveRow = this.db
+        .prepare(`SELECT rowid FROM vec_pending WHERE item_id = ?`)
+        .get(item.itemId) as { rowid?: number } | undefined;
+      if (!liveRow || Number(liveRow.rowid) !== item.expectedPendingRowid) {
+        return false;
+      }
+      this.db
+        .prepare(`DELETE FROM vec_embeddings WHERE item_id = ? AND model = ?`)
+        .run(item.itemId, model);
+      if (contentSha256) {
+        this.db
+          .prepare(
+            `DELETE FROM vec_embeddings WHERE item_id = ? AND model != ? AND content_sha256 != ?`,
+          )
+          .run(item.itemId, model, contentSha256);
+      }
+      const insStmt = this.db.prepare(
+        `INSERT INTO vec_embeddings (item_id, chunk_no, model, dims, content_sha256, embedding, indexed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (let ci = 0; ci < item.embeddings.length; ci += 1) {
+        const vec = item.embeddings[ci]!;
+        insStmt.run(
+          item.itemId,
+          ci,
+          model,
+          vec.length,
+          contentSha256,
+          toVecBlob(vec),
+          indexedAt,
+        );
+      }
+      this.db
+        .prepare(`DELETE FROM vec_pending WHERE item_id = ? AND rowid = ?`)
+        .run(item.itemId, item.expectedPendingRowid);
+      if (item.sourceType === "seabed") {
+        this.bumpVectorSeabedRev(item.realmId);
+      } else {
+        this.bumpVectorLedgerRev(item.realmId);
+      }
+      this.bumpRetrievalRev();
+      return true;
+    });
+  }
+
+  hasMatchingVectorChunks(params: {
+    itemId: string;
+    model: string;
+    dims: number;
+    contentSha256: string;
+    chunkCount: number;
+  }): boolean {
+    if (params.chunkCount <= 0) return false;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total_cnt,
+                SUM(CASE WHEN dims = ? AND content_sha256 = ? THEN 1 ELSE 0 END) AS match_cnt
+         FROM vec_embeddings
+         WHERE item_id = ? AND model = ?`,
+      )
+      .get(params.dims, params.contentSha256, params.itemId, params.model) as
+      | { total_cnt?: number; match_cnt?: number }
+      | undefined;
+    return (
+      Number(row?.total_cnt ?? 0) === params.chunkCount &&
+      Number(row?.match_cnt ?? 0) === params.chunkCount
+    );
   }
 
   markVectorPending(item: PendingVectorItem): void {
     const queuedAt = item.queuedAt ?? new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO vec_pending (item_id, source_type, org_id, realm_id, status, text, queued_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(item_id) DO UPDATE SET
-           source_type = excluded.source_type,
-           org_id = excluded.org_id,
-           realm_id = excluded.realm_id,
-           status = excluded.status,
-           text = excluded.text,
-           queued_at = excluded.queued_at`,
-      )
-      .run(
-        item.itemId,
-        item.sourceType,
-        item.orgId,
-        item.realmId,
-        item.status,
-        item.text,
-        queuedAt,
-      );
+    const attempts = item.attempts ?? 0;
+    const retryAfter = item.retryAfter ?? null;
+    const lastError = item.lastError ?? null;
+    this.transaction(() => {
+      // Invalidate ALL models' stale vectors for `itemId` when canonical text changes
+      // so switching back to an earlier model can never reactivate pre-edit vectors.
+      const delRes = this.db
+        .prepare(`DELETE FROM vec_embeddings WHERE item_id = ?`)
+        .run(item.itemId);
+      if (item.sourceType === "seabed") {
+        this.bumpVectorSeabedRev(item.realmId);
+      } else {
+        this.bumpVectorLedgerRev(item.realmId);
+      }
+      if (Number(delRes.changes) > 0) {
+        this.bumpRetrievalRev();
+      }
+      // Allocate a strictly monotonic SQLite rowid (backed by `meta['vec_pending_seq']` so even
+      // deleting the sole row in `vec_pending` and re-inserting in the exact same ms NEVER reuses a rowid).
+      const maxExisting = this.db
+        .prepare(`SELECT COALESCE(MAX(rowid), 0) AS m FROM vec_pending`)
+        .get() as { m?: number } | undefined;
+      const metaSeqRaw = this.getMeta("vec_pending_seq");
+      const metaSeq = metaSeqRaw ? Number.parseInt(metaSeqRaw, 10) : 0;
+      const nextRowid =
+        Math.max(
+          Number(maxExisting?.m ?? 0),
+          Number.isSafeInteger(metaSeq) && metaSeq > 0 ? metaSeq : 0,
+        ) + 1;
+      this.setMeta("vec_pending_seq", String(nextRowid));
+
+      this.db
+        .prepare(`DELETE FROM vec_pending WHERE item_id = ?`)
+        .run(item.itemId);
+      this.db
+        .prepare(
+          `INSERT INTO vec_pending (rowid, item_id, source_type, org_id, realm_id, status, text, queued_at, attempts, retry_after, last_error)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          nextRowid,
+          item.itemId,
+          item.sourceType,
+          item.orgId,
+          item.realmId,
+          item.status,
+          item.text,
+          queuedAt,
+          attempts,
+          retryAfter,
+          lastError,
+        );
+    });
   }
 
-  getPendingVector(itemId: string): PendingVectorItem | null {
-    const row = this.db
-      .prepare(`SELECT * FROM vec_pending WHERE item_id = ?`)
-      .get(itemId) as Record<string, unknown> | undefined;
-    if (!row) return null;
+  private mapPendingVectorRow(row: Record<string, unknown>): PendingVectorItem {
     return {
       itemId: String(row.item_id),
       sourceType: String(row.source_type) as PendingVectorItem["sourceType"],
@@ -8887,66 +13003,355 @@ export class SqliteDb implements DbPort {
       status: String(row.status),
       text: String(row.text),
       queuedAt: String(row.queued_at),
+      attempts: Number(row.attempts ?? 0),
+      retryAfter: row.retry_after != null ? String(row.retry_after) : null,
+      lastError: row.last_error != null ? String(row.last_error) : null,
+      ...(row.pending_rowid !== undefined && row.pending_rowid !== null
+        ? { pendingRowid: Number(row.pending_rowid) }
+        : {}),
     };
   }
 
-  deletePendingVector(itemId: string): void {
+  getPendingVector(itemId: string): PendingVectorItem | null {
+    const row = this.db
+      .prepare(
+        `SELECT rowid AS pending_rowid, * FROM vec_pending WHERE item_id = ?`,
+      )
+      .get(itemId) as Record<string, unknown> | undefined;
+    return row ? this.mapPendingVectorRow(row) : null;
+  }
+
+  deletePendingVector(itemId: string, expectedPendingRowid?: number): void {
+    if (expectedPendingRowid !== undefined) {
+      this.db
+        .prepare(`DELETE FROM vec_pending WHERE item_id = ? AND rowid = ?`)
+        .run(itemId, expectedPendingRowid);
+      return;
+    }
     this.db.prepare(`DELETE FROM vec_pending WHERE item_id = ?`).run(itemId);
   }
 
-  countPendingVectors(): number {
+  recordPendingVectorFailure(params: {
+    itemId: string;
+    lastError: string;
+    retryAfter?: string | null;
+    incrementAttempts?: boolean;
+  }): { attempts: number; retryAfter: string | null } | null {
+    const truncatedError = params.lastError.slice(0, 500);
+    const retryAfter = params.retryAfter ?? null;
+    const incrementAttempts = params.incrementAttempts !== false;
+    const res = incrementAttempts
+      ? this.db
+          .prepare(
+            `UPDATE vec_pending
+             SET attempts = attempts + 1,
+                 retry_after = ?,
+                 last_error = ?
+             WHERE item_id = ?`,
+          )
+          .run(retryAfter, truncatedError, params.itemId)
+      : this.db
+          .prepare(
+            `UPDATE vec_pending
+             SET retry_after = ?,
+                 last_error = ?
+             WHERE item_id = ?`,
+          )
+          .run(retryAfter, truncatedError, params.itemId);
+    if (Number(res.changes) === 0) return null;
     const row = this.db
-      .prepare(`SELECT COUNT(*) AS c FROM vec_pending`)
-      .get() as { c: number };
+      .prepare(`SELECT attempts, retry_after FROM vec_pending WHERE item_id = ?`)
+      .get(params.itemId) as
+      | { attempts: number; retry_after: string | null }
+      | undefined;
+    if (!row) return null;
+    return {
+      attempts: Number(row.attempts),
+      retryAfter: row.retry_after != null ? String(row.retry_after) : null,
+    };
+  }
+
+  resetTerminalVecPending(maxAttempts = 3): number {
+    const res = this.db
+      .prepare(
+        `UPDATE vec_pending
+         SET attempts = 0, retry_after = NULL, last_error = NULL
+         WHERE attempts >= ?`,
+      )
+      .run(maxAttempts);
+    return Number(res.changes);
+  }
+
+  getPendingVectorQueueSummary(params?: {
+    nowIso?: string;
+    maxAttempts?: number;
+  }): {
+    remaining: number;
+    retryableRemaining: number;
+    terminalFailed: number;
+    nextRetryAt: string | null;
+  } {
+    const maxAttempts = params?.maxAttempts ?? 3;
+    const nowIso = params?.nowIso ?? new Date().toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS remaining,
+           COALESCE(SUM(CASE WHEN attempts < ? THEN 1 ELSE 0 END), 0) AS retryable_remaining,
+           COALESCE(SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END), 0) AS terminal_failed,
+           MIN(CASE WHEN attempts < ? AND retry_after IS NOT NULL AND retry_after > ? THEN retry_after ELSE NULL END) AS next_retry_at
+         FROM vec_pending`,
+      )
+      .get(maxAttempts, maxAttempts, maxAttempts, nowIso) as
+      | {
+          remaining?: number;
+          retryable_remaining?: number;
+          terminal_failed?: number;
+          next_retry_at?: string | null;
+        }
+      | undefined;
+    return {
+      remaining: Number(row?.remaining ?? 0),
+      retryableRemaining: Number(row?.retryable_remaining ?? 0),
+      terminalFailed: Number(row?.terminal_failed ?? 0),
+      nextRetryAt:
+        row?.next_retry_at != null ? String(row.next_retry_at) : null,
+    };
+  }
+
+  enqueueMissingVectorsForModel(
+    model: string,
+    expectedDimensions?: number,
+    nowIso = new Date().toISOString(),
+  ): number {
+    const cleanModel = model.trim() || "default";
+    const hasDims =
+      typeof expectedDimensions === "number" &&
+      Number.isInteger(expectedDimensions) &&
+      expectedDimensions > 0;
+    const dimsClause = hasDims ? `AND v.dims = ?` : "";
+    const sqlParams: SQLInputValue[] = [nowIso, cleanModel];
+    if (hasDims) sqlParams.push(expectedDimensions);
+    return this.transaction(() => {
+      const maxExisting = this.db
+        .prepare(`SELECT COALESCE(MAX(rowid), 0) AS m FROM vec_pending`)
+        .get() as { m?: number } | undefined;
+      const metaSeqRaw = this.getMeta("vec_pending_seq");
+      const metaSeq = metaSeqRaw ? Number.parseInt(metaSeqRaw, 10) : 0;
+      const baseSeq = Math.max(
+        Number(maxExisting?.m ?? 0),
+        Number.isSafeInteger(metaSeq) && metaSeq > 0 ? metaSeq : 0,
+      );
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO vec_pending
+             (rowid, item_id, source_type, org_id, realm_id, status, text, queued_at, attempts, retry_after, last_error)
+           SELECT
+             ? + ROW_NUMBER() OVER (ORDER BY f.item_id ASC),
+             f.item_id, f.source_type, f.org_id, f.realm_id, f.status, '', ?, 0, NULL, NULL
+           FROM fts_docs f
+           WHERE ${buildVectorFtsEligibilitySql("f", true)}
+             AND NOT EXISTS (
+               SELECT 1 FROM vec_embeddings v
+               WHERE v.item_id = f.item_id
+                 AND v.model = ?
+                 ${dimsClause}
+             )`,
+        )
+        .run(baseSeq, ...sqlParams);
+      const inserted = Number(res.changes);
+      if (inserted > 0) {
+        const newMax = this.db
+          .prepare(`SELECT COALESCE(MAX(rowid), 0) AS m FROM vec_pending`)
+          .get() as { m?: number } | undefined;
+        const nextSeq = Math.max(baseSeq, Number(newMax?.m ?? 0));
+        this.setMeta("vec_pending_seq", String(nextSeq));
+      }
+      return inserted;
+    });
+  }
+
+  countPendingVectors(options?: {
+    readyBeforeIso?: string;
+    maxAttempts?: number;
+  }): number {
+    const where: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+    if (options?.readyBeforeIso !== undefined) {
+      where.push(`(retry_after IS NULL OR retry_after <= ?)`);
+      sqlParams.push(options.readyBeforeIso);
+    }
+    if (options?.maxAttempts !== undefined) {
+      where.push(`attempts < ?`);
+      sqlParams.push(options.maxAttempts);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM vec_pending ${whereSql}`)
+      .get(...sqlParams) as { c: number };
     return Number(row.c);
   }
 
+  countVisibleVectorStats(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    model?: string;
+    dimensions?: number;
+    includeHistorical?: boolean;
+  }): VisibleVectorStats {
+    return this.getVectorCoverageStats({
+      orgId: params.orgId,
+      visibleRealmIds: params.ledgerRealmIds,
+      visibleSeabedRealmIds: params.seabedRealmIds,
+      model: params.model,
+      dimensions: params.dimensions,
+      includeHistorical: params.includeHistorical,
+    });
+  }
+
+  getVectorCoverageStats(params: {
+    orgId?: string;
+    visibleRealmIds: string[];
+    visibleSeabedRealmIds: string[];
+    model?: string;
+    dimensions?: number;
+    includeHistorical?: boolean;
+  }): VisibleVectorStats {
+    if (
+      params.visibleRealmIds.length === 0 &&
+      params.visibleSeabedRealmIds.length === 0
+    ) {
+      return { eligible: 0, indexed: 0, pending: 0 };
+    }
+    const where: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+    if (params.orgId) {
+      where.push(`f.org_id = ?`);
+      sqlParams.push(params.orgId);
+    }
+
+    // Strict ledger vs seabed realm isolation (never union realm arrays)
+    if (
+      params.visibleRealmIds.length > 0 &&
+      params.visibleSeabedRealmIds.length > 0
+    ) {
+      where.push(
+        `((f.source_type IN ('record', 'distillation') AND f.realm_id IN (${placeholders(params.visibleRealmIds.length)})) OR (f.source_type = 'seabed' AND f.realm_id IN (${placeholders(params.visibleSeabedRealmIds.length)})))`,
+      );
+      sqlParams.push(...params.visibleRealmIds, ...params.visibleSeabedRealmIds);
+    } else if (params.visibleRealmIds.length > 0) {
+      where.push(
+        `f.source_type IN ('record', 'distillation') AND f.realm_id IN (${placeholders(params.visibleRealmIds.length)})`,
+      );
+      sqlParams.push(...params.visibleRealmIds);
+    } else {
+      where.push(
+        `f.source_type = 'seabed' AND f.realm_id IN (${placeholders(params.visibleSeabedRealmIds.length)})`,
+      );
+      sqlParams.push(...params.visibleSeabedRealmIds);
+    }
+
+    where.push(
+      buildVectorFtsEligibilitySql("f", params.includeHistorical !== false),
+    );
+
+    const vecWhere: string[] = [];
+    if (params.model) {
+      vecWhere.push(`v.model = ?`);
+      sqlParams.push(params.model);
+    }
+    if (
+      typeof params.dimensions === "number" &&
+      Number.isInteger(params.dimensions) &&
+      params.dimensions > 0
+    ) {
+      vecWhere.push(`v.dims = ?`);
+      sqlParams.push(params.dimensions);
+    }
+    const vecWhereClause =
+      vecWhere.length > 0 ? `WHERE ${vecWhere.join(" AND ")}` : "";
+
+    const row = this.db
+      .prepare(
+        `WITH visible_docs AS (
+           SELECT f.item_id
+           FROM fts_docs f
+           WHERE ${where.join(" AND ")}
+         )
+         SELECT
+           (SELECT COUNT(*) FROM visible_docs) AS eligible,
+           (SELECT COUNT(DISTINCT v.item_id)
+            FROM vec_embeddings v
+            INNER JOIN visible_docs d ON d.item_id = v.item_id
+            ${vecWhereClause}) AS indexed,
+           (SELECT COUNT(*)
+            FROM vec_pending p
+            INNER JOIN visible_docs d ON d.item_id = p.item_id) AS pending`,
+      )
+      .get(...sqlParams) as
+      | { eligible?: number; indexed?: number; pending?: number }
+      | undefined;
+
+    return {
+      eligible: Number(row?.eligible ?? 0),
+      indexed: Number(row?.indexed ?? 0),
+      pending: Number(row?.pending ?? 0),
+    };
+  }
+
   updateVectorStatus(itemId: string, status: string): void {
+    // Status lives solely in `fts_docs` (joined by `searchVectors`); only update `vec_pending`.
     this.db
       .prepare(`UPDATE vec_pending SET status = ? WHERE item_id = ?`)
       .run(status, itemId);
-
-    if (!this.vecEnabled) return;
-    const row = this.db
-      .prepare(
-        `SELECT realm_id, source_type, embedding FROM vec_items WHERE item_id = ?`,
-      )
-      .get(itemId) as
-      | { realm_id: string; source_type: string; embedding: Uint8Array }
-      | undefined;
-    if (!row) return;
-
-    this.db.prepare(`DELETE FROM vec_items WHERE item_id = ?`).run(itemId);
-    this.db
-      .prepare(
-        `INSERT INTO vec_items (item_id, realm_id, status, source_type, embedding)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(itemId, row.realm_id, status, row.source_type, row.embedding);
   }
 
   deleteVectorItem(itemId: string): void {
-    this.db.prepare(`DELETE FROM vec_pending WHERE item_id = ?`).run(itemId);
-    if (this.vecEnabled) {
-      this.db.prepare(`DELETE FROM vec_items WHERE item_id = ?`).run(itemId);
-    }
+    this.transaction(() => {
+      const info = this.resolveEntryRealmAndSourceType(itemId);
+      this.db.prepare(`DELETE FROM vec_pending WHERE item_id = ?`).run(itemId);
+      const res = this.db
+        .prepare(`DELETE FROM vec_embeddings WHERE item_id = ?`)
+        .run(itemId);
+      if (Number(res.changes) > 0) {
+        if (info) {
+          if (info.sourceType === "seabed") {
+            this.bumpVectorSeabedRev(info.realmId);
+          } else {
+            this.bumpVectorLedgerRev(info.realmId);
+          }
+        }
+        this.bumpRetrievalRev();
+      }
+    });
   }
 
-  listPendingVectors(limit = 200, offset = 0): PendingVectorItem[] {
+  listPendingVectors(
+    limit = 200,
+    offset = 0,
+    options?: {
+      readyBeforeIso?: string;
+      maxAttempts?: number;
+    },
+  ): PendingVectorItem[] {
+    const where: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+    if (options?.readyBeforeIso !== undefined) {
+      where.push(`(retry_after IS NULL OR retry_after <= ?)`);
+      sqlParams.push(options.readyBeforeIso);
+    }
+    if (options?.maxAttempts !== undefined) {
+      where.push(`attempts < ?`);
+      sqlParams.push(options.maxAttempts);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
-        `SELECT * FROM vec_pending ORDER BY queued_at ASC, item_id ASC LIMIT ? OFFSET ?`,
+        `SELECT rowid AS pending_rowid, * FROM vec_pending ${whereSql} ORDER BY queued_at ASC, item_id ASC LIMIT ? OFFSET ?`,
       )
-      .all(limit, offset) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      itemId: String(r.item_id),
-      sourceType: String(r.source_type) as PendingVectorItem["sourceType"],
-      orgId: String(r.org_id),
-      realmId: String(r.realm_id),
-      status: String(r.status),
-      text: String(r.text),
-      queuedAt: String(r.queued_at),
-    }));
+      .all(...sqlParams, limit, offset) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPendingVectorRow(r));
   }
 
   searchVectors(params: {
@@ -8954,59 +13359,266 @@ export class SqliteDb implements DbPort {
     realmIds: string[];
     sourceTypes?: Array<"record" | "seabed" | "distillation">;
     includeSuperseded: boolean;
+    recordKinds?: RecordKind[];
+    seabedKinds?: SeabedKind[];
+    allowedEntryIds?: string[];
+    since?: string;
+    until?: string;
+    model?: string;
     limit: number;
   }): VectorMatch[] {
-    if (!this.vecEnabled || params.realmIds.length === 0) return [];
-    if (params.embedding.length !== this.vectorDimensions) {
-      throw new MindError(
-        "INVALID_INPUT",
-        `Query embedding dimension mismatch: expected ${this.vectorDimensions}, got ${params.embedding.length}`,
-      );
+    if (
+      !this.vecEnabled ||
+      params.realmIds.length === 0 ||
+      params.embedding.length === 0 ||
+      params.limit <= 0
+    ) {
+      return [];
+    }
+    if (
+      params.allowedEntryIds !== undefined &&
+      params.allowedEntryIds.length === 0
+    ) {
+      return [];
     }
 
-    // Partition-key + status + source_type pre-filter ensures hidden siblings,
-    // hidden descendant seabed, and superseded records are excluded at the vec0
-    // index scan level before Top-K selection.
     const where: string[] = [
-      `embedding MATCH ?`,
-      `k = ?`,
-      `realm_id IN (${placeholders(params.realmIds.length)})`,
+      `v.dims = ?`,
+      `f.realm_id IN (${placeholders(params.realmIds.length)})`,
     ];
-    const sqlParams: SQLInputValue[] = [
-      toVecBlob(params.embedding),
-      params.limit,
+    const whereParams: SQLInputValue[] = [
+      params.embedding.length,
       ...params.realmIds,
     ];
+
+    if (params.model) {
+      where.push(`v.model = ?`);
+      whereParams.push(params.model);
+    }
     if (params.sourceTypes && params.sourceTypes.length > 0) {
-      where.push(`source_type IN (${placeholders(params.sourceTypes.length)})`);
-      sqlParams.push(...params.sourceTypes);
+      where.push(
+        `f.source_type IN (${placeholders(params.sourceTypes.length)})`,
+      );
+      whereParams.push(...params.sourceTypes);
     }
-    if (!params.includeSuperseded) {
-      where.push(`status IN ('active', 'evidence')`);
+    where.push(buildVectorFtsEligibilitySql("f", params.includeSuperseded));
+
+    const hasRecKinds = Boolean(
+      params.recordKinds && params.recordKinds.length > 0,
+    );
+    const hasSeaKinds = Boolean(
+      params.seabedKinds && params.seabedKinds.length > 0,
+    );
+    if (hasRecKinds && hasSeaKinds) {
+      where.push(
+        `((f.source_type = 'record' AND f.kind IN (${placeholders(params.recordKinds!.length)})) OR (f.source_type = 'seabed' AND f.kind IN (${placeholders(params.seabedKinds!.length)})))`,
+      );
+      whereParams.push(...params.recordKinds!, ...params.seabedKinds!);
+    } else if (hasRecKinds) {
+      where.push(
+        `f.source_type = 'record' AND f.kind IN (${placeholders(params.recordKinds!.length)})`,
+      );
+      whereParams.push(...params.recordKinds!);
+    } else if (hasSeaKinds) {
+      where.push(
+        `f.source_type = 'seabed' AND f.kind IN (${placeholders(params.seabedKinds!.length)})`,
+      );
+      whereParams.push(...params.seabedKinds!);
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT item_id, source_type, realm_id, status, distance
-         FROM vec_items
-         WHERE ${where.join(" AND ")}`,
-      )
-      .all(...sqlParams) as Array<Record<string, unknown>>;
+    appendOccurredAtRangeFilter(
+      where,
+      whereParams,
+      "f.occurred_at",
+      params.since,
+      params.until,
+    );
 
-    return rows.map((r) => ({
-      itemId: String(r.item_id),
-      sourceType: String(r.source_type) as VectorMatch["sourceType"],
-      realmId: String(r.realm_id),
-      status: String(r.status),
-      distance: Number(r.distance),
-    }));
+    if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
+      where.push(`f.item_id IN (SELECT value FROM json_each(?))`);
+      whereParams.push(JSON.stringify(params.allowedEntryIds));
+    }
+
+    if (this.sqliteVecLoaded) {
+      const rows = this.db
+        .prepare(
+          `SELECT f.item_id, f.source_type, f.realm_id, f.status,
+                  MIN(vec_distance_L2(v.embedding, ?)) AS distance
+           FROM vec_embeddings v
+           INNER JOIN fts_docs f ON f.item_id = v.item_id
+           WHERE ${where.join(" AND ")}
+           GROUP BY f.item_id, f.source_type, f.realm_id, f.status
+           ORDER BY distance ASC, f.item_id ASC
+           LIMIT ?`,
+        )
+        .all(toVecBlob(params.embedding), ...whereParams, params.limit) as Array<
+        Record<string, unknown>
+      >;
+
+      return rows.map((r) => ({
+        itemId: String(r.item_id),
+        sourceType: String(r.source_type) as VectorMatch["sourceType"],
+        realmId: String(r.realm_id),
+        status: String(r.status),
+        distance: Number(r.distance),
+      }));
+    }
+
+    // Portable JS Float32 L2 distance fallback: streaming `stmt.iterate()` ordered by
+    // `v.item_id ASC` + bounded top-`limit` max-heap keeps peak RAM strictly O(limit).
+    const queryUnit = normalizeL2(params.embedding);
+    const compareMatch = (a: VectorMatch, b: VectorMatch): number =>
+      a.distance - b.distance ||
+      (a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0);
+
+    // Binary max-heap where heap[0] is the WORST (largest by compareMatch) entry in top-K
+    const heap: VectorMatch[] = [];
+    const maxK = params.limit;
+    const siftUp = (idx: number): void => {
+      let i = idx;
+      while (i > 0) {
+        const parent = (i - 1) >> 1;
+        if (compareMatch(heap[i]!, heap[parent]!) > 0) {
+          const tmp = heap[parent]!;
+          heap[parent] = heap[i]!;
+          heap[i] = tmp;
+          i = parent;
+        } else {
+          break;
+        }
+      }
+    };
+    const siftDown = (idx: number): void => {
+      let i = idx;
+      const n = heap.length;
+      while (true) {
+        const left = i * 2 + 1;
+        const right = left + 1;
+        let worst = i;
+        if (left < n && compareMatch(heap[left]!, heap[worst]!) > 0) {
+          worst = left;
+        }
+        if (right < n && compareMatch(heap[right]!, heap[worst]!) > 0) {
+          worst = right;
+        }
+        if (worst === i) break;
+        const tmp = heap[i]!;
+        heap[i] = heap[worst]!;
+        heap[worst] = tmp;
+        i = worst;
+      }
+    };
+    const insertTopK = (candidate: VectorMatch): void => {
+      if (heap.length < maxK) {
+        heap.push(candidate);
+        siftUp(heap.length - 1);
+      } else if (compareMatch(candidate, heap[0]!) < 0) {
+        heap[0] = candidate;
+        siftDown(0);
+      }
+    };
+
+    let curItemId: string | null = null;
+    let curMinDist = Number.POSITIVE_INFINITY;
+    let curSourceType: VectorMatch["sourceType"] = "record";
+    let curRealmId = "";
+    let curStatus = "";
+
+    const flushCurrent = (): void => {
+      if (curItemId !== null && Number.isFinite(curMinDist)) {
+        insertTopK({
+          itemId: curItemId,
+          sourceType: curSourceType,
+          realmId: curRealmId,
+          status: curStatus,
+          distance: curMinDist,
+        });
+      }
+    };
+
+    // Pin the exact ordered index + CROSS JOIN outer table `vec_embeddings` so SQLite NEVER
+    // spills an O(N) `USE TEMP B-TREE FOR ORDER BY` sorter regardless of ANALYZE statistics.
+    const vecIndexName = params.model
+      ? "idx_vec_embeddings_model_item"
+      : "sqlite_autoindex_vec_embeddings_1";
+    const stmt = this.db.prepare(
+      `SELECT f.item_id, f.source_type, f.realm_id, f.status, v.embedding
+       FROM vec_embeddings v INDEXED BY ${vecIndexName}
+       CROSS JOIN fts_docs f ON f.item_id = v.item_id
+       WHERE ${where.join(" AND ")}
+       ORDER BY v.item_id ASC`,
+    );
+    for (const r of stmt.iterate(...whereParams) as Iterable<
+      Record<string, unknown>
+    >) {
+      const blob = r.embedding as Uint8Array;
+      const dist = l2DistanceFloat32Blob(queryUnit, blob);
+      if (dist === null) continue;
+      const itemId = String(r.item_id);
+      if (itemId !== curItemId) {
+        flushCurrent();
+        curItemId = itemId;
+        curMinDist = dist;
+        curSourceType = String(r.source_type) as VectorMatch["sourceType"];
+        curRealmId = String(r.realm_id);
+        curStatus = String(r.status);
+      } else if (dist < curMinDist) {
+        curMinDist = dist;
+      }
+    }
+    flushCurrent();
+    heap.sort(compareMatch);
+    return heap;
   }
 
   clearVectorIndex(): void {
-    this.db.exec(`DELETE FROM vec_pending;`);
-    if (this.vecEnabled) {
-      this.db.exec(`DELETE FROM vec_items;`);
-    }
+    this.transaction(() => {
+      const affected = this.db
+        .prepare(
+          `SELECT DISTINCT f.realm_id, f.source_type
+           FROM vec_embeddings v
+           INNER JOIN fts_docs f ON f.item_id = v.item_id`,
+        )
+        .all() as Array<{ realm_id: string; source_type: string }>;
+      const affectedRecs = this.db
+        .prepare(
+          `SELECT DISTINCT r.realm_id
+           FROM vec_embeddings v
+           INNER JOIN records r ON r.id = v.item_id`,
+        )
+        .all() as Array<{ realm_id: string }>;
+      const affectedSeas = this.db
+        .prepare(
+          `SELECT DISTINCT s.realm_id
+           FROM vec_embeddings v
+           INNER JOIN seabed_entries s ON s.id = v.item_id`,
+        )
+        .all() as Array<{ realm_id: string }>;
+      const affectedDists = this.db
+        .prepare(
+          `SELECT DISTINCT d.realm_id
+           FROM vec_embeddings v
+           INNER JOIN distillations d ON d.id = v.item_id`,
+        )
+        .all() as Array<{ realm_id: string }>;
+      this.db.exec(`DELETE FROM vec_pending;`);
+      this.db.exec(`DELETE FROM vec_embeddings;`);
+      const vlRealms = new Set<string>();
+      const vsRealms = new Set<string>();
+      for (const row of affected) {
+        if (String(row.source_type) === "seabed") {
+          vsRealms.add(String(row.realm_id));
+        } else {
+          vlRealms.add(String(row.realm_id));
+        }
+      }
+      for (const r of affectedRecs) vlRealms.add(String(r.realm_id));
+      for (const d of affectedDists) vlRealms.add(String(d.realm_id));
+      for (const s of affectedSeas) vsRealms.add(String(s.realm_id));
+      for (const rid of vlRealms) this.bumpVectorLedgerRev(rid);
+      for (const rid of vsRealms) this.bumpVectorSeabedRev(rid);
+      this.bumpRetrievalRev();
+    });
   }
 
   // ---- Immutable Entry Attachments & Pending Uploads (Migration v18) ----
@@ -9032,6 +13644,7 @@ export class SqliteDb implements DbPort {
   }
 
   private mapEntryBlob(row: Record<string, unknown>): EntryAttachmentRecord {
+    const redactedAt = row.redacted_at === null ? null : String(row.redacted_at);
     return {
       id: String(row.id),
       orgId: String(row.org_id),
@@ -9044,9 +13657,12 @@ export class SqliteDb implements DbPort {
       bytes: Number(row.bytes),
       sha256: String(row.sha256),
       companionText: String(row.companion_text),
+      ...(redactedAt === null && row.body_text != null
+        ? { bodyText: String(row.body_text) }
+        : {}),
       createdBy: String(row.created_by),
       createdAt: String(row.created_at),
-      redactedAt: row.redacted_at === null ? null : String(row.redacted_at),
+      redactedAt,
       purgedAt: row.purged_at === null ? null : String(row.purged_at),
     };
   }
@@ -9154,8 +13770,8 @@ export class SqliteDb implements DbPort {
       .prepare(
         `INSERT INTO entry_blobs (
            id, org_id, entry_id, ordinal, storage_key, filename, mime, channel,
-           bytes, sha256, companion_text, created_by, created_at, redacted_at, purged_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           bytes, sha256, companion_text, body_text, created_by, created_at, redacted_at, purged_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.id,
@@ -9169,6 +13785,7 @@ export class SqliteDb implements DbPort {
         row.bytes,
         row.sha256,
         row.companionText,
+        row.bodyText ?? null,
         row.createdBy,
         row.createdAt,
         row.redactedAt,
@@ -9191,28 +13808,66 @@ export class SqliteDb implements DbPort {
 
   listEntryBlobsByEntryIds(
     entryIds: string[],
-    includeRedacted = false,
+    includeRedactedOrOptions:
+      | boolean
+      | { includeRedacted?: boolean; includeBodyText?: boolean } = false,
   ): Map<string, EntryAttachmentRecord[]> {
     const out = new Map<string, EntryAttachmentRecord[]>();
     if (entryIds.length === 0) return out;
-    const unique = Array.from(new Set(entryIds));
-    const CHUNK = 500;
-    for (let i = 0; i < unique.length; i += CHUNK) {
-      const chunk = unique.slice(i, i + CHUNK);
-      const sql = includeRedacted
-        ? `SELECT * FROM entry_blobs WHERE entry_id IN (${placeholders(chunk.length)}) ORDER BY entry_id ASC, ordinal ASC`
-        : `SELECT * FROM entry_blobs WHERE entry_id IN (${placeholders(chunk.length)}) AND redacted_at IS NULL ORDER BY entry_id ASC, ordinal ASC`;
-      const rows = this.db.prepare(sql).all(...chunk) as Array<
-        Record<string, unknown>
-      >;
-      for (const r of rows) {
-        const mapped = this.mapEntryBlob(r);
-        let list = out.get(mapped.entryId);
-        if (!list) {
-          list = [];
-          out.set(mapped.entryId, list);
-        }
-        list.push(mapped);
+    const includeRedacted =
+      typeof includeRedactedOrOptions === "boolean"
+        ? includeRedactedOrOptions
+        : Boolean(includeRedactedOrOptions?.includeRedacted);
+    const includeBodyText =
+      typeof includeRedactedOrOptions === "boolean"
+        ? true
+        : includeRedactedOrOptions?.includeBodyText !== false;
+    const selectCols = includeBodyText
+      ? `*`
+      : `id, org_id, entry_id, ordinal, storage_key, filename, mime, channel, bytes, sha256, companion_text, created_by, created_at, redacted_at, purged_at`;
+    const unique = Array.from(new Set(entryIds.filter(Boolean)));
+    if (unique.length === 0) return out;
+    const sql = includeRedacted
+      ? `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id ASC, ordinal ASC`
+      : `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) AND redacted_at IS NULL ORDER BY entry_id ASC, ordinal ASC`;
+    const rows = this.db.prepare(sql).all(JSON.stringify(unique)) as Array<
+      Record<string, unknown>
+    >;
+    for (const r of rows) {
+      const mapped = this.mapEntryBlob(r);
+      let list = out.get(mapped.entryId);
+      if (!list) {
+        list = [];
+        out.set(mapped.entryId, list);
+      }
+      list.push(mapped);
+    }
+    return out;
+  }
+
+  listEntryBlobBodyTextSizesByEntryIds(entryIds: string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (entryIds.length === 0) return out;
+    const unique = Array.from(new Set(entryIds.filter(Boolean)));
+    if (unique.length === 0) return out;
+    const rows = this.db
+      .prepare(
+        `SELECT entry_id, SUM(LENGTH(CAST(body_text AS BLOB))) AS body_bytes
+         FROM entry_blobs
+         WHERE entry_id IN (SELECT value FROM json_each(?))
+           AND redacted_at IS NULL
+           AND body_text IS NOT NULL
+           AND body_text != ''
+         GROUP BY entry_id`,
+      )
+      .all(JSON.stringify(unique)) as Array<{
+      entry_id: string;
+      body_bytes: number;
+    }>;
+    for (const r of rows) {
+      const bytes = Number(r.body_bytes ?? 0);
+      if (bytes > 0) {
+        out.set(String(r.entry_id), bytes);
       }
     }
     return out;
@@ -9267,16 +13922,21 @@ export class SqliteDb implements DbPort {
         `UPDATE entry_blobs
          SET companion_text = '[REDACTED]',
              filename = '[REDACTED]',
+             body_text = NULL,
              redacted_at = ?
          WHERE entry_id = ? AND redacted_at IS NULL`,
       )
       .run(redactedAt, entryId);
-    return existing.map((row) => ({
-      ...row,
-      filename: "[REDACTED]",
-      companionText: "[REDACTED]",
-      redactedAt,
-    }));
+    return existing.map((row) => {
+      const cleaned: EntryAttachmentRecord = {
+        ...row,
+        filename: "[REDACTED]",
+        companionText: "[REDACTED]",
+        redactedAt,
+      };
+      delete cleaned.bodyText;
+      return cleaned;
+    });
   }
 
   markEntryBlobPurged(attId: string, purgedAt: string): void {
@@ -9285,6 +13945,134 @@ export class SqliteDb implements DbPort {
         `UPDATE entry_blobs SET purged_at = ? WHERE id = ? AND purged_at IS NULL`,
       )
       .run(purgedAt, attId);
+  }
+
+  listActiveEntryBlobsMissingBodyText(
+    afterId = "",
+    limit = 200,
+  ): EntryAttachmentRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM entry_blobs
+         WHERE body_text IS NULL
+           AND redacted_at IS NULL
+           AND purged_at IS NULL
+           AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      )
+      .all(afterId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapEntryBlob(r));
+  }
+
+  listEntryIdsWithActiveBlobsMissingBodyText(
+    afterEntryId = "",
+    limit = 100,
+  ): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT entry_id
+         FROM entry_blobs
+         WHERE body_text IS NULL
+           AND redacted_at IS NULL
+           AND purged_at IS NULL
+           AND entry_id > ?
+         ORDER BY entry_id ASC
+         LIMIT ?`,
+      )
+      .all(afterEntryId, limit) as Array<{ entry_id: string }>;
+    return rows.map((r) => String(r.entry_id));
+  }
+
+  listActiveEntryBlobsMissingBodyTextByEntryIds(
+    entryIds: string[],
+  ): Map<string, EntryAttachmentRecord[]> {
+    const out = new Map<string, EntryAttachmentRecord[]>();
+    const unique = Array.from(new Set(entryIds.filter(Boolean)));
+    if (unique.length === 0) return out;
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM entry_blobs
+         WHERE entry_id IN (SELECT value FROM json_each(?))
+           AND body_text IS NULL
+           AND redacted_at IS NULL
+           AND purged_at IS NULL
+         ORDER BY entry_id ASC, ordinal ASC, id ASC`,
+      )
+      .all(JSON.stringify(unique)) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const mapped = this.mapEntryBlob(r);
+      let list = out.get(mapped.entryId);
+      if (!list) {
+        list = [];
+        out.set(mapped.entryId, list);
+      }
+      list.push(mapped);
+    }
+    return out;
+  }
+
+  updateEntryBlobBodyText(attId: string, bodyText: string | null): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE entry_blobs
+         SET body_text = ?
+         WHERE id = ? AND redacted_at IS NULL AND purged_at IS NULL`,
+      )
+      .run(bodyText, attId);
+    return Number(res.changes) === 1;
+  }
+
+  updateEntryBlobBodyTextVerified(params: {
+    blobId: string;
+    entryId: string;
+    expectedBytes: number;
+    expectedSha256: string;
+    bodyText: string;
+    requireBodyTextNull?: boolean;
+  }): boolean {
+    const requireNull = params.requireBodyTextNull !== false;
+    const row = this.db
+      .prepare(
+        `SELECT bytes, sha256, body_text, redacted_at, purged_at
+         FROM entry_blobs
+         WHERE id = ? AND entry_id = ?`,
+      )
+      .get(params.blobId, params.entryId) as
+      | {
+          bytes: number;
+          sha256: string;
+          body_text: string | null;
+          redacted_at: string | null;
+          purged_at: string | null;
+        }
+      | undefined;
+    if (!row) return false;
+    if (row.redacted_at !== null || row.purged_at !== null) return false;
+    if (Number(row.bytes) !== params.expectedBytes) return false;
+    if (String(row.sha256) !== params.expectedSha256) return false;
+    if (requireNull && row.body_text !== null) return false;
+
+    const res = this.db
+      .prepare(
+        `UPDATE entry_blobs
+         SET body_text = ?
+         WHERE id = ?
+           AND entry_id = ?
+           AND bytes = ?
+           AND sha256 = ?
+           AND redacted_at IS NULL
+           AND purged_at IS NULL${requireNull ? " AND body_text IS NULL" : ""}`,
+      )
+      .run(
+        params.bodyText,
+        params.blobId,
+        params.entryId,
+        params.expectedBytes,
+        params.expectedSha256,
+      );
+    return Number(res.changes) === 1;
   }
 
   countActiveEntryBlobs(): number {

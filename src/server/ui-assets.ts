@@ -667,7 +667,7 @@ export function createMindClient(options = {}) {
 }
 
 // ---- Primitive 3: <meru-entry> Sanitized Framework-Agnostic Web Component ----
-const KNOWN_KINDS = new Set(["rule", "decision", "finding", "proposal", "verdict", "claim", "thing", "message", "artifact", "evidence", "signal"]);
+const KNOWN_KINDS = new Set(["rule", "decision", "finding", "receipt", "proposal", "verdict", "claim", "thing", "message", "artifact", "evidence", "signal"]);
 
 const ENTRY_STYLES = \`
   :host {

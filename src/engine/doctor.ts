@@ -16,9 +16,10 @@ import {
   RULE_TITLE_CODE_POINTS_LIMIT,
   type RuleGuidanceKind,
 } from "../rule-semantics.js";
-import type {
-  AccessScope,
-  Actor,
+import {
+  isObjectInactive,
+  type AccessScope,
+  type Actor,
   GovernanceInventorySummary,
   LedgerRecord,
   MindObject,
@@ -31,6 +32,7 @@ import type {
   StorageBloatStats,
   TreeResult,
 } from "../types.js";
+import { isIndexableAttachmentCandidate } from "./attachments.js";
 import {
   collectObjectScopedRules,
   collectWallRules,
@@ -46,6 +48,7 @@ import {
   formatShellSafeArg,
 } from "./refs.js";
 import {
+  parseStrictSqlCompatibleIsoMs,
   RECENT_PROPOSAL_WINDOW_DAYS,
   resolveProposalTimestampMs,
 } from "./proposals.js";
@@ -65,7 +68,80 @@ export type DoctorFindingCode =
   | "rule_wall_over_budget"
   | "rule_text_over_budget"
   | "stale_proposals"
-  | "methodology_untriggerable";
+  | "methodology_untriggerable"
+  | "decision_stale_citations"
+  | "decision_on_inactive_object"
+  | "decision_missing_applies_when"
+  | "index_coverage_gaps"
+  | "backup_freshness";
+
+export interface DoctorStaleCitationItem {
+  decisionId: string;
+  decisionTitle: string;
+  realmPath: string;
+  citedId: string;
+  citedStatus: "superseded" | "retired" | "retracted";
+}
+
+export interface DoctorDecisionOnInactiveObjectItem {
+  decisionId: string;
+  decisionTitle: string;
+  realmPath: string;
+  inactiveObjectRefs: string[];
+}
+
+export interface DoctorMissingAppliesWhenRealmRow {
+  realmPath: string;
+  totalCount: number;
+  topDecisions: Array<{
+    id: string;
+    title: string;
+    refCount: number;
+  }>;
+}
+
+export interface DoctorIndexCoverageGaps {
+  attachmentsMissingBodyText: number;
+  recordsMissingFts: number;
+  vectorPending: number;
+  vectorUnindexed: number;
+  vectorEligible: number;
+  vectorIndexed: number;
+  embedderConfigured: boolean;
+}
+
+export interface DoctorBackupFreshness {
+  lastBackupAt: string | null;
+  lastBackupAgeHours: number | null;
+  backupStale: boolean;
+  lastRestoreVerifiedAt: string | null;
+  lastRestoreVerifiedAgeDays: number | null;
+  restoreVerifyStale: boolean;
+}
+
+export interface DoctorSensingSignals {
+  decisionStaleCitations: DoctorStaleCitationItem[];
+  decisionOnInactiveObject: DoctorDecisionOnInactiveObjectItem[];
+  decisionMissingAppliesWhen: DoctorMissingAppliesWhenRealmRow[];
+  indexCoverageGaps: DoctorIndexCoverageGaps;
+  backupFreshness?: DoctorBackupFreshness;
+}
+
+export interface DoctorSensingOptions {
+  db?: DbPort;
+  visibleRealmIds?: string[];
+  visibleSeabedRealmIds?: string[];
+  realms?: Realm[];
+  mounts?: RealmMount[];
+  actor?: Actor;
+  viewerRealmId?: string;
+  scope?: AccessScope;
+  embedderConfigured?: boolean;
+  embedderModel?: string;
+  embedderDimensions?: number;
+  includeBackupFreshness?: boolean;
+  nowMs?: number;
+}
 
 export interface DoctorFinding {
   code: DoctorFindingCode;
@@ -128,8 +204,12 @@ export interface DoctorReport {
     infoCount: number;
   };
   governanceInventory?: DoctorGovernanceRealmRow[];
+  sensing?: DoctorSensingSignals;
   findings: DoctorFinding[];
 }
+
+const BACKUP_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const RESTORE_VERIFY_STALE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 function flattenObjectNodes(
   nodes: ObjectTreeNode[],
@@ -445,21 +525,24 @@ export function collectDoctorGovernanceContext(params: {
 /**
  * Pure structural realm hygiene diagnostics computed strictly from a visibility-scoped
  * `TreeResult` (`tree --depth all --objects`), optionally enriched with storage bloat
- * stats and shared rule governance inventory.
+ * stats, shared rule governance inventory, and deterministic sensing signals.
  */
 export function runRealmDoctor(
   tree: TreeResult,
   storageStats?: StorageBloatStats,
   governance?: DoctorGovernanceInput,
+  sensingOptions?: DoctorSensingOptions,
 ): DoctorReport {
   const findings: DoctorFinding[] = [];
   let visibleActiveRealms = 0;
   let totalDirectConclusions = 0;
   let totalDirectRules = 0;
+  const activeRealmPathById = new Map<string, string>();
 
   const visit = (node: RealmTreeNode): void => {
     if (node.effectivelyArchived) return;
     visibleActiveRealms += 1;
+    activeRealmPathById.set(node.realm.id, node.realm.path);
 
     const { realm, counts, children } = node;
     const directConclusions = counts.directConclusions ?? 0;
@@ -806,6 +889,434 @@ export function runRealmDoctor(
     }
   }
 
+  // 10. Deterministic Sensing Signals (v0.10.0) when DB context is supplied
+  let sensing: DoctorSensingSignals | undefined;
+  if (sensingOptions?.db) {
+    const db = sensingOptions.db;
+    const orgId = tree.org.id;
+    const nowMs = sensingOptions.nowMs ?? Date.now();
+    const visibleRealmIds = Array.from(
+      new Set(
+        sensingOptions.visibleRealmIds ??
+          sensingOptions.scope?.readableLedgerIds ??
+          Array.from(activeRealmPathById.keys()),
+      ),
+    );
+    const visibleRealmSet = new Set(visibleRealmIds);
+    const visibleSeabedRealmIds = Array.from(
+      new Set(
+        sensingOptions.visibleSeabedRealmIds ??
+          sensingOptions.scope?.readableSeabedIds ??
+          visibleRealmIds,
+      ),
+    );
+    const vis =
+      sensingOptions.realms &&
+      sensingOptions.mounts &&
+      sensingOptions.actor &&
+      sensingOptions.viewerRealmId &&
+      sensingOptions.scope
+        ? createVisibilityHelpers({
+            db,
+            realms: sensingOptions.realms,
+            mounts: sensingOptions.mounts,
+            actor: sensingOptions.actor,
+            viewerRealmId: sensingOptions.viewerRealmId,
+            scope: sensingOptions.scope,
+          })
+        : null;
+    const resolveRealmPath = (realmId: string): string =>
+      vis
+        ? vis.getSanitizedRealmPath(realmId)
+        : (activeRealmPathById.get(realmId) ?? db.getRealm(realmId)?.path ?? "/");
+
+    const rawActiveDecisions =
+      visibleRealmIds.length > 0
+        ? db.listRecords({
+            realmIds: visibleRealmIds,
+            kinds: ["decision"],
+            includeSuperseded: false,
+            excludeSensitivities: ["secret"],
+            limit: null,
+          }).items
+        : [];
+    const activeDecisions = rawActiveDecisions.filter(
+      (d) =>
+        d.orgId === orgId &&
+        d.status === "active" &&
+        d.redactedAt === null &&
+        d.sensitivity !== "secret" &&
+        visibleRealmSet.has(d.realmId) &&
+        (vis ? vis.canSeeRecord(d) : true),
+    );
+
+    // 10a. decisionStaleCitations
+    const decisionStaleCitations: DoctorStaleCitationItem[] = [];
+    const allCitedRecordIds = Array.from(
+      new Set(
+        activeDecisions.flatMap((d) =>
+          d.refs.filter((refId) => refId.startsWith("rec_")),
+        ),
+      ),
+    );
+    const citedById = new Map<string, LedgerRecord>();
+    if (allCitedRecordIds.length > 0) {
+      for (const rec of db.getRecordsByIds(allCitedRecordIds)) {
+        citedById.set(rec.id, rec);
+      }
+    }
+    for (const d of activeDecisions) {
+      const realmPath = resolveRealmPath(d.realmId);
+      const seenRefs = new Set<string>();
+      for (const refId of d.refs) {
+        if (!refId.startsWith("rec_") || seenRefs.has(refId)) continue;
+        seenRefs.add(refId);
+        const target = citedById.get(refId);
+        if (!target) continue;
+        if (
+          target.orgId !== orgId ||
+          target.sensitivity === "secret" ||
+          !visibleRealmSet.has(target.realmId) ||
+          (vis && !vis.canSeeRecord(target))
+        ) {
+          continue;
+        }
+        const citedStatus: "superseded" | "retired" | "retracted" | null =
+          target.redactedAt !== null || target.status === "retracted"
+            ? "retracted"
+            : target.status === "superseded"
+              ? "superseded"
+              : target.status === "retired"
+                ? "retired"
+                : null;
+        if (citedStatus) {
+          decisionStaleCitations.push({
+            decisionId: d.id,
+            decisionTitle: d.title,
+            realmPath,
+            citedId: target.id,
+            citedStatus,
+          });
+        }
+      }
+    }
+    decisionStaleCitations.sort(
+      (a, b) =>
+        a.realmPath.localeCompare(b.realmPath) ||
+        a.decisionId.localeCompare(b.decisionId) ||
+        a.citedId.localeCompare(b.citedId),
+    );
+    if (decisionStaleCitations.length > 0) {
+      const sample = decisionStaleCitations
+        .slice(0, 5)
+        .map((c) => `${c.decisionId} -> ${c.citedId} (${c.citedStatus})`)
+        .join("; ");
+      findings.push({
+        code: "decision_stale_citations",
+        severity: "warn",
+        realmPath: decisionStaleCitations[0]!.realmPath,
+        summary: `${decisionStaleCitations.length} active decision citation(s) point to superseded, retired, or retracted records: ${sample}${decisionStaleCitations.length > 5 ? "; ..." : ""}.`,
+        metrics: {
+          count: decisionStaleCitations.length,
+          decisionIds: Array.from(
+            new Set(decisionStaleCitations.map((c) => c.decisionId)),
+          )
+            .slice(0, 10)
+            .join(","),
+        },
+        try: `meru-mind show ${decisionStaleCitations[0]!.decisionId}`,
+      });
+    }
+
+    // 10b. decisionOnInactiveObject
+    const decisionOnInactiveObject: DoctorDecisionOnInactiveObjectItem[] = [];
+    const activeDecisionIds = activeDecisions.map((d) => d.id);
+    const visibleObjectsRaw =
+      visibleRealmIds.length > 0
+        ? db.listObjects({ orgId, realmIds: visibleRealmIds })
+        : [];
+    const visibleObjects = vis
+      ? vis.sanitizeObjects(visibleObjectsRaw)
+      : visibleObjectsRaw;
+    const visibleObjectsById = new Map(visibleObjects.map((o) => [o.id, o]));
+    const dupObjKeys = computeDuplicateObjectKeys(visibleObjects);
+    const objIdsByDecision =
+      activeDecisionIds.length > 0
+        ? db.listObjectIdsByEntryIds(orgId, activeDecisionIds)
+        : new Map<string, string[]>();
+    for (const d of activeDecisions) {
+      const uniqueLinkedIds = Array.from(
+        new Set(objIdsByDecision.get(d.id) ?? []),
+      );
+      if (uniqueLinkedIds.length === 0) continue;
+      const linkedVisibleObjs = uniqueLinkedIds
+        .map((oid) => visibleObjectsById.get(oid))
+        .filter((o): o is MindObject => Boolean(o));
+      if (
+        linkedVisibleObjs.length > 0 &&
+        linkedVisibleObjs.every((o) => isObjectInactive(o))
+      ) {
+        const inactiveObjectRefs = linkedVisibleObjs
+          .map((o) =>
+            formatCanonicalObjectRef(o, resolveRealmPath(o.realmId), dupObjKeys),
+          )
+          .sort();
+        decisionOnInactiveObject.push({
+          decisionId: d.id,
+          decisionTitle: d.title,
+          realmPath: resolveRealmPath(d.realmId),
+          inactiveObjectRefs,
+        });
+      }
+    }
+    decisionOnInactiveObject.sort(
+      (a, b) =>
+        a.realmPath.localeCompare(b.realmPath) ||
+        a.decisionId.localeCompare(b.decisionId),
+    );
+    if (decisionOnInactiveObject.length > 0) {
+      const sample = decisionOnInactiveObject
+        .slice(0, 5)
+        .map(
+          (item) =>
+            `${item.decisionId} (${item.inactiveObjectRefs.join(", ")})`,
+        )
+        .join("; ");
+      findings.push({
+        code: "decision_on_inactive_object",
+        severity: "warn",
+        realmPath: decisionOnInactiveObject[0]!.realmPath,
+        summary: `${decisionOnInactiveObject.length} active decision(s) are linked solely to inactive visible object(s): ${sample}${decisionOnInactiveObject.length > 5 ? "; ..." : ""}.`,
+        metrics: {
+          count: decisionOnInactiveObject.length,
+          decisionIds: decisionOnInactiveObject
+            .slice(0, 10)
+            .map((i) => i.decisionId)
+            .join(","),
+        },
+        try: `meru-mind show ${decisionOnInactiveObject[0]!.decisionId}`,
+      });
+    }
+
+    // 10c. decisionMissingAppliesWhen
+    const missingWhenDecisions = activeDecisions.filter(
+      (d) => !(d.appliesWhen && d.appliesWhen.trim()),
+    );
+    const refCountsByDecision =
+      missingWhenDecisions.length > 0
+        ? db.countActiveReferencingRecordsByTargetIds({
+            orgId,
+            targetIds: missingWhenDecisions.map((d) => d.id),
+            ledgerRealmIds: visibleRealmIds,
+            excludeSensitivities: ["secret"],
+          })
+        : new Map<string, number>();
+    const missingByRealm = new Map<string, LedgerRecord[]>();
+    for (const d of missingWhenDecisions) {
+      const rp = resolveRealmPath(d.realmId);
+      const list = missingByRealm.get(rp);
+      if (list) list.push(d);
+      else missingByRealm.set(rp, [d]);
+    }
+    const decisionMissingAppliesWhen: DoctorMissingAppliesWhenRealmRow[] = [];
+    for (const [realmPath, items] of Array.from(missingByRealm.entries()).sort(
+      ([a], [b]) => a.localeCompare(b),
+    )) {
+      const ranked = [...items]
+        .map((d) => ({
+          id: d.id,
+          title: d.title,
+          refCount: refCountsByDecision.get(d.id) ?? 0,
+          sortTime: d.occurredAt ?? d.createdAt,
+        }))
+        .sort(
+          (a, b) =>
+            b.refCount - a.refCount ||
+            b.sortTime.localeCompare(a.sortTime) ||
+            a.id.localeCompare(b.id),
+        );
+      decisionMissingAppliesWhen.push({
+        realmPath,
+        totalCount: items.length,
+        topDecisions: ranked.slice(0, 5).map(({ id, title, refCount }) => ({
+          id,
+          title,
+          refCount,
+        })),
+      });
+      findings.push({
+        code: "decision_missing_applies_when",
+        severity: "info",
+        realmPath,
+        summary: `Realm "${realmPath}" has ${items.length} active decision(s) without appliesWhen (--when); top referenced: ${ranked
+          .slice(0, 5)
+          .map((x) => `${x.id} (refs:${x.refCount})`)
+          .join(", ")}.`,
+        metrics: {
+          count: items.length,
+          topDecisionIds: ranked
+            .slice(0, 5)
+            .map((x) => x.id)
+            .join(","),
+        },
+        try: `meru-mind show ${ranked[0]!.id}`,
+      });
+    }
+
+    // 10d. indexCoverageGaps
+    const missingBodyBlobs = db.listVisibleEntryBlobsMissingBodyText({
+      orgId,
+      ledgerRealmIds: visibleRealmIds,
+      seabedRealmIds: visibleSeabedRealmIds,
+      excludeSensitivities: ["secret"],
+    });
+    const attachmentsMissingBodyText = missingBodyBlobs.filter((b) =>
+      isIndexableAttachmentCandidate(b.filename, b.mime),
+    ).length;
+    const recordsMissingFts = db.countActiveRecordsMissingFts({
+      orgId,
+      ledgerRealmIds: visibleRealmIds,
+      excludeSensitivities: ["secret"],
+    });
+    const effectiveDimensions =
+      typeof sensingOptions.embedderDimensions === "number" &&
+      Number.isInteger(sensingOptions.embedderDimensions) &&
+      sensingOptions.embedderDimensions > 0
+        ? sensingOptions.embedderDimensions
+        : undefined;
+    const vecStats = db.getVectorCoverageStats({
+      orgId,
+      visibleRealmIds,
+      visibleSeabedRealmIds,
+      model: sensingOptions.embedderModel,
+      ...(effectiveDimensions !== undefined
+        ? { dimensions: effectiveDimensions }
+        : {}),
+      includeHistorical: false,
+    });
+    const embedderConfigured = Boolean(sensingOptions.embedderConfigured);
+    const vectorUnindexed = Math.max(0, vecStats.eligible - vecStats.indexed);
+    const indexCoverageGaps: DoctorIndexCoverageGaps = {
+      attachmentsMissingBodyText,
+      recordsMissingFts,
+      vectorPending: vecStats.pending,
+      vectorUnindexed,
+      vectorEligible: vecStats.eligible,
+      vectorIndexed: vecStats.indexed,
+      embedderConfigured,
+    };
+    const hasVectorGap =
+      embedderConfigured && (vecStats.pending > 0 || vectorUnindexed > 0);
+    if (attachmentsMissingBodyText > 0 || recordsMissingFts > 0 || hasVectorGap) {
+      const gapParts: string[] = [];
+      if (attachmentsMissingBodyText > 0) {
+        gapParts.push(
+          `${attachmentsMissingBodyText} .md/.txt attachment(s) missing body_text`,
+        );
+      }
+      if (recordsMissingFts > 0) {
+        gapParts.push(
+          `${recordsMissingFts} active record(s) missing FTS index row`,
+        );
+      }
+      if (hasVectorGap) {
+        gapParts.push(
+          `vector backlog: ${vecStats.pending} pending, ${vectorUnindexed} unindexed (${vecStats.indexed}/${vecStats.eligible})`,
+        );
+      }
+      findings.push({
+        code: "index_coverage_gaps",
+        severity: "warn",
+        realmPath: "/",
+        summary: `Index coverage gaps detected: ${gapParts.join("; ")}.`,
+        metrics: {
+          attachmentsMissingBodyText,
+          recordsMissingFts,
+          vectorPending: vecStats.pending,
+          vectorUnindexed,
+          vectorEligible: vecStats.eligible,
+          vectorIndexed: vecStats.indexed,
+        },
+        try:
+          attachmentsMissingBodyText > 0 || recordsMissingFts > 0
+            ? "meru-mind admin rebuild"
+            : "meru-mind admin sync-embeddings",
+      });
+    }
+
+    // 10e. backupFreshness
+    let backupFreshness: DoctorBackupFreshness | undefined;
+    if (sensingOptions.includeBackupFreshness !== false) {
+      const lastBackupAt = db.getMeta("last_backup_at");
+      const lastRestoreVerifiedAt = db.getMeta("last_restore_verified_at");
+      const backupMs = parseStrictSqlCompatibleIsoMs(lastBackupAt);
+      const restoreMs = parseStrictSqlCompatibleIsoMs(lastRestoreVerifiedAt);
+      const lastBackupAgeHours =
+        backupMs !== null
+          ? Math.max(0, +((nowMs - backupMs) / 3_600_000).toFixed(2))
+          : null;
+      const lastRestoreVerifiedAgeDays =
+        restoreMs !== null
+          ? Math.max(0, +((nowMs - restoreMs) / 86_400_000).toFixed(2))
+          : null;
+      const backupStale =
+        backupMs === null || nowMs - backupMs > BACKUP_STALE_MAX_AGE_MS;
+      const restoreVerifyStale =
+        restoreMs === null ||
+        nowMs - restoreMs > RESTORE_VERIFY_STALE_MAX_AGE_MS;
+      backupFreshness = {
+        lastBackupAt,
+        lastBackupAgeHours,
+        backupStale,
+        lastRestoreVerifiedAt,
+        lastRestoreVerifiedAgeDays,
+        restoreVerifyStale,
+      };
+      if (backupStale || restoreVerifyStale) {
+        const parts: string[] = [];
+        if (backupStale) {
+          parts.push(
+            lastBackupAt
+              ? `last backup ${lastBackupAgeHours}h ago (>24h, at ${lastBackupAt})`
+              : "no backup recorded (meta.last_backup_at is null)",
+          );
+        }
+        if (restoreVerifyStale) {
+          parts.push(
+            lastRestoreVerifiedAt
+              ? `last restore-verify ${lastRestoreVerifiedAgeDays}d ago (>30d, at ${lastRestoreVerifiedAt})`
+              : "no restore-verify recorded (meta.last_restore_verified_at is null)",
+          );
+        }
+        findings.push({
+          code: "backup_freshness",
+          severity: "warn",
+          realmPath: "/",
+          summary: `Backup freshness warning: ${parts.join("; ")}.`,
+          metrics: {
+            lastBackupAt: lastBackupAt ?? "none",
+            ...(lastBackupAgeHours !== null ? { lastBackupAgeHours } : {}),
+            lastRestoreVerifiedAt: lastRestoreVerifiedAt ?? "none",
+            ...(lastRestoreVerifiedAgeDays !== null
+              ? { lastRestoreVerifiedAgeDays }
+              : {}),
+          },
+          try: backupStale
+            ? "meru-mind admin backup --out ./backups/mind.mmb --bundle"
+            : "meru-mind admin restore-verify --bundle ./backups/mind.mmb --home <store_dir> (offline) or MERU_MIND_URL=<url> MERU_MIND_TOKEN=<token> meru-mind admin restore-verify --bundle ./backups/mind.mmb (online)",
+        });
+      }
+    }
+
+    sensing = {
+      decisionStaleCitations,
+      decisionOnInactiveObject,
+      decisionMissingAppliesWhen,
+      indexCoverageGaps,
+      ...(backupFreshness ? { backupFreshness } : {}),
+    };
+  }
+
   const warnCount = findings.filter((f) => f.severity === "warn").length;
   const infoCount = findings.filter((f) => f.severity === "info").length;
 
@@ -824,6 +1335,7 @@ export function runRealmDoctor(
     ...(governance && governance.realms.length > 0
       ? { governanceInventory: governance.realms }
       : {}),
+    ...(sensing ? { sensing } : {}),
     findings,
   };
 }

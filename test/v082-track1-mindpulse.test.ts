@@ -664,6 +664,7 @@ describe("v0.8.2 Track 1 C2 — Home Realm, Provenanced 5-item Trail, Pinned las
     const written = await worker.write({
       in: "/ops",
       kind: "decision",
+      appliesWhen: "When checking pinned lastWrite persistence on service:api",
       title: "Pinned write decision",
       body: "Must not be evicted by navigation.",
       about: ["service:api"],

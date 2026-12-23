@@ -143,6 +143,7 @@ async function runSharedSurfaceContract(
     const dec = await agentSurface.write({
       in: "/ops",
       kind: "decision",
+      appliesWhen: "When provisioning Redis shard topology in /ops",
       title: `Split Redis into two shards (${label})`,
       body: "Mitigates 74% single-shard saturation.",
       supersedes: [written.record.id],

@@ -84,6 +84,7 @@ describe("Adversarial security & invariant regressions", () => {
         actor: humanAlice,
         viewerRealmId: sibHidden.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `Hidden flood decision ${i}`,
       });
     }
@@ -92,6 +93,7 @@ describe("Adversarial security & invariant regressions", () => {
       actor: humanAlice,
       viewerRealmId: sibViewer.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Viewer target decision",
     });
 
@@ -143,6 +145,7 @@ describe("Adversarial security & invariant regressions", () => {
       actor: humanAlice,
       viewerRealmId: child.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "STARVATION_KEY critical architecture decision",
     });
     for (let i = 0; i < 60; i += 1) {
@@ -162,8 +165,18 @@ describe("Adversarial security & invariant regressions", () => {
       query: "STARVATION_KEY",
       limit: 5,
     });
+    // v0.10.0: default text search discovers active child seabed without starving the child decision
+    expect(parentRecall.items[0]?.id).toBe(childDec.id);
     expect(parentRecall.items.some((i) => i.id === childDec.id)).toBe(true);
-    expect(parentRecall.items.every((i) => i.sourceType !== "seabed")).toBe(true);
+    const parentRecallNoDive = await engine.sea.recall({
+      actor: humanAlice,
+      viewerRealmId: rootRealm.id,
+      query: "STARVATION_KEY",
+      includeDescendantSeabed: false,
+      limit: 5,
+    });
+    expect(parentRecallNoDive.items.some((i) => i.id === childDec.id)).toBe(true);
+    expect(parentRecallNoDive.items.every((i) => i.sourceType !== "seabed")).toBe(true);
 
     // Stage 3/4 thingId and authorId filter enforcement on distillations and seabed
     await engine.sea.settle({

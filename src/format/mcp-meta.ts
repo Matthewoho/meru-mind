@@ -14,11 +14,11 @@ export const MCP_TOOL_DESCRIPTIONS = {
   mind_changes:
     "[read] Read incremental visible change log after since (integer seq, not ISO; time filters: mind_ls/mind_search since). Optional in (/realm) or about (kind:name) filters in SQL.",
   mind_write:
-    "[write] Save decision (choice), finding (fact/run receipt), claim, proposal, or verdict. Omit in to auto-route. Link about; quote human terms + speaker/source. rule forbidden; files via CLI write --attach.",
+    "[write] Save finding, receipt, decision (needs applies_when), proposal, claim, or verdict. Omit in to auto-route; link about; rule forbidden; files via CLI write --attach.",
 } as const;
 
 export const MIND_WRITE_KIND_DESCRIPTION =
-  "decision (settled choice) | finding (default; fact, observation, or run receipt) | proposal (undecided plan) | claim | verdict. rule forbidden.";
+  "finding (default) | receipt (anchored run/check) | decision (standing choice; needs applies_when) | proposal | claim | verdict. rule forbidden.";
 
 export const MIND_CHANGES_SINCE_ERROR_MESSAGE =
   `invalid_input — since must be an integer change-log seq in 0..${Number.MAX_SAFE_INTEGER} (not an ISO timestamp). try: mind_ls({since:"<iso>"}) or mind_search({query:"<words>",since:"<iso>"})`;
@@ -49,8 +49,16 @@ export function createMindWriteInputSchema() {
         title: z.string(),
         body: z.string(),
         kind: z.string().describe(MIND_WRITE_KIND_DESCRIPTION).optional(),
+        applies_when: z
+          .string()
+          .describe("Required for decision: when future work follows this (1..160 chars).")
+          .optional(),
         about: z.array(z.string()).optional(),
         supersedes: z.array(z.string()).optional(),
+        retires: z
+          .array(z.string())
+          .describe("Active record IDs to retire without replacement.")
+          .optional(),
         because: z.array(z.string()).optional(),
         occurred_at: z.string().nullable().optional(),
         sensitivity: z

@@ -1069,6 +1069,21 @@ export function evaluateCardObjectFreshness(params: {
         message,
       });
       hardReasonMsgs.push(message);
+    } else if (rec && vis.canSeeRecord(rec) && rec.status === "retired") {
+      const visibleRetiredBy =
+        rec.retiredById && vis.isRefVisible(rec.retiredById)
+          ? rec.retiredById
+          : null;
+      const message = visibleRetiredBy
+        ? `决定 ${id} 已被 ${visibleRetiredBy} 退役`
+        : `决定 ${id} 已退役`;
+      reasons.push({
+        kind: "decision_retired",
+        entryId: id,
+        replacedById: visibleRetiredBy,
+        message,
+      });
+      hardReasonMsgs.push(message);
     } else {
       const message = `决定 ${id} 已失效`;
       reasons.push({

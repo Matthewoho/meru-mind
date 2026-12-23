@@ -766,6 +766,7 @@ describe("v0.8.2 Track 3 Commit C8: policy.ts root human org-admin symmetry (org
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Root evidence record",
       payload: { body: "Active evidence record so agent setObjectState reaches policy." },
     });

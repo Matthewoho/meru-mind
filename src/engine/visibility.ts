@@ -81,6 +81,7 @@ export function collectRecordRefsForPreload(
       for (const sid of r.supersedesIds) pushNorm(sid);
     }
     pushNorm(r.supersededById);
+    pushNorm(r.retiredById);
     if (r.payload && typeof r.payload === "object") {
       for (const key of RECORD_PAYLOAD_REF_KEYS) {
         const val = r.payload[key];
@@ -651,6 +652,10 @@ export function createVisibilityHelpers(params: {
         }
       }
     }
+    const sanitizedRetiredById =
+      rec.retiredById && isRefVisible(rec.retiredById)
+        ? rec.retiredById
+        : null;
     const baseRecord: LedgerRecord = {
       ...rec,
       thingId: rec.thingId && isRefVisible(rec.thingId) ? rec.thingId : null,
@@ -665,9 +670,15 @@ export function createVisibilityHelpers(params: {
           ? rec.supersededById
           : null,
     };
+    if (sanitizedRetiredById !== null) {
+      baseRecord.retiredById = sanitizedRetiredById;
+    } else if ("retiredById" in baseRecord) {
+      delete baseRecord.retiredById;
+    }
     if (rec.redactedAt !== null) {
       const redactedOut: LedgerRecord = { ...baseRecord, originSessionId: null };
       delete redactedOut.originSessionHash;
+      delete redactedOut.appliesWhen;
       return redactedOut;
     }
     return sanitizePublicOriginSession(baseRecord, getHmacKey(rec.orgId));
@@ -715,6 +726,9 @@ export function createVisibilityHelpers(params: {
     }
     if (rec.status === "superseded") {
       return rec.redactedAt === null;
+    }
+    if (rec.status === "retired") {
+      return rec.supersededById === null && rec.redactedAt === null;
     }
     return rec.status === "retracted";
   };
@@ -856,6 +870,17 @@ export function createVisibilityHelpers(params: {
             status: "retracted",
             currentHeadId: null,
           });
+        } else if (rec.status === "retired") {
+          statuses.push({
+            id: rec.id,
+            targetType: "record",
+            status: "retired",
+            currentHeadId: null,
+            retiredById:
+              rec.retiredById && isRefVisible(rec.retiredById)
+                ? rec.retiredById
+                : null,
+          });
         } else if (rec.status === "superseded") {
           statuses.push({
             id: rec.id,
@@ -882,6 +907,12 @@ export function createVisibilityHelpers(params: {
             id: sea.id,
             targetType: "seabed",
             status: "redacted",
+          });
+        } else if (sea.archivedAt !== null) {
+          statuses.push({
+            id: sea.id,
+            targetType: "seabed",
+            status: "archived",
           });
         }
       }

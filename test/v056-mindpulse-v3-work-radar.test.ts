@@ -302,6 +302,7 @@ describe("v0.5.6 MindPulse v3 — Work-Indexed Push Radar, Session State Machine
     await admin.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When configuring service:auth request timeouts",
       title: "Auth timeout baseline",
       body: "Service auth uses 30s timeout.",
       about: ["service:auth"],

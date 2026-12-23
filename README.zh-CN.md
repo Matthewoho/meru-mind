@@ -67,7 +67,7 @@ node dist/cli.js realm create --parent / --slug marketing --name "Marketing" --s
 
 # 3. 写入全局红线、指定域决策、以及零参数随手记（自动路由到 /inbox）
 node dist/cli.js rule add --in / --title "未过 CI 严禁发布生产" --body "所有生产合入必须先过完整自动化测试。" --as-human
-node dist/cli.js write --in /backend --kind decision --title "本地单机状态统一使用 SQLite WAL" --body "单写者 WAL 保持零 Docker 开箱体验。"
+node dist/cli.js write --in /backend --kind decision --when "为单机本地工作流选择默认状态存储引擎时" --title "本地单机状态统一使用 SQLite WAL" --body "单写者 WAL 保持零 Docker 开箱体验。"
 node dist/cli.js write --title "排查 p95 延迟毛刺" --body "不指定 --in 时自动落入 /inbox 等人工分拣。"
 
 # 4. 查看身份、域树与子域简报（自动继承祖先红线）
@@ -154,8 +154,8 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.9.11`）
-1. **默认纯字面检索**：未配置外部 Embedding 时仅使用 CJK 双字 + 拉丁 FTS5 与局部窗口覆盖度。
+### 已知局限（`v0.10.0`）
+1. **默认纯字面检索（可选本机向量混合）**：未配置 Embedding 端点（如本机 `llama-server` / `MERU_MIND_EMBED_URL`）时仅使用 CJK 双字 + 拉丁 FTS5、作用域 IDF 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
 4. **`node:sqlite` 实验接口**：属于 Node.js 当前实验内置 API，CI 已覆盖 Node 22 与 Node 24 矩阵。
@@ -185,7 +185,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.9.11`）
+## 已交付能力演进（`v0.2.0` → `v0.10.0`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -233,6 +233,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.9.9`**：零迁移展示层无损去重、Camp C 写入面契约与本机单机运维指南（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts`、`src/server/ui-assets.ts` 与 `src/ui/shell/` 零字节改动；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` `<= 25` 行）——在真实识界/对象载荷上完成验证的 MCP 展示层无损去重（详见 `CHANGELOG.md`，排除 `card.recentEntries`，保持 REST、CLI `--json` 与 Engine 输出不变）以及 CLI Markdown `write` 去重；从零重写精简官方 `skills/meru-mind/SKILL.md`（`<= 25` 行），统一共享 MCP 工具描述与 `kind` 语义、补充 `write --help` 成对因果示例，并在 `skills/meru-mind-curator/SKILL.md` 与 `docs/REALM_METHOD.md` 中对齐 Camp C 与四层职责分离（禁止将通用工具用法塞进 `/` 硬规矩）；收口集中式发布门禁测试；并交付本机单机 `launchd`/`systemd` 守护进程指南（`docs/deployment-and-frontend.md` Track 0）、可执行参考备份脚本 `examples/ops/backup.sh`（强制 `0600` 非符号链接 Token 文件与诚实四面覆盖度输出）以及重写版双语宿主接入指引。
 - **`v0.9.10`**：零迁移搜索、读取与写入 UX 加固（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts`、`src/server/ui-assets.ts` 与 `src/ui/shell/` 零字节改动；冻结 `SEARCH_RANKING_SPEC`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` `<= 25` 行）——修复时区安全 ISO `since`/`until` SQL 比较与严格 `--occurred-at` 写入校验；全链路统一严格整数解析并给 `changes --since <iso>` 提供可执行的 `ls`/`search` 指路提示；新增按最新时间排序的字面检索（`search --sort recent`，跳过向量检索、带查询绑定 `r1:` 游标与诚实截断元数据，默认 `relevance` 权重零改动）；在 `show <realm>` 简报暴露仅限调用方可见范围的 `mountedRealms`；在 CLI 读/写动词支持可重复 `--if-rules-changed <digest>` 在硬规矩未变时折叠重复页脚（保留方法论触发行与非 `complete` 状态）；统一本地与远程 CLI 日常动词参数白名单、REST `refs`/`because` 校验及 MCP `mind_write` `.strict()` 拒绝未知字段；并在写入回显提供零查库词法 `unlinkedBodyMentions` 提示。
 - **`v0.9.11`**：零迁移内置 Studio 规矩治理、正交 `orgRuleAdmin` 授权与两阶段评审落库（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零改动保持 `25` 行）——引入与对象/令牌 `orgAdmin` 正交的规矩治理授权（`assertRuleGovernancePermission`、`isOrgRootHumanRuleAdmin`，维持 `isOrgRootHumanAdmin` 对 Cookie 恒为 `false`），允许经实时核验的根人类管理员治理后代识界规矩；在官方内置 Studio（`cookieRuleGovernanceAllowed`，启用 `--web-dir`、`extraRouteHandler` 或自定义 `cookieAuthenticator` 时自动关闭）开放强制 `preview -> commit`（带 `reviewSha` 与确定性 `idempotencyKey`）的规矩新建/修订、提案批复与提案驳回，叠加精确协议+主机+端口 Origin 校验（`isExactOriginAllowed`）、强制 `Sec-Fetch-Site: same-origin`、`/` 及跨识界实时 DB `admin` 角色核验与 `Cache-Control: private, no-store`；新增显式 `--binding-mode <preserve|realm|explicit>` 与不可见绑定防误伤拦截、隐藏控制字符检测与方法论四段结构检查、`whoami.write.ruleScope`、零神谕 `show.actions`、预览态静默 Live Pulse，以及 `GET /_meru/auth` 安全同源相对路径 `return_to` 跳转。
+- **`v0.10.0`**：共享大脑核心升级——原子四面备份包、Schema `v19` 生命周期（`receipt` / `retired` / `applies_when`）、分层检索与本机混合向量、写入治理、双向引证链与 Studio UI 全面适配（Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`，以可移植 BLOB `vec_embeddings` 取代 `vec_items`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——交付原子四面备份包（`admin backup --bundle`、`admin restore-verify` 与升级版 `examples/ops/backup.sh`）、SQLite 安全护栏与访问日志时间戳；引入编译期穷尽 `receipt`/`retired` 语义（`src/record-semantics.ts`）、`vec_embeddings` BLOB 向量扫描与 PKA 归档原语；打通 `.md`/`.txt` 附件正文索引、默认检索活跃授权后代海床、作用域 IDF、诚实 `evidenceState`（`strong` / `weak_only` / `none`）+ `absentTerms` + 自动有界历史线索兜底及可选本机 `llama-server` 混合向量；上线写入硬门禁（`decision` 必填 `--when`/`appliesWhen`、`receipt` 必填 `--about`/`--because` 锚点、保护人类所写决定/规矩不被 Agent 取代或停用）、`--retires` 无替代停用、人类专属 `admin reclassify`、`rec_` 双向 `referencedBy` 反查与 `admin doctor` 五项感知信号；同步修复 Studio 跨识界批复规矩导航失配与阅读器工具栏悬停串色两项实测缺陷，并补齐 `receipt` / `appliesWhen` / `retired` / `referencedBy` / 弱命中诊断栏等 `v0.10.0` 完整界面适配。
 
 ## 开源协议
 

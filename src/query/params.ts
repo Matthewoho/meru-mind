@@ -381,3 +381,88 @@ export function extractUnlinkedBodyMentions(
     ...(seen.size > MAX_UNLINKED_BODY_MENTIONS ? { truncated: true as const } : {}),
   };
 }
+
+export const MAX_APPLIES_WHEN_CHARS = 160;
+
+export function normalizeExactTitle(s: string): string {
+  return s.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+export function buildDecisionAppliesWhenTryHint(opts?: {
+  becauseRef?: string;
+}): string {
+  const becauseArg = opts?.becauseRef?.trim()
+    ? formatShellSafeArg(opts.becauseRef.trim())
+    : "<plan_id>";
+  return (
+    `Execution result/release/check -> meru-mind write --kind receipt --because ${becauseArg} --title "<title>" --body "<body>" | ` +
+    `Standing choice -> meru-mind write --kind decision --when "<when future work should follow this>" --title "<title>" --body "<body>"`
+  );
+}
+
+/**
+ * Validates `appliesWhen` (`--when` / `--from-now-on` / MCP `applies_when`) for `kind = "decision"`:
+ * - Trimmed non-empty single-line string (no CR/LF or NUL)
+ * - Length in 1..160 Unicode code points
+ * - Must not simply copy `title` (`normalizeExactTitle(trimmed) !== normalizeExactTitle(title)`)
+ */
+export function validateAppliesWhen(
+  raw: string | null | undefined,
+  title: string,
+  opts?: { becauseRef?: string },
+): string {
+  const tryHint = buildDecisionAppliesWhenTryHint(opts);
+  if (typeof raw !== "string") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'kind=decision requires --when / appliesWhen stating when future work should follow this choice (1..160 chars, single-line, distinct from title).',
+      {
+        reason: "applies_when_required",
+        try: tryHint,
+      },
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new MindError(
+      "INVALID_INPUT",
+      'appliesWhen (--when) cannot be empty; state when future work should follow this decision (1..160 chars).',
+      {
+        reason: "applies_when_required",
+        try: tryHint,
+      },
+    );
+  }
+  if (/[\r\n\u2028\u2029\0]/.test(trimmed)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "appliesWhen (--when) must be a single line (no newlines or NUL bytes).",
+      {
+        reason: "invalid_applies_when",
+        try: tryHint,
+      },
+    );
+  }
+  const cpLen = Array.from(trimmed).length;
+  if (cpLen > MAX_APPLIES_WHEN_CHARS) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `appliesWhen (--when) must be at most ${MAX_APPLIES_WHEN_CHARS} characters (got ${cpLen}).`,
+      {
+        reason: "invalid_applies_when",
+        try: tryHint,
+      },
+    );
+  }
+  if (normalizeExactTitle(trimmed) === normalizeExactTitle(title)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "appliesWhen (--when) cannot just copy the decision title; state when future work should follow this choice.",
+      {
+        reason: "invalid_applies_when",
+        try: tryHint,
+      },
+    );
+  }
+  return trimmed;
+}

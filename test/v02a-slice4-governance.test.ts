@@ -71,6 +71,7 @@ describe("V0.2a Slice 4 — Pillar 1: Local-Passage Windowed Coverage & Search e
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       extKind: "verified_fact",
       title: "Routing decision",
       payload: {
@@ -299,7 +300,7 @@ describe("V0.2a Slice 4 — Pillar 3: Migration v8 realms.scope, realm set & arc
     const homeDir = makeTempHome();
     const eng = await createMindEngine({ homeDir });
     expect(eng.db.listSchemaMigrations().map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ]);
 
     const { org, rootRealm } = eng.ledger.createOrg({
@@ -330,6 +331,7 @@ describe("V0.2a Slice 4 — Pillar 3: Migration v8 realms.scope, realm set & arc
       viewerRealmId: child.id,
       realmId: child.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "ArchiveSearchToken771 sunset plan",
       payload: { body: "Sunset v1 endpoints by Q4." },
       occurredAt: "2026-10-01T00:00:00Z",
@@ -801,6 +803,7 @@ describe("V0.2a Slice 4 — Pillar 4: Atomic entry move & Importer P0-2 preserva
       viewerRealmId: tA.id,
       realmId: tA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Policy v1",
       payload: { body: "Old policy" },
     });
@@ -809,6 +812,7 @@ describe("V0.2a Slice 4 — Pillar 4: Atomic entry move & Importer P0-2 preserva
       viewerRealmId: tA.id,
       realmId: tA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Policy v2",
       payload: { body: "New policy" },
       supersedesId: recV1.id,
@@ -1291,7 +1295,11 @@ describe("V0.2a Slice 4 — Post-Build Regression & T1 Mutation-Killer Suite (N1
     });
     const cutHit = cutRes.items.find((i) => i.id === cutWordDoc.id);
     expect(cutHit).toBeDefined();
-    expect(Math.floor(cutHit!.score / 1000)).toBe(2);
+    // Under v0.10.0 visible-scoped IDF, absent term "config" (df=0) carries higher IDF than present "cutZebraOnly" (df=1),
+    // placing the 1-of-2 partial hit in Tier 1 (weak_only) — strictly < 3 (proving "config|uration" did NOT falsely match).
+    expect(Math.floor(cutHit!.score / 1000)).toBe(1);
+    expect(cutRes.evidenceState).toBe("weak_only");
+    expect(cutRes.absentTerms).toContain("config");
 
     const endWordDoc = await eng.ledger.appendRecord({
       actor: humanAdmin,
@@ -1310,7 +1318,10 @@ describe("V0.2a Slice 4 — Post-Build Regression & T1 Mutation-Killer Suite (N1
     });
     const endWordHit = endWordRes.items.find((i) => i.id === endWordDoc.id);
     expect(endWordHit).toBeDefined();
-    expect(Math.floor(endWordHit!.score / 1000)).toBe(2);
+    // Under v0.10.0 visible-scoped IDF, absent term "x" (df=0) places the 1-of-2 partial hit in Tier 1 (strictly < 3)
+    expect(Math.floor(endWordHit!.score / 1000)).toBe(1);
+    expect(endWordRes.evidenceState).toBe("weak_only");
+    expect(endWordRes.absentTerms).toContain("x");
     eng.close();
   });
 

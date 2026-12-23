@@ -148,6 +148,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
       actor: agentB1,
       viewerRealmId: b1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Retire test objects",
       payload: { body: "Decommission cleanly." },
     });
@@ -803,6 +804,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
       actor: humanRoot,
       viewerRealmId: mountedChild.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Use HTTP/2",
       payload: { body: "Enable HTTP/2." },
       objectIds: [targetObj.id],

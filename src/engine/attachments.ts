@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   buildDiacriticFoldMap,
   formatCjkFtsTerm,
@@ -18,6 +19,11 @@ import {
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 export const HARD_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 export const MAX_MARKDOWN_PREVIEW_BYTES = 262_144;
+export const MAX_INDEXABLE_ATTACHMENT_BODY_CHARS = 128 * 1024;
+export const MAX_INDEXABLE_ATTACHMENT_READ_BYTES =
+  MAX_INDEXABLE_ATTACHMENT_BODY_CHARS * 4 + 16;
+export const MAX_INDEXABLE_ATTACHMENT_BODY_BYTES =
+  MAX_INDEXABLE_ATTACHMENT_READ_BYTES;
 export const MAX_MATCHED_ATTACHMENTS_PER_ITEM = 3;
 export const MAX_ATTACHMENTS_PER_ENTRY = 10;
 export const MAX_UNCONSUMED_UPLOADS_PER_ACTOR = 20;
@@ -76,6 +82,270 @@ const SAFE_DOWNLOAD_MIMES = new Set<string>([
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 ]);
+
+const INDEXABLE_TEXT_EXTENSIONS = [".md", ".markdown", ".txt"] as const;
+const INDEXABLE_TEXT_MIMES = new Set<string>([
+  "text/markdown",
+  "text/plain",
+  "text/x-markdown",
+  "application/octet-stream",
+]);
+
+/**
+ * Returns true iff the attachment filename has a whitelisted plain-text/Markdown extension
+ * (`.md`, `.markdown`, `.txt`) AND its declared MIME is a safe text MIME (or generic
+ * `application/octet-stream` for `.md`/`.markdown`/`.txt`). Never matches HTML/SVG/PDF/media/Office.
+ */
+export function isIndexableAttachmentCandidate(
+  filename: string,
+  mime: string,
+): boolean {
+  if (typeof filename !== "string" || typeof mime !== "string") return false;
+  const lowerName = filename.trim().toLowerCase();
+  if (
+    !INDEXABLE_TEXT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))
+  ) {
+    return false;
+  }
+  const baseMime = mime.split(";")[0]?.trim().toLowerCase() ?? "";
+  return INDEXABLE_TEXT_MIMES.has(baseMime);
+}
+
+function sliceUtf16SurrogateSafe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 0) return "";
+  let end = maxChars;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  // Walk back at most 3 continuation bytes (0b10xxxxxx) to inspect the lead byte.
+  let idx = buf.length - 1;
+  let contCount = 0;
+  while (idx >= 0 && contCount < 3 && (buf[idx]! & 0xc0) === 0x80) {
+    idx -= 1;
+    contCount += 1;
+  }
+  if (idx < 0) return buf;
+  const lead = buf[idx]!;
+  let expectedLen = 1;
+  if ((lead & 0x80) === 0x00) expectedLen = 1;
+  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf; // invalid lead byte — let fatal TextDecoder reject it
+  const actualLen = buf.length - idx;
+  if (actualLen < expectedLen) {
+    return buf.subarray(0, idx);
+  }
+  return buf;
+}
+
+/**
+ * Reads up to `maxBytes` from a stream without buffering arbitrarily large attachments in memory.
+ */
+export async function readBoundedAttachmentBuffer(
+  stream: NodeJS.ReadableStream,
+  maxBytes = MAX_INDEXABLE_ATTACHMENT_READ_BYTES,
+): Promise<{ buffer: Buffer; streamTruncated: boolean }> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let streamTruncated = false;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === "string"
+        ? Buffer.from(chunk, "utf8")
+        : Buffer.from(chunk);
+    if (total + buf.length > maxBytes) {
+      const remaining = maxBytes - total;
+      if (remaining > 0) {
+        chunks.push(buf.subarray(0, remaining));
+        total += remaining;
+      }
+      streamTruncated = true;
+      const destroyable = stream as { destroy?: () => void };
+      if (typeof destroyable.destroy === "function") {
+        destroyable.destroy();
+      }
+      break;
+    }
+    chunks.push(buf);
+    total += buf.length;
+  }
+  const combined = Buffer.concat(chunks, total);
+  return {
+    buffer: streamTruncated ? trimIncompleteTrailingUtf8(combined) : combined,
+    streamTruncated,
+  };
+}
+
+export type VerifiedAttachmentPrefixResult =
+  | {
+      ok: true;
+      buffer: Buffer;
+      streamTruncated: boolean;
+      actualBytes: number;
+      actualSha256: string;
+    }
+  | {
+      ok: false;
+      reason: "integrity_mismatch";
+      actualBytes: number;
+      actualSha256: string;
+    };
+
+/**
+ * Streams an entire attachment to EOF while verifying exact byte count and SHA-256 digest,
+ * retaining at most `maxPrefixBytes` in memory for bounded text extraction.
+ */
+export async function readVerifiedAttachmentPrefix(
+  stream: NodeJS.ReadableStream,
+  expected: { bytes: number; sha256: string },
+  maxPrefixBytes = MAX_INDEXABLE_ATTACHMENT_BODY_BYTES,
+): Promise<VerifiedAttachmentPrefixResult> {
+  const expectedSha =
+    typeof expected.sha256 === "string"
+      ? expected.sha256.trim().toLowerCase()
+      : "";
+  const cap =
+    Number.isFinite(maxPrefixBytes) && maxPrefixBytes >= 0
+      ? Math.floor(maxPrefixBytes)
+      : MAX_INDEXABLE_ATTACHMENT_BODY_BYTES;
+  const hasher = crypto.createHash("sha256");
+  const chunks: Buffer[] = [];
+  let prefixBytes = 0;
+  let actualBytes = 0;
+  let streamTruncated = false;
+
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === "string"
+        ? Buffer.from(chunk, "utf8")
+        : Buffer.from(chunk);
+    if (buf.length === 0) continue;
+    hasher.update(buf);
+    actualBytes += buf.length;
+    if (prefixBytes < cap) {
+      const remaining = cap - prefixBytes;
+      if (buf.length <= remaining) {
+        chunks.push(buf);
+        prefixBytes += buf.length;
+      } else {
+        chunks.push(buf.subarray(0, remaining));
+        prefixBytes += remaining;
+        streamTruncated = true;
+      }
+    } else {
+      streamTruncated = true;
+    }
+  }
+
+  const actualSha256 = hasher.digest("hex");
+  if (
+    !Number.isSafeInteger(expected.bytes) ||
+    expected.bytes < 0 ||
+    actualBytes !== expected.bytes ||
+    !SHA256_HEX_RE.test(expectedSha) ||
+    actualSha256 !== expectedSha
+  ) {
+    return {
+      ok: false,
+      reason: "integrity_mismatch",
+      actualBytes,
+      actualSha256,
+    };
+  }
+
+  const combined = Buffer.concat(chunks, prefixBytes);
+  return {
+    ok: true,
+    buffer: streamTruncated ? trimIncompleteTrailingUtf8(combined) : combined,
+    streamTruncated,
+    actualBytes,
+    actualSha256,
+  };
+}
+
+export type ExtractedAttachmentBodyClassification =
+  | { status: "extracted"; text: string; truncated: boolean }
+  | { status: "empty_text" }
+  | { status: "non_indexable" };
+
+/**
+ * Classifies and extracts bounded UTF-8 searchable body text from whitelisted
+ * `.md`/`.markdown`/`.txt` attachments, distinguishing permanently empty/whitespace-only
+ * text files (`empty_text`) from non-whitelisted, NUL-containing, or invalid UTF-8
+ * files (`non_indexable`).
+ */
+export function classifyAndExtractAttachmentBodyText(params: {
+  filename: string;
+  mime: string;
+  buffer: Buffer | Uint8Array;
+  streamTruncated?: boolean;
+}): ExtractedAttachmentBodyClassification {
+  if (!isIndexableAttachmentCandidate(params.filename, params.mime)) {
+    return { status: "non_indexable" };
+  }
+  const buf = Buffer.isBuffer(params.buffer)
+    ? params.buffer
+    : Buffer.from(params.buffer);
+  if (buf.length === 0) {
+    return { status: "empty_text" };
+  }
+  if (buf.includes(0)) {
+    return { status: "non_indexable" };
+  }
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return { status: "non_indexable" };
+  }
+  const trimmed = decoded.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) {
+    return { status: "empty_text" };
+  }
+  if (trimmed.length > MAX_INDEXABLE_ATTACHMENT_BODY_CHARS) {
+    return {
+      status: "extracted",
+      text: sliceUtf16SurrogateSafe(
+        trimmed,
+        MAX_INDEXABLE_ATTACHMENT_BODY_CHARS,
+      ),
+      truncated: true,
+    };
+  }
+  return {
+    status: "extracted",
+    text: trimmed,
+    truncated: Boolean(params.streamTruncated),
+  };
+}
+
+/**
+ * Extracts bounded UTF-8 searchable body text from whitelisted `.md`/`.markdown`/`.txt` attachments.
+ * Rejects non-whitelisted extensions/MIMEs (e.g. `.html`, `.svg`, `.pdf`, images, binary),
+ * buffers containing NUL (`0x00`) bytes, and invalid UTF-8 sequences.
+ */
+export function extractIndexableAttachmentBodyText(params: {
+  filename: string;
+  mime: string;
+  buffer: Buffer | Uint8Array;
+  streamTruncated?: boolean;
+}): { text: string; truncated: boolean } | null {
+  const classified = classifyAndExtractAttachmentBodyText(params);
+  if (classified.status !== "extracted") {
+    return null;
+  }
+  return { text: classified.text, truncated: classified.truncated };
+}
 
 /**
  * Domain-separated redacted_blocklist key for attachment SHA-256 digests.
@@ -459,9 +729,10 @@ const CJK_EDGE_CHAR_RE =
 const NON_ASCII_RE = /[^\x00-\x7f]/;
 const FTS_LITERAL_PHRASE_RE = /"((?:[^"]|"")+)"(\*)?/g;
 const MATCHED_IN_PRIORITY: Record<MatchedAttachmentHint["matchedIn"], number> = {
-  both: 3,
-  filename: 2,
-  caption: 1,
+  both: 4,
+  filename: 3,
+  caption: 2,
+  body: 1,
 };
 
 function foldUnicode61Diacritics(text: string): string {
@@ -756,6 +1027,9 @@ export function findLexicalMatchedAttachments(
   const capFoldMapCache: Array<DiacriticFoldMap | undefined> = new Array(
     activeAttachments.length,
   );
+  const bodyFoldMapCache: Array<DiacriticFoldMap | undefined> = new Array(
+    activeAttachments.length,
+  );
   const getFnFoldMap = (i: number): DiacriticFoldMap => {
     let fm = fnFoldMapCache[i];
     if (!fm) {
@@ -769,6 +1043,14 @@ export function findLexicalMatchedAttachments(
     if (!fm) {
       fm = buildDiacriticFoldMap(activeAttachments[i]!.companionText);
       capFoldMapCache[i] = fm;
+    }
+    return fm;
+  };
+  const getBodyFoldMap = (i: number): DiacriticFoldMap => {
+    let fm = bodyFoldMapCache[i];
+    if (!fm) {
+      fm = buildDiacriticFoldMap(activeAttachments[i]!.bodyText ?? "");
+      bodyFoldMapCache[i] = fm;
     }
     return fm;
   };
@@ -791,16 +1073,19 @@ export function findLexicalMatchedAttachments(
       : null);
 
   if (batchMatcher) {
-    const normalizedTexts: string[] = new Array(activeAttachments.length * 2);
+    const normalizedTexts: string[] = new Array(activeAttachments.length * 3);
     for (let i = 0; i < activeAttachments.length; i += 1) {
       const att = activeAttachments[i]!;
-      normalizedTexts[i * 2] = normalizeForFts(att.filename);
-      normalizedTexts[i * 2 + 1] = normalizeForFts(att.companionText);
+      normalizedTexts[i * 3] = normalizeForFts(att.filename);
+      normalizedTexts[i * 3 + 1] = normalizeForFts(att.companionText);
+      normalizedTexts[i * 3 + 2] = att.bodyText
+        ? normalizeForFts(att.bodyText)
+        : "";
     }
 
     const idOccIndices = new Map<
       number,
-      { fn: number[][]; cap: number[][] }
+      { fn: number[][]; cap: number[][]; body: number[][] }
     >();
     if (hasIdentifierProbes) {
       const occNormToIdx = new Map<string, number>();
@@ -821,6 +1106,7 @@ export function findLexicalMatchedAttachments(
         if (probe.kind !== "identifier") continue;
         const fnLists: number[][] = new Array(activeAttachments.length);
         const capLists: number[][] = new Array(activeAttachments.length);
+        const bodyLists: number[][] = new Array(activeAttachments.length);
         for (let i = 0; i < activeAttachments.length; i += 1) {
           const att = activeAttachments[i]!;
           const fnOccs = extractIdentifierOccurrences(
@@ -846,8 +1132,25 @@ export function findLexicalMatchedAttachments(
             if (idx !== null) capIdxs.push(idx);
           }
           capLists[i] = capIdxs;
+
+          const bodyText = att.bodyText ?? "";
+          if (bodyText) {
+            const bodyOccs = extractIdentifierOccurrences(
+              bodyText,
+              () => getBodyFoldMap(i),
+              probe.matchRegex,
+            );
+            const bodyIdxs: number[] = [];
+            for (const occ of bodyOccs) {
+              const idx = internOccurrence(occ);
+              if (idx !== null) bodyIdxs.push(idx);
+            }
+            bodyLists[i] = bodyIdxs;
+          } else {
+            bodyLists[i] = [];
+          }
         }
-        idOccIndices.set(pIdx, { fn: fnLists, cap: capLists });
+        idOccIndices.set(pIdx, { fn: fnLists, cap: capLists, body: bodyLists });
       }
     }
 
@@ -860,6 +1163,7 @@ export function findLexicalMatchedAttachments(
       const att = activeAttachments[i]!;
       let fnMatches = 0;
       let capMatches = 0;
+      let bodyMatches = 0;
       let distinctMatchedTerms = 0;
 
       for (let pIdx = 0; pIdx < probes.length; pIdx += 1) {
@@ -868,6 +1172,7 @@ export function findLexicalMatchedAttachments(
         const probe = probes[pIdx]!;
         let hitFn = false;
         let hitCap = false;
+        let hitBody = false;
 
         if (probe.kind === "identifier") {
           const entry = idOccIndices.get(pIdx);
@@ -889,31 +1194,44 @@ export function findLexicalMatchedAttachments(
               }
             }
           }
+          const bodyIdxs = entry?.body[i];
+          if (bodyIdxs) {
+            for (let k = 0; k < bodyIdxs.length; k += 1) {
+              if (hits.has(bodyIdxs[k]!)) {
+                hitBody = true;
+                break;
+              }
+            }
+          }
         } else {
-          hitFn = hits.has(i * 2);
-          hitCap = hits.has(i * 2 + 1);
+          hitFn = hits.has(i * 3);
+          hitCap = hits.has(i * 3 + 1);
+          hitBody = hits.has(i * 3 + 2);
         }
 
         if (hitFn) fnMatches += 1;
         if (hitCap) capMatches += 1;
-        if (hitFn || hitCap) distinctMatchedTerms += 1;
+        if (hitBody) bodyMatches += 1;
+        if (hitFn || hitCap || hitBody) distinctMatchedTerms += 1;
       }
 
-      if (fnMatches === 0 && capMatches === 0) continue;
+      if (fnMatches === 0 && capMatches === 0 && bodyMatches === 0) continue;
 
       const matchedIn: MatchedAttachmentHint["matchedIn"] =
         fnMatches > 0 && capMatches > 0
           ? "both"
           : fnMatches > 0
             ? "filename"
-            : "caption";
+            : capMatches > 0
+              ? "caption"
+              : "body";
 
       scored.push({
         id: att.id,
         filename: att.filename,
         matchedIn,
         distinctMatchedTerms,
-        totalFieldMatches: fnMatches + capMatches,
+        totalFieldMatches: fnMatches + capMatches + bodyMatches,
         ordinal: att.ordinal,
       });
     }
@@ -924,14 +1242,19 @@ export function findLexicalMatchedAttachments(
       const fnTokenSet = new Set(fnTokens);
       const capTokens = tokenizeLikeFts5Unicode61(att.companionText);
       const capTokenSet = new Set(capTokens);
+      const bodyText = att.bodyText ?? "";
+      const bodyTokens = bodyText ? tokenizeLikeFts5Unicode61(bodyText) : [];
+      const bodyTokenSet = new Set(bodyTokens);
 
       let fnMatches = 0;
       let capMatches = 0;
+      let bodyMatches = 0;
       let distinctMatchedTerms = 0;
 
       for (const probe of probes) {
         let hitFn = false;
         let hitCap = false;
+        let hitBody = false;
 
         if (probe.kind === "cjk") {
           hitFn = probe.isSingleChar
@@ -940,6 +1263,11 @@ export function findLexicalMatchedAttachments(
           hitCap = probe.isSingleChar
             ? capTokens.some((tok) => tok.startsWith(probe.foldedTerm))
             : capTokenSet.has(probe.foldedTerm);
+          hitBody =
+            bodyTokens.length > 0 &&
+            (probe.isSingleChar
+              ? bodyTokens.some((tok) => tok.startsWith(probe.foldedTerm))
+              : bodyTokenSet.has(probe.foldedTerm));
         } else if (probe.kind === "identifier") {
           const fnOccs = extractIdentifierOccurrences(
             att.filename,
@@ -963,9 +1291,25 @@ export function findLexicalMatchedAttachments(
               probe.phraseTokens,
             ),
           );
+          if (bodyText) {
+            const bodyOccs = extractIdentifierOccurrences(
+              bodyText,
+              () => getBodyFoldMap(i),
+              probe.matchRegex,
+            );
+            hitBody = bodyOccs.some((occ) =>
+              hasContiguousTokenPhrase(
+                tokenizeLikeFts5Unicode61(occ),
+                probe.phraseTokens,
+              ),
+            );
+          }
         } else if (probe.kind === "word") {
           hitFn = hasContiguousTokenPhrase(fnTokens, probe.phraseTokens);
           hitCap = hasContiguousTokenPhrase(capTokens, probe.phraseTokens);
+          hitBody =
+            bodyTokens.length > 0 &&
+            hasContiguousTokenPhrase(bodyTokens, probe.phraseTokens);
         } else {
           hitFn = probe.datePhrases.some((p) =>
             hasContiguousTokenPhrase(fnTokens, p.tokens, p.prefix),
@@ -973,28 +1317,36 @@ export function findLexicalMatchedAttachments(
           hitCap = probe.datePhrases.some((p) =>
             hasContiguousTokenPhrase(capTokens, p.tokens, p.prefix),
           );
+          hitBody =
+            bodyTokens.length > 0 &&
+            probe.datePhrases.some((p) =>
+              hasContiguousTokenPhrase(bodyTokens, p.tokens, p.prefix),
+            );
         }
 
         if (hitFn) fnMatches += 1;
         if (hitCap) capMatches += 1;
-        if (hitFn || hitCap) distinctMatchedTerms += 1;
+        if (hitBody) bodyMatches += 1;
+        if (hitFn || hitCap || hitBody) distinctMatchedTerms += 1;
       }
 
-      if (fnMatches === 0 && capMatches === 0) continue;
+      if (fnMatches === 0 && capMatches === 0 && bodyMatches === 0) continue;
 
       const matchedIn: MatchedAttachmentHint["matchedIn"] =
         fnMatches > 0 && capMatches > 0
           ? "both"
           : fnMatches > 0
             ? "filename"
-            : "caption";
+            : capMatches > 0
+              ? "caption"
+              : "body";
 
       scored.push({
         id: att.id,
         filename: att.filename,
         matchedIn,
         distinctMatchedTerms,
-        totalFieldMatches: fnMatches + capMatches,
+        totalFieldMatches: fnMatches + capMatches + bodyMatches,
         ordinal: att.ordinal,
       });
     }
@@ -1024,7 +1376,10 @@ export function findLexicalMatchedAttachments(
  */
 export function entryAttachmentText(
   blobs: ReadonlyArray<
-    Pick<EntryAttachmentRecord, "filename" | "companionText" | "redactedAt">
+    Pick<
+      EntryAttachmentRecord,
+      "filename" | "companionText" | "bodyText" | "redactedAt"
+    >
   >,
 ): string {
   if (blobs.length === 0) return "";
@@ -1033,12 +1388,21 @@ export function entryAttachmentText(
     if (blob.redactedAt !== null) continue;
     const filename = blob.filename.trim();
     const caption = blob.companionText.trim();
+    const bodyText = blob.bodyText?.trim() ?? "";
+    let header = "";
     if (filename && caption) {
-      parts.push(`[attachment:${filename}] ${caption}`);
+      header = `[attachment:${filename}] ${caption}`;
     } else if (caption) {
-      parts.push(caption);
+      header = caption;
     } else if (filename) {
-      parts.push(`[attachment:${filename}]`);
+      header = `[attachment:${filename}]`;
+    }
+    if (header && bodyText) {
+      parts.push(`${header}\n${bodyText}`);
+    } else if (bodyText) {
+      parts.push(bodyText);
+    } else if (header) {
+      parts.push(header);
     }
   }
   return parts.join("\n");
@@ -1047,7 +1411,10 @@ export function entryAttachmentText(
 export function appendAttachmentText(
   baseText: string,
   blobs: ReadonlyArray<
-    Pick<EntryAttachmentRecord, "filename" | "companionText" | "redactedAt">
+    Pick<
+      EntryAttachmentRecord,
+      "filename" | "companionText" | "bodyText" | "redactedAt"
+    >
   >,
 ): string {
   const attText = entryAttachmentText(blobs);

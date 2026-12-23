@@ -170,6 +170,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: C1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Mounted sibling secret MCP_MOUNT_ESCALATION_991",
     });
     const c1Sea = await setupEngine.ledger.captureSeabed({
@@ -189,6 +190,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: C2.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Child ledger visible to parent MCP_C2_LEDGER_101",
     });
     const c2Sea = await setupEngine.ledger.captureSeabed({
@@ -218,12 +220,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: agentWorker,
       viewerRealmId: o1Child.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "OpenOrg1 decision OPEN_ORG1_CANARY",
     });
     const o2Rec = await setupEngine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: o2Root.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "OpenOrg2 decision OPEN_ORG2_CANARY",
     });
     await setupEngine.ledger.writeDriveFile({
@@ -333,6 +337,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
           arguments: {
             in: "/b2",
             kind: "decision",
+            applies_when: "When evaluating B2 agent policy",
             title: "B2 agent decision",
             body: "Recorded strictly as agent.",
           },
@@ -611,6 +616,8 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
         "/",
         "--kind",
         "decision",
+        "--when",
+        "When executing default agent decisions",
         "--title",
         "Agent decision",
         "--body",
@@ -795,12 +802,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: agentWorker,
       viewerRealmId: oA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Open sibling v1 OPEN_CHAIN_KEY",
     });
     const oARec2 = await engine.ledger.appendRecord({
       actor: agentWorker,
       viewerRealmId: oA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Open sibling v2 OPEN_CHAIN_KEY",
       supersedesId: oARec1.id,
     });
@@ -849,6 +858,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: otherRoot.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Other org private",
     });
     await expect(
@@ -1041,12 +1051,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: sibB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Hidden B record",
     });
     const aVisibleRef = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Visible A ref",
     });
     const aCitingB = await engine.ledger.appendRecord({
@@ -1109,6 +1121,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Secret v1 base",
       sensitivity: "secret",
     });
@@ -1116,6 +1129,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Public v2 SUPERSEDE_FILTER_CHECK",
       supersedesId: secretBase.id,
     });
@@ -1123,12 +1137,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Public v1 SUPERSEDE_FILTER_CHECK",
     });
     await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Secret v2 head",
       supersedesId: pubBase.id,
       sensitivity: "secret",
@@ -1182,12 +1198,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "B base decision",
     });
     const bCitingC = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "B decision citing descendant C seabed",
       refs: [bVisibleDec.id, cSeabed.id],
       supersedesId: bVisibleDec.id,
@@ -1338,6 +1356,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       viewerRealmId: child.id,
       thingId: thing.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Rotate master key ${secretToken}`,
       sensitivity: "secret",
     });
@@ -1354,6 +1373,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       viewerRealmId: child.id,
       thingId: thing.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Partner contract pricing ${confToken}`,
       sensitivity: "confidential",
     });
@@ -1370,6 +1390,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       viewerRealmId: child.id,
       thingId: thing.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Use HTTP/2 ${pubToken}`,
       sensitivity: "internal",
     });
@@ -1533,6 +1554,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "支付网关接入限流策略",
       payload: { detail: "核心支付网关限流 5000 QPS" },
     });
@@ -1540,6 +1562,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "支持付款的网络关口", // has 支,付,网,关 scattered, NOT contiguous 支付网关
     });
 
@@ -1556,12 +1579,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "支付网关日志归档",
     });
     const tier2Body = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "网关架构说明",
       payload: { detail: "支付网关配合限流策略避免雪崩" },
     });
@@ -1573,33 +1598,40 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
     const ids = multiConcept.items.map((i) => i.id);
     expect(ids).toContain(payGateway.id);
     expect(ids).toContain(tier2Body.id);
-    expect(ids).toContain(tier1Partial.id);
+    // v0.10.0: strong results (Tier 3) are not polluted with weaker Tier 1 partial hits
+    expect(multiConcept.evidenceState).toBe("strong");
+    expect(multiConcept.strongCount).toBe(2);
+    expect(multiConcept.weakCount).toBe(1);
+    expect(ids).not.toContain(tier1Partial.id);
     expect(ids.indexOf(payGateway.id)).toBeLessThan(ids.indexOf(tier2Body.id));
-    expect(ids.indexOf(tier2Body.id)).toBeLessThan(ids.indexOf(tier1Partial.id));
 
     // B) JS exact identifier boundary: "agent-worker" MUST NOT match "agent-worker-bridge"
     const exactIdent = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Deploy agent-worker with 4 replicas",
     });
     const longerIdent = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Deploy agent-worker-bridge with 4 replicas",
     });
     const slashExact = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Route api/v2/auth through TLS",
     });
     const slashLonger = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Route api/v2/auth-proxy through TLS",
     });
 
@@ -1623,12 +1655,14 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Connect cache at redis:6379",
     });
     const colonLonger = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Connect replica at redis:63790",
     });
     const colonSearch = await engine.sea.recall({
@@ -1644,6 +1678,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "TIEBREAK_OCCURRED_TOKEN",
       occurredAt: "2026-11-21T12:00:00.000Z",
     });
@@ -1651,6 +1686,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "TIEBREAK_OCCURRED_TOKEN",
       occurredAt: "2026-11-10T12:00:00.000Z",
     });
@@ -1669,6 +1705,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "FOCUS_BOOST_CANARY service config",
       occurredAt: "2026-11-20T10:00:00.000Z",
     });
@@ -1676,6 +1713,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmBeta.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "FOCUS_BOOST_CANARY service config",
       occurredAt: "2026-11-20T10:00:00.000Z",
     });
@@ -1717,6 +1755,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "RANKING_WEIGHT_TOKEN",
       occurredAt: "2026-11-18T10:00:00.000Z",
     });
@@ -1724,6 +1763,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "RANKING_WEIGHT_TOKEN",
       supersedesId: chainV1.id,
       occurredAt: "2026-11-19T10:00:00.000Z",
@@ -1732,6 +1772,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: realmAlpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "RANKING_WEIGHT_TOKEN",
       supersedesId: chainV2.id,
       occurredAt: "2026-11-20T10:00:00.000Z",
@@ -1809,6 +1850,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: `Leaked decision ${secretRecCanary}`,
       payload: { secret: secretRecCanary, sourceRef: "doc://leak/rec.md" },
     });
@@ -1884,6 +1926,7 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Attempt to supersede retracted record",
         supersedesId: targetRec.id,
       }),

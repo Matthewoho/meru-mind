@@ -8,6 +8,7 @@ import {
 import { extractReadableText } from "../format/snippet.js";
 import type { DbPort } from "../ports.js";
 import {
+  EVERYDAY_WRITABLE_RECORD_KINDS,
   isRuleAsset,
   type LedgerRecord,
   MindObject,
@@ -20,13 +21,7 @@ import {
  * Wall `rule` and `thing` are strictly excluded (`S2`): adding an object link to a wall
  * rule narrows it into an object-scoped rule, and `thing` anchors are themselves objects/things.
  */
-export const UNFILED_RECORD_KINDS = [
-  "decision",
-  "finding",
-  "claim",
-  "proposal",
-  "verdict",
-] as const;
+export const UNFILED_RECORD_KINDS = EVERYDAY_WRITABLE_RECORD_KINDS;
 
 export const UNFILED_RECORD_KINDS_SET = new Set<string>(UNFILED_RECORD_KINDS);
 
@@ -174,7 +169,7 @@ export function isUnfiledSearchHit(
     if (item.aboutExplicitNone === true) return false;
     return true;
   }
-  if (item.status === "retracted") return false;
+  if (item.status === "retracted" || item.status === "archived") return false;
   if (item.sourceRefs && item.sourceRefs.length > 0) return false;
   return true;
 }

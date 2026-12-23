@@ -153,6 +153,7 @@ describe("v0.8.10 P0 — Active objects must never emit inactive badges & fast-p
       viewerRealmId: opsRealm.id,
       realmId: opsRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Production rollout protocol for api-gateway",
       payload: {
         body: "Always deploy api-gateway through Cloud Build manual trigger.",

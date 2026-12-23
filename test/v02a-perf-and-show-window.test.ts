@@ -114,6 +114,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Root direct decision",
       objectIds: [objInRoot.id],
     });
@@ -167,6 +168,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
         actor: humanAlice,
         viewerRealmId: targetR,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `Filler rec ${i}`,
         objectIds: i % 10 === 0 ? [objInRoot.id] : [],
       });
@@ -344,6 +346,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "机密令牌测试词",
       payload: { body: "CANARY_V6_REDACT_998877 机密令牌测试词 必须彻底清除" },
     });
@@ -415,6 +418,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "旧版路由方案 ALPHA_OLD_ROUTE",
       payload: { body: "旧版路由采用静态轮询策略" },
       occurredAt: "2026-10-01T00:00:00.000Z",
@@ -423,19 +427,27 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "新版路由方案 BETA_NEW_ROUTE",
       payload: { body: "新版路由采用动态权重策略" },
       supersedesId: v1.id,
       occurredAt: "2026-11-01T00:00:00.000Z",
     });
 
-    // updateFtsStatus MUST hide v1 when history=false and STILL match v1 when history=true!
+    // updateFtsStatus excludes v1 from active matches (evidenceState="none", strongCount=0)
+    // and v0.10.0 auto-appends superseded v1 only as a clearly marked weak historical fallback,
+    // while history=true returns v1 as a strong match!
     const defaultHit = await engine.sea.search({
       actor: agentWorker,
       viewerRealmId: rootRealm.id,
       query: "ALPHA_OLD_ROUTE",
     });
-    expect(defaultHit.items).toHaveLength(0);
+    expect(defaultHit.evidenceState).toBe("none");
+    expect(defaultHit.strongCount).toBe(0);
+    expect(defaultHit.fallbackHistoricalCount).toBe(1);
+    expect(defaultHit.items.map((i) => i.id)).toEqual([v1.id]);
+    expect(defaultHit.items[0]!.status).toBe("superseded");
+    expect(defaultHit.items[0]!.strength).toBe("weak");
 
     const historyHit = await engine.sea.search({
       actor: agentWorker,
@@ -443,7 +455,9 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       query: "ALPHA_OLD_ROUTE",
       history: true,
     });
+    expect(historyHit.evidenceState).toBe("strong");
     expect(historyHit.items.map((i) => i.id)).toEqual([v1.id]);
+    expect(historyHit.items[0]!.strength).toBe("strong");
     expect(historyHit.items[0]!.currentHeadId).toBe(v2.id);
 
     // settle() distillation populates org_id, kind=layer, occurred_at=created_at
@@ -507,6 +521,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "生产部署规范",
       payload: { body: "先灰度再全量发布" },
     });
@@ -514,6 +529,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "绝密凭据",
       payload: { body: "SECRET_SHOULD_SKIP_V6" },
       sensitivity: "secret",
@@ -564,7 +580,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     engines.push(upgraded);
 
     expect(upgraded.db.listSchemaMigrations().map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ]);
     const internalRaw = (upgraded.db as unknown as { rawDb: DatabaseSync }).rawDb;
     const bt = internalRaw.prepare("PRAGMA busy_timeout").get() as {
@@ -638,12 +654,14 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "发布平台上线",
     });
     const hangulDoc = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "배포서버 점검 완료",
     });
     const mixedDoc = await engine.ledger.appendRecord({
@@ -727,6 +745,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: childRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "SCOPE_ISOLATION_TOKEN child decision",
     });
     const childSea = await engine.ledger.captureSeabed({
@@ -743,16 +762,29 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
     });
     await engine.sea.syncEmbeddings();
 
+    // v0.10.0: default search discovers active (non-archived) descendant seabed;
+    // explicit includeDescendantSeabed: false still excludes childSea cleanly.
     const treeSearch = await engine.sea.search({
       actor: agentWorker,
       viewerRealmId: rootRealm.id,
       query: "SCOPE_ISOLATION_TOKEN",
     });
     expect(new Set(treeSearch.items.map((i) => i.id))).toEqual(
+      new Set([childRec.id, rootSea.id, childSea.id]),
+    );
+    expect(treeSearch.totalMatched).toBe(3);
+
+    const treeSearchNoDive = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "SCOPE_ISOLATION_TOKEN",
+      includeDescendantSeabed: false,
+    });
+    expect(new Set(treeSearchNoDive.items.map((i) => i.id))).toEqual(
       new Set([childRec.id, rootSea.id]),
     );
-    expect(treeSearch.items.some((i) => i.id === childSea.id)).toBe(false);
-    expect(treeSearch.totalMatched).toBe(2);
+    expect(treeSearchNoDive.items.some((i) => i.id === childSea.id)).toBe(false);
+    expect(treeSearchNoDive.totalMatched).toBe(2);
 
     // B) --about matching an object with 0 entries short-circuits BEFORE both FTS and vector
     engine.objects.createObject({
@@ -791,10 +823,20 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       query: "SCOPE_ISOLATION_TOKEN",
       kind: "message",
     });
-    expect(onlyMessages.items.map((i) => i.id)).toEqual([rootSea.id]);
+    expect(new Set(onlyMessages.items.map((i) => i.id))).toEqual(
+      new Set([rootSea.id, childSea.id]),
+    );
     expect(onlyMessages.items.every((i) => i.sourceType === "seabed")).toBe(
       true,
     );
+    const onlyRootMessages = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "SCOPE_ISOLATION_TOKEN",
+      kind: "message",
+      includeDescendantSeabed: false,
+    });
+    expect(onlyRootMessages.items.map((i) => i.id)).toEqual([rootSea.id]);
 
     const onlyDecisions = await engine.sea.search({
       actor: agentWorker,
@@ -876,6 +918,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Giant Superseded V1",
       payload: {
         body: "OLD_V1_BODY ".repeat(4000),
@@ -886,6 +929,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Giant Active Decision",
       supersedesId: bigRecV1.id,
       payload: {
@@ -1324,6 +1368,7 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: child.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "ISOTOK child decision",
     });
     const rSea = await engine.ledger.captureSeabed({
@@ -1345,12 +1390,14 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "ISOTOK superseded v1",
     });
     const headRec = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "ISOTOK head v2",
       supersedesId: oldRec.id,
     });
@@ -1411,11 +1458,21 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       ),
     ).toEqual(new Set([cRec.id, headRec.id]));
 
-    // Engine level above per-bucket cap: descendant seabed must NOT inflate totalMatched
+    // Engine level above per-bucket cap: default search discovers active descendant seabed,
+    // while explicit includeDescendantSeabed: false strictly excludes descendant seabed from totalMatched.
+    const resDefault = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: rootRealm.id,
+      query: "ISOTOK",
+      limit: 10,
+    });
+    expect(resDefault.totalMatched).toBe(153);
+
     const res = await engine.sea.search({
       actor: agentWorker,
       viewerRealmId: rootRealm.id,
       query: "ISOTOK",
+      includeDescendantSeabed: false,
       limit: 10,
     });
     expect(res.totalMatched).toBe(3);

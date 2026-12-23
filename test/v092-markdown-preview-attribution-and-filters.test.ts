@@ -608,7 +608,7 @@ afterEach(async () => {
 
 describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unified Kind Filters, CJK Compound Ranking & Scrollbar Stability", () => {
   it("Gate 1: Hard budgets (Schema v18, MCP 7 tools <= 6000 & stdio/HTTP deep equality, TOP_LEVEL_HELP <= 30), historical docs & OSS hygiene", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     // 1a. Historical CHANGELOG, READMEs, THREAT_MODEL, ARCHITECTURE
@@ -704,9 +704,9 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all();
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
     } finally {
       dbCheck.close();
@@ -1510,7 +1510,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
         // orthogonal vector for everything else.
         if (
           text.includes("Vector semantic beacon") ||
-          text.includes("nebula-vector-only-query")
+          text.includes("nebula cosmic pulse query")
         ) {
           return new Float32Array([1, 0, 0, 0]);
         }
@@ -1762,7 +1762,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
     const vecSearch = await engine.sea.search({
       actor: agentBot,
       viewerRealmId: alphaRealm.id,
-      query: "nebula-vector-only-query",
+      query: "nebula cosmic pulse query",
       limit: 10,
     });
     const vecHit = vecSearch.items.find((i) => i.id === recVectorOnly);
@@ -1995,6 +1995,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
         viewerRealmId: realm.id,
         targetRealmId: realm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `Page2 decision #${i + 1}`,
         payload: { body: `filterlabtoken decision body ${i + 1}` },
         objectIds: [obj.id],
@@ -2527,6 +2528,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
       viewerRealmId: opsRealm.id,
       targetRealmId: opsRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "2026-12-01 历史环境迁移方案",
       payload: {
         body: "早期调研阶段附带草稿文件 `双站规范-草案.md`，后续流程待定。",
@@ -2538,6 +2540,7 @@ describe("v0.9.2 — Bounded .md Preview, Lexical Attachment Attribution, Unifie
       viewerRealmId: opsRealm.id,
       targetRealmId: opsRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "2026-12-09 Northstar 双站发布规范与长期治理方案 v1（定稿确认版）",
       payload: {
         body: "确定多环境统一发布门禁、双站发布规范细则、回滚标准与长期治理责任分工。",

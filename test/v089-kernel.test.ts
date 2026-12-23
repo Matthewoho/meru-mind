@@ -135,7 +135,7 @@ afterEach(async () => {
 
 describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy & orgAdmin Link Channel", () => {
   it("1. Schema v17 migration from v16 copy + hard budgets", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
     // Create fresh DB with an existing record & token
@@ -188,7 +188,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v18-from-v16-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v19-from-v16-") && f.endsWith(".sqlite"));
     expect(backups).toHaveLength(1);
 
     // Verify all 3 columns exist, default to 0, 31 tables, 37 indexes, 0 sqlite_stat%
@@ -232,9 +232,9 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
         require_about: number;
       };
 
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
       expect(recCols).toContain("about_explicit_none");
       expect(tokCols).toContain("strict_about");
@@ -824,6 +824,7 @@ describe("v0.8.9 Slice 1 — Schema v17, Unfiled Three-State, Token About Policy
       viewerRealmId: teamA.id,
       targetRealmId: teamA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Explicit none native mentioning Payments Core",
       payload: { body: "Payments Core mentioned only tangentially" },
       aboutExplicitNone: true,

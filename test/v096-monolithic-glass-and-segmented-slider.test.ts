@@ -1861,7 +1861,7 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
   });
 
   it("5. Enforces hard budgets (Schema v18, TOP_LEVEL_HELP <= 30), CI drift gate order, ui-shell sync & OSS hygiene", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
     // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
@@ -2162,19 +2162,22 @@ describe("v0.9.6 — Monolithic Obsidian Liquid Glass Modals & Universal Segment
     vm.runInNewContext(`${composerBlock}\nglobalThis.__kindSwitcher = kindSwitcher;`, compCtx);
     const kSw = compCtx.__kindSwitcher as FakeEl;
     const kBtns = kSw.querySelectorAll("button.kind-switcher-btn");
-    expect(kBtns.length).toBe(3);
-    expect(kBtns.map((b) => b.tabIndex)).toEqual([0, -1, -1]);
+    expect(kBtns.length).toBe(4);
+    expect(kBtns.map((b) => b.tabIndex)).toEqual([0, -1, -1, -1]);
     kBtns[0]!.dispatchEvent({ type: "keydown", key: "End", preventDefault: () => {} });
     expect(compState.writeKind).toBe("proposal");
-    expect(kBtns.map((b) => b.tabIndex)).toEqual([-1, -1, 0]);
-    expect(compFocused).toBe(kBtns[2]);
-    kBtns[2]!.dispatchEvent({ type: "keydown", key: "Home", preventDefault: () => {} });
+    expect(kBtns.map((b) => b.tabIndex)).toEqual([-1, -1, -1, 0]);
+    expect(compFocused).toBe(kBtns[3]);
+    kBtns[3]!.dispatchEvent({ type: "keydown", key: "Home", preventDefault: () => {} });
     expect(compState.writeKind).toBe("finding");
-    expect(kBtns.map((b) => b.tabIndex)).toEqual([0, -1, -1]);
+    expect(kBtns.map((b) => b.tabIndex)).toEqual([0, -1, -1, -1]);
     expect(compFocused).toBe(kBtns[0]);
     kBtns[1]!.dispatchEvent({ type: "click" });
     expect(compState.writeKind).toBe("decision");
-    expect(kBtns.map((b) => b.tabIndex)).toEqual([-1, 0, -1]);
+    expect(kBtns.map((b) => b.tabIndex)).toEqual([-1, 0, -1, -1]);
+    kBtns[2]!.dispatchEvent({ type: "click" });
+    expect(compState.writeKind).toBe("receipt");
+    expect(kBtns.map((b) => b.tabIndex)).toEqual([-1, -1, 0, -1]);
     expect(kSw.dataset.segContext).toBe("composer:write:/demo");
 
     // Proposal-resolution Composer segContext includes proposal ID and target realm (zero cross-realm replay)

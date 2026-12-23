@@ -173,6 +173,7 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
       actor: humanLead,
       viewerRealmId: engRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Gateway enforces TLS 1.3",
       payload: { body: "Mandatory TLS 1.3 on edge listeners." },
       objectIds: [gwObj.id],
@@ -652,6 +653,7 @@ describe("v0.8.5 Wave 1 Kernel (C1-C3)", () => {
       actor: humanLead,
       viewerRealmId: opsRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Structured decision without body field",
       payload: {
         contentSha256: "deadbeef1234567890",

@@ -12,6 +12,7 @@ import {
 } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
+  ALL_RECORD_KINDS_SET,
   isRuleAsset,
   MindError,
   type AccessScope,
@@ -52,7 +53,10 @@ import {
   computeRecordContentSha256,
   computeSeabedContentSha256,
 } from "./content-hash.js";
-import type { LedgerEngine } from "./ledger.js";
+import {
+  INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN,
+  type LedgerEngine,
+} from "./ledger.js";
 import {
   normalizeResourceTag,
   OPAQUE_ENTRY_NOT_FOUND,
@@ -142,15 +146,7 @@ const ALLOWED_IDEMPOTENCY_PREFIXES = new Set<string>([
   "import-batch",
 ]);
 
-const VALID_RECORD_KINDS = new Set<string>([
-  "thing",
-  "claim",
-  "proposal",
-  "verdict",
-  "finding",
-  "decision",
-  "rule",
-]);
+const VALID_RECORD_KINDS = ALL_RECORD_KINDS_SET;
 
 const VALID_SEABED_KINDS = new Set<string>([
   "message",
@@ -3671,7 +3667,7 @@ export class ImporterEngine {
             ? null
             : rawPreExistingKey;
 
-          const rec = this.ledger.appendRecordSync({
+          const appendParams = {
             actor,
             viewerRealmId: viewerRealm.id,
             targetRealmId: effectiveRealmId,
@@ -3694,7 +3690,13 @@ export class ImporterEngine {
             sensitivity,
             idempotencyKey: effectiveIdempotencyKey,
             writeScope,
-          });
+          };
+          const rec =
+            effectiveKind === "decision"
+              ? this.ledger[INTERNAL_LEGACY_IMPORT_ALLOW_NULL_APPLIES_WHEN](
+                  appendParams,
+                )
+              : this.ledger.appendRecordSync(appendParams);
 
           sourceKeyToEntryId.set(sourceRef, rec.id);
           if (item.sourceId) {

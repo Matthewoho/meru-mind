@@ -254,7 +254,7 @@ function extractBlock(source: string, anchor: string): string {
 
 describe("v0.9.5 Slice 2b — Studio Governance Inventory Bar, Dual Tabs, kindMeta Hardening & v0.9.5 Release Parity", () => {
   it("1. Enforces v0.9.5 release parity, UI asset sync, OSS hygiene, zero emojis, SmoothSlots boundary & CSS contracts", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
     // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 

@@ -462,8 +462,8 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
     },
     async (args) => {
       try {
-        const includeDescendantSeabed = Boolean(args.include_descendant_seabed);
-        const ctx = resolveCallContext(includeDescendantSeabed);
+        const includeDescendantSeabed = args.include_descendant_seabed;
+        const ctx = resolveCallContext(includeDescendantSeabed ?? true);
         return okResult(
           await engine.sea.search({
             actor: boundActor,
@@ -616,6 +616,8 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
               kind: args.kind,
               sensitivity: args.sensitivity,
               supersedes: args.supersedes,
+              retires: args.retires,
+              appliesWhen: args.applies_when,
               because: args.because,
               occurredAt: args.occurred_at,
               idempotencyKey: args.idempotency_key?.trim() || undefined,
@@ -673,6 +675,8 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
               : null,
           aboutExplicitNone,
           supersedes: args.supersedes,
+          retires: args.retires,
+          appliesWhen: args.applies_when,
           because: args.because,
           occurredAt: args.occurred_at,
           originSessionId,
@@ -680,6 +684,10 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           explicitIdempotencyKey: args.idempotency_key,
           allowRedactedReingest: false,
         });
+        const retiredIds =
+          args.retires && args.retires.length > 0
+            ? engine.db.listRecordIdsRetiredBy(boundOrgId, rec.id)
+            : [];
         const echo = await buildWriteEcho({
           db: engine.db,
           sea: engine.sea,
@@ -690,6 +698,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           scope: writeScope,
           newRecord: rec,
           about: aboutRes.effectiveAbout,
+          retiredIds,
         });
         const projectedRec = sanitizePublicOriginSession(rec);
         return okResult({
@@ -702,6 +711,10 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             : {}),
           ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
           ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
+          ...(echo.openProposalsOnObject
+            ? { openProposalsOnObject: echo.openProposalsOnObject }
+            : {}),
+          ...(retiredIds.length > 0 ? { retiredIds } : {}),
           ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
           ...(echo.applicableGuidance
             ? { applicableGuidance: echo.applicableGuidance }

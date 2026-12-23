@@ -141,6 +141,7 @@ describe("v0.5.3 The Realm Method, Tree-Mode Security Fixes, Import Routing & Do
     const engAncestorRec = await rootSurf.write({
       in: "/eng",
       kind: "decision",
+      appliesWhen: "When governing /eng ancestor decisions",
       title: "Engineering ancestor decision",
       body: "Owned by /eng, read-only to /eng/billing.",
     });

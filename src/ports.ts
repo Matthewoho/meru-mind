@@ -2,6 +2,7 @@ import type { WorkBindingRecord } from "./work/provider.js";
 import type {
   ActorRecord,
   ActorRole,
+  ArchiveSeabedEntriesResult,
   AttachmentChannel,
   AttachmentPreviewMode,
   AttachmentPromoteInput,
@@ -34,6 +35,8 @@ import type {
   Realm,
   RealmMount,
   RecordKind,
+  RecordRestoreVerificationInput,
+  RecordRestoreVerificationResult,
   RedactedBlocklistEntry,
   ResourceTag,
   ResourceTagSummary,
@@ -65,6 +68,8 @@ export interface UnifiedFtsSearchParams {
   ledgerRealmIds: string[];
   seabedRealmIds: string[];
   includeSuperseded: boolean;
+  /** When true, restrict strictly to historical/archived statuses (`superseded`, `retired`, `archived`). */
+  historicalOnly?: boolean;
   recordKinds?: RecordKind[];
   seabedKinds?: SeabedKind[];
   since?: string;
@@ -72,6 +77,24 @@ export interface UnifiedFtsSearchParams {
   dateWindows?: DateWindowSpec[];
   allowedEntryIds?: string[];
   perBucketLimit: number;
+}
+
+export interface VisibleTermStatsParams {
+  orgId?: string;
+  ledgerRealmIds: string[];
+  seabedRealmIds: string[];
+  includeSuperseded: boolean;
+  terms: Array<{ key: string; ftsExpr: string }>;
+  recordKinds?: RecordKind[];
+  seabedKinds?: SeabedKind[];
+  since?: string;
+  until?: string;
+  allowedEntryIds?: string[];
+}
+
+export interface VisibleTermStatsResult {
+  totalDocs: number;
+  termDf: Map<string, number>;
 }
 
 export interface UnifiedFtsSearchResult {
@@ -117,6 +140,8 @@ export interface DateWindowQueryParams {
   ledgerRealmIds: string[];
   seabedRealmIds: string[];
   includeSuperseded: boolean;
+  /** When true, restrict strictly to historical/archived statuses (`superseded`, `retired`, `archived`). */
+  historicalOnly?: boolean;
   recordKinds?: RecordKind[];
   seabedKinds?: SeabedKind[];
   since?: string;
@@ -156,6 +181,33 @@ export interface PendingVectorItem {
   status: string;
   text: string;
   queuedAt?: string;
+  attempts?: number;
+  retryAfter?: string | null;
+  lastError?: string | null;
+  /** Monotonic SQLite `vec_pending.rowid` snapshot used for same-ms CAS completion checks. */
+  pendingRowid?: number;
+}
+
+export interface VisibleVectorStats {
+  eligible: number;
+  indexed: number;
+  pending: number;
+}
+
+export interface ArchiveSeabedEntriesDbParams {
+  orgId: string;
+  action: "archive" | "unarchive";
+  ids?: string[];
+  sourceRefPrefix?: string;
+  sourceRefPattern?: string;
+  kind?: SeabedKind;
+  realmId?: string;
+  createdBefore?: string;
+  occurredBefore?: string;
+  reason: string;
+  dryRun: boolean;
+  actorId: string;
+  nowIso?: string;
 }
 
 /**
@@ -221,6 +273,28 @@ export interface DbPort {
   listSchemaMigrations(): SchemaMigrationRecord[];
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
+  getMetaJson<T = unknown>(key: string): T | null;
+  setMetaJson(key: string, value: unknown): void;
+  getReclassifyBatchReceipt<T = unknown>(manifestHash: string): T | null;
+  findReclassifyBatchReceiptByHash<T = unknown>(manifestHash: string): T | null;
+  saveReclassifyBatchReceipt(manifestHash: string, receipt: unknown): void;
+  scrubReclassifyBatchReceiptsForRecord(recordId: string): number;
+  recordRestoreVerification(
+    input: RecordRestoreVerificationInput,
+  ): RecordRestoreVerificationResult;
+  getRetrievalRev(): number;
+  bumpRetrievalRev(): void;
+  bumpEntryLexicalRev(
+    entryId: string,
+    realmId?: string,
+    sourceType?: "record" | "seabed" | "distillation",
+  ): void;
+  getScopedRetrievalFingerprint(params: {
+    orgId: string;
+    ledgerRealmIds: readonly string[];
+    seabedRealmIds: readonly string[];
+    includeVectors: boolean;
+  }): string;
   getTopologyVersion(): number;
   getVisibleTopologyVersion(params: {
     orgId: string;
@@ -229,7 +303,7 @@ export interface DbPort {
     driveRealmIds: string[];
   }): number;
   bumpTopologyVersion(orgId?: string): number;
-  vacuumInto(destPath: string): void;
+  vacuumInto(destPath: string, opts?: { noOverwrite?: boolean }): void;
   onChangeCommitted(listener: (events: ChangeCommittedEvent[]) => void): () => void;
 
   // Organizations & Realms
@@ -263,12 +337,16 @@ export interface DbPort {
     topicId?: string;
     since?: string;
     until?: string;
+    includeArchived?: boolean;
     /** Defaults to ["secret"] so secret entries are excluded from all list/timeline paths */
     excludeSensitivities?: Sensitivity[];
     /** Pass `null` to fetch all matching rows in a single snapshot-consistent SQL query (no LIMIT/OFFSET drift or redundant COUNT). */
     limit?: number | null;
     offset?: number;
   }): { items: SeabedEntry[]; total: number };
+  archiveSeabedEntries(
+    params: ArchiveSeabedEntriesDbParams,
+  ): ArchiveSeabedEntriesResult;
   listAllSeabedEntries(): SeabedEntry[];
   listSeabedEntriesBatch(afterId: string, limit: number): SeabedEntry[];
 
@@ -277,6 +355,20 @@ export interface DbPort {
   setRecordAboutExplicitNone(id: string, value: boolean): boolean;
   /** Atomic CAS supersede: returns true iff the target row was active and unsuperseded (changes === 1). */
   markRecordSuperseded(oldId: string, newId: string, orgId?: string): boolean;
+  /** Atomic CAS retire: returns true iff the target row was active, unsuperseded, and unretired (changes === 1). */
+  markRecordRetired(oldId: string, retiredById: string, orgId?: string): boolean;
+  /** Returns sorted record IDs retired by `retiredById` in `orgId`. */
+  listRecordIdsRetiredBy(orgId: string, retiredById: string): string[];
+  /** Returns sorted record IDs retired by `retirerId` (optionally filtered to `orgId`). */
+  listRetiredRecordIdsByRetirer(retirerId: string, orgId?: string): string[];
+  /** Atomic CAS reclassify of a non-retracted record's `kind` (and optional `applies_when`) across `records` and `fts_docs`. */
+  reclassifyRecordKind(params: {
+    id: string;
+    orgId: string;
+    expectedKind: RecordKind;
+    targetKind: RecordKind;
+    appliesWhen?: string | null;
+  }): boolean;
   getRecord(id: string): LedgerRecord | null;
   getRecordsByIds(ids: string[]): LedgerRecord[];
   findActiveRecordBySourceRef(
@@ -423,6 +515,35 @@ export interface DbPort {
     includeSuperseded?: boolean;
     excludeSensitivities?: Sensitivity[];
   }): Record<string, number>;
+  countRecentReceipts(filter: {
+    realmIds: string[];
+    sinceIso: string;
+    untilIso?: string;
+    excludeSensitivities?: Sensitivity[];
+  }): number;
+  countActiveReferencingRecordsByTargetIds(params: {
+    orgId: string;
+    targetIds: string[];
+    ledgerRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): Map<string, number>;
+  countActiveRecordsMissingFts(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): number;
+  listVisibleEntryBlobsMissingBodyText(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): EntryAttachmentRecord[];
+  countMissingAttachmentBodyTexts(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    excludeSensitivities?: Sensitivity[];
+  }): number;
   countActiveRecordsByRealm(filter: {
     realmIds: string[];
     excludeSensitivities?: Sensitivity[];
@@ -892,6 +1013,9 @@ export interface DbPort {
     includeSuperseded: boolean;
   }): number;
   searchFtsUnified(params: UnifiedFtsSearchParams): UnifiedFtsSearchResult;
+  computeVisibleTermStats(
+    params: VisibleTermStatsParams,
+  ): VisibleTermStatsResult;
   searchFtsRecent(params: FtsRecentSearchParams): FtsRecentSearchResult;
   matchFtsTexts?(
     ftsExpression: string,
@@ -904,26 +1028,104 @@ export interface DbPort {
   listEntriesByDateWindow(params: DateWindowQueryParams): DateWindowQueryResult;
   clearFtsIndex(): void;
 
-  // Rebuildable sqlite-vec index
+  // Rebuildable sqlite-vec BLOB embedding index (`vec_embeddings` + `vec_pending`)
   upsertVectorItem(item: {
     itemId: string;
     sourceType: "record" | "seabed" | "distillation";
     realmId: string;
     status: string;
     embedding: Float32Array;
-  }): void;
+    chunkNo?: number;
+    model?: string;
+    contentSha256?: string;
+    replaceExistingChunks?: boolean;
+    indexedAt?: string;
+    expectedPendingRowid?: number;
+    keepPending?: boolean;
+  }): boolean;
+  completePendingVector(item: {
+    itemId: string;
+    sourceType: "record" | "seabed" | "distillation";
+    realmId: string;
+    status: string;
+    embeddings: Float32Array[];
+    model?: string;
+    contentSha256?: string;
+    indexedAt?: string;
+    expectedPendingRowid: number;
+  }): boolean;
+  hasMatchingVectorChunks(params: {
+    itemId: string;
+    model: string;
+    dims: number;
+    contentSha256: string;
+    chunkCount: number;
+  }): boolean;
   markVectorPending(item: PendingVectorItem): void;
   getPendingVector(itemId: string): PendingVectorItem | null;
-  deletePendingVector(itemId: string): void;
-  countPendingVectors(): number;
+  deletePendingVector(itemId: string, expectedPendingRowid?: number): void;
+  recordPendingVectorFailure(params: {
+    itemId: string;
+    lastError: string;
+    retryAfter?: string | null;
+    incrementAttempts?: boolean;
+  }): { attempts: number; retryAfter: string | null } | null;
+  resetTerminalVecPending(maxAttempts?: number): number;
+  getPendingVectorQueueSummary(params?: {
+    nowIso?: string;
+    maxAttempts?: number;
+  }): {
+    remaining: number;
+    retryableRemaining: number;
+    terminalFailed: number;
+    nextRetryAt: string | null;
+  };
+  enqueueMissingVectorsForModel(
+    model: string,
+    expectedDimensions?: number,
+    nowIso?: string,
+  ): number;
+  countPendingVectors(options?: {
+    readyBeforeIso?: string;
+    maxAttempts?: number;
+  }): number;
+  countVisibleVectorStats(params: {
+    orgId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    model?: string;
+    dimensions?: number;
+    includeHistorical?: boolean;
+  }): VisibleVectorStats;
+  getVectorCoverageStats(params: {
+    orgId?: string;
+    visibleRealmIds: string[];
+    visibleSeabedRealmIds: string[];
+    model?: string;
+    dimensions?: number;
+    includeHistorical?: boolean;
+  }): VisibleVectorStats;
   updateVectorStatus(itemId: string, status: string): void;
   deleteVectorItem(itemId: string): void;
-  listPendingVectors(limit?: number, offset?: number): PendingVectorItem[];
+  listPendingVectors(
+    limit?: number,
+    offset?: number,
+    options?: {
+      readyBeforeIso?: string;
+      maxAttempts?: number;
+    },
+  ): PendingVectorItem[];
   searchVectors(params: {
     embedding: Float32Array;
     realmIds: string[];
     sourceTypes?: Array<"record" | "seabed" | "distillation">;
     includeSuperseded: boolean;
+    recordKinds?: RecordKind[];
+    seabedKinds?: SeabedKind[];
+    allowedEntryIds?: string[];
+    since?: string;
+    until?: string;
+    model?: string;
     limit: number;
   }): VectorMatch[];
   clearVectorIndex(): void;
@@ -953,8 +1155,11 @@ export interface DbPort {
   ): EntryAttachmentRecord[];
   listEntryBlobsByEntryIds(
     entryIds: string[],
-    includeRedacted?: boolean,
+    includeRedactedOrOptions?:
+      | boolean
+      | { includeRedacted?: boolean; includeBodyText?: boolean },
   ): Map<string, EntryAttachmentRecord[]>;
+  listEntryBlobBodyTextSizesByEntryIds(entryIds: string[]): Map<string, number>;
   countActiveAttachmentsByEntryIds(
     orgId: string,
     entryIds: string[],
@@ -965,6 +1170,26 @@ export interface DbPort {
     redactedAt: string,
   ): EntryAttachmentRecord[];
   markEntryBlobPurged(attId: string, purgedAt: string): void;
+  listActiveEntryBlobsMissingBodyText(
+    afterId?: string,
+    limit?: number,
+  ): EntryAttachmentRecord[];
+  listEntryIdsWithActiveBlobsMissingBodyText(
+    afterEntryId?: string,
+    limit?: number,
+  ): string[];
+  listActiveEntryBlobsMissingBodyTextByEntryIds(
+    entryIds: string[],
+  ): Map<string, EntryAttachmentRecord[]>;
+  updateEntryBlobBodyText(attId: string, bodyText: string | null): boolean;
+  updateEntryBlobBodyTextVerified(params: {
+    blobId: string;
+    entryId: string;
+    expectedBytes: number;
+    expectedSha256: string;
+    bodyText: string;
+    requireBodyTextNull?: boolean;
+  }): boolean;
   countActiveEntryBlobs(): number;
   listUnpurgedRedactedEntryBlobs(
     limit?: number,
@@ -1080,6 +1305,11 @@ export interface AttachmentStoragePort {
   openReadStream?(key: string): NodeJS.ReadableStream;
 }
 
+export interface EmbedOptions {
+  purpose?: "query" | "document";
+  timeoutMs?: number;
+}
+
 /**
  * Pluggable embedding provider for sqlite-vec semantic recall.
  * When unconfigured or offline, returns null so writes/reads degrade gracefully to FTS5.
@@ -1087,6 +1317,12 @@ export interface AttachmentStoragePort {
 export interface EmbedderPort {
   readonly dimensions: number;
   readonly configured: boolean;
-  embed(text: string): Promise<Float32Array | null>;
-  embedBatch?(texts: string[]): Promise<Array<Float32Array | null>>;
+  readonly modelId?: string;
+  readonly queryPrefix?: string;
+  embed(text: string, opts?: EmbedOptions): Promise<Float32Array | null>;
+  embedBatch?(
+    texts: string[],
+    opts?: EmbedOptions,
+  ): Promise<Array<Float32Array | null>>;
+  isAvailable?(): boolean;
 }

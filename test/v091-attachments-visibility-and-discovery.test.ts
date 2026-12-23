@@ -242,7 +242,7 @@ afterEach(async () => {
 
 describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start Discoverability", () => {
   it("1. Hard budgets (Schema v18, TOP_LEVEL_HELP <= 30), historical docs & full MCP tools/list deep equality", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     // 1a. Historical CHANGELOG, READMEs, THREAT_MODEL, ARCHITECTURE
@@ -329,9 +329,9 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all();
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
     } finally {
       dbCheck.close();
@@ -411,12 +411,14 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     ).sort();
     expect(writePropKeys).toEqual([
       "about",
+      "applies_when",
       "because",
       "body",
       "idempotency_key",
       "in",
       "kind",
       "occurred_at",
+      "retires",
       "sensitivity",
       "supersedes",
       "title",
@@ -505,6 +507,8 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
           "/",
           "--kind",
           "decision",
+          "--when",
+          "When verifying cold-start attachment discovery round-trip",
           "--title",
           `Cold-start attachment discovery (${label})`,
           "--body",
@@ -742,6 +746,9 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
         body: JSON.stringify({
           in: opts.inRealm,
           kind: opts.kind,
+          ...(opts.kind === "decision"
+            ? { appliesWhen: `When evaluating ${opts.inRealm} payment attachment policy` }
+            : {}),
           title: opts.title,
           body: opts.body,
           about: opts.about ?? ["service:payments-api"],

@@ -199,6 +199,7 @@ export interface SeabedEntry {
   redactedAt: string | null;
   redactedBy: string | null;
   redactedReason: string | null;
+  archivedAt: string | null;
   createdAt: string;
 }
 
@@ -208,12 +209,36 @@ export type RecordKind =
   | "proposal"
   | "verdict"
   | "finding"
+  | "receipt"
   | "decision"
   | "rule";
 
-export type RecordStatus = "active" | "superseded" | "retracted";
+export type RecordStatus = "active" | "superseded" | "retired" | "retracted";
 
 export type BehaviorClass = "rule" | "conclusion" | "raw";
+
+export {
+  RECORD_STATUS_META,
+  RECORD_KIND_META,
+  ALL_RECORD_KINDS,
+  ALL_RECORD_KINDS_SET,
+  NON_RULE_RECORD_KINDS,
+  NON_RULE_RECORD_KINDS_SET,
+  EVERYDAY_WRITABLE_RECORD_KINDS,
+  EVERYDAY_WRITABLE_RECORD_KINDS_SET,
+  BRIEF_RECENT_CONCLUSION_KINDS,
+  ALL_RECORD_STATUSES,
+  ALL_RECORD_STATUSES_SET,
+  HISTORY_VISIBLE_RECORD_STATUSES,
+  REVERSE_REF_ACTIVE_RECORD_STATUSES,
+  REVERSE_REF_HISTORY_RECORD_STATUSES,
+  isValidRecordKind,
+  isValidRecordStatus,
+  getRecordStatusMeta,
+  getRecordKindMeta,
+  type RecordStatusMeta,
+  type RecordKindMeta,
+} from "./record-semantics.js";
 
 import type {
   HiddenRuleContentCode,
@@ -373,6 +398,10 @@ export interface LedgerRecord {
   supersedesId: string | null;
   supersedesIds: string[];
   supersededById: string | null;
+  /** Optional explicit applicability condition (`--when`); omitted when null. */
+  appliesWhen?: string | null;
+  /** Optional record ID that retired this record without replacing it; omitted when null. */
+  retiredById?: string | null;
   authorId: string;
   authorKind: ActorKind;
   authorFamily: string | null;
@@ -400,14 +429,15 @@ export type RefStatus =
   | {
       id: string;
       targetType: "record";
-      status: "superseded" | "retracted" | "redacted";
+      status: "superseded" | "retired" | "retracted" | "redacted" | "missing";
       currentHeadId: string | null;
+      retiredById?: string | null;
       orphanSuperseded?: true;
     }
   | {
       id: string;
       targetType: "seabed";
-      status: "redacted";
+      status: "redacted" | "archived";
     };
 
 /** Compact summary of a visible ledger record citing a target entry. */
@@ -416,7 +446,7 @@ export interface ReferencingRecord {
   kind: RecordKind;
   extKind?: string;
   title: string;
-  status: "active" | "superseded";
+  status: "active" | "superseded" | "retired";
   realmPath: string;
   occurredAt: string | null;
 }
@@ -614,6 +644,11 @@ export interface BriefOutput {
     inheritedDecisionsCount?: number;
     /** Recent findings in the target realm (L1 clean signal, excluding bulk claims) */
     recentFindings?: BriefSection<BriefLedgerRecord>;
+    /** Compact 7-day + total active receipt count summary for the target realm (never crowds decisions/findings). */
+    recentReceiptsSummary?: {
+      count7d: number;
+      totalCount: number;
+    };
   };
   middleMind: {
     realmCard: Distillation | null;
@@ -663,6 +698,8 @@ export interface BriefOutput {
   drilldownHint: string;
 }
 
+export type RecallRetrievalMode = "lexical" | "hybrid";
+
 export interface RecallQuery {
   viewerRealmId: string;
   actor: Actor;
@@ -675,6 +712,8 @@ export interface RecallQuery {
   realmIdsFilter?: string[];
   /** Optional narrowed entry IDs (e.g. search --about unified object) */
   allowedEntryIds?: string[];
+  /** Optional history-eligible entry IDs on the same visible --about scope for auto historical fallback */
+  historicalAllowedEntryIds?: string[];
   recordKinds?: RecordKind[];
   seabedKinds?: SeabedKind[];
   authorId?: string;
@@ -693,16 +732,32 @@ export interface RecallQuery {
   query?: string;
   /** Optional sort order: default "relevance" (frozen SEARCH_RANKING_SPEC) or "recent" (verified lexical recency). */
   sort?: SearchSort;
+  /** Optional retrieval mode override ("lexical" skips vector stage completely, e.g. write-echo). */
+  retrievalMode?: RecallRetrievalMode;
+  /** Optional Wave 6 ablation switch disabling bounded interior CJK bigram coherence damping (default: false). */
+  disableCoh?: boolean;
   limit?: number;
   offset?: number;
 }
 
-export type RecallItemStatus = "active" | "superseded" | "retracted" | "evidence";
+export type RecallItemStatus =
+  | "active"
+  | "superseded"
+  | "retired"
+  | "retracted"
+  | "evidence"
+  | "archived";
+
+export type RecallItemLayer = "conclusion" | "receipt" | "material";
+
+export type RecallItemStrength = "strong" | "weak";
+
+export type RecallEvidenceState = "strong" | "weak_only" | "none";
 
 export interface MatchedAttachmentHint {
   id: string;
   filename: string;
-  matchedIn: "filename" | "caption" | "both";
+  matchedIn: "filename" | "caption" | "both" | "body";
 }
 
 export interface RecallItem {
@@ -710,6 +765,10 @@ export interface RecallItem {
   behaviorClass?: BehaviorClass;
   /** @deprecated Will be removed in v0.3.0; prefer behaviorClass */
   sourceType: "record" | "seabed" | "distillation";
+  /** Layered retrieval classification: conclusion (non-receipt records/distillations), receipt, or material (seabed). */
+  layer?: RecallItemLayer;
+  /** Honest match strength classification: strong (tier >= 2) or weak (tier < 2 / historical fallback). */
+  strength?: RecallItemStrength;
   kind: string;
   extKind?: string | null;
   /** Server-authoritative rule classification when this hit is a rule asset; omitted for non-rules. */
@@ -761,6 +820,18 @@ export interface RecallResult {
   totalMatched: number;
   omittedCount: number;
   vectorUsed: boolean;
+  /** Honest evidence quality verdict computed strictly from the primary active search. */
+  evidenceState?: RecallEvidenceState;
+  /** Number of verified strong matches (coverageTier >= 2) in primary active search. */
+  strongCount?: number;
+  /** Number of verified weak matches (coverageTier < 2) in primary active search. */
+  weakCount?: number;
+  /** Number of weak matches filtered out by `--sort recent`; omitted when 0. */
+  filteredWeakCount?: number;
+  /** Query concepts / >=2-char CJK spans with df_vis === 0 across the caller's visible scope. */
+  absentTerms?: string[];
+  /** Number of historical/archived leads automatically appended when active search found 0 strong hits. */
+  fallbackHistoricalCount?: number;
   interpretedDates?: string[];
   /** True when the candidate scoring/FTS pool capped matching results before full traversal; omitted when uncapped. */
   resultsCapped?: boolean;
@@ -769,6 +840,16 @@ export interface RecallResult {
   /** Upper bound on total candidates including unverified entries beyond the scan cap when resultsCapped is true and an upper bound is known; omitted when uncapped or when vector Top-K capping leaves the upper bound unknown. */
   candidateBound?: number;
   message: string;
+}
+
+export interface BackfillAttachmentBodyTextsResult {
+  scanned: number;
+  updated: number;
+  skippedNonText: number;
+  skippedSecret: number;
+  skippedMissing: number;
+  skippedIntegrityMismatch: number;
+  reindexedEntries: number;
 }
 
 export interface SliceExportResult {
@@ -1006,6 +1087,9 @@ export interface SyncEmbeddingsResult {
   skipped: number;
   failed: number;
   remaining: number;
+  retryableRemaining: number;
+  terminalFailed: number;
+  nextRetryAt: string | null;
 }
 
 export interface WalCheckpointResult {
@@ -1205,6 +1289,25 @@ export interface EntryGovernanceActions {
   promoteDecisionToRule?: true;
 }
 
+export type VectorRetrievalState =
+  | "disabled"
+  | "unavailable"
+  | "partial"
+  | "ready"
+  | "model_mismatch";
+
+export interface WhoamiRetrievalInfo {
+  lexical: "fts5";
+  vector: {
+    state: VectorRetrievalState;
+    model: string | null;
+    dimensions: number;
+    eligible: number;
+    indexed: number;
+    pending: number;
+  };
+}
+
 export interface WhoamiResult {
   org: {
     id: string;
@@ -1243,6 +1346,7 @@ export interface WhoamiResult {
     raw: number;
     files: number;
   };
+  retrieval?: WhoamiRetrievalInfo;
   latestSeq: number;
   version: string;
   schemaVersion: number;
@@ -1385,6 +1489,7 @@ export interface CardStaleReason {
   kind:
     | "missing_basis"
     | "decision_superseded"
+    | "decision_retired"
     | "decision_removed"
     | "decision_added"
     | "rule_added"
@@ -1655,6 +1760,10 @@ export type CatResult =
       orphanSuperseded: boolean;
       /** Pure-fact lifecycle status for non-active visible cited entries (initial page only; omitted when empty or secret). */
       refStatuses?: RefStatus[];
+      /** Visible ledger records citing this record (initial page only; active by default, +superseded/+retired with --history; cap 20). */
+      referencedBy?: ReferencingRecord[];
+      /** Total count of permitted matching referencing records when > 0. */
+      referencedByTotal?: number;
       /** Pure scope-derived disclosure when descendant seabed is excluded by default on a dive-eligible realm (never inspects refs). */
       seabedScopeHint?: SeabedScopeHint;
     }
@@ -2050,7 +2159,7 @@ export interface ActorActivityItem {
   id: string;
   kind: string;
   extKind?: string;
-  status: "active" | "superseded" | "evidence";
+  status: "active" | "superseded" | "retired" | "evidence" | "archived";
   title: string;
   snippet: string;
   realmPath: string;
@@ -2098,6 +2207,8 @@ export interface EntryAttachmentRecord {
   bytes: number;
   sha256: string;
   companionText: string;
+  /** Internal extracted attachment body text (never exposed on redacted attachments). */
+  bodyText?: string | null;
   createdBy: string;
   createdAt: string;
   redactedAt: string | null;
@@ -2361,4 +2472,92 @@ export interface RejectRuleResult {
   replayed: boolean;
   closure: LedgerRecord;
   reviewSha?: string;
+}
+
+export interface ArchiveSeabedEntriesResult {
+  dryRun: boolean;
+  action: "archive" | "unarchive";
+  matchedCount: number;
+  changedCount: number;
+  sampleIds: string[];
+  reason: string;
+}
+
+export interface ReclassifyManifestItem {
+  id: string;
+  expectedKind: RecordKind;
+  expectedContentHash: string;
+  targetKind: RecordKind;
+  reason: string;
+  /** Optional atomic `applies_when` update (`undefined` = keep unchanged, `null` = clear, string = set). */
+  appliesWhen?: string | null;
+  /** Verified batch receipt hash emitted on undoManifest items to authorize restoring legacy conditionless decisions. */
+  undoBatchHash?: string;
+  redacted?: boolean;
+}
+
+export interface ReclassifyRecordChange {
+  id: string;
+  realmId: string;
+  fromKind: RecordKind;
+  toKind: RecordKind;
+  contentHash: string;
+  reason: string;
+  fromAppliesWhen?: string | null;
+  toAppliesWhen?: string | null;
+  redacted?: boolean;
+}
+
+export interface ReclassifyRecordsResult {
+  dryRun: boolean;
+  totalRequested: number;
+  changedCount: number;
+  changes: ReclassifyRecordChange[];
+  undoManifest: ReclassifyManifestItem[];
+  undoOutPath?: string;
+  invalidatedByRedaction?: boolean;
+  invalidatedAt?: string;
+}
+
+export interface ReclassifyBatchRedactionTombstone {
+  manifestHash: string;
+  invalidatedByRedaction: true;
+  invalidatedAt: string;
+}
+
+export interface MigrateV18OfflineOptions {
+  sourceHomeDir: string;
+  intoDir: string;
+  now?: Date;
+}
+
+export interface MigrateV18OfflineResult {
+  sourceHomeDir: string;
+  intoDir: string;
+  sourceSchemaVersion: number;
+  targetSchemaVersion: number;
+  hadLegacyVecItems: boolean;
+  copiedTables: number;
+  canonicalRowCounts: Record<string, number>;
+  copiedAssetDirs: string[];
+  copiedAssetFiles: number;
+  vecPendingCount: number;
+  migratedAt: string;
+}
+
+export interface RestoreVerificationRecord {
+  verifiedAt: string;
+  bundleId: string | null;
+  bundleSha256: string | null;
+}
+
+export interface RecordRestoreVerificationInput {
+  verifiedAt: string;
+  bundleId?: string | null;
+  bundleSha256?: string | null;
+}
+
+export interface RecordRestoreVerificationResult {
+  updated: boolean;
+  current: RestoreVerificationRecord;
 }

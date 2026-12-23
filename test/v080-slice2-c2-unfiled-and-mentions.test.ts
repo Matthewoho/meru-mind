@@ -791,6 +791,7 @@ describe("v0.8.0 Slice 2 C2: relative-visibility unfiled predicate, ls --unfiled
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "ZeroFTS Engine linked decision",
       payload: { body: "Linked directly to object." },
       objectIds: [obj.id],

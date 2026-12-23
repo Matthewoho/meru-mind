@@ -5,6 +5,7 @@ import type {
 import type {
   BoundRuleEcho,
   IgnoredDefaultAboutEntry,
+  OpenProposalsOnObjectEcho,
   RelatedActiveEcho,
   SuggestedObjectEcho,
   WriteAboutSource,
@@ -147,6 +148,8 @@ export interface SurfaceWriteInput {
   /** Optional strict mode (v0.8.2 C7): reject unresolved or ambiguous `--about` refs pre-routing with zero side effects */
   strictAbout?: boolean;
   supersedes?: string[];
+  retires?: string[];
+  appliesWhen?: string | null;
   because?: string[];
   occurredAt?: string | null;
   sensitivity?: Sensitivity;
@@ -172,6 +175,8 @@ export interface SurfaceWriteResult {
   ignoredDefaultAbout?: IgnoredDefaultAboutEntry[];
   relatedActive?: RelatedActiveEcho[];
   proposalHint?: string;
+  openProposalsOnObject?: OpenProposalsOnObjectEcho;
+  retiredIds?: string[];
   boundRules?: BoundRuleEcho[];
   applicableGuidance?: ApplicableGuidance;
   guidanceDigest?: string | null;

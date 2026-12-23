@@ -845,9 +845,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // Supersede kind mismatch: `finding` trying to supersede `decision` (CLI + HTTP + MCP)
     const dec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "ops-agent", kind: "agent" },
       viewerRealmId: ops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Freeze deploy window",
       payload: buildWriteRecordPayload("Hold deploys until 18:00."),
     });
@@ -885,7 +886,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(supCliErr.error).toBe("invalid_input");
     expect(supCliErr.try).toBe(
-      `meru-mind write --in /ops --kind decision --supersedes ${dec.id} --about none --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops --kind receipt --because ${dec.id} --about none --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops --kind decision --when "<when it applies>" --supersedes ${dec.id} --about none --title "<title>" --body "<body>"`,
     );
 
     const supMcp = await callMcpTool(srv.url, agentTok.token, "mind_write", {
@@ -899,7 +900,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(supMcp.isError).toBe(true);
     expect(supMcp.payload.error).toBe("invalid_input");
     expect(supMcp.payload.try).toBe(
-      `mind_write({ in: "/ops", kind: "decision", supersedes: ["${dec.id}"], about: ["none"], title: "<title>", body: "<body>" })`,
+      `Execution result/evidence -> mind_write({ in: "/ops", kind: "receipt", because: ["${dec.id}"], title: "<title>", body: "<body>", about: ["none"] }) | Change standing choice -> mind_write({ in: "/ops", kind: "decision", applies_when: "<when it applies>", supersedes: ["${dec.id}"], about: ["none"], title: "<title>", body: "<body>" })`,
     );
 
     // Superseding a `rule` with `finding`: CLI/HTTP strips `--as-human` on remote; MCP explains human-only rule add
@@ -1191,9 +1192,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // B. Subtree supersede retry preserves `--in /ops/alpha` and retrying with emitted args SUCCEEDS!
     const alphaDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "ops-subtree-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alpha decision",
       payload: buildWriteRecordPayload("Initial alpha decision."),
     });
@@ -1223,9 +1225,9 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(supAlphaJson.error).toBe("invalid_input");
     expect(supAlphaJson.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${alphaDec.id} --about none --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops/alpha --kind receipt --because ${alphaDec.id} --about none --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops/alpha --kind decision --when "<when it applies>" --supersedes ${alphaDec.id} --about none --title "<title>" --body "<body>"`,
     );
-    // Following the emitted `--in /ops/alpha --kind decision --supersedes <id>` succeeds!
+    // Following the emitted `--in /ops/alpha --kind decision --when ... --supersedes <id>` succeeds!
     const supAlphaRetry = await runCli(
       [
         "write",
@@ -1233,6 +1235,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When applying alpha updates",
         "--supersedes",
         alphaDec.id,
         "--title",
@@ -1387,9 +1391,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // A. `requireAbout` + `about: ["none"]` supersede retry works verbatim on BOTH remote CLI and HTTP MCP
     const decRequire = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "require-about-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alpha baseline decision",
       payload: buildWriteRecordPayload("Initial decision under requireAbout."),
       aboutExplicitNone: true,
@@ -1420,7 +1425,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(reqCliErr.error).toBe("invalid_input");
     expect(reqCliErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${decRequire.id} --about none --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops/alpha --kind receipt --because ${decRequire.id} --about none --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops/alpha --kind decision --when "<when it applies>" --supersedes ${decRequire.id} --about none --title "<title>" --body "<body>"`,
     );
 
     const reqMcpErr = await callMcpTool(srv.url, requireAboutSubtreeTok.token, "mind_write", {
@@ -1434,12 +1439,13 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(reqMcpErr.isError).toBe(true);
     expect(reqMcpErr.payload.error).toBe("invalid_input");
     expect(reqMcpErr.payload.try).toBe(
-      `mind_write({ in: "/ops/alpha", kind: "decision", supersedes: [${JSON.stringify(decRequire.id)}], about: ["none"], title: "<title>", body: "<body>" })`,
+      `Execution result/evidence -> mind_write({ in: "/ops/alpha", kind: "receipt", because: [${JSON.stringify(decRequire.id)}], title: "<title>", body: "<body>", about: ["none"] }) | Change standing choice -> mind_write({ in: "/ops/alpha", kind: "decision", applies_when: "<when it applies>", supersedes: [${JSON.stringify(decRequire.id)}], about: ["none"], title: "<title>", body: "<body>" })`,
     );
     // Replay on HTTP MCP with emitted args -> succeeds!
     const reqMcpRetry = await callMcpTool(srv.url, requireAboutSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When applying alpha baseline policy",
       supersedes: [decRequire.id],
       about: ["none"],
       title: "Replaced decision via MCP",
@@ -1450,16 +1456,18 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // B. Multi-predecessor `[dec1, dec2]` supersede retry preserves BOTH IDs on CLI & MCP and supersedes BOTH in SQLite
     const dec1 = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "plain-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Decision 1",
       payload: buildWriteRecordPayload("First active decision."),
     });
     const dec2 = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "plain-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Decision 2",
       payload: buildWriteRecordPayload("Second active decision."),
     });
@@ -1489,7 +1497,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       try?: string;
     };
     expect(multiCliErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${sortedPair[0]} --supersedes ${sortedPair[1]} --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops/alpha --kind receipt --because ${sortedPair[0]} --because ${sortedPair[1]} --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops/alpha --kind decision --when "<when it applies>" --supersedes ${sortedPair[0]} --supersedes ${sortedPair[1]} --title "<title>" --body "<body>"`,
     );
 
     const multiMcpErr = await callMcpTool(srv.url, plainSubtreeTok.token, "mind_write", {
@@ -1501,12 +1509,13 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     });
     expect(multiMcpErr.isError).toBe(true);
     expect(multiMcpErr.payload.try).toBe(
-      `mind_write({ in: "/ops/alpha", kind: "decision", supersedes: [${JSON.stringify(sortedPair[0])}, ${JSON.stringify(sortedPair[1])}], title: "<title>", body: "<body>" })`,
+      `Execution result/evidence -> mind_write({ in: "/ops/alpha", kind: "receipt", because: [${JSON.stringify(sortedPair[0])}, ${JSON.stringify(sortedPair[1])}], title: "<title>", body: "<body>" }) | Change standing choice -> mind_write({ in: "/ops/alpha", kind: "decision", applies_when: "<when it applies>", supersedes: [${JSON.stringify(sortedPair[0])}, ${JSON.stringify(sortedPair[1])}], title: "<title>", body: "<body>" })`,
     );
     // Replay MCP hint -> supersedes BOTH predecessors in SQLite!
     const multiMcpRetry = await callMcpTool(srv.url, plainSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When consolidating alpha decisions",
       supersedes: sortedPair,
       title: "Consolidated decision",
       body: "Replaces both dec1 and dec2.",
@@ -1520,13 +1529,15 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       actor: humanAdmin,
       viewerRealmId: hiddenSibling.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Hidden sibling decision",
       payload: buildWriteRecordPayload("Must never leak existence via supersede order."),
     });
     const visDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "plain-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Visible alpha decision",
       payload: buildWriteRecordPayload("Visible decision."),
     });
@@ -1925,11 +1936,12 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       strictAbout: true,
     });
 
-    // R4 P1 #1: About-only near-name repair MUST preserve kind, sensitivity, supersedes, because, occurredAt, and valid --about refs
+    // R4 P1 #1: About-only near-name repair MUST preserve kind, sensitivity, supersedes, appliesWhen, because, occurredAt, and valid --about refs
     const baseDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "r4-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Original confidential decision",
       payload: buildWriteRecordPayload("Must be superseded when retry is replayed."),
       sensitivity: "confidential",
@@ -1948,6 +1960,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When routing confidential gateway traffic",
         "--sensitivity",
         "confidential",
         "--supersedes",
@@ -1975,12 +1989,13 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(nearCliErr.error).toBe("not_found");
     expect(nearCliErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --sensitivity confidential --supersedes ${baseDec.id} --because ${evRec.id} --occurred-at 2026-12-01T00:00:00Z --title "<title>" --body "<body>" --about person:alice --about service:gateway-core`,
+      `meru-mind write --in /ops/alpha --kind decision --sensitivity confidential --supersedes ${baseDec.id} --when 'When routing confidential gateway traffic' --because ${evRec.id} --occurred-at 2026-12-01T00:00:00Z --title "<title>" --body "<body>" --about person:alice --about service:gateway-core`,
     );
 
     const nearMcpRes = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When routing confidential gateway traffic",
       sensitivity: "confidential",
       supersedes: [baseDec.id],
       because: [evRec.id],
@@ -1992,12 +2007,13 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(nearMcpRes.isError).toBe(true);
     expect(nearMcpRes.payload.error).toBe("not_found");
     expect(nearMcpRes.payload.try).toBe(
-      `mind_write({ in: "/ops/alpha", kind: "decision", sensitivity: "confidential", supersedes: [${JSON.stringify(baseDec.id)}], because: [${JSON.stringify(evRec.id)}], occurred_at: "2026-12-01T00:00:00Z", title: "<title>", body: "<body>", about: ["person:alice", "service:gateway-core"] })`,
+      `mind_write({ in: "/ops/alpha", kind: "decision", applies_when: "When routing confidential gateway traffic", sensitivity: "confidential", supersedes: [${JSON.stringify(baseDec.id)}], because: [${JSON.stringify(evRec.id)}], occurred_at: "2026-12-01T00:00:00Z", title: "<title>", body: "<body>", about: ["person:alice", "service:gateway-core"] })`,
     );
     // Replay the MCP retry -> persists confidential decision AND supersedes baseDec!
     const nearMcpReplay = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When routing confidential gateway traffic",
       sensitivity: "confidential",
       supersedes: [baseDec.id],
       because: [evRec.id],
@@ -2015,9 +2031,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // R4 P1 #3: Concrete `--about service:--as-human` MUST NOT be corrupted by remote `--as-human` stripping
     const flagNameDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "r4-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Flag-like object decision",
       payload: buildWriteRecordPayload("Decision about service:--as-human."),
     });
@@ -2047,7 +2064,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(flagNameErr.error).toBe("invalid_input");
     expect(flagNameErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${flagNameDec.id} --about service:--as-human --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops/alpha --kind receipt --because ${flagNameDec.id} --about service:--as-human --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops/alpha --kind decision --when "<when it applies>" --supersedes ${flagNameDec.id} --about service:--as-human --title "<title>" --body "<body>"`,
     );
     // Replay verbatim -> succeeds!
     const flagNameRetry = await runCli(
@@ -2057,6 +2074,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When configuring service:--as-human",
         "--supersedes",
         flagNameDec.id,
         "--about",
@@ -2076,6 +2095,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       actor: humanAdmin,
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Still active decision",
       payload: buildWriteRecordPayload("Active decision paired with stale baseDec."),
     });
@@ -2352,9 +2372,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // R5 P1 #1: Same-realm alias ambiguity preserves explicit `--in /ops/alpha` while keeping `<candidate>`!
     const alphaDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "r5-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alpha decision to supersede",
       payload: buildWriteRecordPayload("Lives in /ops/alpha."),
     });
@@ -2365,6 +2386,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When choosing alpha edge routing",
         "--supersedes",
         alphaDec.id,
         "--about",
@@ -2384,12 +2407,13 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(sameRealmAmbCliErr.error).toBe("ambiguous_ref");
     expect(sameRealmAmbCliErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${alphaDec.id} --title "<title>" --body "<body>" --about <candidate>`,
+      `meru-mind write --in /ops/alpha --kind decision --supersedes ${alphaDec.id} --when 'When choosing alpha edge routing' --title "<title>" --body "<body>" --about <candidate>`,
     );
 
     const sameRealmAmbMcp = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When choosing alpha edge routing",
       supersedes: [alphaDec.id],
       about: ["service:edge-dup"],
       title: "Ambiguous alias in /ops/alpha via MCP",
@@ -2397,7 +2421,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     });
     expect(sameRealmAmbMcp.isError).toBe(true);
     expect(sameRealmAmbMcp.payload.try).toBe(
-      `mind_write({ in: "/ops/alpha", kind: "decision", supersedes: [${JSON.stringify(alphaDec.id)}], title: "<title>", body: "<body>", about: ["<candidate>"] })`,
+      `mind_write({ in: "/ops/alpha", kind: "decision", applies_when: "When choosing alpha edge routing", supersedes: [${JSON.stringify(alphaDec.id)}], title: "<title>", body: "<body>", about: ["<candidate>"] })`,
     );
 
     // R5 P1 #2: Loose token + caller `--strict-about` preserves `--strict-about` on repair retry!
@@ -2408,6 +2432,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When enforcing strict about checks",
         "--supersedes",
         alphaDec.id,
         "--about",
@@ -2430,7 +2456,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(looseStrictErr.error).toBe("not_found");
     expect(looseStrictErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${alphaDec.id} --title "<title>" --body "<body>" --about service:gateway-core --about service:totally-missing-svc --strict-about`,
+      `meru-mind write --in /ops/alpha --kind decision --supersedes ${alphaDec.id} --when 'When enforcing strict about checks' --title "<title>" --body "<body>" --about service:gateway-core --about service:totally-missing-svc --strict-about`,
     );
     // Replaying with preserved `--strict-about` rejects the 2nd unresolved ref and leaves alphaDec active!
     const looseStrictReplay = await runCli(
@@ -2440,6 +2466,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When enforcing strict about checks",
         "--supersedes",
         alphaDec.id,
         "--title",
@@ -2535,7 +2563,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     });
     expect(nullSupMcp.isError).toBe(true);
     expect(nullSupMcp.payload.try).toBe(
-      `mind_write({ in: "/ops/alpha", kind: "decision", supersedes: [${JSON.stringify(alphaDec.id)}], occurred_at: null, about: ["none"], title: "<title>", body: "<body>" })`,
+      `Execution result/evidence -> mind_write({ in: "/ops/alpha", kind: "receipt", because: [${JSON.stringify(alphaDec.id)}], occurred_at: null, title: "<title>", body: "<body>", about: ["none"] }) | Change standing choice -> mind_write({ in: "/ops/alpha", kind: "decision", applies_when: "<when it applies>", supersedes: [${JSON.stringify(alphaDec.id)}], occurred_at: null, about: ["none"], title: "<title>", body: "<body>" })`,
     );
 
     // R5 P2 #2: `rule add` repairs preserve caller predecessor & evidence order (primary supersedes_id + refs[])!
@@ -2698,6 +2726,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     const idemAboutErr = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When writing keyed gateway decisions",
       idempotency_key: "r6-about-idem-key",
       about: ["service:gateway"],
       title: "Keyed about repair",
@@ -2706,11 +2735,12 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(idemAboutErr.isError).toBe(true);
     expect(idemAboutErr.payload.error).toBe("not_found");
     expect(idemAboutErr.payload.try).toBe(
-      'mind_write({ in: "/ops/alpha", kind: "decision", idempotency_key: "r6-about-idem-key", title: "<title>", body: "<body>", about: ["service:gateway-core"] })',
+      'mind_write({ in: "/ops/alpha", kind: "decision", applies_when: "When writing keyed gateway decisions", idempotency_key: "r6-about-idem-key", title: "<title>", body: "<body>", about: ["service:gateway-core"] })',
     );
     const firstKeyedWrite = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When writing keyed gateway decisions",
       idempotency_key: "r6-about-idem-key",
       about: ["service:gateway-core"],
       title: "Keyed about repair",
@@ -2720,6 +2750,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     const secondKeyedWrite = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When writing keyed gateway decisions",
       idempotency_key: "r6-about-idem-key",
       about: ["service:gateway-core"],
       title: "Keyed about repair",
@@ -2730,9 +2761,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // R6 P1-B: Remote CLI supersede retry preserves explicit `--idempotency-key`; replaying + re-submitting returns SAME record ID (no conflict)!
     const baseDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "r6-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Base decision for keyed supersede",
       payload: buildWriteRecordPayload("Initial decision."),
     });
@@ -2764,7 +2796,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(supIdemErr.error).toBe("invalid_input");
     expect(supIdemErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${baseDec.id} --idempotency-key r6-sup-idem-key --about none --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops/alpha --kind receipt --because ${baseDec.id} --idempotency-key r6-sup-idem-key --about none --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops/alpha --kind decision --when "<when it applies>" --supersedes ${baseDec.id} --idempotency-key r6-sup-idem-key --about none --title "<title>" --body "<body>"`,
     );
     // Replay emitted CLI retry, then re-submit identical keyed request -> both succeed with same record ID!
     const supReplay1 = await runCli(
@@ -2774,6 +2806,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When superseding with an explicit idempotency key",
         "--supersedes",
         baseDec.id,
         "--idempotency-key",
@@ -2796,6 +2830,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When superseding with an explicit idempotency key",
         "--supersedes",
         baseDec.id,
         "--idempotency-key",
@@ -3059,9 +3095,10 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
 
     // C. Embedded newline + `--as-human` in idempotencyKey round-trips losslessly on BOTH bash CLI (`$'...'`) AND HTTP MCP (`JSON`)!
     const baseDec = await srv.engine.ledger.appendRecord({
-      actor: humanAdmin,
+      actor: { id: "r7-agent", kind: "agent" },
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Base decision for newline key",
       payload: buildWriteRecordPayload("Initial."),
     });
@@ -3089,11 +3126,15 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(supNlRes.exitCode).not.toBe(0);
     const supNlErr = JSON.parse(supNlRes.stderr || supNlRes.stdout) as { try?: string };
     expect(supNlErr.try).toBe(
-      `meru-mind write --in /ops/alpha --kind decision --supersedes ${baseDec.id} --idempotency-key $'k\\n --as-human \\nv' --about none --title "<title>" --body "<body>"`,
+      `Execution result/evidence -> meru-mind write --in /ops/alpha --kind receipt --because ${baseDec.id} --idempotency-key $'k\\n --as-human \\nv' --about none --title "<title>" --body "<body>" | Change standing choice -> meru-mind write --in /ops/alpha --kind decision --when "<when it applies>" --supersedes ${baseDec.id} --idempotency-key $'k\\n --as-human \\nv' --about none --title "<title>" --body "<body>"`,
     );
-    // Execute emitted bash command, then re-submit with original raw newline key -> SAME record ID, zero conflict!
+    // Execute emitted bash decision-branch command, then re-submit with original raw newline key -> SAME record ID, zero conflict!
+    const decisionBranchCmd = supNlErr
+      .try!.split(" | ")[1]!
+      .replace(/^Change standing choice -> /, "")
+      .replace("<when it applies>", "When replaying newline-keyed decisions");
     const supRec1 = await runEmittedShell(
-      supNlErr.try!,
+      decisionBranchCmd,
       "Supersede newline key",
       "Must keep newline key losslessly.",
       strictSubtreeTok.token,
@@ -3105,6 +3146,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/ops/alpha",
         "--kind",
         "decision",
+        "--when",
+        "When replaying newline-keyed decisions",
         "--supersedes",
         baseDec.id,
         "--idempotency-key",
@@ -3876,6 +3919,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     const supRuleMcp = await callMcpTool(srv.url, strictSubtreeTok.token, "mind_write", {
       in: "/ops/alpha",
       kind: "decision",
+      applies_when: "When reviewing R14 rules",
       supersedes: [seededRule.id],
       about: ["none"],
       title: "Supersede rule over MCP",
@@ -3963,6 +4007,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/",
         "--kind",
         "decision",
+        "--when",
+        "When evaluating OrgTwo rules",
         "--supersedes",
         seedRuleId,
         "--title",
@@ -4074,6 +4120,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/",
         "--kind",
         "decision",
+        "--when",
+        "When coordinating OrgTwo decisions",
         "--title",
         "OrgTwo Decision",
         "--body",
@@ -4113,12 +4161,16 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       JSON.parse(strictFalseErrRes.stderr || strictFalseErrRes.stdout) as { try: string }
     ).try;
     expect(strictFalseTry).toContain("--strict-about=false");
+    const strictFalseDecisionCmdRaw = strictFalseTry
+      .split(" | ")[1]!
+      .replace(/^Change standing choice -> /, "");
     const strictFalseCmd =
-      strictFalseTry
+      strictFalseDecisionCmdRaw
         .replace(
           /^meru-mind\b/,
           `${JSON.stringify(process.execPath)} --no-warnings ${JSON.stringify(distCli)}`,
         )
+        .replace("<when it applies>", "When applying OrgTwo loose-tag updates")
         .replace('"<title>"', JSON.stringify("Supersede decision with loose tag"))
         .replace('"<body>"', JSON.stringify("Replayed under MERU_MIND_STRICT_ABOUT=1.")) + " --json";
     const { stdout: strictFalseOut } = await execFileAsync(BASH_SHELL, ["-c", strictFalseCmd], {
@@ -4192,6 +4244,8 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         "/",
         "--kind",
         "decision",
+        "--when",
+        "When superseding rules with loose tags",
         "--supersedes",
         seededRuleId,
         "--about",
@@ -4415,6 +4469,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
         arguments: {
           in: "/",
           kind: "decision",
+          applies_when: "When evaluating stdio rules",
           supersedes: [sRuleId],
           idempotency_key: "r15 --as-human value",
           title: "Try supersede rule",

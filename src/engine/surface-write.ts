@@ -12,13 +12,16 @@ import {
 import { extractReadableText } from "../format/snippet.js";
 import {
   extractUnlinkedBodyMentions,
+  validateAppliesWhen,
   validateStrictOccurredAt,
 } from "../query/params.js";
 import type { DbPort } from "../ports.js";
 import {
+  EVERYDAY_WRITABLE_RECORD_KINDS,
   isObjectInactive,
   isRuleAsset,
   MindError,
+  RECORD_STATUS_META,
   type AccessScope,
   type Actor,
   type ApplicableGuidance,
@@ -140,9 +143,22 @@ export interface SuggestedObjectEcho {
   linkCommand: string;
 }
 
+export interface OpenProposalOnObjectItem {
+  id: string;
+  title: string;
+  occurredAt: string | null;
+  realmPath: string;
+}
+
+export interface OpenProposalsOnObjectEcho {
+  items: OpenProposalOnObjectItem[];
+  totalCount: number;
+}
+
 export interface WriteEchoResult {
   relatedActive?: RelatedActiveEcho[];
   proposalHint?: string;
+  openProposalsOnObject?: OpenProposalsOnObjectEcho;
   boundRules?: BoundRuleEcho[];
   applicableGuidance?: ApplicableGuidance;
   guidanceDigest?: string | null;
@@ -688,13 +704,9 @@ export function resolveWriteTargetRealm(
   );
 }
 
-export const EVERYDAY_WRITE_KINDS = new Set<string>([
-  "decision",
-  "finding",
-  "claim",
-  "proposal",
-  "verdict",
-]);
+export const EVERYDAY_WRITE_KINDS = new Set<string>(
+  EVERYDAY_WRITABLE_RECORD_KINDS,
+);
 
 const VALID_SENSITIVITIES = new Set<string>([
   "public",
@@ -730,6 +742,8 @@ export interface SurfaceWriteParams {
   /** True when the caller explicitly passed `--about none` / `about: ["none"]` (persists `records.about_explicit_none = 1`). */
   aboutExplicitNone?: boolean;
   supersedes?: string[];
+  retires?: string[];
+  appliesWhen?: string | null;
   because?: string[];
   occurredAt?: string | null;
   /** Optional private origin session identifier (HMAC-hashed lazily inside committed insert only). */
@@ -772,7 +786,7 @@ export async function writeEverydayConclusion(
   if (!EVERYDAY_WRITE_KINDS.has(rawKind)) {
     throw new MindError(
       "INVALID_INPUT",
-      `Invalid write kind "${params.kind}". Allowed kinds: decision, finding, claim, proposal, verdict`,
+      `Invalid write kind "${params.kind}". Allowed kinds: ${EVERYDAY_WRITABLE_RECORD_KINDS.join(", ")}`,
       {
         try: 'meru-mind write --in /ops --kind finding --title "<title>" --body "<body>"',
       },
@@ -796,6 +810,27 @@ export async function writeEverydayConclusion(
   if (!body) {
     throw new MindError("INVALID_INPUT", "Record body cannot be empty");
   }
+  const supersedesIds = Array.from(
+    new Set((params.supersedes ?? []).map((s) => s.trim()).filter(Boolean)),
+  ).sort();
+  const retiresIds = Array.from(
+    new Set((params.retires ?? []).map((s) => s.trim()).filter(Boolean)),
+  ).sort();
+  const becauseRefs = Array.from(
+    new Set((params.because ?? []).map((s) => s.trim()).filter(Boolean)),
+  ).sort();
+
+  let validatedAppliesWhen: string | null = null;
+  if (kind === "decision") {
+    validatedAppliesWhen = validateAppliesWhen(params.appliesWhen, title, {
+      becauseRef: becauseRefs[0],
+    });
+  } else if (params.appliesWhen !== undefined && params.appliesWhen !== null) {
+    throw new MindError(
+      "INVALID_INPUT",
+      "Only kind=decision accepts --when / appliesWhen",
+    );
+  }
   const validatedOccurredAt = validateStrictOccurredAt(params.occurredAt);
 
   const normalizedAttachments = validateAttachmentInputs(params.attachments);
@@ -806,8 +841,33 @@ export async function writeEverydayConclusion(
     );
   }
 
+  const ownedAttachmentFilenames: string[] = [];
+  const targetRealmForSecretCheck = params.realms.find(
+    (r) => r.id === params.targetRealmId,
+  );
+  if (normalizedAttachments.length > 0 && targetRealmForSecretCheck) {
+    for (const att of normalizedAttachments) {
+      const pending = params.db.getPendingUpload(att.uploadId);
+      if (
+        pending &&
+        pending.orgId === targetRealmForSecretCheck.orgId &&
+        pending.actorId === params.actor.id &&
+        pending.boundRealmId === params.viewerRealmId &&
+        pending.consumedAt === null
+      ) {
+        ownedAttachmentFilenames.push(pending.filename);
+      }
+    }
+  }
+
   assertNoAccidentalSecret({
-    texts: [title, body, ...normalizedAttachments.map((a) => a.caption)],
+    texts: [
+      title,
+      body,
+      ...(validatedAppliesWhen !== null ? [validatedAppliesWhen] : []),
+      ...normalizedAttachments.map((a) => a.caption),
+      ...ownedAttachmentFilenames,
+    ],
     sensitivity,
     surfaceHint:
       'Remove the credential value or re-run with --sensitivity secret',
@@ -833,8 +893,10 @@ export async function writeEverydayConclusion(
     command: "write",
     kind,
     sensitivity,
-    supersedes: params.supersedes,
-    because: params.because,
+    supersedes: supersedesIds,
+    retires: retiresIds,
+    appliesWhen: validatedAppliesWhen,
+    because: becauseRefs,
     occurredAt: validatedOccurredAt,
     idempotencyKey: explicitIdemKey,
     strictAbout: params.retryStrictAbout,
@@ -870,12 +932,23 @@ export async function writeEverydayConclusion(
           retryContext: writeRetryContext,
         });
 
-  const supersedesIds = Array.from(
-    new Set((params.supersedes ?? []).map((s) => s.trim()).filter(Boolean)),
-  ).sort();
-  const becauseRefs = Array.from(
-    new Set((params.because ?? []).map((s) => s.trim()).filter(Boolean)),
-  ).sort();
+  if (kind === "receipt") {
+    const hasBecauseAnchor = becauseRefs.length > 0;
+    const hasAboutAnchor =
+      resolvedAbout.objectIds.length > 0 ||
+      resolvedAbout.resourceTags.length > 0 ||
+      Boolean(resolvedAbout.thingId);
+    if (!hasBecauseAnchor && !hasAboutAnchor) {
+      throw new MindError(
+        "INVALID_INPUT",
+        "kind=receipt requires at least one --because <id> or --about <object> anchor",
+        {
+          reason: "receipt_anchor_required",
+          try: 'meru-mind write --kind receipt --because <rec_id> --title "<title>" --body "<body>" (or pass --about <kind>:<name>)',
+        },
+      );
+    }
+  }
 
   // Single canonical payload construction (Rule 2)
   const payload = buildWriteRecordPayload(body);
@@ -907,6 +980,10 @@ export async function writeEverydayConclusion(
       ...(params.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
       thingId: resolvedAbout.thingId ?? null,
       supersedesIds,
+      ...(retiresIds.length > 0 ? { retiresIds } : {}),
+      ...(validatedAppliesWhen !== null
+        ? { appliesWhen: validatedAppliesWhen }
+        : {}),
       refs: becauseRefs,
       ...(normalizedAttachments.length > 0
         ? {
@@ -952,22 +1029,26 @@ export async function writeEverydayConclusion(
           try: REDACTED_CONTENT_TRY_HINT,
         });
       }
-      if (existingRec.status === "superseded") {
+      if (!RECORD_STATUS_META[existingRec.status].allowedInIdempotentAutoReuse) {
         // Attachment writes bind single-use uploadIds into the auto key; exact replay must stay
-        // bound to the original committed record even after a later record supersedes it.
+        // bound to the original committed record even after a later record supersedes or retires it.
         if (normalizedAttachments.length > 0) {
           break;
         }
-        // Walk forward along superseded_by_id to find the current chain head (or existingRec.id)
-        let cur = existingRec;
-        const visitedIds = new Set<string>([cur.id]);
-        while (cur.supersededById && !visitedIds.has(cur.supersededById)) {
-          visitedIds.add(cur.supersededById);
-          const next = params.db.getRecord(cur.supersededById);
-          if (!next) break;
-          cur = next;
+        if (existingRec.status === "superseded") {
+          // Walk forward along superseded_by_id to find the current chain head (or existingRec.id)
+          let cur = existingRec;
+          const visitedIds = new Set<string>([cur.id]);
+          while (cur.supersededById && !visitedIds.has(cur.supersededById)) {
+            visitedIds.add(cur.supersededById);
+            const next = params.db.getRecord(cur.supersededById);
+            if (!next) break;
+            cur = next;
+          }
+          candidateKey = `auto:v1:${baseHash}:after:${cur.id}`;
+          continue;
         }
-        candidateKey = `auto:v1:${baseHash}:after:${cur.id}`;
+        candidateKey = `auto:v1:${baseHash}:after:${existingRec.id}`;
         continue;
       }
       // Active record: reuse candidateKey so appendRecord returns it idempotently
@@ -1001,6 +1082,10 @@ export async function writeEverydayConclusion(
     retryIdempotencyKey: explicitIdemKey,
     retryLocalActor: params.retryLocalActor,
     supersedesIds: supersedesIds.length > 0 ? supersedesIds : undefined,
+    retiresIds: retiresIds.length > 0 ? retiresIds : undefined,
+    ...(validatedAppliesWhen !== null
+      ? { appliesWhen: validatedAppliesWhen }
+      : {}),
     occurredAt: validatedOccurredAt,
     originSessionId: params.originSessionId,
     sensitivity,
@@ -1041,6 +1126,7 @@ export async function findRelatedActiveForEcho(params: {
       query: params.newRecord.title,
       scopeCeiling: params.scopeCeiling,
       includeSuperseded: false,
+      retrievalMode: "lexical",
       limit: maxItems + 3,
     });
     const out: RelatedActiveEcho[] = [];
@@ -2032,6 +2118,7 @@ export async function buildWriteEcho(params: {
   about?: string[];
   allowAliasResolution?: boolean;
   resolvedAbout?: ResolveAboutRefsForWriteResult;
+  retiredIds?: string[];
 }): Promise<WriteEchoResult> {
   const { db, sea, realms, mounts, actor, viewerRealmId, scope, newRecord } =
     params;
@@ -2131,10 +2218,15 @@ export async function buildWriteEcho(params: {
     selfId: newRecord.id,
   });
 
+  const settledIds = new Set<string>([
+    newRecord.id,
+    ...newRecord.supersedesIds,
+    ...(params.retiredIds ?? []),
+  ]);
   const relatedProposals =
     isAllowedSupersedeKind(newRecord.kind, "proposal")
       ? relatedActive.filter(
-          (r) => r.kind === "proposal" && !newRecord.supersedesIds.includes(r.id),
+          (r) => r.kind === "proposal" && !settledIds.has(r.id),
         )
       : [];
   const proposalHint =
@@ -2148,6 +2240,7 @@ export async function buildWriteEcho(params: {
   let suggestedObjects: SuggestedObjectEcho[] | undefined;
   let suggestionsSkipped = false;
   let createObjectHint: string | undefined;
+  let openProposalsOnObject: OpenProposalsOnObjectEcho | undefined;
 
   try {
     const vis = createVisibilityHelpers({
@@ -2175,6 +2268,58 @@ export async function buildWriteEcho(params: {
       newRecord.id,
       newRecord.orgId,
     );
+
+    if (newRecord.kind === "decision" || newRecord.kind === "finding") {
+      const visibleLinkedObjectIds = linkedObjectIds.filter((oid) =>
+        visibleObjectIdSet.has(oid),
+      );
+      if (visibleLinkedObjectIds.length > 0) {
+        const linkedEntryIds = db.listEntryIdsForObjects(
+          newRecord.orgId,
+          visibleLinkedObjectIds,
+        );
+        const candidateProposalIds = linkedEntryIds.filter(
+          (eid) => eid.startsWith("rec_") && !settledIds.has(eid),
+        );
+        if (candidateProposalIds.length > 0) {
+          const readableLedgerSet = new Set(scope.readableLedgerIds);
+          const matchingProposals = db
+            .getRecordsByIds(candidateProposalIds)
+            .filter(
+              (r) =>
+                r.orgId === newRecord.orgId &&
+                r.kind === "proposal" &&
+                r.status === "active" &&
+                r.supersededById === null &&
+                r.retiredById == null &&
+                r.redactedAt === null &&
+                r.sensitivity !== "secret" &&
+                readableLedgerSet.has(r.realmId) &&
+                vis.canSeeRecord(r),
+            )
+            .sort((a, b) => {
+              const aTime = a.occurredAt ?? a.createdAt;
+              const bTime = b.occurredAt ?? b.createdAt;
+              return (
+                bTime.localeCompare(aTime) ||
+                b.createdAt.localeCompare(a.createdAt) ||
+                b.id.localeCompare(a.id)
+              );
+            });
+          if (matchingProposals.length > 0) {
+            openProposalsOnObject = {
+              items: matchingProposals.slice(0, 5).map((p) => ({
+                id: p.id,
+                title: p.title,
+                occurredAt: p.occurredAt,
+                realmPath: vis.getSanitizedRealmPath(p.realmId),
+              })),
+              totalCount: matchingProposals.length,
+            };
+          }
+        }
+      }
+    }
 
     unfiled = isRecordUnfiledRelativeToVisibleObjects({
       record: newRecord,
@@ -2347,6 +2492,7 @@ export async function buildWriteEcho(params: {
   return {
     ...(relatedActive.length > 0 ? { relatedActive } : {}),
     ...(proposalHint ? { proposalHint } : {}),
+    ...(openProposalsOnObject ? { openProposalsOnObject } : {}),
     ...(boundRules.length > 0 ? { boundRules } : {}),
     ...(applicableGuidance ? { applicableGuidance } : {}),
     ...(guidanceDigest !== undefined ? { guidanceDigest } : {}),

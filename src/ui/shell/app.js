@@ -58,6 +58,7 @@ const VOCAB = {
 
     // Record kinds (certainty family)
     kindFinding: "Finding",
+    kindReceipt: "Receipt",
     kindDecision: "Decision",
     kindProposal: "Proposal",
     kindClaim: "Claim",
@@ -70,6 +71,7 @@ const VOCAB = {
     // Record statuses
     statusActive: "Active",
     statusSuperseded: "Superseded",
+    statusRetired: "Retired",
     statusRedacted: "Redacted",
     statusDraft: "Draft",
     statusArchived: "Archived",
@@ -199,6 +201,7 @@ const VOCAB = {
     pulseRecordProposal: "proposal",
     pulseRecordVerdict: "verdict",
     pulseRecordFinding: "finding",
+    pulseRecordReceipt: "receipt",
     pulseRecordDecision: "decision",
     pulseRecordRule: "rule",
     pulseStateActive: "active",
@@ -265,8 +268,18 @@ const VOCAB = {
     composerClose: "Close (Esc)",
     composerKindLabel: "Entry kind",
     composerPlaceholderFinding: "What did you find or confirm?",
+    composerPlaceholderReceipt: "What was executed, released, or verified?",
     composerPlaceholderDecision: "What was decided?",
     composerPlaceholderProposal: "What are you proposing?",
+    composerAppliesWhenLabel: "Applies when",
+    composerAppliesWhenPlaceholder: "When future work should follow this choice (1–160 chars)",
+    composerAppliesWhenRequired: "Decisions require a single-line 'Applies when' condition (1–160 chars, distinct from title).",
+    composerAppliesWhenTooLong: (n, max) => "Applies when exceeds " + max + " characters (" + n + ").",
+    composerAppliesWhenSameAsTitle: "Applies when cannot simply repeat the title.",
+    composerReceiptHint: "Receipts must link at least one object (--about) or entry reference (--because).",
+    composerReceiptAnchorLabel: "Linked object or reference",
+    composerReceiptAnchorPlaceholder: "e.g. service:api or rec_… (comma-separated)",
+    composerReceiptAnchorRequired: "Receipts require at least one linked object (--about) or reference (--because).",
     composerBodyPlaceholder: "Add context, evidence, or details...",
     composerSave: "Save",
     composerSaving: "Saving...",
@@ -371,6 +384,12 @@ const VOCAB = {
     readerPromoteDecisionToRule: "Create rule from decision",
     readerViewCurrentVersion: "View current version",
     readerSupersededNotice: "This is a historical superseded version.",
+    readerAppliesWhenLabel: "Applies when",
+    readerRetiredNotice: "This entry has been retired without replacement.",
+    readerRetiredByLabel: "Retired by",
+    readerViewClosingEntry: "View closing entry",
+    referencedByHeading: (n) => "Referenced By (" + n + ")",
+    referencedByShowing: (shown, total) => shown + " / " + total,
     md: "Markdown view",
     raw: "Raw source",
     html: "HTML preview",
@@ -411,6 +430,13 @@ const VOCAB = {
     attachmentMatchedInFilename: "filename",
     attachmentMatchedInCaption: "caption",
     attachmentMatchedInBoth: "filename & caption",
+    attachmentMatchedInBody: "body",
+    searchDiagWeakOnly: "No reliable strong matches",
+    searchDiagNone: "No active strong matches in visible scope",
+    searchDiagAbsent: (terms) => "Absent in visible scope: " + terms,
+    searchDiagFallback: (n) => n + " historical lead" + (n === 1 ? "" : "s"),
+    searchBadgeWeak: "Weak lead",
+    searchBadgeHistorical: "Historical",
     attachmentParentEntry: "Parent entry",
     attachmentTicketUnavailable: "Attachment preview requires an updated client runtime.",
 
@@ -761,6 +787,7 @@ const VOCAB = {
 
     // Record kinds (certainty family)
     kindFinding: "发现",
+    kindReceipt: "回执",
     kindDecision: "决定",
     kindProposal: "提议",
     kindClaim: "主张",
@@ -773,6 +800,7 @@ const VOCAB = {
     // Record statuses
     statusActive: "生效中",
     statusSuperseded: "已被取代",
+    statusRetired: "已停用",
     statusRedacted: "已销毁",
     statusDraft: "草稿",
     statusArchived: "已归档",
@@ -902,6 +930,7 @@ const VOCAB = {
     pulseRecordProposal: "提议",
     pulseRecordVerdict: "裁决",
     pulseRecordFinding: "发现",
+    pulseRecordReceipt: "回执",
     pulseRecordDecision: "决定",
     pulseRecordRule: "规矩",
     pulseStateActive: "活跃",
@@ -968,8 +997,18 @@ const VOCAB = {
     composerClose: "关闭 (Esc)",
     composerKindLabel: "记录类型",
     composerPlaceholderFinding: "写下你知道的一件事…",
+    composerPlaceholderReceipt: "执行、发布或验证了什么？",
     composerPlaceholderDecision: "定了什么？",
     composerPlaceholderProposal: "你想提议什么？",
+    composerAppliesWhenLabel: "适用条件",
+    composerAppliesWhenPlaceholder: "以后遇到什么情况、按什么做（1–160 字）",
+    composerAppliesWhenRequired: "决定需填写单行「适用条件」（1–160 字，且不能直接照抄标题）。",
+    composerAppliesWhenTooLong: (n, max) => "适用条件超过 " + max + " 字上限（当前 " + n + " 字）。",
+    composerAppliesWhenSameAsTitle: "适用条件不能直接照抄标题，请说明后续适用场景。",
+    composerReceiptHint: "回执需至少关联一个对象（--about）或引用一条前置记录（--because）。",
+    composerReceiptAnchorLabel: "关联对象或引用 ID",
+    composerReceiptAnchorPlaceholder: "例如 service:api 或 rec_…（多个可用逗号分隔）",
+    composerReceiptAnchorRequired: "回执至少需要关联一个对象（--about）或引用 ID（--because）。",
     composerBodyPlaceholder: "补充背景、依据或细节…",
     composerSave: "保存",
     composerSaving: "保存中…",
@@ -1074,6 +1113,12 @@ const VOCAB = {
     readerPromoteDecisionToRule: "从此决定创建规矩",
     readerViewCurrentVersion: "查看当前生效版本",
     readerSupersededNotice: "当前查看的是历史被取代版本。",
+    readerAppliesWhenLabel: "适用条件",
+    readerRetiredNotice: "此条目已停用（无替代版本）。",
+    readerRetiredByLabel: "停用记录",
+    readerViewClosingEntry: "查看停用说明",
+    referencedByHeading: (n) => "引用自此条目（" + n + "）",
+    referencedByShowing: (shown, total) => "显示 " + shown + " / " + total,
     md: "Markdown 阅读视图",
     raw: "查看原文",
     html: "HTML 沙箱预览",
@@ -1114,6 +1159,13 @@ const VOCAB = {
     attachmentMatchedInFilename: "文件名",
     attachmentMatchedInCaption: "说明",
     attachmentMatchedInBoth: "文件名与说明",
+    attachmentMatchedInBody: "正文",
+    searchDiagWeakOnly: "未找到可靠强匹配",
+    searchDiagNone: "可见范围内无生效强匹配",
+    searchDiagAbsent: (terms) => "可见范围未出现：" + terms,
+    searchDiagFallback: (n) => "附带 " + n + " 条历史线索",
+    searchBadgeWeak: "弱线索",
+    searchBadgeHistorical: "历史",
     attachmentParentEntry: "所属记录",
     attachmentTicketUnavailable: "当前客户端运行时未启用附件换票接口。",
 
@@ -1507,6 +1559,11 @@ const ICONS = {
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 8.5 } },
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 2.6, fill: "currentColor", stroke: "none" } },
   ], size),
+  kindReceipt: (size = 14) => makeSvg([
+    "M5.5 3.5h13v17l-3.25-2-3.25 2-3.25-2-3.25 2v-17Z",
+    "M9 9h6",
+    "M9 13h4",
+  ], size),
   kindDecision: (size = 14) => makeSvg([
     { tag: "circle", attrs: { cx: 12, cy: 12, r: 8.5 } },
     "M8.5 12.2l2.3 2.3 4.8-4.8",
@@ -1739,6 +1796,8 @@ function kindMeta(rawKind, extKind, guidanceKind) {
     switch (rawRecordKind) {
       case "finding":
         return { key: "finding", label: st("kindFinding"), icon: ICONS.kindFinding };
+      case "receipt":
+        return { key: "receipt", label: st("kindReceipt"), icon: ICONS.kindReceipt };
       case "decision":
         return { key: "decision", label: st("kindDecision"), icon: ICONS.kindDecision };
       case "proposal":
@@ -1758,6 +1817,8 @@ function kindMeta(rawKind, extKind, guidanceKind) {
   switch (k) {
     case "finding":
       return { key: "finding", label: st("kindFinding"), icon: ICONS.kindFinding };
+    case "receipt":
+      return { key: "receipt", label: st("kindReceipt"), icon: ICONS.kindReceipt };
     case "decision":
       return { key: "decision", label: st("kindDecision"), icon: ICONS.kindDecision };
     case "proposal":
@@ -1793,6 +1854,7 @@ function statusMeta(rawStatus, isRedacted = false) {
   if (isRedacted) return { key: "redacted", label: st("statusRedacted"), notable: true };
   const s = String(rawStatus || "").trim().toLowerCase();
   if (s === "superseded") return { key: "superseded", label: st("statusSuperseded"), notable: true };
+  if (s === "retired") return { key: "retired", label: st("statusRetired"), notable: true };
   if (s === "retracted" || s === "redacted") return { key: "redacted", label: st("statusRedacted"), notable: true };
   if (s === "draft") return { key: "draft", label: st("statusDraft"), notable: true };
   if (s === "archived") return { key: "archived", label: st("statusArchived"), notable: true };
@@ -2868,6 +2930,40 @@ function formatSearchScopeSummary(summary) {
   return st("searchScopeMixed", parts.join(state.lang === "zh-CN" ? "、" : ", "));
 }
 
+function formatSearchDiagnosticText(searchResults) {
+  if (!searchResults || typeof searchResults !== "object") return "";
+  const evState = typeof searchResults.evidenceState === "string" ? searchResults.evidenceState : null;
+  const absent = Array.isArray(searchResults.absentTerms)
+    ? searchResults.absentTerms.map((t) => String(t || "").trim()).filter(Boolean)
+    : [];
+  const fallbackCount =
+    typeof searchResults.fallbackHistoricalCount === "number" && searchResults.fallbackHistoricalCount > 0
+      ? searchResults.fallbackHistoricalCount
+      : 0;
+  if (evState !== "weak_only" && evState !== "none" && absent.length === 0) return "";
+  const parts = [];
+  if (evState === "weak_only") parts.push(st("searchDiagWeakOnly"));
+  else if (evState === "none") parts.push(st("searchDiagNone"));
+  if (absent.length > 0) {
+    parts.push(st("searchDiagAbsent", absent.join(state.lang === "zh-CN" ? "、" : ", ")));
+  }
+  if (fallbackCount > 0) {
+    parts.push(st("searchDiagFallback", fallbackCount));
+  }
+  return parts.join(" · ");
+}
+
+function buildSearchDiagnosticNoticeEl(searchResults) {
+  const diagText = formatSearchDiagnosticText(searchResults);
+  if (!diagText) return null;
+  const notice = document.createElement("div");
+  notice.className = "search-diagnostic-notice";
+  notice.dataset.ui = "search-diagnostic-notice";
+  notice.dataset.evidenceState = String(searchResults?.evidenceState || "");
+  notice.textContent = diagText;
+  return notice;
+}
+
 function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
   const items = searchResults?.items || [];
   if (items.length === 0) return false;
@@ -2877,6 +2973,39 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
   grpHead.className = "search-group-heading";
   grpHead.textContent = st("searchEntriesHeading");
   body.appendChild(grpHead);
+
+  if (typeof buildSearchDiagnosticNoticeEl === "function") {
+    const diagEl = buildSearchDiagnosticNoticeEl(searchResults);
+    if (diagEl) body.appendChild(diagEl);
+  } else {
+    const evState = typeof searchResults?.evidenceState === "string" ? searchResults.evidenceState : null;
+    const absent = Array.isArray(searchResults?.absentTerms)
+      ? searchResults.absentTerms.map((t) => String(t || "").trim()).filter(Boolean)
+      : [];
+    const fallbackCount =
+      typeof searchResults?.fallbackHistoricalCount === "number" && searchResults.fallbackHistoricalCount > 0
+        ? searchResults.fallbackHistoricalCount
+        : 0;
+    if (evState === "weak_only" || evState === "none" || absent.length > 0) {
+      const parts = [];
+      if (evState === "weak_only") parts.push(st("searchDiagWeakOnly"));
+      else if (evState === "none") parts.push(st("searchDiagNone"));
+      if (absent.length > 0) {
+        parts.push(st("searchDiagAbsent", absent.join(state.lang === "zh-CN" ? "、" : ", ")));
+      }
+      if (fallbackCount > 0) {
+        parts.push(st("searchDiagFallback", fallbackCount));
+      }
+      if (parts.length > 0) {
+        const diagEl = document.createElement("div");
+        diagEl.className = "search-diagnostic-notice";
+        diagEl.dataset.ui = "search-diagnostic-notice";
+        diagEl.dataset.evidenceState = evState || "";
+        diagEl.textContent = parts.join(" · ");
+        body.appendChild(diagEl);
+      }
+    }
+  }
 
   const scopeText = formatSearchScopeSummary(searchResults?.scopeSummary);
   if (scopeText) {
@@ -2893,6 +3022,10 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "search-result-row" + (isStale ? " is-stale-row" : "");
+    row.dataset.entryId = item.id;
+    if (item.sourceType) {
+      row.dataset.sourceType = item.sourceType;
+    }
     if (isStale) {
       row.disabled = true;
       row.setAttribute("aria-disabled", "true");
@@ -2911,6 +3044,26 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
       tEl.textContent = String(item.title || st("kindEntry"));
     }
     leftTitle.appendChild(tEl);
+
+    if (item.strength === "weak") {
+      const weakTag = document.createElement("span");
+      weakTag.className = "search-lead-tag is-weak";
+      weakTag.dataset.ui = "search-lead-tag";
+      weakTag.textContent = "[" + st("searchBadgeWeak") + "]";
+      leftTitle.appendChild(weakTag);
+    }
+    const histBadgeText = (item.realmArchived === true || item.status === "archived")
+      ? st("statusArchived")
+      : (item.status === "retired"
+        ? st("statusRetired")
+        : (item.status === "superseded" ? st("searchBadgeHistorical") : ""));
+    if (histBadgeText) {
+      const histTag = document.createElement("span");
+      histTag.className = "search-lead-tag is-historical";
+      histTag.dataset.ui = "search-historical-tag";
+      histTag.textContent = "[" + histBadgeText + "]";
+      leftTitle.appendChild(histTag);
+    }
 
     const dateText = item.occurredAt
       ? String(item.occurredAt).slice(0, 10)
@@ -2972,6 +3125,7 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
       const matchFieldLabel = (matchedIn) => {
         if (matchedIn === "both") return st("attachmentMatchedInBoth");
         if (matchedIn === "caption") return st("attachmentMatchedInCaption");
+        if (matchedIn === "body") return st("attachmentMatchedInBody");
         return st("attachmentMatchedInFilename");
       };
       const sep = state.lang === "zh-CN" ? "、" : ", ";
@@ -2986,6 +3140,13 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
       nameSpan.className = "search-matched-attachment-name";
       nameSpan.textContent = String(matchedAtts[0].filename).trim();
       hintLine.appendChild(nameSpan);
+      if (matchedAtts.some((a) => a.matchedIn === "body")) {
+        const fieldSpan = document.createElement("span");
+        fieldSpan.className = "search-matched-attachment-field";
+        fieldSpan.dataset.ui = "search-matched-attachment-body";
+        fieldSpan.textContent = st("attachmentMatchedInBody");
+        hintLine.appendChild(fieldSpan);
+      }
       if (matchedAtts.length > 1) {
         const moreSpan = document.createElement("span");
         moreSpan.className = "search-matched-attachment-more";
@@ -2997,7 +3158,7 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
 
     row.addEventListener("click", () => {
       if (isStale) return;
-      onSelectEntry(item.id);
+      onSelectEntry(item.id, item);
     });
     if (opts && typeof opts.onRowCreated === "function") {
       opts.onRowCreated(row, item);
@@ -3066,7 +3227,7 @@ function createEmptySearchState() {
     scope: "all", // "all" | "realm" | "object"
     kind: "all", // "all" | "rule" | "decision" | "finding" | "proposal"
     history: false,
-    seabed: false,
+    seabed: true,
     objectOnly: false,
     targetObjectRef: null,
     targetRealmPath: null,
@@ -3074,6 +3235,11 @@ function createEmptySearchState() {
     items: [],
     highlights: {},
     scopeSummary: null,
+    evidenceState: null,
+    strongCount: 0,
+    weakCount: 0,
+    absentTerms: [],
+    fallbackHistoricalCount: 0,
     nextCursor: null,
     hasMore: false,
     status: "idle", // "idle" | "loading" | "loading-more" | "done" | "error"
@@ -3100,6 +3266,11 @@ function createInitialScopedSearchState() {
   return {
     items: [],
     highlights: {},
+    evidenceState: null,
+    strongCount: 0,
+    weakCount: 0,
+    absentTerms: [],
+    fallbackHistoricalCount: 0,
     nextCursor: null,
     hasMore: false,
     status: "idle", // "idle" | "loading" | "loading-more" | "done" | "error"
@@ -3290,6 +3461,7 @@ function pulseRecordKindLabel(rawKind) {
     case "proposal": return st("pulseRecordProposal");
     case "verdict": return st("pulseRecordVerdict");
     case "finding": return st("pulseRecordFinding");
+    case "receipt": return st("pulseRecordReceipt");
     case "decision": return st("pulseRecordDecision");
     case "rule": return st("pulseRecordRule");
     default: return "";
@@ -4452,6 +4624,8 @@ const state = {
   searchPathAliasMatch: null,
   writeKind: "finding",
   writeTitle: "",
+  writeAppliesWhen: "",
+  writeReceiptAnchor: "",
   writeBody: "",
   writeTargetRealmPath: null,
   writeSupersedes: [],
@@ -5155,9 +5329,7 @@ function buildSearchApiParams(s = state.search, opts = {}) {
   if (s.history) {
     params.history = true;
   }
-  if (s.seabed) {
-    params.includeDescendantSeabed = true;
-  }
+  params.includeDescendantSeabed = Boolean(s.seabed);
   if (opts.cursor) {
     params.cursor = opts.cursor;
   }
@@ -5194,6 +5366,11 @@ function clearScopedSearchCache(s) {
   s.items = [];
   s.highlights = {};
   if ("scopeSummary" in s) s.scopeSummary = null;
+  if ("evidenceState" in s) s.evidenceState = null;
+  if ("strongCount" in s) s.strongCount = 0;
+  if ("weakCount" in s) s.weakCount = 0;
+  if ("absentTerms" in s) s.absentTerms = [];
+  if ("fallbackHistoricalCount" in s) s.fallbackHistoricalCount = 0;
   if ("pathAliasMatch" in s) s.pathAliasMatch = null;
   if ("total" in s) s.total = null;
   s.nextCursor = null;
@@ -5428,6 +5605,11 @@ function resetSearchChannel(s, notifyFn, opts = {}) {
   s.items = [];
   s.highlights = {};
   s.scopeSummary = null;
+  s.evidenceState = null;
+  s.strongCount = 0;
+  s.weakCount = 0;
+  s.absentTerms = [];
+  s.fallbackHistoricalCount = 0;
   s.nextCursor = null;
   s.hasMore = false;
   s.status = "idle";
@@ -5520,6 +5702,11 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
         ? { ...searchRes.highlights }
         : {};
       s.scopeSummary = searchRes?.scopeSummary || null;
+      s.evidenceState = typeof searchRes?.evidenceState === "string" ? searchRes.evidenceState : null;
+      s.strongCount = typeof searchRes?.strongCount === "number" ? searchRes.strongCount : 0;
+      s.weakCount = typeof searchRes?.weakCount === "number" ? searchRes.weakCount : 0;
+      s.absentTerms = Array.isArray(searchRes?.absentTerms) ? searchRes.absentTerms.filter(Boolean) : [];
+      s.fallbackHistoricalCount = typeof searchRes?.fallbackHistoricalCount === "number" ? searchRes.fallbackHistoricalCount : 0;
       s.nextCursor = searchRes?.nextCursor || null;
       s.hasMore = Boolean(s.nextCursor);
       s.pathAliasMatch = pathRes?.refType === "object" && pathRes.card
@@ -5538,6 +5725,11 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
         s.items = [];
         s.highlights = {};
         s.scopeSummary = null;
+        s.evidenceState = null;
+        s.strongCount = 0;
+        s.weakCount = 0;
+        s.absentTerms = [];
+        s.fallbackHistoricalCount = 0;
         s.nextCursor = null;
         s.hasMore = false;
         s.executedSignature = "";
@@ -5693,6 +5885,11 @@ function promoteSearchToCanvas() {
     state.canvasSearch.items = Array.isArray(state.search.items) ? state.search.items.slice() : [];
     state.canvasSearch.highlights = state.search.highlights ? { ...state.search.highlights } : {};
     state.canvasSearch.scopeSummary = state.search.scopeSummary || null;
+    state.canvasSearch.evidenceState = state.search.evidenceState || null;
+    state.canvasSearch.strongCount = state.search.strongCount || 0;
+    state.canvasSearch.weakCount = state.search.weakCount || 0;
+    state.canvasSearch.absentTerms = Array.isArray(state.search.absentTerms) ? state.search.absentTerms.slice() : [];
+    state.canvasSearch.fallbackHistoricalCount = state.search.fallbackHistoricalCount || 0;
     state.canvasSearch.nextCursor = state.search.nextCursor || null;
     state.canvasSearch.hasMore = Boolean(state.search.hasMore);
     state.canvasSearch.pathAliasMatch = state.search.pathAliasMatch || null;
@@ -5705,6 +5902,11 @@ function promoteSearchToCanvas() {
     state.canvasSearch.items = [];
     state.canvasSearch.highlights = {};
     state.canvasSearch.scopeSummary = null;
+    state.canvasSearch.evidenceState = null;
+    state.canvasSearch.strongCount = 0;
+    state.canvasSearch.weakCount = 0;
+    state.canvasSearch.absentTerms = [];
+    state.canvasSearch.fallbackHistoricalCount = 0;
     state.canvasSearch.nextCursor = null;
     state.canvasSearch.hasMore = false;
     state.canvasSearch.pathAliasMatch = null;
@@ -6114,6 +6316,11 @@ function scheduleRealmSearch(opts = {}) {
       state.realmSearch.highlights = res?.highlights && typeof res.highlights === "object"
         ? { ...res.highlights }
         : {};
+      state.realmSearch.evidenceState = typeof res?.evidenceState === "string" ? res.evidenceState : null;
+      state.realmSearch.strongCount = typeof res?.strongCount === "number" ? res.strongCount : 0;
+      state.realmSearch.weakCount = typeof res?.weakCount === "number" ? res.weakCount : 0;
+      state.realmSearch.absentTerms = Array.isArray(res?.absentTerms) ? res.absentTerms.filter(Boolean) : [];
+      state.realmSearch.fallbackHistoricalCount = typeof res?.fallbackHistoricalCount === "number" ? res.fallbackHistoricalCount : 0;
       state.realmSearch.nextCursor = res?.nextCursor || null;
       state.realmSearch.hasMore = Boolean(state.realmSearch.nextCursor);
       state.realmSearch.executedQuery = curQ;
@@ -6373,6 +6580,11 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
       state.objectStreamSearch.highlights = res?.highlights && typeof res.highlights === "object"
         ? { ...res.highlights }
         : {};
+      state.objectStreamSearch.evidenceState = typeof res?.evidenceState === "string" ? res.evidenceState : null;
+      state.objectStreamSearch.strongCount = typeof res?.strongCount === "number" ? res.strongCount : 0;
+      state.objectStreamSearch.weakCount = typeof res?.weakCount === "number" ? res.weakCount : 0;
+      state.objectStreamSearch.absentTerms = Array.isArray(res?.absentTerms) ? res.absentTerms.filter(Boolean) : [];
+      state.objectStreamSearch.fallbackHistoricalCount = typeof res?.fallbackHistoricalCount === "number" ? res.fallbackHistoricalCount : 0;
       state.objectStreamSearch.nextCursor = res?.nextCursor || null;
       state.objectStreamSearch.hasMore = Boolean(state.objectStreamSearch.nextCursor);
       state.objectStreamSearch.executedQuery = curQ;
@@ -8212,7 +8424,11 @@ function parseUrlState() {
     ? rawSearchKind
     : "all";
   const searchHistory = sp.get("searchHistory") === "1" || sp.get("searchHistory") === "true";
-  const searchSeabed = sp.get("searchSeabed") === "1" || sp.get("searchSeabed") === "true";
+  const rawSearchSeabed = sp.get("searchSeabed");
+  const searchSeabed =
+    rawSearchSeabed === null
+      ? true
+      : rawSearchSeabed !== "0" && rawSearchSeabed !== "false";
   const entryDive = sp.get("entryDive") === "1" || sp.get("entryDive") === "true";
   return {
     realmPath,
@@ -8272,8 +8488,8 @@ function buildUrlFromState() {
     if (state.canvasSearch.history) {
       sp.set("searchHistory", "1");
     }
-    if (state.canvasSearch.seabed) {
-      sp.set("searchSeabed", "1");
+    if (state.canvasSearch.seabed === false) {
+      sp.set("searchSeabed", "0");
     }
   }
   if (state.openEntry?.id) {
@@ -9230,12 +9446,16 @@ async function selectRealm(realmPath, preferredTab, opts = {}) {
       !opts.skipEntryRevalidate && keepReaderNow && state.openEntry && prevRealm === realmPath,
     );
     const openEntryIdBefore = shouldCheckOpenEntry ? state.openEntry.id : null;
-    const openEntryDiveBefore = shouldCheckOpenEntry ? Boolean(state.openEntry?.includeDescendantSeabed) : false;
+    const openEntryDiveBefore = shouldCheckOpenEntry
+      ? Boolean(state.openEntry?.includeDescendantSeabed || String(openEntryIdBefore || "").startsWith("sea_"))
+      : false;
     const shouldCheckFocusedEntry = Boolean(
       !opts.skipEntryRevalidate && isBg && !shouldCheckOpenEntry && !state.openEntry && state.focusedEntry?.id && prevRealm === realmPath,
     );
     const focusedEntryIdBefore = shouldCheckFocusedEntry ? state.focusedEntry.id : null;
-    const focusedEntryDiveBefore = shouldCheckFocusedEntry ? Boolean(state.focusedEntry?.includeDescendantSeabed) : false;
+    const focusedEntryDiveBefore = shouldCheckFocusedEntry
+      ? Boolean(state.focusedEntry?.includeDescendantSeabed || String(focusedEntryIdBefore || "").startsWith("sea_"))
+      : false;
 
     let showRes = null;
     let briefErr = null;
@@ -10537,7 +10757,10 @@ async function selectObjectByRef(objRef, openInspector = false, opts = {}) {
 
 async function fetchFlatEntry(entryId, opts = {}) {
   const showReqOpts = opts && opts.revalidate === true ? { revalidate: true } : undefined;
-  const includeDescendantSeabed = Boolean(opts && opts.includeDescendantSeabed);
+  const isSeabedEntry =
+    (typeof entryId === "string" && entryId.startsWith("sea_")) ||
+    opts?.sourceType === "seabed";
+  const includeDescendantSeabed = Boolean((opts && opts.includeDescendantSeabed) || isSeabedEntry);
   const showParams = includeDescendantSeabed
     ? { full: true, include_descendant_seabed: "true" }
     : { full: true };
@@ -10614,6 +10837,8 @@ async function fetchFlatEntry(entryId, opts = {}) {
     objectRefs: Array.isArray(e.objectRefs) ? e.objectRefs : [],
     resourceTags: Array.isArray(e.resourceTags) ? e.resourceTags : [],
     attachments: rawAttachments,
+    referencedBy: Array.isArray(e.referencedBy) ? e.referencedBy : [],
+    referencedByTotal: typeof e.referencedByTotal === "number" ? e.referencedByTotal : 0,
     ...(includeDescendantSeabed ? { includeDescendantSeabed: true } : {}),
   };
   const flat = e.kind === "record"
@@ -10660,8 +10885,13 @@ async function refreshAfterEntryObjectMutation(entryId, originRealmPath) {
     state.unfiledTriageOpen || state.unfiledEntriesRealmPath === originRealmPath;
   const briefStartGen = state.serverChangeGen;
   const briefMetaSeq = (state.objectMetaReqSeq = (state.objectMetaReqSeq || 0) + 1);
+  const preserveEntryDive = Boolean(
+    (state.openEntry?.id === entryId && state.openEntry?.includeDescendantSeabed) ||
+    (state.focusedEntry?.id === entryId && state.focusedEntry?.includeDescendantSeabed) ||
+    String(entryId || "").startsWith("sea_"),
+  );
   const [fetched, briefRes] = await Promise.all([
-    fetchFlatEntry(entryId, { revalidate: true }).catch(() => null),
+    fetchFlatEntry(entryId, { revalidate: true, includeDescendantSeabed: preserveEntryDive }).catch(() => null),
     client.brief(originRealmPath).catch(() => null),
     loadRealmEntries(originRealmPath, true, { preserveLoadedCount: true }).catch(() => null),
     shouldRefreshUnfiled
@@ -10858,12 +11088,16 @@ async function openEntryInCenter(entryId, opts = {}) {
     }
     let fetched = null;
     let fetchedGen = state.serverChangeGen;
-    const includeDescendantSeabed = Boolean(opts.includeDescendantSeabed);
+    const isSeabedTarget =
+      (typeof entryId === "string" && entryId.startsWith("sea_")) ||
+      opts?.sourceType === "seabed";
+    const includeDescendantSeabed = Boolean(opts.includeDescendantSeabed || isSeabedTarget);
     for (let attempt = 0; attempt < 5; attempt++) {
       fetchedGen = state.serverChangeGen;
       fetched = await fetchFlatEntry(entryId, {
         revalidate: attempt > 0,
         includeDescendantSeabed,
+        ...(opts?.sourceType ? { sourceType: opts.sourceType } : {}),
       });
       if (state.navEpoch !== myNavEpoch) return;
       if (state.serverChangeGen === fetchedGen) break;
@@ -11044,6 +11278,11 @@ function closeReaderToList(opts = {}) {
     state.canvasSearch.items = [];
     state.canvasSearch.highlights = {};
     state.canvasSearch.scopeSummary = null;
+    state.canvasSearch.evidenceState = null;
+    state.canvasSearch.strongCount = 0;
+    state.canvasSearch.weakCount = 0;
+    state.canvasSearch.absentTerms = [];
+    state.canvasSearch.fallbackHistoricalCount = 0;
     state.canvasSearch.nextCursor = null;
     state.canvasSearch.hasMore = false;
     state.canvasSearch.executedSignature = "";
@@ -11688,13 +11927,17 @@ async function focusEntryInList(entryId, summaryHint = null) {
     let fetched = null;
     let fetchStartGen = state.serverChangeGen;
     let fetchStartRevalGen = state.focusedRevalGen || 0;
-    const includeDescendantSeabed = Boolean(summaryHint?.includeDescendantSeabed);
+    const isSeabedTarget =
+      (typeof entryId === "string" && entryId.startsWith("sea_")) ||
+      summaryHint?.sourceType === "seabed";
+    const includeDescendantSeabed = Boolean(summaryHint?.includeDescendantSeabed || isSeabedTarget);
     for (let attempt = 0; attempt < 3; attempt++) {
       fetchStartGen = state.serverChangeGen;
       fetchStartRevalGen = state.focusedRevalGen || 0;
       fetched = await fetchFlatEntry(entryId, {
         revalidate: attempt > 0,
         includeDescendantSeabed,
+        ...(summaryHint?.sourceType ? { sourceType: summaryHint.sourceType } : {}),
       });
       if (state.focusedEntryId !== entryId) return;
       if (
@@ -11728,7 +11971,9 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
   if (!entryId || state.openEntry || state.focusedEntry?.id !== entryId) return;
   const reqSeq = ++state.focusedRevalidateSeq;
   state.focusedRevalGen = (state.focusedRevalGen || 0) + 1;
-  const includeDescendantSeabed = Boolean(state.focusedEntry?.includeDescendantSeabed);
+  const includeDescendantSeabed = Boolean(
+    state.focusedEntry?.includeDescendantSeabed || String(entryId || "").startsWith("sea_"),
+  );
   let startGen = state.serverChangeGen;
   try {
     let fetched = null;
@@ -11853,7 +12098,9 @@ async function revalidateFocusedEntryOnWsChange(entryId) {
 async function revalidateOpenEntryOnWsChange(entryId) {
   if (!entryId || state.openEntry?.id !== entryId) return;
   const reqSeq = ++state.readerRevalidateSeq;
-  const includeDescendantSeabed = Boolean(state.openEntry?.includeDescendantSeabed);
+  const includeDescendantSeabed = Boolean(
+    state.openEntry?.includeDescendantSeabed || String(entryId || "").startsWith("sea_"),
+  );
   let startGen = state.serverChangeGen;
   try {
     let fetched = null;
@@ -12901,18 +13148,32 @@ async function refreshAfterRuleGovernanceCommit(opts = {}) {
   const prevObjRef = opts.prevObjRef || null;
   const proposalId = opts.proposalId || null;
   const navigateToEntry = opts.navigateToEntry !== false;
+  const targetRealmPath =
+    typeof opts.targetRealmPath === "string" && opts.targetRealmPath.trim()
+      ? opts.targetRealmPath.trim()
+      : null;
+  const startNavEpoch = state.navEpoch;
   state.objectSyncedChangeGen = -1;
   state.objectSyncedRef = null;
   state.readerSyncedChangeGen = -1;
   if (state.actorActivity) {
     state.actorActivity.syncDirty = true;
   }
+  const willCrossRealmSwitch = Boolean(
+    navigateToEntry &&
+    createdEntryId &&
+    targetRealmPath &&
+    targetRealmPath !== state.activeRealmPath,
+  );
   await refreshAll({
     keepReader: Boolean((!navigateToEntry || !createdEntryId) && state.openEntry),
     background: !navigateToEntry,
-    skipUrlSync: !navigateToEntry,
+    skipUrlSync: !navigateToEntry || willCrossRealmSwitch,
   });
-  if (prevObjRef) {
+  if (navigateToEntry && state.navEpoch !== startNavEpoch) {
+    return;
+  }
+  if (prevObjRef && !willCrossRealmSwitch) {
     const [freshObj] = await Promise.all([
       client.show(prevObjRef, {}, { revalidate: true }).catch(() => null),
       loadObjectEntries(prevObjRef, true, { preserveLoadedCount: state.objectEntries.length > 25 }).catch(() => null),
@@ -12922,6 +13183,9 @@ async function refreshAfterRuleGovernanceCommit(opts = {}) {
       state.objectSyncedRef = null;
       if (state.selectedObject?.ref === prevObjRef) state.selectedObject = freshObj.card;
       if (state.previousObject?.ref === prevObjRef) state.previousObject = freshObj.card;
+    }
+    if (navigateToEntry && state.navEpoch !== startNavEpoch) {
+      return;
     }
   }
   if (!navigateToEntry || state.modal === "write") {
@@ -12938,9 +13202,44 @@ async function refreshAfterRuleGovernanceCommit(opts = {}) {
     return;
   }
   if (createdEntryId) {
-    await openEntryInCenter(createdEntryId, { fromObject: Boolean(prevObjRef) });
+    const shouldSwitchRealm = Boolean(
+      targetRealmPath &&
+      targetRealmPath !== state.activeRealmPath &&
+      state.realms.some((r) => r.path === targetRealmPath),
+    );
+    if (shouldSwitchRealm) {
+      const switchPromise = selectRealm(targetRealmPath, undefined, {
+        keepReader: false,
+        keepObject: false,
+        keepActor: false,
+        keepSearch: false,
+      });
+      const expectedSwitchSeq = state.selectRealmSeq;
+      const expectedSwitchEpoch = state.navEpoch;
+      await switchPromise;
+      if (
+        state.selectRealmSeq !== expectedSwitchSeq ||
+        state.navEpoch !== expectedSwitchEpoch ||
+        state.activeRealmPath !== targetRealmPath ||
+        state.modal === "write"
+      ) {
+        return;
+      }
+      await openEntryInCenter(createdEntryId, {
+        fromObject: false,
+        expectedNavEpoch: expectedSwitchEpoch,
+      });
+      return;
+    }
+    await openEntryInCenter(createdEntryId, {
+      fromObject: Boolean(prevObjRef),
+      expectedNavEpoch: startNavEpoch,
+    });
   } else if (proposalId && state.openEntry?.id === proposalId) {
-    await openEntryInCenter(proposalId, { fromObject: Boolean(prevObjRef) });
+    await openEntryInCenter(proposalId, {
+      fromObject: Boolean(prevObjRef),
+      expectedNavEpoch: startNavEpoch,
+    });
   } else if (prevObjRef) {
     render();
   }
@@ -13109,6 +13408,11 @@ async function commitRuleFromPreview() {
     const createdEntryId = myOp === "approve-rule"
       ? (res?.ruleId || res?.rule?.id || null)
       : (res?.id || null);
+    const committedRealmPath =
+      (myOp === "approve-rule"
+        ? (res?.rule?.realmPath || res?.realmPath)
+        : (res?.realmPath || res?.record?.realmPath)) ||
+      myTargetRealm;
     rc.phase = "committed";
     const isSameComposerSession =
       opSessionSeq === (state.composerSessionSeq || 0) &&
@@ -13121,16 +13425,17 @@ async function commitRuleFromPreview() {
       closeModal({ restoreFocus: false });
     }
     if (myOp === "approve-rule") {
-      showToast(st("ruleApprovedToast", myTargetRealm));
+      showToast(st("ruleApprovedToast", committedRealmPath));
     } else if (myOp === "revise-rule") {
-      showToast(st("ruleRevisedToast", myTargetRealm));
+      showToast(st("ruleRevisedToast", committedRealmPath));
     } else {
-      showToast(st("ruleSavedToast", myTargetRealm));
+      showToast(st("ruleSavedToast", committedRealmPath));
     }
     await refreshAfterRuleGovernanceCommit({
       createdEntryId,
       prevObjRef,
       proposalId: myProposalId,
+      targetRealmPath: committedRealmPath,
       navigateToEntry: isSameComposerSession,
     });
   } catch (err) {
@@ -13294,6 +13599,7 @@ async function commitRejectRuleFromPreview() {
       createdEntryId: closureId,
       prevObjRef,
       proposalId: pid,
+      targetRealmPath: res?.closure?.realmPath || rc.proposalRealmPath || null,
       navigateToEntry: isSameComposerSession,
     });
   } catch (err) {
@@ -13412,6 +13718,7 @@ function openWriteModal(opts = {}) {
   }
 
   state.ruleComposer = null;
+  state.writeAppliesWhen = typeof o.appliesWhen === "string" ? o.appliesWhen : "";
   if (requestedOp === "resolve-proposal" && Array.isArray(o.supersedes) && o.supersedes.length > 0) {
     state.writeTargetRealmPath = targetRealm;
     state.writeKind = (o.kind === "finding" || o.kind === "decision") ? o.kind : "decision";
@@ -13423,11 +13730,15 @@ function openWriteModal(opts = {}) {
     state.writeAbout = Array.isArray(o.about)
       ? o.about.filter(Boolean).map(String)
       : [];
+    state.writeReceiptAnchor = "";
   } else {
     state.writeTargetRealmPath = null;
     state.writeSupersedes = [];
     state.writeSupersedesMeta = null;
     state.writeAbout = [];
+    state.writeReceiptAnchor = typeof o.receiptAnchor === "string"
+      ? o.receiptAnchor
+      : (state.selectedObject?.ref || "");
   }
   state.modal = "write";
   renderModalLayer(true);
@@ -13583,6 +13894,13 @@ function buildStudioEntryRow(item, opts = {}) {
     statusPill.textContent = sm.label;
     headLine.appendChild(statusPill);
   }
+  if (item.strength === "weak") {
+    const weakPill = document.createElement("span");
+    weakPill.className = "search-lead-tag is-weak";
+    weakPill.dataset.ui = "search-lead-tag";
+    weakPill.textContent = "[" + st("searchBadgeWeak") + "]";
+    headLine.appendChild(weakPill);
+  }
   mainCol.appendChild(headLine);
 
   const excerptRaw = isRedacted
@@ -13686,6 +14004,7 @@ function buildStudioEntryRow(item, opts = {}) {
     const matchFieldLabel = (matchedIn) => {
       if (matchedIn === "both") return st("attachmentMatchedInBoth");
       if (matchedIn === "caption") return st("attachmentMatchedInCaption");
+      if (matchedIn === "body") return st("attachmentMatchedInBody");
       return st("attachmentMatchedInFilename");
     };
     const sep = state.lang === "zh-CN" ? "、" : ", ";
@@ -13700,6 +14019,13 @@ function buildStudioEntryRow(item, opts = {}) {
     nameSpan.className = "search-matched-attachment-name";
     nameSpan.textContent = String(matchedAtts[0].filename).trim();
     hintLine.appendChild(nameSpan);
+    if (matchedAtts.some((a) => a.matchedIn === "body")) {
+      const fieldSpan = document.createElement("span");
+      fieldSpan.className = "search-matched-attachment-field";
+      fieldSpan.dataset.ui = "search-matched-attachment-body";
+      fieldSpan.textContent = st("attachmentMatchedInBody");
+      hintLine.appendChild(fieldSpan);
+    }
     if (matchedAtts.length > 1) {
       const moreSpan = document.createElement("span");
       moreSpan.className = "search-matched-attachment-more";
@@ -17233,13 +17559,23 @@ function buildEntriesSection(rules, rc) {
           applyRealmEntriesTransition({ kind: "all", clearSearch: true });
         });
         empty.appendChild(clearBtn);
+        const emptyNodes = [];
+        if (rs.status === "done" && typeof buildSearchDiagnosticNoticeEl === "function") {
+          const rsEmptyDiag = buildSearchDiagnosticNoticeEl(rs);
+          if (rsEmptyDiag) emptyNodes.push(rsEmptyDiag);
+        }
+        emptyNodes.push(empty);
         const commitMode = (opts.preserveScroll || restoreFocus) ? "append" : (opts.animate ? "replace" : "silent");
-        realmSlot.commit([empty], { mode: commitMode, scrollEl: wsScroll, enterTarget: empty, prevScrollTop });
+        realmSlot.commit(emptyNodes, { mode: commitMode, scrollEl: wsScroll, enterTarget: empty, prevScrollTop });
         return;
       }
 
       const nodes = [];
       if (errBox) nodes.push(errBox);
+      if (typeof buildSearchDiagnosticNoticeEl === "function") {
+        const rsDiag = buildSearchDiagnosticNoticeEl(rs);
+        if (rsDiag) nodes.push(rsDiag);
+      }
       const statusLine = document.createElement("div");
       statusLine.className = "scoped-search-status";
       statusLine.dataset.ui = "realm-search-status";
@@ -17602,7 +17938,7 @@ function buildEntriesSection(rules, rc) {
           .filter(Boolean),
       );
       const preserveExtra = Boolean(syncOpts.preserveExistingExtra);
-      for (const extraK of ["claim", "verdict"]) {
+      for (const extraK of ["receipt", "claim", "verdict"]) {
         const shouldMount =
           livePresent.has(extraK) ||
           curKind === extraK ||
@@ -18422,6 +18758,24 @@ function buildDocumentReader() {
   }
   canvas.appendChild(submeta);
 
+  const appliesWhenText = !isRedacted && typeof e.appliesWhen === "string"
+    ? e.appliesWhen.trim()
+    : "";
+  if (appliesWhenText) {
+    const whenBar = document.createElement("div");
+    whenBar.className = "reader-applies-when";
+    whenBar.dataset.ui = "reader-applies-when";
+    const whenLbl = document.createElement("span");
+    whenLbl.className = "reader-applies-when-label";
+    whenLbl.textContent = st("readerAppliesWhenLabel");
+    const whenVal = document.createElement("span");
+    whenVal.className = "reader-applies-when-value";
+    whenVal.textContent = appliesWhenText;
+    whenBar.appendChild(whenLbl);
+    whenBar.appendChild(whenVal);
+    canvas.appendChild(whenBar);
+  }
+
   const currentHeadForSuperseded = !isRedacted && e.status === "superseded"
     ? (e.currentHeadId || e.supersededById || state.selectedChain?.currentHeadId || null)
     : null;
@@ -18442,6 +18796,29 @@ function buildDocumentReader() {
     supBanner.appendChild(supMsg);
     supBanner.appendChild(viewHeadBtn);
     canvas.appendChild(supBanner);
+  }
+
+  if (!isRedacted && e.status === "retired") {
+    const retBanner = document.createElement("div");
+    retBanner.className = "reader-superseded-banner reader-retired-banner";
+    retBanner.dataset.ui = "reader-retired-banner";
+    const retMsg = document.createElement("span");
+    retMsg.textContent = st("readerRetiredNotice");
+    retBanner.appendChild(retMsg);
+    const retiredById = typeof e.retiredById === "string" ? e.retiredById.trim() : "";
+    if (retiredById && retiredById !== e.id) {
+      const viewClosingBtn = document.createElement("button");
+      viewClosingBtn.type = "button";
+      viewClosingBtn.className = "small-btn reader-view-current-btn";
+      viewClosingBtn.dataset.ui = "reader-view-retired-by";
+      viewClosingBtn.dataset.entryId = retiredById;
+      viewClosingBtn.textContent = st("readerViewClosingEntry") + " · " + retiredById;
+      viewClosingBtn.addEventListener("click", () => {
+        void openEntryInCenter(retiredById, { fromObject: Boolean(state.previousObject) });
+      });
+      retBanner.appendChild(viewClosingBtn);
+    }
+    canvas.appendChild(retBanner);
   }
 
   if (state.readerObjectError && state.readerObjectError.entryId === e.id) {
@@ -18468,6 +18845,71 @@ function buildDocumentReader() {
   if (!isRedacted && typeof buildAttachmentStrip === "function") {
     const attStrip = buildAttachmentStrip(e, "reader");
     if (attStrip) canvas.appendChild(attStrip);
+  }
+
+  const readerRefBy = !isRedacted && Array.isArray(e.referencedBy)
+    ? e.referencedBy.filter((r) => r && r.id)
+    : [];
+  if (readerRefBy.length > 0) {
+    const refByTotal =
+      typeof e.referencedByTotal === "number" && e.referencedByTotal >= readerRefBy.length
+        ? e.referencedByTotal
+        : readerRefBy.length;
+    const refSec = document.createElement("section");
+    refSec.className = "reader-referenced-by";
+    refSec.dataset.ui = "reader-referenced-by";
+
+    const refHead = document.createElement("div");
+    refHead.className = "reader-referenced-by-head";
+    const refTitle = document.createElement("span");
+    refTitle.textContent = st("referencedByHeading", refByTotal);
+    refHead.appendChild(refTitle);
+    if (refByTotal > readerRefBy.length) {
+      const refSub = document.createElement("span");
+      refSub.textContent = st("referencedByShowing", readerRefBy.length, refByTotal);
+      refHead.appendChild(refSub);
+    }
+    refSec.appendChild(refHead);
+
+    const refList = document.createElement("div");
+    refList.className = "reader-referenced-by-list";
+    for (const refRec of readerRefBy) {
+      const rKm = typeof recordKindMeta === "function" ? recordKindMeta(refRec) : kindMeta(refRec);
+      const rSm = statusMeta(refRec.status, false);
+      const rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.className = "reader-refby-row";
+      rBtn.dataset.ui = "reader-refby-item";
+      rBtn.dataset.entryId = refRec.id;
+
+      const rLeft = document.createElement("span");
+      rLeft.className = "reader-refby-left";
+      rLeft.appendChild(rKm.icon(13));
+      const rTitle = document.createElement("span");
+      rTitle.className = "reader-refby-title";
+      rTitle.textContent = String(refRec.title || refRec.id);
+      rLeft.appendChild(rTitle);
+      if (rSm.notable) {
+        const rPill = document.createElement("span");
+        rPill.className = "studio-entry-status status-" + rSm.key;
+        rPill.textContent = rSm.label;
+        rLeft.appendChild(rPill);
+      }
+
+      const rMeta = document.createElement("span");
+      rMeta.className = "reader-refby-meta";
+      const rDate = refRec.occurredAt ? String(refRec.occurredAt).slice(0, 10) : "";
+      rMeta.textContent = [rKm.label, refRec.realmPath, rDate].filter(Boolean).join(" · ");
+
+      rBtn.appendChild(rLeft);
+      rBtn.appendChild(rMeta);
+      rBtn.addEventListener("click", () => {
+        void openEntryInCenter(refRec.id, { fromObject: Boolean(state.previousObject) });
+      });
+      refList.appendChild(rBtn);
+    }
+    refSec.appendChild(refList);
+    canvas.appendChild(refSec);
   }
 
   if (rawPayloadText) {
@@ -19947,7 +20389,7 @@ function buildObjectPage() {
     );
     const preserveExtra = Boolean(syncOpts.preserveExistingExtra);
     const desiredExtraKinds = [];
-    for (const extraK of ["claim", "verdict"]) {
+    for (const extraK of ["receipt", "claim", "verdict"]) {
       const shouldMount =
         livePresent.has(extraK) ||
         curKind === extraK ||
@@ -20498,7 +20940,13 @@ function buildObjectPage() {
           }
         });
         empty.appendChild(clr);
-        streamSlot.commit([empty], {
+        const emptyObjNodes = [];
+        if (os.status === "done" && typeof buildSearchDiagnosticNoticeEl === "function") {
+          const osEmptyDiag = buildSearchDiagnosticNoticeEl(os);
+          if (osEmptyDiag) emptyObjNodes.push(osEmptyDiag);
+        }
+        emptyObjNodes.push(empty);
+        streamSlot.commit(emptyObjNodes, {
           mode: (restoreFocus || opts.preserveScroll) ? "append" : (opts.animate ? "replace" : "silent"),
           scrollEl: scroll,
           enterTarget: empty,
@@ -20509,6 +20957,10 @@ function buildObjectPage() {
 
       const nodes = [];
       if (errBox) nodes.push(errBox);
+      if (typeof buildSearchDiagnosticNoticeEl === "function") {
+        const osDiag = buildSearchDiagnosticNoticeEl(os);
+        if (osDiag) nodes.push(osDiag);
+      }
       const statusLine = document.createElement("div");
       statusLine.className = "scoped-search-status";
       statusLine.dataset.ui = "object-search-status";
@@ -21623,15 +22075,22 @@ function buildCanvasSearchView() {
         items,
         highlights: cs.highlights,
         scopeSummary: cs.scopeSummary,
+        evidenceState: cs.evidenceState || null,
+        absentTerms: Array.isArray(cs.absentTerms) ? cs.absentTerms : [],
+        fallbackHistoricalCount: cs.fallbackHistoricalCount || 0,
       };
       const didRender = renderSearchEntryResults(
         entriesWrap,
         payload,
-        (entryId) => {
+        (entryId, item) => {
           if (isSearchResultStale(cs)) return;
+          const isSeabedItem =
+            (typeof entryId === "string" && entryId.startsWith("sea_")) ||
+            item?.sourceType === "seabed";
           void openEntryInCenter(entryId, {
             fromSearch: true,
-            includeDescendantSeabed: Boolean(cs.seabed),
+            sourceType: item?.sourceType || (isSeabedItem ? "seabed" : undefined),
+            includeDescendantSeabed: Boolean(cs.seabed || isSeabedItem),
           });
         },
         { stale: isStale },
@@ -21656,6 +22115,13 @@ function buildCanvasSearchView() {
           foot.appendChild(moreBtn);
           body.appendChild(foot);
         }
+      }
+    }
+
+    if (items.length === 0 && !isLoading && cs.status === "done" && q && !cs.error && typeof buildSearchDiagnosticNoticeEl === "function") {
+      const emptyDiag = buildSearchDiagnosticNoticeEl(cs);
+      if (emptyDiag) {
+        body.appendChild(emptyDiag);
       }
     }
 
@@ -23205,6 +23671,17 @@ function buildInspector() {
       { label: st("propId"), value: e.id, mono: true, copyValue: e.id, copyLabel: st("copyId"), copyUi: "inspector-copy-id" },
       { label: st("propKind"), value: km.label },
       { label: st("propStatus"), value: sm.label },
+      !isRedacted && typeof e.appliesWhen === "string" && e.appliesWhen.trim()
+        ? { label: st("readerAppliesWhenLabel"), value: e.appliesWhen.trim() }
+        : null,
+      !isRedacted && e.status === "retired" && typeof e.retiredById === "string" && e.retiredById.trim()
+        ? {
+            label: st("readerRetiredByLabel"),
+            value: e.retiredById.trim(),
+            mono: true,
+            onClick: () => { void openEntryInCenter(e.retiredById.trim()); },
+          }
+        : null,
       {
         label: st("propRealm"),
         value: e.realmPath || state.activeRealmPath,
@@ -23287,6 +23764,8 @@ function buildInspector() {
             } else {
               void copyText(ref, st("copiedToast", ref));
             }
+          } else if (ref.startsWith("rec_") || ref.startsWith("sea_")) {
+            void openEntryInCenter(ref);
           } else {
             void selectObjectByRef(ref, false);
           }
@@ -23344,6 +23823,62 @@ function buildInspector() {
         node.appendChild(nt);
         node.appendChild(nm);
         node.addEventListener("click", () => { void openEntryInCenter(n.id); });
+        rail.appendChild(node);
+      }
+      sec.appendChild(rail);
+      scroll.appendChild(sec);
+    }
+
+    // Bidirectional Referenced By — shown for both rec_ and sea_ entries when citing records exist
+    const railRefBy = !isRedacted && Array.isArray(e.referencedBy)
+      ? e.referencedBy.filter((r) => r && r.id)
+      : [];
+    if (railRefBy.length > 0) {
+      const refTotal =
+        typeof e.referencedByTotal === "number" && e.referencedByTotal >= railRefBy.length
+          ? e.referencedByTotal
+          : railRefBy.length;
+      const sec = document.createElement("div");
+      sec.className = "rail-section";
+      sec.dataset.ui = "inspector-referenced-by";
+
+      const headRow = document.createElement("div");
+      headRow.className = "rail-section-head";
+      const hLeft = document.createElement("span");
+      hLeft.textContent = st("referencedByHeading", refTotal);
+      headRow.appendChild(hLeft);
+      if (refTotal > railRefBy.length) {
+        const hRight = document.createElement("span");
+        hRight.textContent = st("referencedByShowing", railRefBy.length, refTotal);
+        headRow.appendChild(hRight);
+      }
+      sec.appendChild(headRow);
+
+      const rail = document.createElement("div");
+      rail.className = "chain-rail";
+      for (const refRec of railRefBy) {
+        const rKm = typeof recordKindMeta === "function" ? recordKindMeta(refRec) : kindMeta(refRec);
+        const rSm = statusMeta(refRec.status, false);
+        const node = document.createElement("button");
+        node.type = "button";
+        node.className = "chain-node";
+        node.dataset.ui = "inspector-refby-item";
+        node.dataset.entryId = refRec.id;
+        const nt = document.createElement("div");
+        nt.className = "chain-node-title";
+        nt.textContent = String(refRec.title || refRec.id);
+        const nm = document.createElement("div");
+        nm.className = "chain-node-meta";
+        const nmText = document.createElement("span");
+        nmText.textContent = [
+          rKm.label,
+          refRec.realmPath,
+          rSm.notable ? rSm.label : null,
+        ].filter(Boolean).join(" · ");
+        nm.appendChild(nmText);
+        node.appendChild(nt);
+        node.appendChild(nm);
+        node.addEventListener("click", () => { void openEntryInCenter(refRec.id); });
         rail.appendChild(node);
       }
       sec.appendChild(rail);
@@ -24751,6 +25286,13 @@ function openSearchModal(opts = {}) {
     state.search.items = isSearchServerStale(cs) ? [] : (Array.isArray(cs.items) ? cs.items.slice() : []);
     state.search.highlights = isSearchServerStale(cs) ? {} : (cs.highlights ? { ...cs.highlights } : {});
     state.search.scopeSummary = isSearchServerStale(cs) ? null : (cs.scopeSummary || null);
+    state.search.evidenceState = isSearchServerStale(cs) ? null : (cs.evidenceState || null);
+    state.search.strongCount = isSearchServerStale(cs) ? 0 : (cs.strongCount || 0);
+    state.search.weakCount = isSearchServerStale(cs) ? 0 : (cs.weakCount || 0);
+    state.search.absentTerms = isSearchServerStale(cs)
+      ? []
+      : (Array.isArray(cs.absentTerms) ? cs.absentTerms.slice() : []);
+    state.search.fallbackHistoricalCount = isSearchServerStale(cs) ? 0 : (cs.fallbackHistoricalCount || 0);
     state.search.nextCursor = isSearchServerStale(cs) ? null : (cs.nextCursor || null);
     state.search.hasMore = isSearchServerStale(cs) ? false : Boolean(cs.hasMore);
     state.search.pathAliasMatch = cs.pathAliasMatch || null;
@@ -24775,6 +25317,11 @@ function openSearchModal(opts = {}) {
     state.search.items = [];
     state.search.highlights = {};
     state.search.scopeSummary = null;
+    state.search.evidenceState = null;
+    state.search.strongCount = 0;
+    state.search.weakCount = 0;
+    state.search.absentTerms = [];
+    state.search.fallbackHistoricalCount = 0;
     state.search.nextCursor = null;
     state.search.hasMore = false;
     state.search.status = "idle";
@@ -24825,8 +25372,36 @@ function openSearchModal(opts = {}) {
 
 function composerTitlePlaceholderForKind(kind) {
   if (kind === "decision") return st("composerPlaceholderDecision");
+  if (kind === "receipt") return st("composerPlaceholderReceipt");
   if (kind === "proposal") return st("composerPlaceholderProposal");
   return st("composerPlaceholderFinding");
+}
+
+function normalizeComposerTextForEq(str) {
+  return String(str || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function parseComposerReceiptAnchors(rawText) {
+  const about = [];
+  const because = [];
+  const seenAbout = new Set();
+  const seenBecause = new Set();
+  const tokens = String(rawText || "")
+    .split(/[\s,，、;；]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  for (const tok of tokens) {
+    if (tok.startsWith("rec_") || tok.startsWith("sea_")) {
+      if (!seenBecause.has(tok)) {
+        seenBecause.add(tok);
+        because.push(tok);
+      }
+    } else if (!seenAbout.has(tok)) {
+      seenAbout.add(tok);
+      about.push(tok);
+    }
+  }
+  return { about, because };
 }
 
 function parseSecretGuardError(err) {
@@ -24840,14 +25415,67 @@ function parseSecretGuardError(err) {
 
 async function submitComposer() {
   if (state.writeSubmitting) return;
-  if (!state.writeTitle.trim()) {
+  const focusComposerField = (id) => {
+    if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
+      requestAnimationFrame(() => {
+        const inp = document.getElementById(id);
+        if (inp && typeof inp.focus === "function") inp.focus();
+      });
+    }
+  };
+  const trimmedTitle = String(state.writeTitle || "").trim();
+  if (!trimmedTitle) {
     state.writeError = { kind: "error", text: st("composerTitleRequired") };
     renderModalLayer();
-    requestAnimationFrame(() => {
-      const inp = document.getElementById("composer-title-input");
-      if (inp) inp.focus();
-    });
+    focusComposerField("composer-title-input");
     return;
+  }
+  let validatedAppliesWhen = null;
+  if (state.writeKind === "decision") {
+    const rawWhen = String(state.writeAppliesWhen || "").replace(/[\r\n\u2028\u2029\0]+/g, " ").trim();
+    if (!rawWhen) {
+      state.writeError = { kind: "error", text: st("composerAppliesWhenRequired") };
+      renderModalLayer();
+      focusComposerField("composer-applies-when-input");
+      return;
+    }
+    const whenLen = Array.from(rawWhen).length;
+    if (whenLen > 160) {
+      state.writeError = { kind: "error", text: st("composerAppliesWhenTooLong", whenLen, 160) };
+      renderModalLayer();
+      focusComposerField("composer-applies-when-input");
+      return;
+    }
+    const normTitle = trimmedTitle.replace(/\s+/g, " ").toLowerCase();
+    const normWhen = rawWhen.replace(/\s+/g, " ").toLowerCase();
+    if (normWhen === normTitle) {
+      state.writeError = { kind: "error", text: st("composerAppliesWhenSameAsTitle") };
+      renderModalLayer();
+      focusComposerField("composer-applies-when-input");
+      return;
+    }
+    validatedAppliesWhen = rawWhen;
+  }
+  const mergedAbout = Array.isArray(state.writeAbout) ? state.writeAbout.filter(Boolean).slice() : [];
+  const mergedBecause = [];
+  if (state.writeKind === "receipt") {
+    const rawAnchors = String(state.writeReceiptAnchor || "")
+      .split(/[\s,，、;；]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    for (const tok of rawAnchors) {
+      if (tok.startsWith("rec_") || tok.startsWith("sea_")) {
+        if (!mergedBecause.includes(tok)) mergedBecause.push(tok);
+      } else if (!mergedAbout.includes(tok)) {
+        mergedAbout.push(tok);
+      }
+    }
+    if (mergedAbout.length === 0 && mergedBecause.length === 0) {
+      state.writeError = { kind: "error", text: st("composerReceiptAnchorRequired") };
+      renderModalLayer();
+      focusComposerField("composer-receipt-anchor-input");
+      return;
+    }
   }
   const opSessionSeq = state.composerSessionSeq || 0;
   state.writeSubmitting = true;
@@ -24862,15 +25490,21 @@ async function submitComposer() {
   const prevObjRef = state.selectedObject?.ref || state.previousObject?.ref || null;
   const writePayload = {
     kind: state.writeKind,
-    title: state.writeTitle.trim(),
-    body: state.writeBody.trim(),
+    title: trimmedTitle,
+    body: String(state.writeBody || "").trim(),
     in: targetRealm,
   };
+  if (validatedAppliesWhen !== null) {
+    writePayload.appliesWhen = validatedAppliesWhen;
+  }
   if (Array.isArray(state.writeSupersedes) && state.writeSupersedes.length > 0) {
     writePayload.supersedes = state.writeSupersedes.slice();
   }
-  if (Array.isArray(state.writeAbout) && state.writeAbout.length > 0) {
-    writePayload.about = state.writeAbout.slice();
+  if (mergedAbout.length > 0) {
+    writePayload.about = mergedAbout;
+  }
+  if (mergedBecause.length > 0) {
+    writePayload.because = mergedBecause;
   }
   try {
     const res = await client.write(writePayload);
@@ -24881,6 +25515,8 @@ async function submitComposer() {
       !isRuleOp;
     if (isSameComposerSession) {
       state.writeTitle = "";
+      state.writeAppliesWhen = "";
+      state.writeReceiptAnchor = "";
       state.writeBody = "";
       state.writeTargetRealmPath = null;
       state.writeSupersedes = [];
@@ -26008,7 +26644,7 @@ function renderRuleComposerModal(panel) {
     };
 
     if (canWriteHere) {
-      for (const k of ["finding", "decision", "proposal"]) {
+      for (const k of ["finding", "decision", "receipt", "proposal"]) {
         const km = kindMeta(k);
         const kb = document.createElement("button");
         kb.type = "button";
@@ -26655,10 +27291,16 @@ function renderModal() {
           items,
           highlights: state.search.highlights,
           scopeSummary: state.search.scopeSummary,
+          evidenceState: state.search.evidenceState || null,
+          absentTerms: Array.isArray(state.search.absentTerms) ? state.search.absentTerms : [],
+          fallbackHistoricalCount: state.search.fallbackHistoricalCount || 0,
         };
-        const openPaletteEntry = (entryId) => {
+        const openPaletteEntry = (entryId, item = null) => {
           if (isSearchResultStale(state.search)) return;
-          const includeDescendantSeabed = Boolean(state.search.seabed);
+          const isSeabedItem =
+            (typeof entryId === "string" && entryId.startsWith("sea_")) ||
+            item?.sourceType === "seabed";
+          const includeDescendantSeabed = Boolean(state.search.seabed || isSeabedItem);
           closeModal({ restoreFocus: false, skipCursorSync: true });
           if (
             state.canvasSearch.active &&
@@ -26670,6 +27312,7 @@ function renderModal() {
           }
           void openEntryInCenter(entryId, {
             fromSearch: true,
+            sourceType: item?.sourceType || (isSeabedItem ? "seabed" : undefined),
             includeDescendantSeabed,
           });
         };
@@ -26681,7 +27324,7 @@ function renderModal() {
             stale: isStale,
             onRowCreated: (row, item) => {
               if (!isStale) {
-                registerOption(row, () => openPaletteEntry(item.id));
+                registerOption(row, () => openPaletteEntry(item.id, item));
               }
             },
           },
@@ -26706,6 +27349,21 @@ function renderModal() {
             foot.appendChild(moreBtn);
             body.appendChild(foot);
           }
+        }
+      }
+
+      if (
+        !isObjectOnly &&
+        items.length === 0 &&
+        !isRecordLoading &&
+        !serverStale &&
+        state.search.status === "done" &&
+        !state.search.error &&
+        typeof buildSearchDiagnosticNoticeEl === "function"
+      ) {
+        const emptyDiag = buildSearchDiagnosticNoticeEl(state.search);
+        if (emptyDiag) {
+          body.appendChild(emptyDiag);
         }
       }
 
@@ -26946,6 +27604,115 @@ function renderModal() {
       });
       body.appendChild(titleInp);
 
+      let saveBtn = null;
+
+      const appliesWhenWrap = document.createElement("div");
+      appliesWhenWrap.className = "composer-field-wrap composer-applies-when-wrap";
+      appliesWhenWrap.dataset.ui = "composer-applies-when-wrap";
+      appliesWhenWrap.hidden = state.writeKind !== "decision";
+      const appliesWhenHead = document.createElement("div");
+      appliesWhenHead.className = "composer-field-head";
+      const appliesWhenLbl = document.createElement("label");
+      appliesWhenLbl.className = "composer-field-label";
+      appliesWhenLbl.htmlFor = "composer-applies-when-input";
+      appliesWhenLbl.textContent = st("composerAppliesWhenLabel");
+      const appliesWhenCounter = document.createElement("span");
+      appliesWhenCounter.className = "composer-field-counter";
+      appliesWhenCounter.dataset.ui = "composer-applies-when-counter";
+      appliesWhenHead.appendChild(appliesWhenLbl);
+      appliesWhenHead.appendChild(appliesWhenCounter);
+      const appliesWhenInp = document.createElement("input");
+      appliesWhenInp.id = "composer-applies-when-input";
+      appliesWhenInp.type = "text";
+      appliesWhenInp.className = "composer-single-input composer-applies-when-input";
+      appliesWhenInp.dataset.ui = "composer-applies-when-input";
+      appliesWhenInp.autocomplete = "off";
+      appliesWhenInp.placeholder = st("composerAppliesWhenPlaceholder");
+      appliesWhenInp.value = state.writeAppliesWhen || "";
+      const appliesWhenErr = document.createElement("div");
+      appliesWhenErr.id = "composer-applies-when-error";
+      appliesWhenErr.className = "composer-field-error";
+      appliesWhenErr.dataset.ui = "composer-applies-when-error";
+      appliesWhenErr.setAttribute("role", "alert");
+      appliesWhenErr.hidden = true;
+      const syncAppliesWhenValidation = () => {
+        const normalized = String(state.writeAppliesWhen || "")
+          .replace(/[\r\n\u2028\u2029\0]+/g, " ")
+          .trim();
+        const cpLen = Array.from(normalized).length;
+        const isDecision = state.writeKind === "decision";
+        const isOverLimit = isDecision && cpLen > 160;
+        appliesWhenCounter.hidden = !isDecision || cpLen === 0;
+        appliesWhenCounter.textContent = cpLen + " / 160";
+        appliesWhenCounter.classList.toggle("is-over-limit", isOverLimit);
+        appliesWhenCounter.dataset.count = String(cpLen);
+        appliesWhenCounter.dataset.overLimit = isOverLimit ? "true" : "false";
+        appliesWhenInp.classList.toggle("is-invalid", isOverLimit);
+        appliesWhenInp.setAttribute("aria-invalid", isOverLimit ? "true" : "false");
+        if (isOverLimit) {
+          appliesWhenInp.setAttribute("aria-describedby", "composer-applies-when-error");
+          appliesWhenErr.hidden = false;
+          appliesWhenErr.textContent = st("composerAppliesWhenTooLong", cpLen, 160);
+        } else {
+          appliesWhenInp.removeAttribute("aria-describedby");
+          appliesWhenErr.hidden = true;
+          appliesWhenErr.textContent = "";
+        }
+        if (saveBtn) {
+          saveBtn.disabled = Boolean(state.writeSubmitting || isOverLimit);
+        }
+      };
+      appliesWhenInp.addEventListener("input", () => {
+        const cleanVal = appliesWhenInp.value.replace(/[\r\n\u2028\u2029\0]+/g, " ");
+        if (cleanVal !== appliesWhenInp.value) appliesWhenInp.value = cleanVal;
+        state.writeAppliesWhen = cleanVal;
+        if (state.writeError) {
+          state.writeError = null;
+          const alertEl = panel.querySelector(".composer-inline-alert");
+          if (alertEl) alertEl.remove();
+        }
+        syncAppliesWhenValidation();
+      });
+      appliesWhenWrap.appendChild(appliesWhenHead);
+      appliesWhenWrap.appendChild(appliesWhenInp);
+      appliesWhenWrap.appendChild(appliesWhenErr);
+      body.appendChild(appliesWhenWrap);
+
+      const receiptWrap = document.createElement("div");
+      receiptWrap.className = "composer-field-wrap composer-receipt-hint-wrap";
+      receiptWrap.dataset.ui = "composer-receipt-hint-wrap";
+      receiptWrap.hidden = state.writeKind !== "receipt";
+      const receiptHint = document.createElement("p");
+      receiptHint.className = "composer-receipt-hint";
+      receiptHint.dataset.ui = "composer-receipt-hint";
+      receiptHint.textContent = st("composerReceiptHint");
+      const receiptAnchorInp = document.createElement("input");
+      receiptAnchorInp.id = "composer-receipt-anchor-input";
+      receiptAnchorInp.type = "text";
+      receiptAnchorInp.className = "composer-single-input composer-receipt-anchor-input";
+      receiptAnchorInp.dataset.ui = "composer-receipt-anchor-input";
+      receiptAnchorInp.autocomplete = "off";
+      receiptAnchorInp.setAttribute("aria-label", st("composerReceiptAnchorLabel"));
+      receiptAnchorInp.placeholder = st("composerReceiptAnchorPlaceholder");
+      receiptAnchorInp.value = state.writeReceiptAnchor || "";
+      receiptAnchorInp.addEventListener("input", () => {
+        state.writeReceiptAnchor = receiptAnchorInp.value;
+        if (state.writeError) {
+          state.writeError = null;
+          const alertEl = panel.querySelector(".composer-inline-alert");
+          if (alertEl) alertEl.remove();
+        }
+      });
+      receiptWrap.appendChild(receiptHint);
+      receiptWrap.appendChild(receiptAnchorInp);
+      body.appendChild(receiptWrap);
+
+      const syncComposerKindExtras = () => {
+        appliesWhenWrap.hidden = state.writeKind !== "decision";
+        receiptWrap.hidden = state.writeKind !== "receipt";
+        syncAppliesWhenValidation();
+      };
+
       const bodyTa = document.createElement("textarea");
       bodyTa.id = "composer-body-textarea";
       bodyTa.className = "composer-body-textarea";
@@ -26994,7 +27761,7 @@ function renderModal() {
       const ruleSegKey = typeof COMPOSER_RULE_SEGMENT === "string" ? COMPOSER_RULE_SEGMENT : "add-rule";
       const kindOptions = isResolvingProposal
         ? ["decision", "finding"]
-        : (showConclusions ? ["finding", "decision", "proposal"] : []);
+        : (showConclusions ? ["finding", "decision", "receipt", "proposal"] : []);
       if (isResolvingProposal && !kindOptions.includes(state.writeKind)) {
         state.writeKind = "decision";
       }
@@ -27015,6 +27782,7 @@ function renderModal() {
         }
         state.writeKind = nextKind;
         titleInp.placeholder = composerTitlePlaceholderForKind(nextKind);
+        if (typeof syncComposerKindExtras === "function") syncComposerKindExtras();
         for (const kb of kindBtns) {
           const active = kb.dataset.kind === nextKind;
           kb.classList.toggle("active", active);
@@ -27105,7 +27873,7 @@ function renderModal() {
       if (typeof syncRailRovingTabIndex === "function") syncRailRovingTabIndex(kindSwitcher);
       foot.appendChild(kindSwitcher);
 
-      const saveBtn = document.createElement("button");
+      saveBtn = document.createElement("button");
       saveBtn.type = "button";
       saveBtn.className = "meru-btn primary composer-submit-btn";
       saveBtn.dataset.ui = "composer-submit";
@@ -27120,6 +27888,7 @@ function renderModal() {
         saveBtn.appendChild(kbd);
       }
       saveBtn.addEventListener("click", () => { void submitComposer(); });
+      syncAppliesWhenValidation();
       foot.appendChild(saveBtn);
 
       panel.appendChild(foot);
@@ -28551,7 +29320,9 @@ async function applyUrlStateFromLocation() {
       });
       if (myNavEpoch !== state.navEpoch) return;
     }
-    const wantEntryDive = Boolean(parsed.entryDive || parsed.searchSeabed);
+    const wantEntryDive = Boolean(
+      parsed.entryDive || (hasUrlSearch && parsed.searchSeabed) || String(parsed.entryId || "").startsWith("sea_"),
+    );
     if (
       state.openEntry?.id !== parsed.entryId ||
       Boolean(state.openEntry?.includeDescendantSeabed) !== wantEntryDive ||
@@ -28955,7 +29726,9 @@ async function boot() {
         await openEntryInCenter(initialUrl.entryId, {
           fromObject: Boolean(initialUrl.objectRef),
           fromSearch: true,
-          includeDescendantSeabed: Boolean(initialUrl.entryDive || initialUrl.searchSeabed),
+          includeDescendantSeabed: Boolean(
+            initialUrl.entryDive || initialUrl.searchSeabed || String(initialUrl.entryId || "").startsWith("sea_"),
+          ),
           requestedView: initialUrl.view,
           replaceUrl: true,
         });
@@ -28981,7 +29754,9 @@ async function boot() {
       await openEntryInCenter(initialUrl.entryId, {
         fromObject: Boolean(initialUrl.objectRef),
         fromActor: Boolean(!initialUrl.objectRef && initialUrl.actorId),
-        includeDescendantSeabed: Boolean(initialUrl.entryDive || initialUrl.searchSeabed),
+        includeDescendantSeabed: Boolean(
+          initialUrl.entryDive || String(initialUrl.entryId || "").startsWith("sea_"),
+        ),
         requestedView: initialUrl.view,
         replaceUrl: true,
         silent: true,

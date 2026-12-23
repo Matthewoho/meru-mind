@@ -299,6 +299,7 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
       actor: human,
       viewerRealmId: apiRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Raise connection pool limit",
       payload: { body: "quantumflux tuned connection pool timeout to 45s" },
       objectIds: [payObj.id],
@@ -369,13 +370,21 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
 
     const liveClient = liveClientVm.createMindClient({ baseUrl: srv.url });
 
-    // in=/eng searches subtree (/eng/api) and excludes /ops
+    // in=/eng searches subtree (/eng/api) including active descendant seabed, and excludes /ops & superseded
     const engSubtreeRes = await liveClient.search("quantumflux", { in: "/eng", limit: 20 });
     const engIds = engSubtreeRes.items.map((x) => x.id);
     expect(engIds).toContain(newDecision.id);
     expect(engIds).not.toContain(opsFinding.id);
     expect(engIds).not.toContain(oldFinding.id); // superseded excluded by default
-    expect(engIds).not.toContain(rawEntry.id); // descendant seabed excluded by default
+    expect(engIds).toContain(rawEntry.id); // v0.10.0: active descendant seabed discovered by default
+
+    // Explicit includeDescendantSeabed: false excludes descendant seabed cleanly
+    const engNoDiveRes = await liveClient.search("quantumflux", {
+      in: "/eng",
+      includeDescendantSeabed: false,
+      limit: 20,
+    });
+    expect(engNoDiveRes.items.map((x) => x.id)).not.toContain(rawEntry.id);
 
     // about=service:pay-gateway + kind=decision
     const aboutDecRes = await liveClient.search("quantumflux", {
@@ -1071,8 +1080,13 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
 
     const rebuiltUrl = helpers.buildUrlFromState();
     expect(rebuiltUrl).toBe(
-      "/eng?q=timeout&searchScope=realm&searchKind=decision&searchHistory=1&searchSeabed=1&entry=rec_99",
+      "/eng?q=timeout&searchScope=realm&searchKind=decision&searchHistory=1&entry=rec_99",
     );
+    (mockState.canvasSearch as Record<string, unknown>).seabed = false;
+    expect(helpers.buildUrlFromState()).toBe(
+      "/eng?q=timeout&searchScope=realm&searchKind=decision&searchHistory=1&searchSeabed=0&entry=rec_99",
+    );
+    (mockState.canvasSearch as Record<string, unknown>).seabed = true;
     expect(helpers.getVisibleListEntries().map((x) => x.id)).toEqual(["rec_hit_1", "rec_hit_2"]);
     expect(helpers.getRenderViewKey()).toContain("search:timeout");
 
@@ -1254,9 +1268,9 @@ describe("v0.8.12 — Studio Sidebar Polish, Full-Power Search & Release Invaria
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all() as Array<{ name: string }>;
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables.length).toBe(33);
-      expect(coreIndexes.length).toBe(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables.length).toBe(34);
+      expect(coreIndexes.length).toBe(39);
       expect(statTables.length).toBe(0);
     } finally {
       db.close();

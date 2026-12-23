@@ -256,6 +256,7 @@ describe("Meru Mind v0.6.5 — Subtree WriteScope, Remote Objects & Unified Impo
         viewerRealmId: realmId,
         targetRealmId: realmId,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `Decision in ${tag}`,
         payload: { body: `shared-matrix-keyword content for ${tag}` },
       });
@@ -782,6 +783,7 @@ describe("Meru Mind v0.6.5 — Subtree WriteScope, Remote Objects & Unified Impo
       viewerRealmId: root.id,
       targetRealmId: root.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Root entry",
       payload: { body: "Stored in /" },
     });
@@ -790,6 +792,7 @@ describe("Meru Mind v0.6.5 — Subtree WriteScope, Remote Objects & Unified Impo
       viewerRealmId: opsInfraId,
       targetRealmId: opsInfraId,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Infra entry",
       payload: { body: "Stored in /ops/infra" },
     });

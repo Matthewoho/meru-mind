@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
+import { DatabaseSync } from "node:sqlite";
 import {
   assertStrictAboutResolved,
   assertValidIdempotencyKeyChars,
@@ -12,8 +14,10 @@ import {
   buildWriteRecordPayload,
   collectDoctorGovernanceContext,
   createAuthToken,
+  createBackupBundle,
   createInvite,
   createMindEngine,
+  CURRENT_SCHEMA_VERSION,
   discoverProcessDefaultAbout,
   discoverWorkspaceRealmMarker,
   ejectDefaultUiShell,
@@ -43,8 +47,10 @@ import {
   isPrincipalTokenActive,
   isRealmEffectivelyArchived,
   LocalMindSurface,
+  LocalSignedAttachmentAdapter,
   lookupSavedCredential,
   MERU_MIND_VERSION,
+  migrateV18StoreOffline,
   MindError,
   OPAQUE_OBJECT_NOT_FOUND,
   OPAQUE_REALM_NOT_FOUND,
@@ -53,22 +59,27 @@ import {
   parseStrictAboutEnv,
   resolveAboutRefsForWrite,
   resolveAccessScope,
+  resolveDefaultHomeDir,
   resolveEffectiveWriteAbout,
   resolveFileRef,
   resolveRealmByPath,
   resolveUnifiedObjectRead,
   resolveVisibleRealm,
   resolveWriteTargetRealm,
+  restoreBackupBundle,
   RULE_SUBTYPE_METHODOLOGY,
   runRealmDoctor,
   runUpgrade,
   saveProfileCredential,
+  SqliteDb,
   startMindServer,
   toPublicInvite,
   toPublicToken,
   toSurfaceError,
+  tryAcquireStoreWriterLease,
   UNFILED_RECORD_KINDS_SET,
   updateAuthToken,
+  verifyBackupBundle,
   writeEverydayConclusion,
   type AccessScope,
   type Actor,
@@ -88,12 +99,14 @@ import {
   type OrgPolicy,
   type Realm,
   type RecordKind,
+  type ReclassifyManifestItem,
   type RuleBindingMode,
   type SeabedKind,
   type SearchSort,
   type Sensitivity,
   type TokenWriteScope,
 } from "./index.js";
+import { recordRestoreVerificationOnRawDb } from "./adapters/sqlite-db.js";
 import { formatWriteResultMarkdown } from "./format/markdown.js";
 import {
   assertAllowedEverydayFlags,
@@ -169,6 +182,9 @@ const BOOLEAN_FLAGS = new Set([
   "reclassify",
   "preview",
   "yes",
+  "bundle",
+  "unarchive",
+  "retry-failed",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -259,7 +275,11 @@ function parseArgs(
         recordFlag(token.slice(2, eq), token.slice(eq + 1));
       } else {
         const key = token.slice(2);
-        if (BOOLEAN_FLAGS.has(key)) {
+        const isBundleValueContext =
+          key === "bundle" &&
+          positionals[0] === "admin" &&
+          (positionals[1] === "restore" || positionals[1] === "restore-verify");
+        if (BOOLEAN_FLAGS.has(key) && !isBundleValueContext) {
           recordFlag(key, true);
           continue;
         }
@@ -321,6 +341,22 @@ function flagBool(
     );
   }
   return flags[key] === true || flags[key] === "true";
+}
+
+function flagOptBool(
+  flags: Record<string, string | boolean>,
+  key: string,
+): boolean | undefined {
+  if (!BOOLEAN_FLAGS.has(key)) {
+    throw new Error(
+      `Internal CLI error: boolean flag "--${key}" is not registered in BOOLEAN_FLAGS`,
+    );
+  }
+  const val = flags[key];
+  if (val === undefined) return undefined;
+  if (val === true || val === "true") return true;
+  if (val === false || val === "false") return false;
+  throw new MindError("INVALID_INPUT", `Flag --${key} expects true or false`);
 }
 
 function flagMulti(
@@ -504,7 +540,7 @@ START HERE:
   meru-mind tree /                     Browse visible realms & objects (-L 1 default)
   meru-mind ls <ref>                   List a realm or entries about an object
   meru-mind show <ref>                 Inspect a realm, object, entry, or attachment
-  meru-mind search "<words>"           Ranked full-text + vector search
+  meru-mind search "<words>"           Ranked full-text (+ optional local vector) search
 
 REFS (any ref printed in output can be pasted back as input):
   /path | @mounted/<alias>             Realm (e.g. /, /ops/cicd, @mounted/shared)
@@ -516,8 +552,8 @@ READ [read]:
   whoami | tree [ref] | ls [ref] | show <ref> | search <query> | changes
 
 RECORD [write]:
-  write [--in <realm>] --title T --body B [--kind decision|finding|claim|proposal|verdict]
-        [--about <obj>]... [--supersedes <entry>]... [--because <ref>]... [--attach <path> --attach-caption <text>]...
+  write [--in <realm>] --title T --body B [--kind finding|receipt|decision|proposal|claim|verdict]
+        [--when <cond>] [--about <obj>]... [--supersedes|--retires <id>]... [--because <ref>]... [--attach <path> --attach-caption <text>]...
         [--occurred-at <iso|none>] [--sensitivity public|internal|confidential|secret]
 
 MANAGE [write / human] (experimental: file, raw, settle):
@@ -597,15 +633,15 @@ Examples:
   meru-mind show file:/ops/cicd/sop.md
 `,
   search: `Risk: read
-When to use: Ranked full-text (CJK-bigram FTS5) and vector search across visible memory. Search includes attachment filenames and captions; hits identify the owning entry. Extra synonym words tighten AND coverage — prefer concise keywords, --about, or --sort recent.
+When to use: Ranked full-text (CJK-bigram FTS5) + optional local vector hybrid search (lexical-only unless an embedding endpoint such as local llama-server is configured). Search includes attachment filenames and captions plus indexed .md/.txt bodies, conclusions, receipts, and non-archived authorized descendant seabed. When evidenceState is weak_only/none or absentTerms is non-empty, inspect labeled [weak] / historical fallback leads cautiously and retry with concise keywords, --about, or --sort recent.
 Usage: meru-mind search <query> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]...
 Flags:
   --in <realm>           Narrow search to visible realm subtree (tree: scope(in) ∩ scope(bound))
   --about <objRef>       Restrict to entries linked/tagged to unified object ref
-  --kind <k1,k2>         Filter by record/raw kinds
+  --kind <k1,k2>         Filter by record/raw kinds (e.g. decision,finding,receipt,proposal)
   --since / --until      Filter by declared occurred_at ISO range (excludes undated; date-only YYYY-MM-DD is UTC midnight 00:00:00Z)
-  --sort <mode>          relevance (default, FTS+vector) | recent (newest verified lexical matches by occurred_at/created_at)
-  --history              Include superseded entries
+  --sort <mode>          relevance (default, FTS5 + optional local vector hybrid) | recent (newest verified lexical matches by occurred_at/created_at)
+  --history              Include superseded & retired entries
   --limit <n>            Page size (default: 10, max: 200)
   --cursor <c>           Pagination cursor
   --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown (methodologies always shown)
@@ -628,18 +664,25 @@ Examples:
   meru-mind changes --since 42 --generation 1 --in /ops --about service:api --limit 20
 `,
   write: `Risk: write
-When to use: Record a conclusion (finding, decision, claim, proposal, verdict). Rules require 'meru-mind rule add --as-human'.
-Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--because <ref>]... [--attach <path> --attach-caption <text>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>] [--if-rules-changed <digest>]...
+When to use: Record a conclusion (finding, receipt, decision, proposal, claim, verdict). Rules require 'meru-mind rule add --as-human'.
+Kind consequences:
+  decision  — requires --when "<condition>"; enters Brief Active Decisions; steers later work
+  finding   — default; reusable fact/observation; enters Brief Recent Findings
+  receipt   — requires --because or --about; execution/release/check receipt; omitted from Brief Decisions/Findings
+  proposal  — undecided plan; awaits decision/finding closure or human 'rule approve'
+Usage: meru-mind write [--in <realm>] --title <T> --body <B> [--kind <k>] [--when <condition>] [--about <obj>]... [--strict-about] [--supersedes <id>]... [--retires <id>]... [--because <ref>]... [--attach <path> --attach-caption <text>]... [--occurred-at <iso|none>] [--sensitivity <level>] [--idempotency-key <key>] [--if-rules-changed <digest>]...
 Routing (when --in is omitted): bound realm / .meru-mind-realm -> unanimous --about owner -> /inbox (open mode).
 Flags:
   --in <realm>           Optional target writable realm (/path or realm_...); auto-routed if omitted
   --title <text>         Short conclusion title [required]
   --body <text>          Conclusion details [required]
-  --kind <kind>          decision (settled choice) | finding (default; fact/observation/run receipt) | proposal | claim | verdict (rule forbidden)
+  --kind <kind>          finding (default; fact/observation) | receipt (anchored run/check) | decision (standing choice; requires --when) | proposal | claim | verdict (rule forbidden)
+  --when <text>          Required for --kind decision (alias: --from-now-on): when future work should follow this choice (1–160 chars, single line)
   --about <objRef|none>  Repeatable unified object ref (<kind>:<name>, /<realm>/<k>:<n>, obj_...); 'none' opts out of MERU_MIND_DEFAULT_ABOUT / .meru-mind-about
   --strict-about         Reject unresolved or ambiguous --about refs before routing (zero side effects; also enabled via MERU_MIND_STRICT_ABOUT=1)
-  --supersedes <entryId> Repeatable active record ID(s) to supersede atomically
-  --because <ref>        Repeatable evidence/entry reference IDs
+  --supersedes <entryId> Repeatable active record ID(s) to supersede atomically when a new answer replaces the old
+  --retires <entryId>    Repeatable active record ID(s) to retire atomically without replacement (e.g. ended choice or wrong-kind cleanup)
+  --because <ref>        Repeatable evidence/entry reference IDs (required on --kind receipt unless --about is set)
   --attach <path>        Repeatable local file to attach (must pair 1:1 with --attach-caption; max 10). Binds to the new entry at write time.
   --attach-caption <txt> Required searchable caption for the paired --attach file (1–20,000 chars)
   --occurred-at <iso|none> Declared ISO timestamp or 'none' for undated (default: now)
@@ -649,9 +692,11 @@ Flags:
                          explicit --occurred-at or --idempotency-key is supplied)
   --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown (methodologies always shown)
 Examples:
-  meru-mind write --in /ops --kind decision --about service:api --title "Adopt SQLite WAL" --body 'Alex approved "WAL only with a single writer" (review #42).'
+  meru-mind write --in /ops --kind decision --when "Configuring SQLite storage for single-writer services" --about service:api --title "Adopt SQLite WAL" --body 'Alex approved "WAL only with a single writer" (review #42).'
   meru-mind write --in /ops --kind finding --about service:api --because rec_PLAN --title "WAL enabled and verified" --body "PRAGMA journal_mode returned wal; single writer confirmed." --attach ./check.txt --attach-caption "WAL verification output"
-  # Replace rec_PLAN above with the rec_... ID returned by the decision write; omit --in to auto-route.
+  meru-mind write --in /ops --kind receipt --about service:api --because rec_PLAN --title "WAL check passed" --body "All 42 checks passed on canary."
+  meru-mind write --in /ops --kind finding --about service:api --retires rec_OLD --title "Retire legacy polling mode" --body "Legacy worker removed; decision rec_OLD no longer applies."
+  # Replace rec_PLAN / rec_OLD above with real rec_... IDs; omit --in to auto-route.
 `,
   realm: `Risk: high-risk-write (all realm mutations require --as-human in both open and tree orgs)
 When to use: Create, scope, archive/unarchive, list, or mount realms (slug is immutable; name & scope are mutable).
@@ -763,18 +808,24 @@ Examples:
   meru-mind org set-policy --org org_123 --policy tree --as-human
 `,
   admin: `Risk: high-risk-write
-When to use: Initialize a store, take atomic VACUUM INTO backups, sync pending embeddings, rebuild derived indexes/drive, or export a read-only slice.
+When to use: Initialize a store, take atomic backups (SQLite or 4-surface bundle-v1), restore/verify bundles, sync pending embeddings, rebuild derived indexes/drive, or export a read-only slice.
 Usage:
   meru-mind admin init [--org <name>] [--personal] [--policy open|tree]
   meru-mind admin doctor
-  meru-mind admin backup --out <file.sqlite>
-  meru-mind admin sync-embeddings [--batch-size <n>] [--max-items <n>]
+  meru-mind admin backup --out <file.sqlite|dir.mmb> [--bundle]
+  meru-mind admin restore --bundle <dir.mmb> --into <empty-dir>
+  meru-mind admin restore-verify --bundle <dir.mmb>
+  meru-mind admin migrate --home <v18-dir> --into <new-v19-dir>
+  meru-mind admin sync-embeddings [--batch-size <n>] [--max-items <n>] [--retry-failed]
   meru-mind admin rebuild [--no-restore-drive]
   meru-mind admin export-slice [--in <realm>] --out <dir>
   meru-mind admin export-md <out-dir> [--in <realm>] [--include-confidential] [--dry-run]
+  meru-mind admin archive-seabed [--unarchive] [--source-ref-prefix <p>] [--source-ref-pattern <p>] [--id <sea_id>]... [--kind <k>] [--in <realm>] [--created-before <iso>] [--occurred-before <iso>] [--reason <r>] [--dry-run] --as-human
+  meru-mind admin reclassify --manifest <file.jsonl> [--undo-out <file.jsonl>] [--dry-run] --as-human
 Examples:
   meru-mind admin init --org "Acme" --policy open
-  meru-mind admin backup --out ./backups/mind-snapshot.sqlite
+  meru-mind admin backup --out ./backups/mind-snapshot.mmb --bundle
+  meru-mind admin restore-verify --bundle ./backups/mind-snapshot.mmb
 `,
   serve: `Risk: write (starts single-writer HTTP + WebSocket + Streamable HTTP MCP + Web Governance UI server)
 When to use: Serve one organization over HTTP (/v1/*), Pump WS (/v1/ws), Streamable HTTP MCP (/mcp), and the composable Web UI (/).
@@ -1639,6 +1690,232 @@ async function main(): Promise<void> {
     return;
   }
 
+  // `meru-mind admin restore`, `admin restore-verify`, & `admin migrate` operate standalone
+  // without opening the live store via `createMindEngine` or bypassing a daemon writer lock.
+  if (cmd === "admin" && sub === "migrate") {
+    assertAllowedFlags(flags, ["into"], "admin migrate");
+    const rawHome = flagStr(flags, "home");
+    if ("home" in flags && (!rawHome || !rawHome.trim())) {
+      throw new MindError(
+        "INVALID_INPUT",
+        'Missing value for --home in "admin migrate"',
+        { try: "meru-mind admin migrate --home <v18_dir> --into <new_v19_dir>" },
+      );
+    }
+    const resolvedHomeDir = path.resolve(
+      rawHome?.trim() || resolveDefaultHomeDir(),
+    );
+    const intoDir = requireFlag(flags, "into", "admin migrate");
+    const res = migrateV18StoreOffline({
+      sourceHomeDir: resolvedHomeDir,
+      intoDir,
+    });
+    output(
+      res,
+      formatGenericMarkdown("Offline v18->v19 Migration Completed", res),
+    );
+    return;
+  }
+
+  if (cmd === "admin" && sub === "restore") {
+    assertAllowedFlags(flags, ["bundle", "into"], "admin restore");
+    const bundleDir = requireFlag(flags, "bundle", "admin restore");
+    const intoDir = requireFlag(flags, "into", "admin restore");
+    const res = restoreBackupBundle({ bundleDir, intoDir });
+    output(res, formatGenericMarkdown("Backup Bundle Restored", res));
+    return;
+  }
+
+  if (cmd === "admin" && sub === "restore-verify") {
+    assertAllowedFlags(flags, ["bundle"], "admin restore-verify");
+    const bundleDir = requireFlag(flags, "bundle", "admin restore-verify");
+    const explicitHome = flagStr(flags, "home")?.trim();
+    const res = verifyBackupBundle({ bundleDir });
+    let metaStatus: Record<string, unknown> = {};
+    if (explicitHome) {
+      const resolvedExplicitHome = path.resolve(explicitHome);
+      const candidateDbPath = path.join(resolvedExplicitHome, "mind.sqlite");
+      if (!fs.existsSync(resolvedExplicitHome)) {
+        metaStatus = {
+          metaRecorded: false,
+          metaSkipReason: "store_not_found",
+        };
+      } else {
+        const writerLease = tryAcquireStoreWriterLease({
+          homeDir: resolvedExplicitHome,
+          url: "local://admin-restore-verify",
+          createDir: false,
+        });
+        if (!writerLease) {
+          metaStatus = {
+            metaRecorded: false,
+            metaSkipReason: "daemon_running",
+          };
+        } else {
+          try {
+            if (!fs.existsSync(candidateDbPath)) {
+              metaStatus = {
+                metaRecorded: false,
+                metaSkipReason: "store_not_found",
+              };
+            } else {
+              let storeSchemaVersion = 0;
+              const readSchemaVersion = (dbHandle: DatabaseSync): number => {
+                const hasTable = Boolean(
+                  dbHandle
+                    .prepare(
+                      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations' LIMIT 1`,
+                    )
+                    .get(),
+                );
+                if (!hasTable) return 0;
+                const row = dbHandle
+                  .prepare(
+                    `SELECT MAX(version) AS max_v FROM schema_migrations`,
+                  )
+                  .get() as { max_v: number | null } | undefined;
+                return row?.max_v !== null && row?.max_v !== undefined
+                  ? Number(row.max_v)
+                  : 0;
+              };
+              const roDb = new DatabaseSync(candidateDbPath, {
+                readOnly: true,
+              });
+              try {
+                storeSchemaVersion = readSchemaVersion(roDb);
+              } finally {
+                roDb.close();
+              }
+              if (storeSchemaVersion !== CURRENT_SCHEMA_VERSION) {
+                metaStatus = {
+                  metaRecorded: false,
+                  metaSkipReason: "schema_version_mismatch",
+                  storeSchemaVersion,
+                };
+              } else {
+                const rwDb = new DatabaseSync(candidateDbPath);
+                try {
+                  rwDb.exec("PRAGMA busy_timeout = 5000;");
+                  rwDb.exec("BEGIN IMMEDIATE;");
+                  const liveVersion = readSchemaVersion(rwDb);
+                  if (liveVersion !== CURRENT_SCHEMA_VERSION) {
+                    rwDb.exec("ROLLBACK;");
+                    metaStatus = {
+                      metaRecorded: false,
+                      metaSkipReason: "schema_version_mismatch",
+                      storeSchemaVersion: liveVersion,
+                    };
+                  } else {
+                    const recRes = recordRestoreVerificationOnRawDb(
+                      rwDb,
+                      {
+                        verifiedAt: res.verifiedAt,
+                        bundleId: res.bundleId,
+                        bundleSha256: res.bundleSha256,
+                      },
+                      { manageTransaction: false },
+                    );
+                    rwDb.exec("COMMIT;");
+                    metaStatus = {
+                      metaRecorded: recRes.updated,
+                      ...(recRes.updated ? {} : { ignoredStale: true }),
+                    };
+                  }
+                } catch (err) {
+                  try {
+                    rwDb.exec("ROLLBACK;");
+                  } catch {
+                    // ignore rollback failure
+                  }
+                  throw err;
+                } finally {
+                  rwDb.close();
+                }
+              }
+            }
+          } finally {
+            writerLease.release();
+          }
+        }
+      }
+    } else {
+      const restoreRemoteUrl = (
+        flagStr(flags, "url") ?? process.env.MERU_MIND_URL?.trim()
+      )?.trim();
+      const restoreRemoteToken =
+        flagStr(flags, "token")?.trim() ||
+        process.env.MERU_MIND_TOKEN?.trim() ||
+        (restoreRemoteUrl
+          ? lookupSavedCredential(restoreRemoteUrl)?.token?.trim() || ""
+          : "");
+      if (restoreRemoteUrl && restoreRemoteToken) {
+        const baseUrl = restoreRemoteUrl.replace(/\/+$/, "");
+        try {
+          const resp = await fetch(
+            `${baseUrl}/v1/admin/backup/verify-complete`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${restoreRemoteToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                verifiedAt: res.verifiedAt,
+                bundleId: res.bundleId,
+                bundleSha256: res.bundleSha256,
+              }),
+              signal: AbortSignal.timeout(15_000),
+            },
+          );
+          if (resp.ok) {
+            const respJson = (await resp.json()) as {
+              recorded?: unknown;
+              ignoredStale?: unknown;
+              lastRestoreVerifiedAt?: unknown;
+              bundleId?: unknown;
+              bundleSha256?: unknown;
+            };
+            metaStatus = {
+              metaRecorded: Boolean(respJson.recorded),
+              metaRecordMode: "http",
+              ...(respJson.ignoredStale === true ? { ignoredStale: true } : {}),
+              ...(typeof respJson.lastRestoreVerifiedAt === "string"
+                ? { lastRestoreVerifiedAt: respJson.lastRestoreVerifiedAt }
+                : {}),
+            };
+          } else {
+            metaStatus = {
+              metaRecorded: false,
+              metaRecordMode: "http",
+              metaSkipReason: `http_${resp.status}`,
+            };
+          }
+        } catch (err) {
+          metaStatus = {
+            metaRecorded: false,
+            metaRecordMode: "http",
+            metaSkipReason:
+              err instanceof Error && err.message
+                ? `http_error:${err.message}`
+                : "http_error",
+          };
+        }
+      } else if (restoreRemoteUrl) {
+        metaStatus = {
+          metaRecorded: false,
+          metaRecordMode: "http",
+          metaSkipReason: "missing_token",
+        };
+      }
+    }
+    const outPayload = { ...res, ...metaStatus };
+    output(
+      outPayload,
+      formatGenericMarkdown("Backup Bundle Verified", outPayload),
+    );
+    return;
+  }
+
   if (cmd === "object" && sub === "create") {
     assertAllowedFlags(
       flags,
@@ -1909,14 +2186,14 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "search") {
-      const includeDescendantSeabed = flagBool(
+      const includeDescendantSeabed = flagOptBool(
         flags,
         "include-descendant-seabed",
       );
       const ctx = resolveSessionContext({
         engine,
         flags,
-        includeDescendantSeabed,
+        includeDescendantSeabed: includeDescendantSeabed ?? true,
       });
       const queryText = positionals.slice(1).join(" ").trim();
       if (!queryText) {
@@ -1942,7 +2219,12 @@ async function main(): Promise<void> {
         cursor: flagStr(flags, "cursor"),
         scopeCeiling: ctx.boundScope,
       });
-      output(res, formatSearchMarkdown(res, guidanceOpts));
+      const resForFormat =
+        includeDescendantSeabed !== undefined &&
+        res.includeDescendantSeabed === undefined
+          ? { ...res, includeDescendantSeabed }
+          : res;
+      output(res, formatSearchMarkdown(resForFormat, guidanceOpts));
       return;
     }
 
@@ -2040,7 +2322,22 @@ async function main(): Promise<void> {
         : strictAbout
           ? true
           : undefined;
+      const hasWhenFlag = "when" in flags;
+      const hasFromNowOnFlag = "from-now-on" in flags;
+      if (hasWhenFlag && hasFromNowOnFlag) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Cannot combine "--when" and "--from-now-on" (they are aliases for appliesWhen)',
+          { try: 'Pass only --when "<when future work should follow this>"' },
+        );
+      }
+      const writeAppliesWhen = hasWhenFlag
+        ? (flagStr(flags, "when") ?? "")
+        : hasFromNowOnFlag
+          ? (flagStr(flags, "from-now-on") ?? "")
+          : undefined;
       const writeSupersedes = flagMulti(multiFlags, "supersedes");
+      const writeRetires = flagMulti(multiFlags, "retires");
       const writeBecause = flagMulti(multiFlags, "because");
       const writeOccurredAt = parseOccurredAtFlag(flagStr(flags, "occurred-at"));
       const writeKind = flagStr(flags, "kind");
@@ -2085,6 +2382,8 @@ async function main(): Promise<void> {
         kind: writeKind,
         sensitivity: writeSensitivity,
         supersedes: writeSupersedes,
+        retires: writeRetires,
+        appliesWhen: writeAppliesWhen,
         because: writeBecause,
         occurredAt: writeOccurredAt,
         idempotencyKey: rawWriteIdemKey?.trim() || undefined,
@@ -2187,8 +2486,10 @@ async function main(): Promise<void> {
         retryLocalActor: localActorRetry,
         explicitInRealm,
         aboutExplicitNone,
-        supersedes: flagMulti(multiFlags, "supersedes"),
-        because: flagMulti(multiFlags, "because"),
+        supersedes: writeSupersedes,
+        retires: writeRetires,
+        appliesWhen: writeAppliesWhen,
+        because: writeBecause,
         occurredAt: writeOccurredAt,
         originSessionId: resolvePrivateOriginSessionId(process.env),
         sensitivity: writeSensitivity,
@@ -2198,6 +2499,10 @@ async function main(): Promise<void> {
           ? { attachments: uploadedAttachments }
           : {}),
       });
+      const retiredIds =
+        writeRetires.length > 0
+          ? engine.db.listRecordIdsRetiredBy(ctx.org.id, rec.id)
+          : [];
       const echo = await buildWriteEcho({
         db: engine.db,
         sea: engine.sea,
@@ -2209,6 +2514,7 @@ async function main(): Promise<void> {
         newRecord: rec,
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
+        retiredIds,
       });
       const payloadOut = {
         ...rec,
@@ -2220,6 +2526,10 @@ async function main(): Promise<void> {
           : {}),
         ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
         ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
+        ...(echo.openProposalsOnObject
+          ? { openProposalsOnObject: echo.openProposalsOnObject }
+          : {}),
+        ...(retiredIds.length > 0 ? { retiredIds } : {}),
         ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
         ...(echo.applicableGuidance
           ? { applicableGuidance: echo.applicableGuidance }
@@ -2292,10 +2602,11 @@ async function main(): Promise<void> {
           includeObjects: true,
           scopeCeiling: ctx.boundScope,
         });
+        const doctorMounts = engine.db.listMounts();
         const governanceCtx = collectDoctorGovernanceContext({
           db: engine.db,
           realms: ctx.realms,
-          mounts: engine.db.listMounts(),
+          mounts: doctorMounts,
           actor,
           viewerRealmId: ctx.boundViewerRealmId,
           orgId: ctx.org.id,
@@ -2306,19 +2617,117 @@ async function main(): Promise<void> {
           treeRes,
           engine.db.getStorageBloatStats(),
           governanceCtx,
+          {
+            db: engine.db,
+            realms: ctx.realms,
+            mounts: doctorMounts,
+            actor,
+            viewerRealmId: ctx.boundViewerRealmId,
+            scope: ctx.boundScope,
+            visibleRealmIds: ctx.boundScope.readableLedgerIds,
+            visibleSeabedRealmIds: ctx.boundScope.readableSeabedIds,
+            embedderConfigured: engine.embedder.configured,
+            embedderModel: engine.embedder.modelId,
+            ...(engine.embedder.configured && engine.embedder.dimensions > 0
+              ? { embedderDimensions: engine.embedder.dimensions }
+              : {}),
+            includeBackupFreshness: true,
+          },
         );
         output(report, formatDoctorMarkdown(report));
         return;
       }
       if (sub === "backup") {
-        assertAllowedFlags(flags, ["out"], "admin backup");
+        assertAllowedFlags(flags, ["out", "bundle"], "admin backup");
+        const rawBundleFlag = flags["bundle"];
+        if (
+          rawBundleFlag !== undefined &&
+          rawBundleFlag !== true &&
+          rawBundleFlag !== false &&
+          rawBundleFlag !== "true" &&
+          rawBundleFlag !== "false"
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Flag "--bundle" expects a boolean value, got "${String(rawBundleFlag)}"`,
+            { try: "meru-mind admin backup --out ./backups/mind.mmb --bundle" },
+          );
+        }
         const outPath = requireFlag(flags, "out", "admin backup");
-        engine.db.vacuumInto(outPath);
-        const activeAttachmentCount = engine.db.countActiveEntryBlobs();
         const isLocalAttachments = engine.attachmentStorage.kind === "local";
         const attachmentsDir = isLocalAttachments
-          ? path.join(path.resolve(engine.homeDir), "attachments", "blobs")
+          ? engine.attachmentStorage instanceof LocalSignedAttachmentAdapter
+            ? engine.attachmentStorage.getBlobsDir()
+            : path.join(path.resolve(engine.homeDir), "attachments", "blobs")
           : undefined;
+        if (flagBool(flags, "bundle")) {
+          if (!isLocalAttachments || !attachmentsDir) {
+            throw new MindError(
+              "INVALID_INPUT",
+              "Bundle backups (--bundle) require local attachment storage",
+            );
+          }
+          const resolveCanonicalForGuard = (rawTarget: string): string => {
+            const abs = path.resolve(rawTarget);
+            const missingTail: string[] = [];
+            let cur = abs;
+            while (!fs.existsSync(cur)) {
+              const parent = path.dirname(cur);
+              if (parent === cur) break;
+              missingTail.unshift(path.basename(cur));
+              cur = parent;
+            }
+            const baseReal = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
+            return missingTail.length > 0
+              ? path.join(baseReal, ...missingTail)
+              : baseReal;
+          };
+          const canonicalHome = resolveCanonicalForGuard(engine.homeDir);
+          const canonicalOut = resolveCanonicalForGuard(outPath);
+          const relFromHome = path.relative(canonicalHome, canonicalOut);
+          if (
+            relFromHome === "" ||
+            (!relFromHome.startsWith("..") && !path.isAbsolute(relFromHome))
+          ) {
+            throw new MindError(
+              "INVALID_INPUT",
+              `Bundle backup destination "${outPath}" cannot resolve to or inside the store home directory "${engine.homeDir}"`,
+              {
+                try: "Choose an --out path outside MERU_MIND_HOME (e.g. ./backups/mind.mmb)",
+              },
+            );
+          }
+          const bundle = createBackupBundle({
+            db: engine.db,
+            homeDir: engine.homeDir,
+            destDir: outPath,
+            attachmentsDir,
+            appVersion: MERU_MIND_VERSION,
+          });
+          const res = {
+            backedUp: true,
+            format: bundle.format,
+            outPath: bundle.bundleDir,
+            createdAt: bundle.createdAt,
+            schemaVersion: bundle.schemaVersion,
+            appVersion: bundle.appVersion,
+            database: bundle.database,
+            activeAttachmentCount: bundle.activeAttachmentCount,
+            legacyBlobCount: bundle.legacyBlobCount,
+            driveFileCount: bundle.driveFileCount,
+            coverage: bundle.coverage,
+          };
+          output(
+            res,
+            formatGenericMarkdown("Atomic 4-Surface Backup Bundle Created", res),
+          );
+          return;
+        }
+        engine.db.vacuumInto(outPath);
+        const createdAt = new Date().toISOString();
+        engine.db.setMeta("last_backup_at", createdAt);
+        engine.db.setMeta("last_backup_format", "sqlite");
+        const activeAttachmentCount = engine.db.countActiveEntryBlobs();
         const attachmentsNote =
           activeAttachmentCount > 0
             ? isLocalAttachments
@@ -2328,6 +2737,7 @@ async function main(): Promise<void> {
         const res = {
           backedUp: true,
           outPath,
+          createdAt,
           activeAttachmentCount,
           ...(attachmentsDir ? { attachmentsDir } : {}),
           ...(attachmentsNote ? { attachmentsNote } : {}),
@@ -2338,12 +2748,27 @@ async function main(): Promise<void> {
       if (sub === "sync-embeddings") {
         assertAllowedFlags(
           flags,
-          ["batch-size", "max-items"],
+          ["batch-size", "max-items", "retry-failed"],
           "admin sync-embeddings",
         );
+        const rawRetryFailed = flags["retry-failed"];
+        if (
+          rawRetryFailed !== undefined &&
+          rawRetryFailed !== true &&
+          rawRetryFailed !== false &&
+          rawRetryFailed !== "true" &&
+          rawRetryFailed !== "false"
+        ) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Flag "--retry-failed" expects a boolean value, got "${String(rawRetryFailed)}"`,
+            { try: "meru-mind admin sync-embeddings --retry-failed" },
+          );
+        }
         const res = await engine.sea.syncEmbeddings({
-          batchSize: parseIntFlag(flags, "batch-size", { min: 1 }),
+          batchSize: parseIntFlag(flags, "batch-size", { min: 1, max: 512 }),
           maxItems: parseIntFlag(flags, "max-items", { min: 1 }),
+          ...(flagBool(flags, "retry-failed") ? { retryFailed: true } : {}),
         });
         output(res, formatGenericMarkdown("Embeddings Synced", res));
         return;
@@ -2400,6 +2825,168 @@ async function main(): Promise<void> {
           dryRun: flagBool(flags, "dry-run"),
         });
         output(res, formatExportMdMarkdown(res));
+        return;
+      }
+      if (sub === "archive-seabed") {
+        assertAllowedFlags(
+          flags,
+          [
+            "unarchive",
+            "source-ref-prefix",
+            "source-ref-pattern",
+            "id",
+            "kind",
+            "in",
+            "created-before",
+            "occurred-before",
+            "reason",
+            "dry-run",
+          ],
+          "admin archive-seabed",
+        );
+        if (actor.kind !== "human") {
+          throw new MindError(
+            "ACCESS_DENIED",
+            `Local admin archive-seabed requires --as-human (actor "${actor.id}" is "${actor.kind}")`,
+            {
+              try: "meru-mind admin archive-seabed --source-ref-prefix <prefix> --dry-run --as-human",
+            },
+          );
+        }
+        const ctx = resolveSessionContext({ engine, flags });
+        const inRef = flagStr(flags, "in");
+        const targetRealmId = inRef
+          ? resolveVisibleRealm({
+              realms: ctx.realms,
+              orgId: ctx.org.id,
+              ref: inRef,
+              scope: ctx.boundScope,
+            }).id
+          : undefined;
+        const ids = flagMulti(multiFlags, "id");
+        const rawKind = flagStr(flags, "kind")?.trim().toLowerCase();
+        const action = flagBool(flags, "unarchive") ? "unarchive" : "archive";
+        const res = engine.ledger.archiveSeabedEntries({
+          actor,
+          orgId: ctx.org.id,
+          action,
+          ...(ids.length > 0 ? { ids } : {}),
+          sourceRefPrefix: flagStr(flags, "source-ref-prefix"),
+          sourceRefPattern: flagStr(flags, "source-ref-pattern"),
+          kind: rawKind as SeabedKind | undefined,
+          realmId: targetRealmId,
+          createdBefore: flagStr(flags, "created-before"),
+          occurredBefore: flagStr(flags, "occurred-before"),
+          reason: flagStr(flags, "reason"),
+          dryRun: flagBool(flags, "dry-run"),
+        });
+        const title = res.dryRun
+          ? `Seabed ${res.action === "archive" ? "Archive" : "Unarchive"} Dry Run`
+          : `Seabed ${res.action === "archive" ? "Archived" : "Unarchived"}`;
+        output(res, formatGenericMarkdown(title, res));
+        return;
+      }
+      if (sub === "reclassify") {
+        assertAllowedFlags(
+          flags,
+          ["manifest", "undo-out", "dry-run"],
+          "admin reclassify",
+        );
+        if (actor.kind !== "human") {
+          throw new MindError(
+            "ACCESS_DENIED",
+            `Local admin reclassify requires --as-human (actor "${actor.id}" is "${actor.kind}")`,
+            {
+              try: "meru-mind admin reclassify --manifest <file.jsonl> --dry-run --as-human",
+            },
+          );
+        }
+        const manifestPath = requireFlag(flags, "manifest", "admin reclassify");
+        const dryRun = flagBool(flags, "dry-run");
+        const undoOutFlag = flagStr(flags, "undo-out");
+        let rawManifest: string;
+        try {
+          rawManifest = fs.readFileSync(manifestPath, "utf8");
+        } catch (err) {
+          throw new MindError(
+            "NOT_FOUND",
+            `Cannot read reclassify manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const manifestItems: ReclassifyManifestItem[] = [];
+        const lines = rawManifest.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]!.trim();
+          if (!line) continue;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(line);
+          } catch (err) {
+            throw new MindError(
+              "INVALID_INPUT",
+              `Invalid JSON on line ${i + 1} of "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          manifestItems.push(parsed as ReclassifyManifestItem);
+        }
+        const ctx = resolveSessionContext({ engine, flags });
+        const res = engine.ledger.reclassifyRecords({
+          actor,
+          orgId: ctx.org.id,
+          items: manifestItems,
+          dryRun,
+        });
+        let undoOutPath: string | undefined;
+        if (!dryRun) {
+          undoOutPath = undoOutFlag?.trim() || `${manifestPath}.undo.jsonl`;
+          const resolvedUndoPath = path.resolve(undoOutPath);
+          const undoDir = path.dirname(resolvedUndoPath);
+          fs.mkdirSync(undoDir, { recursive: true });
+          const undoJsonl =
+            res.undoManifest.map((item) => JSON.stringify(item)).join("\n") +
+            "\n";
+          const tmpUndoPath = path.join(
+            undoDir,
+            `.${path.basename(resolvedUndoPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+          );
+          let fd: number | undefined;
+          try {
+            fd = fs.openSync(
+              tmpUndoPath,
+              fs.constants.O_WRONLY |
+                fs.constants.O_CREAT |
+                fs.constants.O_EXCL,
+              0o600,
+            );
+            fs.writeFileSync(fd, undoJsonl, "utf8");
+            fs.fsyncSync(fd);
+            fs.closeSync(fd);
+            fd = undefined;
+            fs.renameSync(tmpUndoPath, resolvedUndoPath);
+          } catch (err) {
+            if (fd !== undefined) {
+              try {
+                fs.closeSync(fd);
+              } catch {
+                // ignore close error
+              }
+            }
+            try {
+              fs.rmSync(tmpUndoPath, { force: true });
+            } catch {
+              // ignore temp cleanup error
+            }
+            throw err;
+          }
+        }
+        const outPayload = {
+          ...res,
+          ...(undoOutPath ? { undoOutPath } : {}),
+        };
+        const title = dryRun
+          ? "Record Reclassify Dry Run"
+          : "Records Reclassified";
+        output(outPayload, formatGenericMarkdown(title, outPayload));
         return;
       }
       throw new MindError(

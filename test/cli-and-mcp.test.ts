@@ -124,6 +124,8 @@ describe("Real CLI binary and MCP stdio server E2E", () => {
       "/eng",
       "--kind",
       "decision",
+      "--when",
+      "When choosing embedded SQLite driver for Node 22 services",
       "--title",
       "Use Node 22 built-in sqlite",
       "--body",
@@ -368,6 +370,7 @@ describe("Real CLI binary and MCP stdio server E2E", () => {
           arguments: {
             in: "/beta",
             kind: "decision",
+            applies_when: "When applying beta realm policy",
             title: "Beta decision MCP_BETA_202",
             body: "Verified beta policy.",
           },

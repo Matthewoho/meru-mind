@@ -911,9 +911,9 @@ describe("v0.8.11 — Northstar Showcase Demo, Guardrail, Env Vars & Wildcard Ho
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all() as Array<{ name: string }>;
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables.length).toBe(33);
-      expect(coreIndexes.length).toBe(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables.length).toBe(34);
+      expect(coreIndexes.length).toBe(39);
       expect(statTables.length).toBe(0);
     } finally {
       db.close();

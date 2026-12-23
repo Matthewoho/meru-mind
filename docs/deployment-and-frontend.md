@@ -18,9 +18,9 @@ When multiple local coding-agent hosts (Claude Code, Codex, Antigravity, Cursor,
 ```text
 <install-root>/              # e.g. $HOME/.local/share/meru-mind
 ├── releases/
-│   ├── v0.9.10/             # pre-built release (pnpm install --frozen-lockfile && pnpm build)
-│   └── v0.9.11/
-├── current -> releases/v0.9.11
+│   ├── v0.9.11/             # pre-built release (pnpm install --frozen-lockfile && pnpm build)
+│   └── v0.10.0/
+├── current -> releases/v0.10.0
 └── logs/
 <data-root>/                 # MERU_MIND_HOME, e.g. $HOME/.meru-mind-data (always outside repo)
 <backup-root>/               # e.g. $HOME/.meru-mind-backups (mode 0700)
@@ -118,7 +118,7 @@ pre-build new release -> verified backup -> stop old daemon -> atomic switch cur
 Switch `current` atomically by creating a sibling symlink and renaming it over `current` (`ln -s "$INSTALL_ROOT/releases/$TARGET" "$INSTALL_ROOT/current.next"`, then `mv -hf` on macOS/BSD or `mv -Tf` on GNU/Linux) after stopping the old daemon (`launchctl bootout` on macOS or `systemctl --user stop meru-mind.service` on Linux). After starting the new daemon, poll `/v1/health` with a timeout and parse `version === "<target>"` (do **not** rely on `sleep 2` or HTTP `200` alone):
 
 ```bash
-TARGET_VERSION="0.9.11"
+TARGET_VERSION="0.10.0"
 HEALTH_URL="http://127.0.0.1:3800/v1/health"
 TIMEOUT_MS=30000
 
@@ -162,24 +162,49 @@ MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru
   node "$HOME/.local/share/meru-mind/current/dist/cli.js" show /
 ```
 
-**Rollback**: stop the new daemon, flip `current` back to the previous release, start the daemon, and re-run the health-poll and read-only smoke check. **Do NOT automatically overwrite `mind.sqlite` on a failed health check** — the daemon may simply be slow to start or already have accepted valid writes. Schema migrations are **forward-only**: a same-schema rollback (for example `v0.9.11 -> v0.9.10`, both Schema `v18`) is a pure binary swap, whereas a cross-migration rollback requires restoring a matching point-in-time pre-migration backup covering `mind.sqlite` together with its corresponding `attachments/blobs/`, `blobs/`, and `drive/` directories while the daemon is stopped (do **not** restore `mind.sqlite` alone if post-migration `redact` calls may have purged referenced blob files).
+**Pre-upgrade snapshot & offline `v18 -> v19` migration (`v0.9.11` Schema `v18` -> `v0.10.0` Schema `v19`)**: Because `v0.9.11` predates `admin backup --bundle` / `admin restore-verify` and Schema `v19` migrates vector storage off legacy `vec_items`, note the fail-closed upgrade contract: **if a `v18` store contains legacy `vec_items` and the `v0.10.0` runtime cannot load native `sqlite-vec`, starting `meru-mind serve` directly against the `v18` directory fails closed before migration** (leaving the `v18` store untouched). To upgrade safely and deterministically on every host (with or without native `sqlite-vec`), use the **offline staged migration workflow BEFORE cutover**:
+1. **Stop `v0.9.11` & take a verified quiesced `v18` full-store snapshot**:
+   - Stop the running `v0.9.11` daemon (`launchctl bootout` on macOS or `systemctl --user stop meru-mind.service` on Linux) and confirm no local writer holds `mind.sqlite`.
+   - Create an isolated pre-upgrade snapshot directory (`PRE_V19_DIR="$BACKUP_DIR/pre-v0100-v18-$(date -u +%Y%m%dT%H%M%SZ)"`), run `env -u MERU_MIND_URL -u MERU_MIND_TOKEN MERU_MIND_HOME="$MERU_MIND_HOME" node "$INSTALL_ROOT/releases/v0.9.11/dist/cli.js" admin backup --out "$PRE_V19_DIR/mind.sqlite" --as-human` to materialize a standalone `v18` SQLite snapshot, and copy `attachments/`, `blobs/`, and `drive/` (whichever exist under `$MERU_MIND_HOME`) into `$PRE_V19_DIR/`.
+   - Verify the quiesced `v18` snapshot BEFORE invoking `v0.10.0`: confirm `sqlite3 -init /dev/null -readonly "$PRE_V19_DIR/mind.sqlite" "PRAGMA integrity_check;"` returns `ok`, confirm `sqlite3 -init /dev/null -readonly "$PRE_V19_DIR/mind.sqlite" "SELECT MAX(version) FROM schema_migrations;"` stays `18`, and confirm active `entry_blobs` files exist under `$PRE_V19_DIR/attachments/blobs/`.
+2. **Build a clean staged Schema `v19` store offline (`admin migrate`)**:
+   - Choose a brand-new, uncontested, non-existent target directory (`NEW_V19_DIR="${MERU_MIND_HOME}-v19-$(date -u +%Y%m%dT%H%M%SZ)"`) and run:
+     ```bash
+     env -u MERU_MIND_URL -u MERU_MIND_TOKEN node "$INSTALL_ROOT/releases/v0.10.0/dist/cli.js" admin migrate --home "$MERU_MIND_HOME" --into "$NEW_V19_DIR"
+     ```
+   - This acquires an exclusive OS-backed store lock (also works against a read-only source directory once its WAL is quiesced), copies all canonical tables cleanly without legacy `vec_items`, enforces `0600` permissions on `mind.sqlite`, verifies every referenced `attachments/`, `blobs/`, and `drive/` file (exact size + SHA-256), enqueues `vec_pending` for background re-indexing, and atomically publishes `$NEW_V19_DIR` in one rename while leaving the original `v18` `$MERU_MIND_HOME` intact. Note: `admin migrate` is a single-operator quiesced maintenance step; do not run concurrent processes racing to create the same empty `--into` directory.
+3. **Verify the staged `$NEW_V19_DIR` & capture a verified `bundle-v1` baseline**:
+   - Confirm `sqlite3 -init /dev/null -readonly "$NEW_V19_DIR/mind.sqlite" "PRAGMA integrity_check;"` returns `ok` and `sqlite3 -init /dev/null -readonly "$NEW_V19_DIR/mind.sqlite" "SELECT MAX(version) FROM schema_migrations;"` returns `19`.
+   - Take a verified `bundle-v1` backup of the newly migrated store and run `admin restore-verify`:
+     ```bash
+     POST_V19_BUNDLE="$BACKUP_DIR/post-v0100-v19-$(date -u +%Y%m%dT%H%M%SZ).mmb"
+     env -u MERU_MIND_URL -u MERU_MIND_TOKEN node "$INSTALL_ROOT/releases/v0.10.0/dist/cli.js" --home "$NEW_V19_DIR" admin backup --out "$POST_V19_BUNDLE" --bundle --as-human
+     env -u MERU_MIND_URL -u MERU_MIND_TOKEN node "$INSTALL_ROOT/releases/v0.10.0/dist/cli.js" --home "$NEW_V19_DIR" admin restore-verify --bundle "$POST_V19_BUNDLE"
+     ```
+4. **Cut over to `$NEW_V19_DIR` & `v0.10.0`, then smoke-check**:
+   - Point the service `MERU_MIND_HOME` configuration at `$NEW_V19_DIR` (or move the intact `v18` `$MERU_MIND_HOME` aside for rollback/forensics and move `$NEW_V19_DIR` into `$MERU_MIND_HOME`).
+   - Flip `current` to `v0.10.0`, start the `meru-mind serve` daemon, and run the `/v1/health` poll plus read-only `whoami` / `show /` smoke checks above.
+
+**Rollback**: stop the new daemon first. **Do NOT automatically overwrite `mind.sqlite` on a failed health check** — the daemon may simply be slow to start or already have accepted valid writes. Schema migrations are **forward-only**:
+- **Same-schema rollback** (for example `v0.9.11 -> v0.9.10`, both Schema `v18`): flip `current` back to the previous release, start the daemon, and re-run the health-poll and read-only smoke check.
+- **Cross-migration rollback (`v0.10.0` Schema `v19` -> `v0.9.11` Schema `v18`)**: **NEVER start the old `v0.9.11` binary against a `v19` store.** While the `v0.10.0` daemon is stopped, move the `v19` `$MERU_MIND_HOME` directory aside intact for forensics, restore the **full verified `v18` store snapshot** (`mind.sqlite` + `attachments/` + `blobs/` + `drive/`, with no leftover `mind.sqlite-wal` or `mind.sqlite-shm` files — do **not** restore `mind.sqlite` alone if post-migration `redact` calls may have purged referenced blob files), re-verify `PRAGMA integrity_check` (`ok`) and `MAX(version) = 18` on the restored `$MERU_MIND_HOME/mind.sqlite`, and **only then** flip `current` back to `v0.9.11`, start the `v0.9.11` daemon, and run the health-poll and read-only smoke check. (For subsequent `v0.10.0+` releases that both support `bundle-v1`, take a pre-upgrade `meru-mind admin backup --bundle` verified with `meru-mind admin restore-verify` and restore into a clean directory with `meru-mind admin restore`.)
 
 ### Track 1 (Open-Source Self-Hosted Primary): Prebuilt GHCR Docker Compose + Caddy / Fly.io
 
 A 1 vCPU / 1 GB RAM instance handles a small-to-medium human-AI team comfortably with zero heavy middleware (no Kafka, no Elasticsearch, no Neo4j, no CockroachDB).
 
-All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.9.11}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
+All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.10.0}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
 
 Bind address & port environment variables (`v0.8.11`):
-- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.9.11 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
+- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.10.0 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
 - When mapping a non-`3800` host port (e.g. `-p 127.0.0.1:8080:3800`), pass `-e MERU_MIND_PUBLIC_URL=http://localhost:8080` so printed UI, REST, WS, MCP, Mermaid CSP, and 60-second login URLs match the external host port:
   ```bash
   docker run --rm -p 127.0.0.1:8080:3800 -e MERU_MIND_PUBLIC_URL=http://localhost:8080 \
-    ghcr.io/matthewoho/meru-mind:v0.9.11 serve --demo
+    ghcr.io/matthewoho/meru-mind:v0.10.0 serve --demo
   ```
 
 Upgrading CLI & Server (`v0.6.2`):

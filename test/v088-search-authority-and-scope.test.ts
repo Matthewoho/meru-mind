@@ -286,6 +286,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: devops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "主干变更门禁拍板",
       payload: { body: "发生产前必须完成测试环境冒烟与回读。" },
       occurredAt: "2026-10-10T10:00:00.000Z",
@@ -389,6 +390,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: devops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "常规发布流水线约定",
       payload: { body: "灰度回滚规范与发布窗口统一收敛到 CI 流水线。" },
       occurredAt: "2026-11-25T10:00:00.000Z",
@@ -636,6 +638,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "基础设施部署策略拍板",
       payload: {
         body: "统一使用标准 runner 部署服务；默认保留 automaticTrafficControl 字段检查以防意外切流。",
@@ -713,9 +716,11 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     });
     expect(res.items[0]?.id).toBe(fullFinding.id);
     expect(Math.floor(res.items[0]!.score / 1000)).toBe(3);
-    const ruleItem = res.items.find((i) => i.id === weakRule.id)!;
-    expect(Math.floor(ruleItem.score / 1000)).toBe(1);
-    expect(res.items[0]!.score).toBeGreaterThan(ruleItem.score);
+    // v0.10.0: weak Tier 1 rule is excluded when strong Tier 3 finding exists (zero weak noise pollution)
+    expect(res.evidenceState).toBe("strong");
+    expect(res.strongCount).toBe(1);
+    expect(res.weakCount).toBe(1);
+    expect(res.items.find((i) => i.id === weakRule.id)).toBeUndefined();
   });
 
   it("6. Capped candidate pool (520 high-TF findings + 1 low-TF rule, limit 4): authoritative supplement pool recovers the rule and ranks it #1", async () => {
@@ -729,21 +734,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       policy: "open",
     });
 
-    // Create 520 high-TF findings so SEARCH_CANDIDATE_POOL_CAP=500 is strictly exceeded by BM25
-    for (let i = 0; i < 520; i += 1) {
-      await engine.ledger.appendRecord({
-        actor: humanAlice,
-        viewerRealmId: rootRealm.id,
-        kind: "finding",
-        title: `高频草稿记录 #${i}`,
-        payload: {
-          body: "发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查",
-        },
-        occurredAt: null,
-      });
-    }
-
-    // 1 long low-TF rule mentioning "发布检查" only once (raw BM25 ranks #521, outside top 500)
+    // 1 long low-TF rule older than all 520 findings (outside top-500 main scan cutoff;
+    // must still be rescued via the authority supplement pool and rank #1!)
     const filler = Array.from({ length: 120 }, (_, idx) => `背景说明段落${idx}`).join(" ");
     const lowTfRule = await engine.ledger.appendRecord({
       actor: humanAlice,
@@ -753,8 +745,22 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       payload: {
         body: `${filler} 所有上线任务必须完成一次发布检查后方可放行。`,
       },
-      occurredAt: "2026-11-29T10:00:00.000Z",
+      occurredAt: "2025-01-01T10:00:00.000Z",
     });
+
+    // Create 520 newer findings so SEARCH_CANDIDATE_POOL_CAP=500 is strictly exceeded
+    for (let i = 0; i < 520; i += 1) {
+      await engine.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: rootRealm.id,
+        kind: "finding",
+        title: `高频草稿记录 #${i}`,
+        payload: {
+          body: "发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查 发布检查",
+        },
+        occurredAt: `2026-11-29T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      });
+    }
 
     const res = await engine.sea.search({
       actor: agentWorker,
@@ -870,6 +876,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: teamA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "网关路由规则 A",
       payload: { body: "canary-vis-token 在 team-a 网关启用。" },
       occurredAt: "2026-11-28T10:00:00.000Z",
@@ -886,6 +893,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: teamASub.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "子域网关路由规则",
       payload: { body: "canary-vis-token 在 sub 网关启用。" },
       occurredAt: "2026-11-27T10:00:00.000Z",
@@ -1009,9 +1017,10 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
         "service:deploy-runner",
       ]);
 
-      // 1) Single-concept multi-bigram CJK query executes ONLY 1 FTS query (Pass 2 deduplicated, uncapped -> 0 supplement)
+      // 1) Single-concept multi-bigram CJK query executes 2 FTS statements:
+      //    1 batched visible-scope IDF term-stats query + 1 single-pass FTS search (Pass 2 deduplicated, uncapped -> 0 supplement)
       const ftsQueries = sqlLog.filter((s) => s.includes("fts_index MATCH"));
-      expect(ftsQueries).toHaveLength(1);
+      expect(ftsQueries).toHaveLength(2);
 
       // 2) entry_objects lookup executes at most ONCE (no duplicate listObjectIdsByEntryIds in annotateRecallPage)
       const entryObjQueries = sqlLog.filter((s) =>
@@ -1079,6 +1088,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: devops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "生产常规发布流程启动拍板",
       payload: {
         body: "2026-09-29 启动生产发布审批试点，所有发生产任务统一走手动触发器。",
@@ -1097,6 +1107,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: devops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "计费中心生产发布双人复核约定",
       payload: {
         body: "计费中心发生产必须经过财务告警核对与金丝雀观察。",
@@ -1409,6 +1420,15 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       policy: "open",
     });
 
+    const fillerB = Array.from({ length: 120 }, (_, idx) => `冗余背景段${idx}`).join(" ");
+    const lowTfRuleB = await engineB.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: rootB.id,
+      kind: "rule",
+      title: "截断边界守则",
+      payload: { body: `${fillerB} 所有长列表必须遵守边界分页安全终止规范。` },
+      occurredAt: "2025-01-01T10:00:00.000Z",
+    });
     for (let i = 0; i < 520; i += 1) {
       await engineB.ledger.appendRecord({
         actor: humanAlice,
@@ -1418,18 +1438,9 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
         payload: {
           body: "边界分页 边界分页 边界分页 边界分页 边界分页 边界分页 边界分页 边界分页",
         },
-        occurredAt: null,
+        occurredAt: `2026-11-29T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
       });
     }
-    const fillerB = Array.from({ length: 120 }, (_, idx) => `冗余背景段${idx}`).join(" ");
-    const lowTfRuleB = await engineB.ledger.appendRecord({
-      actor: humanAlice,
-      viewerRealmId: rootB.id,
-      kind: "rule",
-      title: "截断边界守则",
-      payload: { body: `${fillerB} 所有长列表必须遵守边界分页安全终止规范。` },
-      occurredAt: "2026-11-29T10:00:00.000Z",
-    });
 
     // Page 1 verifies verified walkable totalMatched=501, candidateBound=521, and rule #1
     const firstCapPage = await engineB.sea.search({
@@ -1443,62 +1454,51 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(firstCapPage.walkableCount).toBe(501);
     expect(firstCapPage.candidateBound).toBe(521);
     expect(firstCapPage.items[0]?.id).toBe(lowTfRuleB.id);
-    expect(firstCapPage.nextCursor).toBe("4");
+    expect(firstCapPage.nextCursor).toMatch(/^s2:4:lexical:[0-9a-f]{16}$/);
 
-    // Walk across the ranked pool boundary starting at offset 476 (limit 10):
-    // 476..485 (next 486) -> 486..495 (next 496) -> 496..500 (5 items, next null!)
+    // Walk across the entire 501-item ranked pool boundary using real issued bound s2 cursors
+    const cursorOffset = (cur: string) => Number(cur.split(":")[1]!);
     const boundaryIds: string[] = [];
-    let bCursor: string | undefined = "476";
+    let bCursor: string | undefined = undefined;
     let bSteps = 0;
-    let bLastCursor: string | null = "476";
+    let bLastCursor: string | null = null;
     while (bSteps < 10) {
       bSteps += 1;
       const p = await engineB.sea.search({
         actor: agentWorker,
         viewerRealmId: rootB.id,
         query: "边界分页",
-        limit: 10,
-        cursor: bCursor,
+        limit: 200,
+        ...(bCursor ? { cursor: bCursor } : {}),
       });
       expect(p.totalMatched).toBe(501);
       expect(p.candidateBound).toBe(521);
       boundaryIds.push(...p.items.map((it) => it.id));
       bLastCursor = p.nextCursor;
       if (p.nextCursor === null) break;
-      expect(Number(p.nextCursor)).toBeGreaterThan(Number(bCursor));
+      if (bCursor) {
+        expect(cursorOffset(p.nextCursor)).toBeGreaterThan(cursorOffset(bCursor));
+      }
       bCursor = p.nextCursor;
     }
 
     expect(bSteps).toBe(3);
     expect(bLastCursor).toBeNull();
-    expect(boundaryIds).toHaveLength(25); // indices 476..500 inclusive = 25 items
-    expect(new Set(boundaryIds).size).toBe(25);
+    expect(boundaryIds).toHaveLength(501);
+    expect(new Set(boundaryIds).size).toBe(501);
+    expect(boundaryIds[0]).toBe(lowTfRuleB.id);
 
-    // Direct jump to cursor="496" with limit=10 returns exact final 5 items and nextCursor === null
-    const finalJump = await engineB.sea.search({
-      actor: agentWorker,
-      viewerRealmId: rootB.id,
-      query: "边界分页",
-      limit: 10,
-      cursor: "496",
-    });
-    expect(finalJump.totalMatched).toBe(501);
-    expect(finalJump.candidateBound).toBe(521);
-    expect(finalJump.items).toHaveLength(5);
-    expect(finalJump.nextCursor).toBeNull();
-
-    // Direct jump past ranked pool cap (cursor="501") returns empty items & nextCursor === null (no infinite loop)
-    const pastCap = await engineB.sea.search({
-      actor: agentWorker,
-      viewerRealmId: rootB.id,
-      query: "边界分页",
-      limit: 10,
-      cursor: "501",
-    });
-    expect(pastCap.totalMatched).toBe(501);
-    expect(pastCap.candidateBound).toBe(521);
-    expect(pastCap.items).toHaveLength(0);
-    expect(pastCap.nextCursor).toBeNull();
+    // Forging an edited offset (A-P2-2) onto an issued cursor MUST be rejected cleanly
+    const tamperedCursor = firstCapPage.nextCursor!.replace(/^s2:4:/, "s2:501:");
+    await expect(
+      engineB.sea.search({
+        actor: agentWorker,
+        viewerRealmId: rootB.id,
+        query: "边界分页",
+        limit: 10,
+        cursor: tamperedCursor,
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
   }, 25_000);
 
   it("13. P1 #1 regression — colloquial draft title (dated & undated) NEVER hijacks Tier 4 over official rule", async () => {
@@ -1669,6 +1669,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "旧版发版方案",
       payload: { body: "旧版方案正文" },
       occurredAt: "2026-10-01T10:00:00.000Z",
@@ -1677,6 +1678,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "旧版发版方案（已被新版替代）",
       payload: { body: "取代旧版发版方案后的现行流程" },
       supersedesId: oldExact.id,
@@ -2039,27 +2041,30 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(emptyUncappedMd).toContain("_(no matches)_");
 
     // State 2: capped empty (500 JS-rejected `agent-worker-bridge` + 1 real `agent-worker`)
-    for (let i = 0; i < 500; i += 1) {
-      await engine.ledger.appendRecord({
-        actor: humanAlice,
-        viewerRealmId: capRealm.id,
-        kind: "finding",
-        title: `Noise ${i} agent-worker-bridge`,
-      });
-    }
     const realObj = engine.objects.createObject({
       actor: humanAlice,
       viewerRealmId: capRealm.id,
       kind: "service",
       name: "real-worker",
     });
+    // Insert older real target BEFORE the 500 newer noise rows so it genuinely sits past the 500 scan cap
     await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: capRealm.id,
       kind: "finding",
       title: "Real agent-worker target beyond scan cap",
       objectIds: [realObj.id],
+      occurredAt: "2025-01-01T00:00:00.000Z",
     });
+    for (let i = 0; i < 500; i += 1) {
+      await engine.ledger.appendRecord({
+        actor: humanAlice,
+        viewerRealmId: capRealm.id,
+        kind: "finding",
+        title: `Noise ${i} agent-worker-bridge`,
+        occurredAt: `2026-11-29T10:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      });
+    }
 
     const cappedEmpty = await engine.sea.search({
       actor: humanAlice,
@@ -2080,7 +2085,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(cappedEmptyMd).not.toContain("_(no matches)_");
     expect(cappedEmptyMd).toContain("candidate bound: 1");
 
-    // Narrowing with --about finds the real entry, and cursor past end reports State 3
+    // Narrowing with --about finds the real entry, and bound s2 cursor past end reports State 3
     const narrowedHit = await engine.sea.search({
       actor: humanAlice,
       viewerRealmId: capRealm.id,
@@ -2091,20 +2096,51 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(narrowedHit.totalMatched).toBe(1);
     expect(narrowedHit.items).toHaveLength(1);
 
-    const pastCursor = await engine.sea.search({
+    await engine.ledger.appendRecord({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      kind: "finding",
+      title: "Second real agent-worker target for cursor pagination",
+      objectIds: [realObj.id],
+    });
+    const narrowedPage1 = await engine.sea.search({
       actor: humanAlice,
       viewerRealmId: capRealm.id,
       query: "agent-worker",
       in: "/cap",
       about: "service:real-worker",
-      cursor: "5",
+      limit: 1,
     });
-    expect(pastCursor.totalMatched).toBe(1);
-    expect(pastCursor.items).toEqual([]);
-    expect(pastCursor.message).toBe("No more results at this cursor.");
-    const pastCursorMd = formatSearchMarkdown(pastCursor);
-    expect(pastCursorMd).toContain("_(no more results at this cursor)_");
-    expect(pastCursorMd).not.toContain("_(no matches)_");
+    expect(narrowedPage1.nextCursor).toMatch(/^s2:1:lexical:[0-9a-f]{16}$/);
+    const narrowedPage2 = await engine.sea.search({
+      actor: humanAlice,
+      viewerRealmId: capRealm.id,
+      query: "agent-worker",
+      in: "/cap",
+      about: "service:real-worker",
+      limit: 1,
+      cursor: narrowedPage1.nextCursor!,
+    });
+    expect(narrowedPage2.totalMatched).toBe(2);
+    expect(narrowedPage2.items).toHaveLength(1);
+    expect(narrowedPage2.nextCursor).toBeNull();
+
+    // Tampering cursor offset (s2:1:... -> s2:5:...) MUST be rejected by A-P2-2 offset binding
+    const pastBoundCursor = narrowedPage1.nextCursor!.replace(
+      /^s2:1:/,
+      "s2:5:",
+    );
+    await expect(
+      engine.sea.search({
+        actor: humanAlice,
+        viewerRealmId: capRealm.id,
+        query: "agent-worker",
+        in: "/cap",
+        about: "service:real-worker",
+        limit: 1,
+        cursor: pastBoundCursor,
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
 
     // 18b. Vector Top-K capping (501 vectors) sets resultsCapped=true, OMITS candidateBound, and renders honest footer
     const uniformEmbedder: EmbedderPort = {
@@ -2246,7 +2282,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     expect(billPage1.inSelector).toBe(replayRealm.id);
     expect(billPage1.about).toBe("thing:billing");
     expect(billPage1.aboutSelector).toBe("thing:Billing");
-    expect(billPage1.nextCursor).toBe("1");
+    expect(billPage1.nextCursor).toMatch(/^s2:1:lexical:[0-9a-f]{16}$/);
 
     const billMd = formatSearchMarkdown(billPage1);
     const billCmd = extractMarkedShellCmd(billMd);
@@ -2265,7 +2301,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
         "--limit",
         "1",
         "--cursor",
-        "1",
+        billPage1.nextCursor!,
         "--",
         "needle a'b",
       ]);
@@ -2316,6 +2352,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     });
     expect(encPage1.totalMatched).toBe(2);
     expect(encPage1.aboutSelector).toBe(encodedSelector);
+    expect(encPage1.nextCursor).toMatch(/^s2:1:lexical:[0-9a-f]{16}$/);
     const encMd = formatSearchMarkdown(encPage1);
     expect(encMd).toContain("````sh\n");
     const encCmd = extractMarkedShellCmd(encMd);
@@ -2328,7 +2365,7 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
         "--limit",
         "1",
         "--cursor",
-        "1",
+        encPage1.nextCursor!,
         "--",
         "*demo* ```fence```",
       ]);

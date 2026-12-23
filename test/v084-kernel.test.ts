@@ -113,7 +113,7 @@ afterEach(async () => {
 
 describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () => {
   it("C1.1 Fresh DB starts at Schema v18 (33 tables, 38 indexes, 0 sqlite_stat%) and v15->v18 migration creates pre-v18-from-v15 backup defaulting existing tokens to noPulse=false", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
 
     const homeDir = makeTempDir("meru-v084-c1-mig16-");
     const srv1 = await startMindServer({
@@ -155,9 +155,9 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
         .prepare("PRAGMA table_info(tokens)")
         .all() as Array<{ name: string }>;
 
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
       expect(tokenCols.map((c) => c.name)).toContain("no_pulse");
     } finally {
@@ -188,7 +188,7 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
     expect(fs.existsSync(backupDir)).toBe(true);
     const backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v18-from-v15-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v19-from-v15-") && f.endsWith(".sqlite"));
     expect(backups).toHaveLength(1);
 
     const restoredLegacy = eng2.db.getToken(legacyTok.record.id);
@@ -210,9 +210,9 @@ describe("v0.8.4 C1 — Schema v16 & Admin-Minted Token no_pulse Attribute", () 
           "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
         )
         .all();
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
     } finally {
       verifyAfter.close();
     }

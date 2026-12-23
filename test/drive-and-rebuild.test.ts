@@ -110,6 +110,7 @@ describe("Local drive concurrency, crash rebuild, slice tamper & home guard", ()
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Migrate database schema before release",
     });
     await engine.ledger.captureSeabed({

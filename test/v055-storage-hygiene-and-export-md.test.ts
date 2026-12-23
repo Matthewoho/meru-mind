@@ -85,6 +85,7 @@ describe("v0.5.5 Storage Hygiene Guardrails — Thin vec_pending, 2MB Import Gua
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Use pointer-only vec_pending",
       payload: { body: "Never duplicate body bytes inside vec_pending." },
     });
@@ -227,6 +228,7 @@ describe("v0.5.5 Storage Hygiene Guardrails — Thin vec_pending, 2MB Import Gua
       viewerRealmId: opsRealm.id,
       targetRealmId: opsRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Old Deploy Policy",
       payload: { body: "Superseded content should NOT be exported." },
       sourceRef: "ops/deploy.md",
@@ -236,6 +238,7 @@ describe("v0.5.5 Storage Hygiene Guardrails — Thin vec_pending, 2MB Import Gua
       viewerRealmId: opsRealm.id,
       targetRealmId: opsRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Current Deploy Policy",
       payload: { body: "Always smoke test staging first." },
       supersedesIds: [oldRec.id],

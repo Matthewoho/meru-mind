@@ -273,7 +273,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
           const rec = db.getRecord("rec_v2_legacy");
           const bySource = db.findActiveRecordBySourceRef("org_v2", "docs/legacy-note.md");
           const byExt = db.findRecordsByExternalRef("org_v2", "tracker:LEG-99");
-          if (migrations.join(",") !== "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18") {
+          if (migrations.join(",") !== "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19") {
             throw new Error("unexpected migrations: " + migrations.join(","));
           }
           if (!rec || rec.sourceRef !== "docs/legacy-note.md" || rec.externalRef !== "tracker:LEG-99") {
@@ -518,6 +518,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: beta.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Beta decision",
     });
 
@@ -592,6 +593,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alpha secret-branch decision linked to BetaService",
       objectIds: [objBeta.id],
       resourceTags: ["svc:beta-shared"],
@@ -685,6 +687,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Gateway timeout budget policy",
       payload: { detail: "Configure gateway timeout budget cleanly" },
       objectIds: [objBeta.id],
@@ -694,6 +697,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: gamma.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Gateway timeout budget policy",
       payload: { detail: "Configure gateway timeout budget cleanly" },
     });
@@ -717,6 +721,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: beta.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Gateway timeout budget policy v2",
       supersedesId: multiRec.id,
     });
@@ -735,6 +740,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
         actor: agentBot,
         viewerRealmId: otherOrgRoot.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Cross-org hijack",
         supersedesId: v2InBeta.id,
       }),
@@ -868,6 +874,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: c1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Hidden C1 secret-mount decision",
       objectIds: [objC1.id],
       resourceTags: ["svc:hidden-c1"],
@@ -884,6 +891,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: c2.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "C2 visible decision citing C1",
       refs: [recC1.id],
       occurredAt: "2026-11-10T10:05:00.000Z",
@@ -1035,6 +1043,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
         arguments: {
           in: b2.id,
           kind: "decision",
+          applies_when: "When writing B2 decisions by realm ID",
           title: "K14 guard write by ID",
           body: "B2 decision body.",
         },
@@ -1059,6 +1068,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
         arguments: {
           in: b2.id,
           kind: "decision",
+          applies_when: "When checking B2 cross-mount ref smuggling",
           title: "Attempt to smuggle C1 ref into B2",
           body: "Should be blocked.",
           because: [recC1.id],
@@ -1124,6 +1134,8 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       "/ops",
       "--kind",
       "decision",
+      "--when",
+      "When rolling out production Gateway changes",
       "--title",
       "Enable canary rollout",
       "--body",
@@ -1168,6 +1180,8 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       "/ops",
       "--kind",
       "decision",
+      "--when",
+      "When promoting gateway canary traffic",
       "--title",
       "Promote canary to 100 percent",
       "--body",
@@ -1281,6 +1295,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: realmB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Visible B decision after 6 invisible C seabed rows",
     });
 
@@ -1346,6 +1361,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: realmC.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Quartz telemetry sampling rule",
       payload: { detail: "Keep quartz telemetry sampling deterministic" },
       occurredAt: "2026-11-18T10:00:00.000Z",
@@ -1354,6 +1370,7 @@ describe("Slice 2a: Migration v3, object single-parent tree, multi-valued realms
       actor: agentBot,
       viewerRealmId: realmC.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Quartz telemetry sampling rule",
       payload: { detail: "Keep quartz telemetry sampling deterministic" },
       objectIds: [objInB.id],

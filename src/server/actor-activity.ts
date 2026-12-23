@@ -12,6 +12,7 @@ import { isRealmEffectivelyArchived, resolveAccessScope } from "../policy.js";
 import type { DbPort } from "../ports.js";
 import {
   MindError,
+  RECORD_STATUS_META,
   type ActorActivityItem,
   type ActorActivityResult,
   type Principal,
@@ -374,7 +375,7 @@ export function queryActorActivity(params: {
           rec.orgId !== org.id ||
           rec.redactedAt !== null ||
           rec.sensitivity === "secret" ||
-          (rec.status !== "active" && rec.status !== "superseded") ||
+          !RECORD_STATUS_META[rec.status].visibleInHistorySearch ||
           !vis.canSeeRecord(rec)
         ) {
           continue;
@@ -413,7 +414,12 @@ export function queryActorActivity(params: {
           id: clean.id,
           kind: clean.kind,
           ...(clean.extKind ? { extKind: clean.extKind } : {}),
-          status: clean.status === "superseded" ? "superseded" : "active",
+          status:
+            clean.status === "superseded"
+              ? "superseded"
+              : clean.status === "retired"
+                ? "retired"
+                : "active",
           title: clean.title,
           snippet: snippetMeta.snippet,
           realmPath: vis.getSanitizedRealmPath(clean.realmId),
@@ -467,7 +473,7 @@ export function queryActorActivity(params: {
           sourceType: "seabed",
           id: clean.id,
           kind: clean.kind,
-          status: "evidence",
+          status: clean.archivedAt ? "archived" : "evidence",
           title: `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`,
           snippet: snippetMeta.snippet,
           realmPath: vis.getSanitizedRealmPath(clean.realmId),

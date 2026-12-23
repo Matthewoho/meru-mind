@@ -182,6 +182,7 @@ describe("v0.7.0 Commit 2: Slice 1 object brief, scoped rules, --with merge, I3 
       viewerRealmId: ops.id,
       targetRealmId: ops.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Decision: use HTTP/2 on API",
       payload: { body: "Enabled HTTP/2." },
       objectIds: [objApi.id, objAuth.id],
@@ -683,6 +684,7 @@ describe("v0.7.0 Commit 2: Slice 1 object brief, scoped rules, --with merge, I3 
       await agent.write({
         in: "/ops",
         kind: "decision",
+        appliesWhen: "When deprecating legacy api service objects",
         title: "Deprecate api",
         body: "Evidence for state change",
       })

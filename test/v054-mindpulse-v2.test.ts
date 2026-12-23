@@ -527,6 +527,7 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
       toolArgs: {
         in: "/eng",
         kind: "decision",
+        applies_when: "When configuring auth token refresh timeout and backoff",
         title: "Fix auth refresh timeout",
         body: "Use 30s timeout with exponential backoff.",
         about: ["service:auth"],
@@ -647,6 +648,7 @@ describe("v0.5.4 MindPulse v2 — Security Hardening, Unified withLivePulse, Cro
     const rootEntry = await admin.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When reading root org ancestor decisions",
       title: "ROOT_ONLY_ANCESTOR_DECISION",
       body: "Visible read-only to children in tree mode.",
     });

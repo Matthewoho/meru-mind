@@ -257,6 +257,8 @@ export function createSurfaceMcpServer(
           kind: args.kind,
           about: args.about,
           supersedes: args.supersedes,
+          retires: args.retires,
+          appliesWhen: args.applies_when,
           because: args.because,
           occurredAt: args.occurred_at,
           sensitivity: args.sensitivity,
@@ -274,6 +276,12 @@ export function createSurfaceMcpServer(
             : {}),
           ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
           ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
+          ...(res.openProposalsOnObject
+            ? { openProposalsOnObject: res.openProposalsOnObject }
+            : {}),
+          ...(res.retiredIds && res.retiredIds.length > 0
+            ? { retiredIds: res.retiredIds }
+            : {}),
           ...(res.boundRules ? { boundRules: res.boundRules } : {}),
           ...(res.applicableGuidance
             ? { applicableGuidance: res.applicableGuidance }

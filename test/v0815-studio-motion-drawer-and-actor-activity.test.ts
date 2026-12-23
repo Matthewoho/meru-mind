@@ -229,6 +229,7 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     const w2 = await alphaBotSurface.write({
       in: "/alpha",
       kind: "decision",
+      appliesWhen: "When evaluating rollout thresholds for visible-svc",
       title: "Alpha decision v2",
       body: "Superseding v1 with settled rollout threshold.",
       supersedes: [w1.record.id],
@@ -290,6 +291,7 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     await betaHiddenBobSurface.write({
       in: "/beta",
       kind: "decision",
+      appliesWhen: "When configuring beta hidden services",
       title: "Beta private decision by hidden-bob",
       body: "Must never reveal hidden-bob exists to alpha viewer.",
       about: ["service:hidden-svc"],
@@ -610,6 +612,7 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
     const dupRec = await unicodeActorSurf.write({
       in: "/alpha",
       kind: "decision",
+      appliesWhen: "When referencing qualified duplicate alpha objects",
       title: "Linked to qualified duplicate object",
       body: "Verifies duplicate visible object ref is realm-qualified.",
       about: ["/alpha/service:dup-svc"],
@@ -822,7 +825,7 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
       const migrations = db
         .prepare("SELECT MAX(version) AS v FROM schema_migrations")
         .get() as { v: number };
-      expect(migrations.v).toBe(18);
+      expect(migrations.v).toBe(19);
 
       const coreTables = db
         .prepare(
@@ -838,8 +841,8 @@ describe("v0.8.15 — Studio Elastic Tab Motion, Slide-Up Pulse Drawer & Zero-Or
         .prepare(`SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'`)
         .all();
 
-      expect(coreTables.length).toBe(33);
-      expect(coreIndexes.length).toBe(38);
+      expect(coreTables.length).toBe(34);
+      expect(coreIndexes.length).toBe(39);
       expect(statTables).toHaveLength(0);
     } finally {
       db.close();

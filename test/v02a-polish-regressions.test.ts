@@ -212,18 +212,21 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: B1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "B1_ANCESTOR_SECRET_REC",
     });
     const b3Rec = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: B3.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "B3_SIBLING_SECRET_REC",
     });
     const c1Secret = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: C1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "TOPSECRET_TOKEN_C1_999",
       sensitivity: "secret",
     });
@@ -233,6 +236,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: C1.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "MOUNTED_C1_PUBLIC_DECISION",
       objectIds: [c1Obj.id],
       resourceTags: ["svc:shared-c1"],
@@ -249,12 +253,14 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: C1b.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "MOUNTED_C1B_COLLISION_DECISION",
     });
     const c2Rec = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: C2.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "C2_OWN_DECISION",
       refs: [c1Rec.id],
       occurredAt: "2026-11-20T11:00:00.000Z",
@@ -263,6 +269,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: C2.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "REDACTED_CANARY_TOKEN_777",
     });
     engine.ledger.redact({
@@ -484,6 +491,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
             actor: agentWorker,
             viewerRealmId: r.id,
             kind: k % 3 === 0 ? "finding" : "decision",
+            ...(k % 3 === 0 ? {} : { appliesWhen: "When this policy applies" }),
             title: `Scale benchmark gateway latency policy item ${i}-${k}`,
             objectIds: objects.length > 0 ? [objects[objects.length - 1]!] : [],
             resourceTags: [`svc:tier-${i % 5}`],
@@ -607,6 +615,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "东京生产集群已正式上线",
       payload: { detail: "东京生产区域完成上线验证" },
     });
@@ -614,6 +623,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "完成下线旧网关节点",
     });
     const onlineCount = await engine.ledger.appendRecord({
@@ -662,6 +672,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "从主仓移除 openspec 临时目录的原因",
       payload: {
         body: "上次决定把 openspec 历史草稿从主仓删掉，因为规格已经迁移到独立目录。",
@@ -695,6 +706,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "canary-alpha canary-beta rollout",
       payload: { body: "brief note" },
       occurredAt: "2026-11-10T10:00:00.000Z",
@@ -703,6 +715,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "weekly deployment summary",
       payload: {
         body: "canary-alpha canary-beta canary-alpha canary-beta canary-alpha canary-beta",
@@ -723,6 +736,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "风控策略与略库升级", // matches 风控, 控策, 策略, 略库 (actually 4/4 or 3/4)
       occurredAt: "2026-11-01T00:00:00.000Z",
     });
@@ -730,6 +744,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "风控与策略介绍", // matches only 2/4: 风控, 策略 (0.50 < 0.75)
       occurredAt: "2026-11-21T00:00:00.000Z",
     });
@@ -804,6 +819,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: realmA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "BM25SIGN_TOKEN once",
       payload: { body: `${filler} ${filler}` },
       occurredAt: "2026-11-21T10:00:00.000Z",
@@ -813,6 +829,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         actor: humanAlice,
         viewerRealmId: realmA.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: `BM25SIGN_TOKEN mid-${i}`,
         payload: { body: `${filler} BM25SIGN_TOKEN` },
         occurredAt: "2026-11-15T10:00:00.000Z",
@@ -822,6 +839,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: realmB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "BM25SIGN_TOKEN BM25SIGN_TOKEN BM25SIGN_TOKEN",
       payload: {
         body: "BM25SIGN_TOKEN BM25SIGN_TOKEN BM25SIGN_TOKEN BM25SIGN_TOKEN",
@@ -847,6 +865,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         actor: humanAlice,
         viewerRealmId: realmA.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "SEMANTIC_ONLY_CANARY architecture rationale",
         occurredAt: "2026-11-10T00:00:00.000Z",
       });
@@ -854,6 +873,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         actor: humanAlice,
         viewerRealmId: realmA.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "lextoken partial mention only",
         occurredAt: "2026-11-21T00:00:00.000Z",
       });
@@ -863,10 +883,12 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         viewerRealmId: realmA.id,
         query: "lextoken nonexistentalpha nonexistentbeta",
       });
+      expect(hybridRes.evidenceState).toBe("strong");
+      expect(hybridRes.strongCount).toBe(1);
+      expect(hybridRes.weakCount).toBe(1);
       expect(hybridRes.items[0]?.id).toBe(vecDoc.id);
-      expect(
-        hybridRes.items.findIndex((i) => i.id === vecDoc.id),
-      ).toBeLessThan(hybridRes.items.findIndex((i) => i.id === weakLex.id));
+      // v0.10.0: weak Tier 1 lexical partial hit is excluded when strong results exist
+      expect(hybridRes.items.some((i) => i.id === weakLex.id)).toBe(false);
     }
 
     // C) isOlderSameObjectSibling strict total-order transitivity across overlapping objectIds
@@ -887,6 +909,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: realmA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "SIBLING_TRANSITIVITY_CANARY",
       objectIds: [obj1.id],
       occurredAt: "2026-11-01T00:00:00.000Z", // older sibling of obj1 (isOlder=1)
@@ -895,6 +918,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: realmA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "SIBLING_TRANSITIVITY_CANARY",
       objectIds: [obj1.id, obj2.id],
       occurredAt: "2026-11-05T00:00:00.000Z", // newest of obj1, older of obj2 (isOlder=1 because obj2 has newer s3!)
@@ -903,6 +927,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: realmA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "SIBLING_TRANSITIVITY_CANARY",
       objectIds: [obj2.id],
       occurredAt: "2026-11-10T00:00:00.000Z", // newest of obj2 (isOlder=0)
@@ -911,6 +936,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: realmA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "SIBLING_TRANSITIVITY_CANARY",
       occurredAt: "2026-11-03T00:00:00.000Z", // no object (isOlder=0), deliberately OLDER than s2 (Nov 05) to kill Z3 mutation!
     });
@@ -961,6 +987,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "UNDATED_TEST_TOKEN dated",
       occurredAt: "2026-11-10T10:00:00.000Z",
     });
@@ -968,6 +995,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "UNDATED_TEST_TOKEN undated",
       occurredAt: null,
     });
@@ -1075,6 +1103,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Pred A",
       occurredAt: "2026-11-01T00:00:00.000Z",
     });
@@ -1082,6 +1111,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Pred B",
       occurredAt: "2026-11-02T00:00:00.000Z",
     });
@@ -1089,6 +1119,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Merged A+B",
       supersedesIds: [predA.id, predB.id, predA.id], // duplicates deduplicated
       occurredAt: "2026-11-03T00:00:00.000Z",
@@ -1116,6 +1147,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Pred C still active",
     });
     await expect(
@@ -1123,6 +1155,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Should rollback",
         supersedesIds: [predC.id, predA.id], // predA already superseded!
       }),
@@ -1135,6 +1168,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Invalid retracted status",
         initialStatus: "retracted" as unknown as "superseded",
       }),
@@ -1144,6 +1178,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "ORPHAN_HISTORICAL_TOKEN",
       initialStatus: "superseded",
       occurredAt: "2026-10-01T00:00:00.000Z",
@@ -1157,6 +1192,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Cannot supersede orphan",
         supersedesId: orphan.id,
       }),
@@ -1194,6 +1230,8 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       rootRealm.path,
       "--kind",
       "decision",
+      "--when",
+      "When storing undated CLI decisions",
       "--title",
       "CLI Undated Entry",
       "--body",
@@ -1221,6 +1259,7 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         arguments: {
           in: rootRealm.path,
           kind: "decision",
+          applies_when: "When storing undated MCP decisions",
           title: "MCP Undated Entry",
           body: "MCP undated decision body.",
           occurred_at: null,

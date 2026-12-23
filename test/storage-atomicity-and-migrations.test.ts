@@ -282,7 +282,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
 
     // Schema migrations recorded [1..14] and meta.change_log_generation = '1'
     const migrations = engine.db.listSchemaMigrations();
-    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
     expect(engine.db.getMeta("change_log_generation")).toBe("1");
 
     // Existing V0.1 org MUST be backfilled to 'tree' (never silently opened) — check BOTH raw SQL column & mapOrg
@@ -359,6 +359,9 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       "status",
       "text",
       "queued_at",
+      "attempts",
+      "retry_after",
+      "last_error",
     ]);
     const blocklistCols = (
       internalDb
@@ -373,15 +376,17 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       "redacted_at",
     ]);
 
-    // C2 check: missing vectors were re-enqueued into rebuilt vec_pending, already-embedded item was NOT
+    // v0.10.0 (A-P1-3): legacy vec_items lacked model/L2-norm provenance, so v19 migration
+    // enqueues all active eligible canonical items (including rec_v01_embedded) into vec_pending
+    // for verified L2-normalized rebuild under the configured model.
     const pendingItems = engine.db.listPendingVectors(100);
     const pendingIds = pendingItems.map((p) => p.itemId).sort();
     expect(pendingIds).toEqual([
       "dist_v01_pending",
+      "rec_v01_embedded",
       "rec_v01_pending",
       "sea_v01_pending",
     ]);
-    expect(pendingIds).not.toContain("rec_v01_embedded");
     for (const p of pendingItems) {
       expect(p.orgId).toBe("org_v01");
       expect(p.queuedAt).toBeTruthy();
@@ -418,7 +423,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
           if (org?.policy !== "tree") {
             throw new Error("expected tree policy, got " + String(org?.policy));
           }
-          if (migrations.join(",") !== "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18") {
+          if (migrations.join(",") !== "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19") {
             throw new Error("bad migrations: " + migrations.join(","));
           }
           if (!rec || rec.orgId !== "org_v01") {
@@ -553,18 +558,21 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Original active head",
     });
     const r2 = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Contender A",
     });
     const r3 = await engine.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Contender B",
     });
 
@@ -611,6 +619,8 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       "/",
       "--kind",
       "decision",
+      "--when",
+      "When testing concurrent CAS supersede",
       "--title",
       "Base chain head v1",
       "--body",
@@ -628,6 +638,8 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
           "/",
           "--kind",
           "decision",
+          "--when",
+          `When contending CAS race ${i}`,
           "--title",
           `Supersede contender ${i}`,
           "--body",
@@ -705,6 +717,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Canonical idempotency test",
       payload: { b: 2, a: 1, nested: { y: true, x: false } },
       idempotencyKey: "idem-rec-1",
@@ -713,6 +726,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Canonical idempotency test",
       payload: { nested: { x: false, y: true }, a: 1, b: 2 },
       idempotencyKey: "idem-rec-1",
@@ -728,6 +742,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Updated decision v2",
       supersedesId: rec1.id,
       idempotencyKey: "idem-sup-2",
@@ -736,6 +751,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Updated decision v2",
       supersedesId: rec1.id,
       idempotencyKey: "idem-sup-2",
@@ -748,6 +764,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
         actor: humanAlice,
         viewerRealmId: sibA.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Different title for same key",
         payload: { a: 1, b: 2 },
         idempotencyKey: "idem-rec-1",
@@ -801,6 +818,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
         viewerRealmId: sibB.id,
         targetRealmId: sibA.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Canonical idempotency test",
         payload: { a: 1, b: 2, nested: { x: false, y: true } },
         idempotencyKey: "idem-rec-1",
@@ -812,6 +830,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
         actor: agentWorker,
         viewerRealmId: sibB.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Different title probing sibA key",
         idempotencyKey: "idem-rec-1",
       }),
@@ -830,6 +849,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "First decision",
     });
     await engine.ledger.captureSeabed({
@@ -946,12 +966,14 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: rootA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Normal fast write",
     });
     const rSecret = await engineA.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "TOP_SECRET_SKIP_INDEX",
       sensitivity: "secret",
     });
@@ -1029,18 +1051,21 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: rootB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Will be superseded mid-flight",
     });
     const recToRedact = await engineB.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Will be redacted mid-flight",
     });
     const recToUnqueue = await engineB.ledger.appendRecord({
       actor: humanAlice,
       viewerRealmId: rootB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Will lose vec_pending mid-flight",
     });
     const seaLive = await engineB.ledger.captureSeabed({
@@ -1061,6 +1086,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: rootB.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "New active head",
       supersedesId: recToSupersede.id,
     });
@@ -1170,6 +1196,7 @@ describe("Storage migrations, org policy backfill, atomic CAS, idempotency, chan
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Record redacted_at-only mid-flight",
     });
 

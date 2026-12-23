@@ -98,6 +98,9 @@ async function addRecord(
     viewerRealmId: params.viewerRealmId,
     targetRealmId: params.targetRealmId,
     kind: params.kind,
+    ...(params.kind === "decision"
+      ? { appliesWhen: "When this policy applies" }
+      : {}),
     extKind: params.extKind,
     title: params.title,
     payload: { body: params.body },

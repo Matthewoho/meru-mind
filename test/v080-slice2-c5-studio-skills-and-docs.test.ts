@@ -459,9 +459,9 @@ describe("v0.8.0 Slice 2 Commit C5: Studio Object Forest, Unfiled Triage, Mentio
           "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
         )
         .all() as Array<{ name: string }>;
-      expect(schemaRow.v).toBe(18);
-      expect(tables.length).toBe(33);
-      expect(indexes.length).toBe(38);
+      expect(schemaRow.v).toBe(19);
+      expect(tables.length).toBe(34);
+      expect(indexes.length).toBe(39);
     } finally {
       verifyDb.close();
     }

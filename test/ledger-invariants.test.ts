@@ -45,6 +45,7 @@ describe("Ledger invariants: supersede chains, human-only rules, verdicts & blin
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Cache TTL set to 60 seconds (token: TTL_CHAIN_TEST)",
       payload: { ttlSeconds: 60 },
     });
@@ -52,6 +53,7 @@ describe("Ledger invariants: supersede chains, human-only rules, verdicts & blin
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Cache TTL updated to 300 seconds (token: TTL_CHAIN_TEST)",
       payload: { ttlSeconds: 300 },
       supersedesId: v1.id,
@@ -93,6 +95,7 @@ describe("Ledger invariants: supersede chains, human-only rules, verdicts & blin
         actor: humanAlice,
         viewerRealmId: rootRealm.id,
         kind: "decision",
+        appliesWhen: "When this policy applies",
         title: "Duplicate supersede",
         supersedesId: v1.id,
       }),
@@ -146,6 +149,7 @@ describe("Ledger invariants: supersede chains, human-only rules, verdicts & blin
       actor: humanAlice,
       viewerRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "API responses must be under 200ms",
     });
 
@@ -215,6 +219,7 @@ describe("Ledger invariants: supersede chains, human-only rules, verdicts & blin
       actor: humanAlice,
       viewerRealmId: sibA.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alpha internal strategy",
     });
 

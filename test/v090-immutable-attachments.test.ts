@@ -374,7 +374,7 @@ afterEach(async () => {
 
 describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Drive Hardening", () => {
   it("1. Schema v18 migration from authentic v17 fixture + hard budgets & MCP schema parity", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
 
     // 1a. Fresh DB starts at Schema v18: 33 core tables, 38 core indexes, 0 sqlite_stat%
@@ -399,6 +399,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Pre-v18 canonical record",
       payload: { body: "Must survive v17 -> v18 upgrade intact." },
     });
@@ -429,9 +430,9 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all();
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
       expect(coreTables.map((t) => t.name)).toContain("entry_blobs");
       expect(coreTables.map((t) => t.name)).toContain("pending_uploads");
@@ -464,7 +465,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     expect(fs.existsSync(backupDir)).toBe(true);
     const v18Backups = fs
       .readdirSync(backupDir)
-      .filter((f) => f.startsWith("pre-v18-from-v17-") && f.endsWith(".sqlite"));
+      .filter((f) => f.startsWith("pre-v19-from-v17-") && f.endsWith(".sqlite"));
     expect(v18Backups).toHaveLength(1);
 
     expect(engUpgraded.db.getRecord(legacyRec.id)?.title).toBe(
@@ -474,7 +475,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       "v17-bot",
     );
     expect(engUpgraded.db.listSchemaMigrations().map((m) => m.version)).toEqual(
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
     );
 
     const checkUpgraded = new DatabaseSync(dbPath, { readOnly: true });
@@ -494,8 +495,8 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all();
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
     } finally {
       checkUpgraded.close();
@@ -563,12 +564,14 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
 
     const expectedWriteArgs = [
       "about",
+      "applies_when",
       "because",
       "body",
       "idempotency_key",
       "in",
       "kind",
       "occurred_at",
+      "retires",
       "sensitivity",
       "supersedes",
       "title",
@@ -1261,6 +1264,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     const recRes = await surf.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When conducting routine system reviews with exhibits",
       title: "Routine system review",
       body: "General summary without special keywords.",
       attachments: [
@@ -1302,6 +1306,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     const confRes = await surf.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When reviewing confidential quarterly memos",
       title: "Confidential financial memo",
       body: "Internal eyes only.",
       sensitivity: "confidential",
@@ -1330,8 +1335,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
     });
     expect(hitSeaFile.items.some((i) => i.id === seaRes.id)).toBe(true);
 
-    // 4b. syncEmbeddings() hydrates identical entryAttachmentText() for both record and seabed
-    embeddedTexts.length = 0;
+    // 4b. syncEmbeddings() (and background server drain) hydrates identical entryAttachmentText() for both record and seabed
     const recBlobs = srv.engine.db.listEntryBlobsByEntryId(recRes.record.id);
     const seaBlobs = srv.engine.db.listEntryBlobsByEntryId(seaRes.id);
     const expectedRecAttText = entryAttachmentText(recBlobs);
@@ -5839,6 +5843,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
 
       const wExplicit1 = await unboundSurf.write({
         kind: "decision",
+        appliesWhen: "When replaying explicit idempotency keys via workspace marker",
         title: "Marker explicit replay",
         body: "Explicit key routed via workspace marker",
         idempotencyKey: "marker-write-key-1",
@@ -5870,6 +5875,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
 
       const wExplicit2 = await unboundSurf.write({
         kind: "decision",
+        appliesWhen: "When replaying explicit idempotency keys via workspace marker",
         title: "Marker explicit replay",
         body: "Explicit key routed via workspace marker",
         idempotencyKey: "marker-write-key-1",
@@ -6141,7 +6147,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       const bootSrc = extractFromPackaged("boot");
       expect(bootSrc).toContain("initialUrl.entryDive || initialUrl.searchSeabed");
       const popstateSrc = extractFromPackaged("applyUrlStateFromLocation");
-      expect(popstateSrc).toContain("parsed.entryDive || parsed.searchSeabed");
+      expect(popstateSrc).toContain("parsed.entryDive || (hasUrlSearch && parsed.searchSeabed)");
 
       let resolveTicket: ((v: unknown) => void) | null = null;
       let closeModalCalls = 0;
@@ -6251,7 +6257,10 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       const parsedDive = parseUrl();
       expect(parsedDive.entryId).toBe("sea_desc_42");
       expect(parsedDive.entryDive).toBe(true);
-      expect(parsedDive.searchSeabed).toBe(false);
+      expect(parsedDive.searchSeabed).toBe(true);
+      mockLocation.search = "?q=test&searchSeabed=0";
+      expect(parseUrl().searchSeabed).toBe(false);
+      mockLocation.search = builtDiveUrl.slice(qIdx);
 
       // Ordinary non-dive entry omits entryDive
       st.openEntry = { id: "rec_plain_1", includeDescendantSeabed: false, redactedAt: null, status: "active" };

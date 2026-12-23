@@ -859,8 +859,9 @@ export class LocalMindSurface implements MindSurface {
   }
 
   async search(params: SurfaceSearchParams): Promise<SearchResult> {
-    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
-    const ctx = this.resolveScopeContext(includeDescendantSeabed);
+    const effectiveIncludeDescendantSeabed =
+      params.includeDescendantSeabed ?? true;
+    const ctx = this.resolveScopeContext(effectiveIncludeDescendantSeabed);
     const res = await this.engine.sea.search({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
@@ -872,7 +873,7 @@ export class LocalMindSurface implements MindSurface {
       until: params.until,
       sort: params.sort,
       history: params.history,
-      includeDescendantSeabed,
+      includeDescendantSeabed: params.includeDescendantSeabed,
       limit: params.limit,
       cursor: params.cursor,
       scopeCeiling: ctx.scope,
@@ -1017,6 +1018,8 @@ export class LocalMindSurface implements MindSurface {
       kind: params.kind,
       sensitivity: params.sensitivity,
       supersedes: params.supersedes,
+      retires: params.retires,
+      appliesWhen: params.appliesWhen,
       because: params.because,
       occurredAt: validatedOccurredAt,
       idempotencyKey: params.idempotencyKey?.trim() || undefined,
@@ -1177,6 +1180,8 @@ export class LocalMindSurface implements MindSurface {
       explicitInRealm,
       aboutExplicitNone,
       supersedes: params.supersedes,
+      retires: params.retires,
+      appliesWhen: params.appliesWhen,
       because: params.because,
       occurredAt: validatedOccurredAt,
       originSessionId: params.originSessionId,
@@ -1184,6 +1189,11 @@ export class LocalMindSurface implements MindSurface {
       explicitIdempotencyKey: params.idempotencyKey,
       attachments: params.attachments,
     });
+
+    const retiredIds =
+      params.retires && params.retires.length > 0
+        ? this.engine.db.listRecordIdsRetiredBy(ctx.org.id, record.id)
+        : [];
 
     const echo = await buildWriteEcho({
       db: this.engine.db,
@@ -1196,6 +1206,7 @@ export class LocalMindSurface implements MindSurface {
       newRecord: record,
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
+      retiredIds,
     });
 
     const seqAfter = this.engine.db.getLatestVisibleChangeLogSeq({
@@ -1219,6 +1230,10 @@ export class LocalMindSurface implements MindSurface {
         : {}),
       ...(echo.relatedActive ? { relatedActive: echo.relatedActive } : {}),
       ...(echo.proposalHint ? { proposalHint: echo.proposalHint } : {}),
+      ...(echo.openProposalsOnObject
+        ? { openProposalsOnObject: echo.openProposalsOnObject }
+        : {}),
+      ...(retiredIds.length > 0 ? { retiredIds } : {}),
       ...(echo.boundRules ? { boundRules: echo.boundRules } : {}),
       ...(echo.applicableGuidance
         ? { applicableGuidance: echo.applicableGuidance }

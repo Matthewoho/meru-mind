@@ -799,6 +799,7 @@ describe("v0.8.5 C4 & C5 — Studio Recent Proposals, Resolve… Closure, Polish
       body: JSON.stringify({
         in: "/ops",
         kind: "decision",
+        appliesWhen: "When configuring retry backoff for billing webhooks",
         title: "Adopted exponential backoff with jitter for billing webhooks",
         body: "Capped at 5 retries.",
         supersedes: [prop1.record.id],

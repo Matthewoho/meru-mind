@@ -234,6 +234,7 @@ describe("v0.8.17 — MindPulse Cursor Model, Intersection Audience, Human Visib
     const rootEntry = await admin.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When applying shared org constitution across branches",
       title: "SHARED_ORG_CONSTITUTION",
       body: "Visible read-only to all branches.",
     });
@@ -1036,6 +1037,7 @@ describe("v0.8.17 — MindPulse Cursor Model, Intersection Audience, Human Visib
     const rootEntry = await admin.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When evaluating org-wide root policy",
       title: "Org-wide root policy",
       body: "Root policy details.",
     });
@@ -1712,6 +1714,7 @@ describe("v0.8.17 — MindPulse Cursor Model, Intersection Audience, Human Visib
     const rootEntry = await admin.write({
       in: "/",
       kind: "decision",
+      appliesWhen: "When checking root entry timing across branches",
       title: "SHARED_ROOT_ENTRY_TIMING",
       body: "Visible to all branches.",
     });

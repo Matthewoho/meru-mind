@@ -565,6 +565,7 @@ describe("Slice 2a: Generic Markdown (import-md) and JSONL (import-jsonl) import
       actor: humanAlice,
       viewerRealmId: treeRoot.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Root baseline decision",
       occurredAt: "2026-07-01T00:00:00.000Z",
     });

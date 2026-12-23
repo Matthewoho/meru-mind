@@ -1068,9 +1068,9 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
       query: "MegaOverflowToken",
       limit: 25,
     });
-    // Page size & nextCursor are 100% unchanged!
+    // Page size & bound s2 nextCursor are intact!
     expect(overflowSearch.items).toHaveLength(25);
-    expect(overflowSearch.nextCursor).toBe("25");
+    expect(overflowSearch.nextCursor).toMatch(/^s2:25:lexical:[0-9a-f]{16}$/);
     expect(overflowSearch.omittedCount).toBe(1);
 
     // Status MUST be "partial" (NEVER "complete"!) with omittedScopes pointing to show <realm>
@@ -1718,8 +1718,8 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
     expect(JSON.stringify(httpTools).length).toBeLessThanOrEqual(6000);
 
     // 7d. Schema v18 invariant (33 core tables, 38 core indexes)
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
-    expect(who.schemaVersion).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
+    expect(who.schemaVersion).toBe(19);
     const roDb = new DatabaseSync(path.join(srvHome, "mind.sqlite"), {
       readOnly: true,
     });
@@ -1738,8 +1738,8 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
         .all() as Array<{ name: string }>
     ).map((r) => r.name);
     roDb.close();
-    expect(coreTables).toHaveLength(33);
-    expect(coreIndexes).toHaveLength(38);
+    expect(coreTables).toHaveLength(34);
+    expect(coreIndexes).toHaveLength(39);
 
     // 7f. README.md and README.zh-CN.md host onboarding guides
     const readmeEn = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
@@ -2092,7 +2092,7 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
       limit: 1,
     });
     expect(cappedPrimarySearch.items).toHaveLength(1);
-    expect(cappedPrimarySearch.nextCursor).toBe("1");
+    expect(cappedPrimarySearch.nextCursor).toMatch(/^s2:1:lexical:[0-9a-f]{16}$/);
     const pg = cappedPrimarySearch.applicableGuidance!;
     expect(pg.status).toBe("partial");
     expect(pg.binding).toHaveLength(20);
@@ -3010,6 +3010,7 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
       actor: human,
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Internal decision citing confidential refs",
       payload: {
         body: "Public decision body.",
@@ -3374,6 +3375,7 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
       actor: human,
       viewerRealmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Decision referencing confidential rule via padded payload.sourceRef",
       payload: {
         body: "Public decision referencing confidential record.",

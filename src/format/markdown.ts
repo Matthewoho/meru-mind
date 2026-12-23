@@ -12,6 +12,7 @@ import {
   type AboutAliasResolutionItem,
 } from "../engine/refs.js";
 import type {
+  OpenProposalsOnObjectEcho,
   RelatedActiveEcho,
   SuggestedObjectEcho,
 } from "../engine/surface-write.js";
@@ -305,6 +306,8 @@ function formatRefStatusDetail(st: RefStatus): string {
     } else if (st.orphanSuperseded) {
       parts.push("orphan superseded");
     }
+  } else if (st.status === "retired" && st.retiredById) {
+    parts.push(`retired by: \`${st.retiredById}\``);
   }
   return `\`${st.id}\` (${parts.join(", ")})`;
 }
@@ -349,7 +352,9 @@ function isReferencingRecordLike(item: unknown): item is ReferencingRecord {
     typeof r.id === "string" &&
     typeof r.kind === "string" &&
     typeof r.title === "string" &&
-    (r.status === "active" || r.status === "superseded") &&
+    (r.status === "active" ||
+      r.status === "superseded" ||
+      r.status === "retired") &&
     typeof r.realmPath === "string"
   );
 }
@@ -655,6 +660,10 @@ export function formatCatMarkdown(res: CatResult): string {
     }
     if (r.supersededById)
       lines.push(`- **Superseded By**: \`${r.supersededById}\``);
+    if (r.retiredById)
+      lines.push(`- **Retired By**: \`${r.retiredById}\``);
+    if (r.appliesWhen)
+      lines.push(`- **Applies When**: ${r.appliesWhen}`);
     if (res.currentHeadId)
       lines.push(`- **Current Head**: \`${res.currentHeadId}\``);
     if (res.objectIds.length > 0)
@@ -674,6 +683,14 @@ export function formatCatMarkdown(res: CatResult): string {
     }
     if (res.refStatuses && res.refStatuses.length > 0) {
       lines.push(...formatRefStatusesSectionLines(res.refStatuses));
+    }
+    if (res.referencedBy && res.referencedBy.length > 0) {
+      lines.push(
+        ...formatReferencedBySectionLines(
+          res.referencedBy,
+          res.referencedByTotal,
+        ),
+      );
     }
     if (res.seabedScopeHint === "descendant_dive_available") {
       lines.push("", DESCENDANT_SEABED_SCOPE_HINT_MD);
@@ -858,8 +875,11 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
   } else {
     for (const d of brief.upperLedger.activeDecisions.items) {
       const attBadge = formatAttachmentCountBadge(d.attachmentCount);
+      const whenBadge = d.appliesWhen?.trim()
+        ? ` [when: ${d.appliesWhen.trim()}]`
+        : "";
       lines.push(
-        `- [conclusion/decision] \`${d.id}\` ${d.title} @ ${formatDateLabel(d.occurredAt)}${attBadge}`,
+        `- [conclusion/decision] \`${d.id}\` ${d.title}${whenBadge} @ ${formatDateLabel(d.occurredAt)}${attBadge}`,
       );
     }
     if (brief.upperLedger.activeDecisions.omittedCount > 0) {
@@ -926,6 +946,14 @@ export function formatBriefMarkdown(brief: BriefOutput): string {
         );
       }
     }
+  }
+
+  const receiptsSummary = brief.upperLedger.recentReceiptsSummary;
+  if (receiptsSummary && receiptsSummary.totalCount > 0) {
+    lines.push(
+      "",
+      `Recent receipts (7d): ${receiptsSummary.count7d} (total: ${receiptsSummary.totalCount}) — \`meru-mind ls ${brief.realm.path} --kind receipt\``,
+    );
   }
 
   // Explicit folded counts & drill-down commands for claims, things, and raw messages
@@ -1429,7 +1457,10 @@ export function formatWriteMarkdown(
   const hasUnlinkedBodyMentions =
     Object.prototype.hasOwnProperty.call(data, "unlinkedBodyMentions") &&
     data.unlinkedBodyMentions !== undefined;
-  if (!hasPlainGuidance && !hasUnlinkedBodyMentions) {
+  const hasOpenProposalsOnObject =
+    Object.prototype.hasOwnProperty.call(data, "openProposalsOnObject") &&
+    data.openProposalsOnObject !== undefined;
+  if (!hasPlainGuidance && !hasUnlinkedBodyMentions && !hasOpenProposalsOnObject) {
     return formatGenericMarkdown(title, data);
   }
   const projected: Record<string, unknown> = {};
@@ -1440,7 +1471,7 @@ export function formatWriteMarkdown(
     ) {
       continue;
     }
-    if (key === "unlinkedBodyMentions") {
+    if (key === "unlinkedBodyMentions" || key === "openProposalsOnObject") {
       continue;
     }
     Object.defineProperty(projected, key, {
@@ -1472,6 +1503,7 @@ export interface WriteResultMarkdownEcho {
   suggestedObjects?: SuggestedObjectEcho[];
   createObjectHint?: string;
   proposalHint?: string;
+  openProposalsOnObject?: OpenProposalsOnObjectEcho;
   unlinkedBodyMentions?: UnlinkedBodyMentions;
   relatedActive?: RelatedActiveEcho[];
 }
@@ -1539,6 +1571,27 @@ export function formatWriteResultMarkdown(params: {
   const proposalHintFooter = echo.proposalHint
     ? `\n\nTip: ${echo.proposalHint}`
     : "";
+  const openProposalsFooter = (() => {
+    const op = echo.openProposalsOnObject;
+    if (!op || op.items.length === 0) return "";
+    const newRecId =
+      isPlainObjectRecord(payloadOut) && typeof payloadOut.id === "string"
+        ? payloadOut.id
+        : "<newId>";
+    const firstPropId = op.items[0]!.id;
+    const header =
+      op.totalCount > op.items.length
+        ? `Open proposals on linked object(s) (showing ${op.items.length} of ${op.totalCount}):`
+        : `Open proposals on linked object(s) (${op.totalCount}):`;
+    const rows = op.items.map(
+      (p) =>
+        `- [proposal] \`${p.id}\` ${p.title} (${p.realmPath}${p.occurredAt ? ` @ ${p.occurredAt.slice(0, 10)}` : ""})`,
+    );
+    return (
+      `\n\n${header}\n${rows.join("\n")}` +
+      `\nTip: settle an open proposal without creating a duplicate decision via \`--supersedes ${newRecId} --supersedes ${firstPropId}\` or \`--retires ${firstPropId}\`.`
+    );
+  })();
   const unlinkedMentionsFooter = formatUnlinkedBodyMentionsFooter(
     echo.unlinkedBodyMentions,
   );
@@ -1553,7 +1606,7 @@ export function formatWriteResultMarkdown(params: {
           )
           .join("\n")
       : "";
-  return `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${proposalHintFooter}${unlinkedMentionsFooter}${echoFooter}`;
+  return `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${proposalHintFooter}${openProposalsFooter}${unlinkedMentionsFooter}${echoFooter}`;
 }
 
 export function formatTokenListMarkdown(tokens: AuthTokenPublic[]): string {
@@ -1596,6 +1649,15 @@ export function formatWhoamiMarkdown(res: WhoamiResult): string {
         ]
       : []),
     `- **Corpus**: realms=${res.corpus.realms}, objects=${res.corpus.objects}, rules=${res.corpus.rules}, conclusions=${res.corpus.conclusions}, raw=${res.corpus.raw}, files=${res.corpus.files}`,
+    ...(res.retrieval
+      ? [
+          `- **Retrieval**: lexical=\`${res.retrieval.lexical}\`, vector=\`${res.retrieval.vector.state}\`${
+            res.retrieval.vector.model
+              ? ` (model=\`${res.retrieval.vector.model}\`, dims=${res.retrieval.vector.dimensions}, indexed=${res.retrieval.vector.indexed}/${res.retrieval.vector.eligible}, pending=${res.retrieval.vector.pending})`
+              : ` (eligible=${res.retrieval.vector.eligible}, pending=${res.retrieval.vector.pending})`
+          }`,
+        ]
+      : []),
     ...(res.inbox
       ? [
           `- **Inbox**: \`${res.inbox.path}\` (${res.inbox.activeEntries} active pending triage)`,
@@ -1640,6 +1702,10 @@ function formatEntryHeaderLines(res: CatResult): string[] {
     }
     if (r.supersededById)
       lines.push(`- **Superseded By**: \`${r.supersededById}\``);
+    if (r.retiredById)
+      lines.push(`- **Retired By**: \`${r.retiredById}\``);
+    if (r.appliesWhen)
+      lines.push(`- **Applies When**: ${r.appliesWhen}`);
     if (res.currentHeadId)
       lines.push(`- **Current Head**: \`${res.currentHeadId}\``);
     if (res.objectIds.length > 0)
@@ -1659,6 +1725,14 @@ function formatEntryHeaderLines(res: CatResult): string[] {
     }
     if (res.refStatuses && res.refStatuses.length > 0) {
       lines.push(...formatRefStatusesSectionLines(res.refStatuses));
+    }
+    if (res.referencedBy && res.referencedBy.length > 0) {
+      lines.push(
+        ...formatReferencedBySectionLines(
+          res.referencedBy,
+          res.referencedByTotal,
+        ),
+      );
     }
     if (res.seabedScopeHint === "descendant_dive_available") {
       lines.push("", DESCENDANT_SEABED_SCOPE_HINT_MD);
@@ -2210,8 +2284,10 @@ function buildSearchNextPageCommand(
   if (res.history) {
     parts.push("--history");
   }
-  if (res.includeDescendantSeabed) {
+  if (res.includeDescendantSeabed === true) {
     parts.push("--include-descendant-seabed");
+  } else if (res.includeDescendantSeabed === false) {
+    parts.push("--include-descendant-seabed=false");
   }
   if (res.limit !== undefined) {
     parts.push("--limit", formatLosslessShellArg(String(res.limit)));
@@ -2271,6 +2347,38 @@ export function formatSearchMarkdown(
     `# Search "${res.query}"${scopeSuffix} (${res.items.length}/${res.totalMatched}, omitted: ${res.omittedCount})`,
     "",
   ];
+  const diagParts: string[] = [];
+  if (res.evidenceState === "weak_only") {
+    diagParts.push("No strong matches found — showing weak leads only");
+  } else if (res.evidenceState === "none") {
+    if (res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) {
+      diagParts.push(
+        "No active matches found — showing historical/archived leads only",
+      );
+    } else if (res.filteredWeakCount && res.filteredWeakCount > 0) {
+      diagParts.push(
+        `0 strong recent matches (${res.filteredWeakCount} weak match(es) filtered out by --sort recent; re-run without --sort recent to inspect weak leads)`,
+      );
+    } else {
+      diagParts.push("No strong or weak active matches found");
+    }
+  }
+  if (res.absentTerms && res.absentTerms.length > 0) {
+    diagParts.push(
+      `Absent in visible scope: ${res.absentTerms.map((t) => `\`${t}\``).join(", ")}`,
+    );
+  }
+  if (res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) {
+    diagParts.push(
+      `Appended ${res.fallbackHistoricalCount} historical/archived fallback lead(s)`,
+    );
+  }
+  if (res.resultsCapped) {
+    diagParts.push("Scan cap reached (results may be incomplete)");
+  }
+  if (diagParts.length > 0) {
+    lines.push(`> **Notice**: ${diagParts.join(" · ")}`, "");
+  }
   if (res.scopeSummary && res.items.length > 0) {
     const summaryParts = res.scopeSummary.objects
       .slice(0, 5)
@@ -2348,8 +2456,16 @@ export function formatSearchMarkdown(
         : isMeth
           ? ` → \`meru-mind show ${item.id}\``
           : "";
+      const strengthPrefix = item.strength === "weak" ? "[weak] " : "";
+      const historicalFallbackPrefix =
+        !res.history &&
+        (item.status === "archived" ||
+          item.status === "retired" ||
+          item.status === "superseded")
+          ? `[${item.status}] `
+          : "";
       lines.push(
-        `- ${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)})${snippetPart}${truncBadge}${attBadge}${inactiveSuffix}`,
+        `- ${strengthPrefix}${historicalFallbackPrefix}${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)})${snippetPart}${truncBadge}${attBadge}${inactiveSuffix}`,
       );
       const matchedAttLine = formatMatchedAttachmentsLine(
         item.matchedAttachments,
@@ -2498,6 +2614,63 @@ export function formatDoctorMarkdown(report: DoctorReport): string {
       const warnTag = inv.overBudget ? " (!)" : "";
       lines.push(
         `| \`${row.realmPath}\`${warnTag} | ${inv.ownBindingCount}/${inv.ownLimit} | ${inv.inheritedBindingCount} | ${inv.bindingCount} | ${inv.titleCodePoints}/${inv.titleLimit} | ${inv.methodologyCount} | ${inv.staleProposalsCount} |`,
+      );
+    }
+  }
+  if (report.sensing) {
+    const s = report.sensing;
+    if (s.decisionStaleCitations.length > 0) {
+      lines.push(
+        "",
+        `## Decision Stale Citations (${s.decisionStaleCitations.length})`,
+      );
+      for (const item of s.decisionStaleCitations.slice(0, 20)) {
+        lines.push(
+          `- \`${item.decisionId}\` (${item.realmPath}: ${item.decisionTitle}) cites \`${item.citedId}\` (\`${item.citedStatus}\`)`,
+        );
+      }
+    }
+    if (s.decisionOnInactiveObject.length > 0) {
+      lines.push(
+        "",
+        `## Decisions on Inactive Objects (${s.decisionOnInactiveObject.length})`,
+      );
+      for (const item of s.decisionOnInactiveObject.slice(0, 20)) {
+        lines.push(
+          `- \`${item.decisionId}\` (${item.realmPath}: ${item.decisionTitle}) -> ${item.inactiveObjectRefs.map((ref) => `\`${ref}\``).join(", ")}`,
+        );
+      }
+    }
+    if (s.decisionMissingAppliesWhen.length > 0) {
+      const totalMissing = s.decisionMissingAppliesWhen.reduce(
+        (acc, r) => acc + r.totalCount,
+        0,
+      );
+      lines.push("", `## Decisions Missing Applies-When (${totalMissing})`);
+      for (const row of s.decisionMissingAppliesWhen) {
+        const topLabel = row.topDecisions
+          .map((d) => `\`${d.id}\` (refs:${d.refCount})`)
+          .join(", ");
+        lines.push(
+          `- \`${row.realmPath}\`: ${row.totalCount} missing — top referenced: ${topLabel}`,
+        );
+      }
+    }
+    const gaps = s.indexCoverageGaps;
+    lines.push(
+      "",
+      "## Index Coverage",
+      `- **Attachments missing body_text (.md/.txt)**: ${gaps.attachmentsMissingBodyText}`,
+      `- **Active records missing FTS**: ${gaps.recordsMissingFts}`,
+      `- **Vector index**: ${gaps.vectorIndexed}/${gaps.vectorEligible} indexed, ${gaps.vectorPending} pending, ${gaps.vectorUnindexed} unindexed (embedder configured: ${gaps.embedderConfigured})`,
+    );
+    if (s.backupFreshness) {
+      const bf = s.backupFreshness;
+      lines.push(
+        "",
+        "## Backup Freshness",
+        `- **Last Backup**: ${bf.lastBackupAt ? `${bf.lastBackupAt} (${bf.lastBackupAgeHours}h ago)` : "never"} [${bf.backupStale ? "STALE" : "OK"}]`,
+        `- **Last Restore Verify**: ${bf.lastRestoreVerifiedAt ? `${bf.lastRestoreVerifiedAt} (${bf.lastRestoreVerifiedAgeDays}d ago)` : "never"} [${bf.restoreVerifyStale ? "STALE" : "OK"}]`,
       );
     }
   }

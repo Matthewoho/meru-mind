@@ -109,6 +109,17 @@ function bool(flags: Record<string, string | boolean>, key: string): boolean {
   return flags[key] === true || flags[key] === "true";
 }
 
+function flagOptBool(
+  flags: Record<string, string | boolean>,
+  key: string,
+): boolean | undefined {
+  const val = flags[key];
+  if (val === undefined) return undefined;
+  if (val === true || val === "true") return true;
+  if (val === false || val === "false") return false;
+  throw new MindError("INVALID_INPUT", `Flag --${key} expects true or false`);
+}
+
 function multi(multiFlags: Record<string, string[]>, key: string): string[] {
   return (multiFlags[key] ?? []).map((s) => s.trim()).filter(Boolean);
 }
@@ -457,6 +468,10 @@ export async function runRemoteCliCommand(
       if (!query) {
         throw new MindError("INVALID_INPUT", "search requires a <query>");
       }
+      const includeDescendantSeabed = flagOptBool(
+        flags,
+        "include-descendant-seabed",
+      );
       const res = await surface.search({
         query,
         in: str(flags, "in"),
@@ -466,11 +481,16 @@ export async function runRemoteCliCommand(
         until: str(flags, "until"),
         sort: searchSort,
         history: bool(flags, "history"),
-        includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
+        includeDescendantSeabed,
         limit: searchLimit,
         cursor: str(flags, "cursor"),
       });
-      output(res, formatSearchMarkdown(res, guidanceOpts));
+      const resForFormat =
+        includeDescendantSeabed !== undefined &&
+        res.includeDescendantSeabed === undefined
+          ? { ...res, includeDescendantSeabed }
+          : res;
+      output(res, formatSearchMarkdown(resForFormat, guidanceOpts));
       return;
     }
 
@@ -499,6 +519,20 @@ export async function runRemoteCliCommand(
       } else if (params.defaultAboutEnvError) {
         throw params.defaultAboutEnvError;
       }
+      const hasWhenFlag = "when" in flags;
+      const hasFromNowOnFlag = "from-now-on" in flags;
+      if (hasWhenFlag && hasFromNowOnFlag) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Cannot combine "--when" and "--from-now-on" (they are aliases for appliesWhen)',
+          { try: 'Pass only --when "<when future work should follow this>"' },
+        );
+      }
+      const writeAppliesWhen = hasWhenFlag
+        ? (str(flags, "when") ?? "")
+        : hasFromNowOnFlag
+          ? (str(flags, "from-now-on") ?? "")
+          : undefined;
       const strictAbout =
         "strict-about" in flags ? bool(flags, "strict-about") : undefined;
       const writeTitle = reqStr(flags, "title", "write");
@@ -521,6 +555,9 @@ export async function runRemoteCliCommand(
         title: writeTitle,
         body: writeBody,
         kind: str(flags, "kind"),
+        ...(writeAppliesWhen !== undefined
+          ? { appliesWhen: writeAppliesWhen }
+          : {}),
         about: explicitAbout,
         ...(strictAbout !== undefined ? { strictAbout } : {}),
         defaultAboutHint:
@@ -528,6 +565,7 @@ export async function runRemoteCliCommand(
             ? (params.defaultAboutHint ?? undefined)
             : undefined,
         supersedes: multi(multiFlags, "supersedes"),
+        retires: multi(multiFlags, "retires"),
         because: multi(multiFlags, "because"),
         occurredAt,
         sensitivity: writeSensitivity,
@@ -547,6 +585,12 @@ export async function runRemoteCliCommand(
           : {}),
         ...(res.relatedActive ? { relatedActive: res.relatedActive } : {}),
         ...(res.proposalHint ? { proposalHint: res.proposalHint } : {}),
+        ...(res.openProposalsOnObject
+          ? { openProposalsOnObject: res.openProposalsOnObject }
+          : {}),
+        ...(res.retiredIds && res.retiredIds.length > 0
+          ? { retiredIds: res.retiredIds }
+          : {}),
         ...(res.boundRules ? { boundRules: res.boundRules } : {}),
         ...(res.applicableGuidance
           ? { applicableGuidance: res.applicableGuidance }
@@ -1960,6 +2004,23 @@ export async function runRemoteCliCommand(
     if (cmd === "admin" && sub === "backup") {
       const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/admin/backup`;
       const name = str(flags, "name");
+      const rawBundle = flags["bundle"];
+      if (
+        rawBundle !== undefined &&
+        rawBundle !== true &&
+        rawBundle !== false &&
+        rawBundle !== "true" &&
+        rawBundle !== "false"
+      ) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Flag "--bundle" expects a boolean value, got "${String(rawBundle)}"`,
+        );
+      }
+      const asBundle = bool(flags, "bundle");
+      const reqBody: { name?: string; format?: "bundle-v1" } = {};
+      if (name) reqBody.name = name;
+      if (asBundle) reqBody.format = "bundle-v1";
       const resp = await fetch(targetUrl, {
         method: "POST",
         headers: {
@@ -1967,7 +2028,7 @@ export async function runRemoteCliCommand(
           Accept: "application/json",
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(name ? { name } : {}),
+        body: JSON.stringify(reqBody),
       });
       const text = await resp.text();
       let payload: Record<string, unknown> = {};
@@ -1980,13 +2041,85 @@ export async function runRemoteCliCommand(
       }
       if (!resp.ok) {
         throw new MindError(
-          resp.status === 401 || resp.status === 403 ? "ACCESS_DENIED" : "INVALID_INPUT",
+          resp.status === 401 || resp.status === 403
+            ? "ACCESS_DENIED"
+            : resp.status === 409
+              ? "CONFLICT"
+              : "INVALID_INPUT",
           typeof payload.message === "string"
             ? payload.message
             : `Remote backup failed (HTTP ${resp.status})`,
         );
       }
-      output(payload, formatGenericMarkdown("Online Server Backup Created", payload));
+      output(
+        payload,
+        formatGenericMarkdown(
+          asBundle
+            ? "Online Server 4-Surface Backup Bundle Created"
+            : "Online Server Backup Created",
+          payload,
+        ),
+      );
+      return;
+    }
+
+    if (cmd === "admin" && sub === "sync-embeddings") {
+      const targetUrl = `${baseUrl.replace(/\/+$/, "")}/v1/admin/sync-embeddings`;
+      const batchSize = intFlag(flags, "batch-size", { min: 1, max: 512 });
+      const maxItems = intFlag(flags, "max-items", { min: 1 });
+      const rawRetryFailed = flags["retry-failed"];
+      if (
+        rawRetryFailed !== undefined &&
+        rawRetryFailed !== true &&
+        rawRetryFailed !== false &&
+        rawRetryFailed !== "true" &&
+        rawRetryFailed !== "false"
+      ) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Flag "--retry-failed" expects a boolean value, got "${String(rawRetryFailed)}"`,
+        );
+      }
+      const retryFailed = bool(flags, "retry-failed");
+      const reqBody: {
+        batchSize?: number;
+        maxItems?: number;
+        retryFailed?: boolean;
+      } = {};
+      if (batchSize !== undefined) reqBody.batchSize = batchSize;
+      if (maxItems !== undefined) reqBody.maxItems = maxItems;
+      if (retryFailed) reqBody.retryFailed = true;
+      const resp = await fetch(targetUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(reqBody),
+      });
+      const text = await resp.text();
+      let payload: Record<string, unknown> = {};
+      if (text) {
+        try {
+          payload = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          payload = { message: text };
+        }
+      }
+      if (!resp.ok) {
+        throw new MindError(
+          resp.status === 401 || resp.status === 403
+            ? "ACCESS_DENIED"
+            : resp.status === 409
+              ? "CONFLICT"
+              : "INVALID_INPUT",
+          typeof payload.message === "string"
+            ? payload.message
+            : `Remote sync-embeddings failed (HTTP ${resp.status})`,
+        );
+      }
+      output(payload, formatGenericMarkdown("Embedding Sync", payload));
       return;
     }
 

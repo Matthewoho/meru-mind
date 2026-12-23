@@ -643,7 +643,7 @@ afterEach(async () => {
 
 describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & Craft Polish", () => {
   it("Gate 1: Hard budgets (Schema v18, MCP 7 tools <= 6000 & stdio/HTTP equality, TOP_LEVEL_HELP <= 30), ui-assets sync, historical docs & OSS hygiene", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
     // Current release version parity & SKILL/policy freeze gates live in test/v099-release-gates.test.ts.
 
@@ -728,9 +728,9 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
           "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sqlite_stat%'",
         )
         .all();
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables).toHaveLength(33);
-      expect(coreIndexes).toHaveLength(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables).toHaveLength(34);
+      expect(coreIndexes).toHaveLength(39);
       expect(statTables).toHaveLength(0);
     } finally {
       dbCheck.close();
@@ -4270,6 +4270,7 @@ describe("v0.9.3 — Studio Anti-Flash Scoped Transitions, Safe Reader Return & 
         readerObjectMutatingRefs: new Set<string>(),
         writeKind: "decision",
         writeTitle: "New Decision",
+        writeAppliesWhen: "When configuring compose-svc",
         writeBody: "Body",
         writeTargetRealmPath: "/eng",
         writeSupersedes: [],

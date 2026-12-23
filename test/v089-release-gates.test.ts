@@ -131,9 +131,9 @@ describe("v0.8.9 — Hard-Budget Release Gates, Studio UI/SDK Parity & Live HTTP
         .prepare("PRAGMA table_info(tokens)")
         .all() as Array<{ name: string; dflt_value: string | null }>;
 
-      expect(schemaRow.v).toBe(18);
-      expect(coreTables.length).toBe(33);
-      expect(coreIndexes.length).toBe(38);
+      expect(schemaRow.v).toBe(19);
+      expect(coreTables.length).toBe(34);
+      expect(coreIndexes.length).toBe(39);
       expect(statTables.length).toBe(0);
       expect(recordCols.find((c) => c.name === "about_explicit_none")?.dflt_value).toBe("0");
       expect(tokenCols.find((c) => c.name === "strict_about")?.dflt_value).toBe("0");

@@ -2475,6 +2475,7 @@ describe("v0.9.11 Studio Rule Governance — TOCTOU, Idempotency, bindingMode, H
       viewerRealmId: fx.acme.id,
       targetRealmId: fx.acme.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Standardize Cloud Run rollout readback",
       payload: { body: "Every rollout must read back full raw service JSON." },
     });

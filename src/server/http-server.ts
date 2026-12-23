@@ -13,11 +13,13 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { LocalSignedAttachmentAdapter } from "../adapters/attachment-local.js";
 import { FrozenDriveAdapter } from "../adapters/frozen-drive.js";
 import { buildContentCspHeader } from "../engine/attachments.js";
+import { createBackupBundle } from "../engine/backup-bundle.js";
 import {
   collectDoctorGovernanceContext,
   runRealmDoctor,
 } from "../engine/doctor.js";
 import { sweepAttachments } from "../engine/ledger.js";
+import { parseStrictSqlCompatibleIsoMs } from "../engine/proposals.js";
 import { decodeOriginSessionHeaderValue } from "../engine/session-provenance.js";
 import { resolveAccessScope } from "../policy.js";
 import {
@@ -85,6 +87,7 @@ import {
   type RuleBindingMode,
   type SearchSort,
   type Sensitivity,
+  type SyncEmbeddingsResult,
   type TokenWriteScope,
   type VerifyImportInput,
 } from "../types.js";
@@ -744,6 +747,7 @@ export async function startMindServer(
   let unsubChangeLog: (() => void) | null = null;
   let detachWs: PumpWsHandle | null = null;
   let oidcManager: OidcManager | null = null;
+  let stopVecWorker: (() => Promise<void>) | null = null;
 
   try {
     const isDemoMode = Boolean(options.demo);
@@ -933,9 +937,200 @@ export async function startMindServer(
       extraContentOrigins,
     });
 
-    unsubChangeLog = engine.db.onChangeCommitted((events) =>
-      wakeBus.notifyEvents(events),
-    );
+    const VEC_WORKER_BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
+    const VEC_WORKER_IDLE_POLL_MS = 5_000;
+    const VEC_WORKER_BATCH_SIZE = 8;
+    const VEC_WORKER_MAX_ITEMS = 32;
+    let vecWorkerStopped = false;
+    let vecWorkerTimer: ReturnType<typeof setTimeout> | null = null;
+    let vecWorkerDueAtMs: number | null = null;
+    let vecDrainActive = false;
+    let vecDrainPendingReschedule = false;
+    let vecBackoffIdx = 0;
+    let vecSyncChain: Promise<void> = Promise.resolve();
+
+    const runVecSyncSerialized = (syncOpts?: {
+      batchSize?: number;
+      maxItems?: number;
+      retryFailed?: boolean;
+    }): Promise<SyncEmbeddingsResult> => {
+      const next = vecSyncChain.then(async () => {
+        if (vecWorkerStopped || !engine) {
+          return {
+            processed: 0,
+            indexed: 0,
+            skipped: 0,
+            failed: 0,
+            remaining: 0,
+            retryableRemaining: 0,
+            terminalFailed: 0,
+            nextRetryAt: null,
+          };
+        }
+        return engine.sea.syncEmbeddings(syncOpts);
+      });
+      vecSyncChain = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    };
+
+    const computeVecRetryDelayMs = (
+      nextRetryAt: string | null,
+      fallbackMs: number,
+    ): number => {
+      if (nextRetryAt) {
+        const parsedMs = Date.parse(nextRetryAt);
+        if (Number.isFinite(parsedMs)) {
+          const delta = parsedMs - Date.now();
+          const maxDelay =
+            VEC_WORKER_BACKOFF_MS[VEC_WORKER_BACKOFF_MS.length - 1]!;
+          return Math.max(100, Math.min(maxDelay, delta));
+        }
+      }
+      return fallbackMs;
+    };
+
+    const clearVecWorkerTimer = (): void => {
+      if (vecWorkerTimer !== null) {
+        clearTimeout(vecWorkerTimer);
+        vecWorkerTimer = null;
+        vecWorkerDueAtMs = null;
+      }
+    };
+
+    const scheduleVecDrainFromResult = (
+      syncRes: SyncEmbeddingsResult,
+    ): void => {
+      if (vecWorkerStopped) return;
+      if (syncRes.failed > 0 && syncRes.indexed === 0) {
+        if (
+          syncRes.retryableRemaining === 0 &&
+          !vecDrainPendingReschedule
+        ) {
+          clearVecWorkerTimer();
+          return;
+        }
+        const backoff =
+          VEC_WORKER_BACKOFF_MS[
+            Math.min(vecBackoffIdx, VEC_WORKER_BACKOFF_MS.length - 1)
+          ]!;
+        vecBackoffIdx = Math.min(
+          vecBackoffIdx + 1,
+          VEC_WORKER_BACKOFF_MS.length - 1,
+        );
+        scheduleVecDrain(
+          computeVecRetryDelayMs(syncRes.nextRetryAt, backoff),
+        );
+        return;
+      }
+      if (syncRes.indexed > 0) {
+        vecBackoffIdx = 0;
+        if (
+          vecDrainPendingReschedule ||
+          (syncRes.retryableRemaining > 0 &&
+            syncRes.processed >= VEC_WORKER_MAX_ITEMS)
+        ) {
+          scheduleVecDrain(100);
+        } else if (syncRes.retryableRemaining > 0) {
+          scheduleVecDrain(
+            computeVecRetryDelayMs(syncRes.nextRetryAt, 100),
+          );
+        } else {
+          clearVecWorkerTimer();
+        }
+        return;
+      }
+      if (vecDrainPendingReschedule) {
+        scheduleVecDrain(50);
+        return;
+      }
+      if (syncRes.retryableRemaining > 0) {
+        scheduleVecDrain(
+          computeVecRetryDelayMs(
+            syncRes.nextRetryAt,
+            VEC_WORKER_IDLE_POLL_MS,
+          ),
+        );
+      } else {
+        clearVecWorkerTimer();
+      }
+    };
+
+    const scheduleVecDrain = (delayMs: number): void => {
+      if (
+        vecWorkerStopped ||
+        !engine ||
+        !engine.db.vecEnabled ||
+        !engine.embedder.configured
+      ) {
+        return;
+      }
+      if (vecDrainActive) {
+        vecDrainPendingReschedule = true;
+        return;
+      }
+      const dueAt = Date.now() + delayMs;
+      if (vecWorkerTimer !== null) {
+        if (
+          delayMs === 0 ||
+          (vecWorkerDueAtMs !== null && dueAt < vecWorkerDueAtMs)
+        ) {
+          clearTimeout(vecWorkerTimer);
+          vecWorkerTimer = null;
+          vecWorkerDueAtMs = null;
+        } else {
+          return;
+        }
+      }
+      const runTick = () => {
+        vecWorkerTimer = null;
+        vecWorkerDueAtMs = null;
+        if (vecWorkerStopped || !engine) return;
+        vecDrainActive = true;
+        vecDrainPendingReschedule = false;
+        void runVecSyncSerialized({
+          batchSize: VEC_WORKER_BATCH_SIZE,
+          maxItems: VEC_WORKER_MAX_ITEMS,
+        })
+          .then((syncRes) => {
+            vecDrainActive = false;
+            scheduleVecDrainFromResult(syncRes);
+          })
+          .catch(() => {
+            vecDrainActive = false;
+            if (vecWorkerStopped) return;
+            const backoff =
+              VEC_WORKER_BACKOFF_MS[
+                Math.min(vecBackoffIdx, VEC_WORKER_BACKOFF_MS.length - 1)
+              ]!;
+            vecBackoffIdx = Math.min(
+              vecBackoffIdx + 1,
+              VEC_WORKER_BACKOFF_MS.length - 1,
+            );
+            scheduleVecDrain(backoff);
+          });
+      };
+      vecWorkerDueAtMs = dueAt;
+      vecWorkerTimer = setTimeout(runTick, delayMs);
+      vecWorkerTimer.unref?.();
+    };
+
+    stopVecWorker = async () => {
+      vecWorkerStopped = true;
+      if (vecWorkerTimer !== null) {
+        clearTimeout(vecWorkerTimer);
+        vecWorkerTimer = null;
+        vecWorkerDueAtMs = null;
+      }
+      await vecSyncChain;
+    };
+
+    unsubChangeLog = engine.db.onChangeCommitted((events) => {
+      wakeBus.notifyEvents(events);
+      scheduleVecDrain(0);
+    });
 
     const resolveCookiePrincipal = (req: IncomingMessage): Principal | null => {
       if (options.cookieAuthenticator) {
@@ -1185,7 +1380,7 @@ export async function startMindServer(
       }
       // Strictly log pathname ONLY — NEVER query string, headers, or body
       process.stderr.write(
-        `[meru-mind serve] ${entry.method} ${entry.pathname} ${entry.statusCode} ${entry.durationMs}ms actor=${entry.actorId ?? "-"} auth=${entry.authKind ?? "-"}\n`,
+        `${entry.timestamp} [meru-mind serve] ${entry.method} ${entry.pathname} ${entry.statusCode} ${entry.durationMs}ms actor=${entry.actorId ?? "-"} auth=${entry.authKind ?? "-"}\n`,
       );
     };
 
@@ -2264,6 +2459,26 @@ export async function startMindServer(
                 throw new MindError(
                   "INVALID_INPUT",
                   'Field "supersedes" must be an array of strings',
+                );
+              }
+              if (
+                raw.retires !== undefined &&
+                (!Array.isArray(raw.retires) ||
+                  !raw.retires.every((item) => typeof item === "string"))
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "retires" must be an array of strings',
+                );
+              }
+              if (
+                raw.appliesWhen !== undefined &&
+                raw.appliesWhen !== null &&
+                typeof raw.appliesWhen !== "string"
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "appliesWhen" must be a string or null',
                 );
               }
               if (
@@ -3746,6 +3961,23 @@ export async function startMindServer(
                   ? engine!.db.getStorageBloatStats()
                   : undefined,
                 governanceCtx,
+                {
+                  db: engine!.db,
+                  realms,
+                  mounts,
+                  actor: principal.actor,
+                  viewerRealmId: principal.boundRealmId,
+                  scope: doctorScope,
+                  visibleRealmIds: doctorScope.readableLedgerIds,
+                  visibleSeabedRealmIds: doctorScope.readableSeabedIds,
+                  embedderConfigured: engine!.embedder.configured,
+                  embedderModel: engine!.embedder.modelId,
+                  ...(engine!.embedder.configured &&
+                  engine!.embedder.dimensions > 0
+                    ? { embedderDimensions: engine!.embedder.dimensions }
+                    : {}),
+                  includeBackupFreshness: includeStorageStats,
+                },
               );
               sendJson(res, 200, report);
               return;
@@ -3755,12 +3987,86 @@ export async function startMindServer(
               assertHumanBearerAdmin(
                 "MERU_MIND_URL=<url> MERU_MIND_TOKEN=<token> meru-mind admin backup",
               );
-              const body = (await readJsonBody(req)) as { name?: string };
+              const body = (await readJsonBody(req)) as {
+                name?: string;
+                format?: string;
+              };
+              const rawFormat = body.format === undefined ? "sqlite" : body.format;
+              if (rawFormat !== "sqlite" && rawFormat !== "bundle-v1") {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Backup format must be "sqlite" or "bundle-v1"',
+                );
+              }
+              const backupDir = path.join(path.resolve(homeDir), "backups");
+              const isLocalAttachments =
+                engine!.attachmentStorage.kind === "local";
+              const attachmentsDir = isLocalAttachments
+                ? engine!.attachmentStorage instanceof
+                  LocalSignedAttachmentAdapter
+                  ? engine!.attachmentStorage.getBlobsDir()
+                  : path.join(path.resolve(homeDir), "attachments", "blobs")
+                : undefined;
+
+              if (rawFormat === "bundle-v1") {
+                if (!isLocalAttachments || !attachmentsDir) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    "bundle-v1 backups require local attachment storage",
+                  );
+                }
+                const rawName =
+                  typeof body.name === "string" && body.name.trim()
+                    ? body.name.trim()
+                    : `mind-${new Date().toISOString().replace(/[:.]/g, "-")}.mmb`;
+                if (
+                  rawName === "." ||
+                  rawName === ".." ||
+                  rawName.includes("/") ||
+                  rawName.includes("\\") ||
+                  rawName.includes("..") ||
+                  !/^[A-Za-z0-9._-]+$/.test(rawName)
+                ) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    "Backup bundle name must match [A-Za-z0-9._-]+ without path separators",
+                  );
+                }
+                const bundleName = rawName.endsWith(".mmb")
+                  ? rawName
+                  : `${rawName}.mmb`;
+                const destDir = path.join(backupDir, bundleName);
+                const bundle = createBackupBundle({
+                  db: engine!.db,
+                  homeDir,
+                  destDir,
+                  attachmentsDir,
+                  appVersion: SERVER_VERSION,
+                });
+                sendJson(res, 200, {
+                  backedUp: true,
+                  format: "bundle-v1",
+                  bundleName,
+                  relativePath: `backups/${bundleName}`,
+                  createdAt: bundle.createdAt,
+                  schemaVersion: bundle.schemaVersion,
+                  appVersion: bundle.appVersion,
+                  database: bundle.database,
+                  activeAttachmentCount: bundle.activeAttachmentCount,
+                  legacyBlobCount: bundle.legacyBlobCount,
+                  driveFileCount: bundle.driveFileCount,
+                  coverage: bundle.coverage,
+                });
+                return;
+              }
+
               const rawName =
                 typeof body.name === "string" && body.name.trim()
                   ? body.name.trim()
                   : `mind-${new Date().toISOString().replace(/[:.]/g, "-")}.sqlite`;
               if (
+                rawName === "." ||
+                rawName === ".." ||
                 rawName.includes("/") ||
                 rawName.includes("\\") ||
                 rawName.includes("..") ||
@@ -3771,27 +4077,20 @@ export async function startMindServer(
                   "Backup filename must match [A-Za-z0-9._-]+ without path separators",
                 );
               }
-              const backupDir = path.join(path.resolve(homeDir), "backups");
-              fs.mkdirSync(backupDir, { recursive: true });
               const filename = rawName.endsWith(".sqlite")
                 ? rawName
                 : `${rawName}.sqlite`;
               const outPath = path.join(backupDir, filename);
               engine!.db.vacuumInto(outPath);
+              const createdAt = new Date().toISOString();
+              engine!.db.setMeta("last_backup_at", createdAt);
+              engine!.db.setMeta("last_backup_format", "sqlite");
               const stat = fs.statSync(outPath);
               const sha256 = crypto
                 .createHash("sha256")
                 .update(fs.readFileSync(outPath))
                 .digest("hex");
               const activeAttachmentCount = engine!.db.countActiveEntryBlobs();
-              const isLocalAttachments =
-                engine!.attachmentStorage.kind === "local";
-              const attachmentsDir = isLocalAttachments
-                ? engine!.attachmentStorage instanceof
-                  LocalSignedAttachmentAdapter
-                  ? engine!.attachmentStorage.getBlobsDir()
-                  : path.join(path.resolve(homeDir), "attachments", "blobs")
-                : undefined;
               const attachmentsNote =
                 activeAttachmentCount > 0
                   ? isLocalAttachments
@@ -3804,11 +4103,138 @@ export async function startMindServer(
                 relativePath: `backups/${filename}`,
                 sizeBytes: stat.size,
                 sha256,
-                createdAt: new Date().toISOString(),
+                createdAt,
                 activeAttachmentCount,
                 ...(attachmentsDir ? { attachmentsDir } : {}),
                 ...(attachmentsNote ? { attachmentsNote } : {}),
               });
+              return;
+            }
+
+            if (method === "POST" && pathname === "/v1/admin/backup/verify-complete") {
+              assertHumanBearerAdmin(
+                "MERU_MIND_URL=<url> MERU_MIND_TOKEN=<token> meru-mind admin backup --bundle",
+              );
+              const body = (await readJsonBody(req)) as {
+                verifiedAt?: unknown;
+                bundleId?: unknown;
+                bundleSha256?: unknown;
+              };
+              const rawVerifiedAt =
+                typeof body.verifiedAt === "string"
+                  ? body.verifiedAt.trim()
+                  : "";
+              const strictIsoTimestampRe =
+                /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+              if (
+                !rawVerifiedAt ||
+                !strictIsoTimestampRe.test(rawVerifiedAt) ||
+                parseStrictSqlCompatibleIsoMs(rawVerifiedAt) === null
+              ) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Field "verifiedAt" must be a valid strict ISO-8601 timestamp (e.g. 2026-12-22T17:12:10.000Z)',
+                );
+              }
+              let bundleId: string | undefined;
+              if (body.bundleId !== undefined) {
+                if (
+                  typeof body.bundleId !== "string" ||
+                  !body.bundleId.trim() ||
+                  body.bundleId.trim().length > 256 ||
+                  /[\r\n\0]/.test(body.bundleId)
+                ) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    'Field "bundleId" must be a non-empty single-line string (<= 256 chars)',
+                  );
+                }
+                bundleId = body.bundleId.trim();
+              }
+              let bundleSha256: string | undefined;
+              if (body.bundleSha256 !== undefined) {
+                if (
+                  typeof body.bundleSha256 !== "string" ||
+                  !/^[0-9a-f]{64}$/i.test(body.bundleSha256.trim())
+                ) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    'Field "bundleSha256" must be a 64-character lowercase/hex SHA-256 digest',
+                  );
+                }
+                bundleSha256 = body.bundleSha256.trim().toLowerCase();
+              }
+              const recRes = engine!.db.recordRestoreVerification({
+                verifiedAt: rawVerifiedAt,
+                bundleId: bundleId ?? null,
+                bundleSha256: bundleSha256 ?? null,
+              });
+              sendJson(res, 200, {
+                ok: true,
+                recorded: recRes.updated,
+                ignoredStale: !recRes.updated,
+                lastRestoreVerifiedAt: recRes.current.verifiedAt,
+                bundleId: recRes.current.bundleId,
+                bundleSha256: recRes.current.bundleSha256,
+              });
+              return;
+            }
+
+            if (method === "POST" && pathname === "/v1/admin/sync-embeddings") {
+              assertHumanBearerAdmin(
+                "MERU_MIND_URL=<url> MERU_MIND_TOKEN=<token> meru-mind admin sync-embeddings",
+              );
+              const body = (await readJsonBody(req)) as {
+                batchSize?: unknown;
+                maxItems?: unknown;
+                retryFailed?: unknown;
+              };
+              let batchSize: number | undefined;
+              let maxItems: number | undefined;
+              let retryFailed: boolean | undefined;
+              if (body.batchSize !== undefined) {
+                if (
+                  typeof body.batchSize !== "number" ||
+                  !Number.isInteger(body.batchSize) ||
+                  body.batchSize < 1 ||
+                  body.batchSize > 512
+                ) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    "batchSize must be an integer between 1 and 512",
+                  );
+                }
+                batchSize = body.batchSize;
+              }
+              if (body.maxItems !== undefined) {
+                if (
+                  typeof body.maxItems !== "number" ||
+                  !Number.isInteger(body.maxItems) ||
+                  body.maxItems < 1
+                ) {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    "maxItems must be a positive integer",
+                  );
+                }
+                maxItems = body.maxItems;
+              }
+              if (body.retryFailed !== undefined) {
+                if (typeof body.retryFailed !== "boolean") {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    "retryFailed must be a boolean",
+                  );
+                }
+                retryFailed = body.retryFailed;
+              }
+              const syncRes = await runVecSyncSerialized({
+                ...(batchSize !== undefined ? { batchSize } : {}),
+                ...(maxItems !== undefined ? { maxItems } : {}),
+                ...(retryFailed !== undefined ? { retryFailed } : {}),
+              });
+              scheduleVecDrainFromResult(syncRes);
+              sendJson(res, 200, syncRes);
               return;
             }
 
@@ -4130,6 +4556,15 @@ export async function startMindServer(
     // Update lock file in-place with actual bound port and orgId (zero lock-release window)
     lockHandle.updateInfo({ url, orgId });
 
+    // Kick off bounded background vec_pending drain if vector indexing is configured
+    if (
+      engine.db.vecEnabled &&
+      engine.embedder.configured &&
+      engine.db.countPendingVectors() > 0
+    ) {
+      scheduleVecDrain(25);
+    }
+
     let closed = false;
     const close = async () => {
       if (closed) return;
@@ -4145,6 +4580,10 @@ export async function startMindServer(
       if (unsubChangeLog) {
         unsubChangeLog();
         unsubChangeLog = null;
+      }
+      if (stopVecWorker) {
+        await stopVecWorker();
+        stopVecWorker = null;
       }
       oidcManager?.close();
       try {
@@ -4207,6 +4646,9 @@ export async function startMindServer(
   } catch (err) {
     if (detachWs) detachWs();
     if (unsubChangeLog) unsubChangeLog();
+    if (stopVecWorker) {
+      await stopVecWorker().catch(() => {});
+    }
     oidcManager?.close();
     if (engine) {
       await engine.close().catch(() => {});

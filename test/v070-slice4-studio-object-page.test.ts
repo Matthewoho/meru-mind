@@ -177,6 +177,7 @@ describe("v0.7.0 Commit 4: Studio Center Object Page, Linear SVG Signal Bar, L3 
       viewerRealmId: rootRealm.id,
       targetRealmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Use strict rate limits on API",
       payload: { body: "Enforce 100 rps per tenant." },
       objectIds: [apiObj.id],

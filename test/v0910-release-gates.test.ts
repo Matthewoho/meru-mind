@@ -284,7 +284,7 @@ describe("v0.9.10 Historical Release Gates", () => {
   });
 
   it("2. Schema & runtime invariants (v18, 33 tables, 38 indexes, 0 sqlite_stat%, Pulse 5/20, exact 11 WireErrorCodes)", async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(18);
+    expect(CURRENT_SCHEMA_VERSION).toBe(19);
     expect(PULSE_SNAPSHOT_VERSION).toBe(5);
     expect(VALID_PULSE_ACTION_OPS.size).toBe(20);
 
@@ -299,21 +299,21 @@ describe("v0.9.10 Historical Release Gates", () => {
       const verRow = db
         .prepare("SELECT MAX(version) AS v FROM schema_migrations")
         .get() as { v: number };
-      expect(verRow.v).toBe(18);
+      expect(verRow.v).toBe(19);
 
       const tables = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%'",
         )
         .all() as Array<{ name: string }>;
-      expect(tables).toHaveLength(33);
+      expect(tables).toHaveLength(34);
 
       const indexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL",
         )
         .all() as Array<{ name: string }>;
-      expect(indexes).toHaveLength(38);
+      expect(indexes).toHaveLength(39);
 
       const stats = db
         .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'")

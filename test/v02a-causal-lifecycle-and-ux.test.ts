@@ -188,7 +188,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
         try {
           db = new SqliteDb({ dbPath, enableVector: false });
           const vers = db.listSchemaMigrations().map((m) => m.version);
-          if (vers.join(",") !== "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18") {
+          if (vers.join(",") !== "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19") {
             throw new Error("bad versions: " + vers.join(","));
           }
           process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
@@ -240,7 +240,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
     const reopened = await createMindEngine({ homeDir, enableVector: false });
     engines.push(reopened);
     expect(reopened.db.listSchemaMigrations().map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ]);
     expect(reopened.db.listObjectAliases([objNormal.id])).toHaveLength(1);
     expect(reopened.db.listObjectAliases([objPunctOnly.id])).toHaveLength(0);
@@ -275,6 +275,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alex departure draft",
       payload: { body: "Draft departure record for Alex Chen." },
       occurredAt: "2026-10-25T10:00:00Z",
@@ -284,6 +285,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alex departed 2026-10-26",
       payload: { body: "Confirmed: Alex Chen departed on 2026-10-26." },
       supersedesId: evOld.id,
@@ -294,6 +296,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Secret departure",
       payload: { body: "Secret HR note." },
       sensitivity: "secret",
@@ -712,6 +715,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alex Chen departed note",
       payload: { body: "Alex Chen (陈晨) departed on 2026-10-26. badgecheck" },
       objectIds: [pAlex.id],
@@ -939,6 +943,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Departure notice",
       payload: { body: "Sensitive HR reason for Alex Chen departure." },
       occurredAt: "2026-10-26T10:00:00Z",
@@ -1042,6 +1047,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: alpha.id,
       realmId: alpha.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Alpha confidential incident",
       payload: { body: "Confidential alpha rationale." },
       occurredAt: "2026-10-26T10:00:00Z",
@@ -1444,6 +1450,7 @@ describe("V0.2a Causal Entity Lifecycle & Round-3 UX Polish", () => {
       viewerRealmId: rootRealm.id,
       realmId: rootRealm.id,
       kind: "decision",
+      appliesWhen: "When this policy applies",
       title: "Deploy gateway hotfix",
       payload: { body: "Shipped gateway hotfix cleanly." },
       occurredAt: "2026-10-10T10:00:00Z",

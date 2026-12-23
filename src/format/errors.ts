@@ -136,11 +136,14 @@ function unquoteSimplePosixToken(raw: string): string {
 const CLI_VALUE_FLAGS = new Set([
   "--in",
   "--kind",
+  "--when",
+  "--from-now-on",
   "--sensitivity",
   "--title",
   "--body",
   "--about",
   "--supersedes",
+  "--retires",
   "--because",
   "--occurred-at",
   "--idempotency-key",
@@ -304,11 +307,18 @@ function buildMcpWriteCallFromCliHint(params: {
   }
 
   const kindVal = explicitTry ? extractCliFlagToken(explicitTry, "--kind") : null;
+  const whenVal = explicitTry
+    ? (extractCliFlagToken(explicitTry, "--when") ??
+      extractCliFlagToken(explicitTry, "--from-now-on"))
+    : null;
   const sensVal = explicitTry
     ? extractCliFlagToken(explicitTry, "--sensitivity")
     : null;
   const supVals = explicitTry
     ? extractAllCliFlagTokens(explicitTry, "--supersedes")
+    : [];
+  const retireVals = explicitTry
+    ? extractAllCliFlagTokens(explicitTry, "--retires")
     : [];
   const becauseVals = explicitTry
     ? extractAllCliFlagTokens(explicitTry, "--because")
@@ -335,11 +345,17 @@ function buildMcpWriteCallFromCliHint(params: {
     fields.push(`kind: ${JSON.stringify(params.defaultKindWhenEmpty)}`);
   }
 
+  if (whenVal) {
+    fields.push(`applies_when: ${JSON.stringify(whenVal)}`);
+  }
   if (sensVal) {
     fields.push(`sensitivity: ${JSON.stringify(sensVal)}`);
   }
   if (supVals.length > 0) {
     fields.push(`supersedes: ${formatMcpStringArray(supVals)}`);
+  }
+  if (retireVals.length > 0) {
+    fields.push(`retires: ${formatMcpStringArray(retireVals)}`);
   }
   if (becauseVals.length > 0) {
     fields.push(`because: ${formatMcpStringArray(becauseVals)}`);
@@ -519,20 +535,50 @@ function adaptTryHintForMcp(
     }
     return `mind_search({ query: "keyword", in: ${JSON.stringify(realmRef)} })`;
   }
+  if (
+    !explicitTry.startsWith("meru-mind write") &&
+    explicitTry.includes(" | ") &&
+    explicitTry.includes("meru-mind write")
+  ) {
+    const segments = explicitTry.split(" | ").map((seg) => {
+      const idx = seg.indexOf("meru-mind write");
+      if (idx === -1) return seg;
+      const prefix = seg.slice(0, idx);
+      const cliPart = seg.slice(idx);
+      const supVals = extractAllCliFlagTokens(cliPart, "--supersedes");
+      const mcpCall = buildMcpWriteCallFromCliHint({
+        explicitTry: cliPart,
+        options,
+        defaultKindWhenEmpty: "finding",
+        supersedeFieldOrder: supVals.length > 0,
+      });
+      return `${prefix}${mcpCall}`;
+    });
+    return segments.join(" | ");
+  }
+
   if (explicitTry.startsWith("meru-mind write")) {
-    const supVals = extractAllCliFlagTokens(explicitTry, "--supersedes");
-    const aboutVals = extractAllCliFlagTokens(explicitTry, "--about");
+    const orAboutSuffix = " (or pass --about <kind>:<name>)";
+    const hasOrAboutSuffix = explicitTry.endsWith(orAboutSuffix);
+    const cliCore = hasOrAboutSuffix
+      ? explicitTry.slice(0, -orAboutSuffix.length)
+      : explicitTry;
+    const supVals = extractAllCliFlagTokens(cliCore, "--supersedes");
+    const aboutVals = extractAllCliFlagTokens(cliCore, "--about");
     const aboutOverride =
       code === "NOT_FOUND" && candidates.length > 0 && aboutVals.length <= 1
         ? [candidates[0]!]
         : undefined;
-    return buildMcpWriteCallFromCliHint({
-      explicitTry,
+    const call = buildMcpWriteCallFromCliHint({
+      explicitTry: cliCore,
       options,
       aboutOverride,
       defaultKindWhenEmpty: "finding",
       supersedeFieldOrder: code === "INVALID_INPUT" && supVals.length > 0,
     });
+    return hasOrAboutSuffix
+      ? `${call} (or pass about: ["<kind>:<name>"])`
+      : call;
   }
 
   return explicitTry;
@@ -666,9 +712,36 @@ export function toSurfaceError(
       ) {
         safeDetails.existingRealmPath = err.details.existingRealmPath.trim();
       }
+    } else if (err.details?.reason === "human_decision_protected") {
+      safeDetails.reason = "human_decision_protected";
+      if (typeof err.details.targetId === "string" && err.details.targetId.trim()) {
+        safeDetails.targetId = err.details.targetId.trim();
+      }
+    } else if (err.details?.reason === "already_superseded") {
+      safeDetails.reason = "already_superseded";
+      if (
+        typeof err.details.currentHeadId === "string" &&
+        err.details.currentHeadId.trim()
+      ) {
+        safeDetails.currentHeadId = err.details.currentHeadId.trim();
+      }
+    } else if (err.details?.reason === "already_retired") {
+      safeDetails.reason = "already_retired";
+      if (
+        typeof err.details.retiredById === "string" &&
+        err.details.retiredById.trim()
+      ) {
+        safeDetails.retiredById = err.details.retiredById.trim();
+      }
     } else if (err.details?.reason === "empty_realm_ref") {
       safeDetails.reason = "empty_realm_ref";
     } else if (
+      err.details?.reason === "applies_when_required" ||
+      err.details?.reason === "invalid_applies_when" ||
+      err.details?.reason === "receipt_anchor_required" ||
+      err.details?.reason === "content_hash_mismatch" ||
+      err.details?.reason === "supersede_edge_incompatible" ||
+      err.details?.reason === "kind_mismatch" ||
       err.details?.reason === "review_stale" ||
       err.details?.reason === "proposal_already_settled" ||
       err.details?.reason === "expected_head_mismatch" ||
@@ -742,6 +815,15 @@ export function formatSurfaceErrorText(payload: SurfaceErrorPayload): string {
   } else if (payload.details?.reason === "object_exists_in_other_realm") {
     lines.push("reason: object_exists_in_other_realm");
   } else if (
+    payload.details?.reason === "human_decision_protected" ||
+    payload.details?.reason === "already_superseded" ||
+    payload.details?.reason === "already_retired" ||
+    payload.details?.reason === "applies_when_required" ||
+    payload.details?.reason === "invalid_applies_when" ||
+    payload.details?.reason === "receipt_anchor_required" ||
+    payload.details?.reason === "content_hash_mismatch" ||
+    payload.details?.reason === "supersede_edge_incompatible" ||
+    payload.details?.reason === "kind_mismatch" ||
     payload.details?.reason === "review_stale" ||
     payload.details?.reason === "proposal_already_settled" ||
     payload.details?.reason === "expected_head_mismatch" ||
