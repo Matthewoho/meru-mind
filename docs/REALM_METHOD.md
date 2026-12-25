@@ -37,12 +37,13 @@ Do not treat Meru Mind primitives as generic folders. Decide placement by asking
    - In an **`open`** org, creating `/people/hr` isolates **nothing** — protect sensitive records individually with `--sensitivity secret` (excluded from search/brief/list) or `confidential` (excluded from exported slices).
    - In a **`tree`** org, **the realm tree is your access-control table** (ancestors read descendants; siblings are invisible without `@mount`). Design access boundaries *before* splitting sub-realms.
 
-### Four-Layer Separation (Keep Tool Usage Out of `/`)
-Keep guidance in the lightest layer that owns it:
-1. **Skill** (`skills/meru-mind/SKILL.md`): teaches everyday orientation, writing rhythm, and limits.
-2. **Write Surface** (`write --help` and MCP tool schemas): clarifies flags, `kind`, and pairing rules right at write time.
-3. **Diagnostics** (`meru-mind admin doctor`): catches identifiable structural or hygiene errors automatically.
-4. **Org-Specific Binding Rules** (`/` and realm/object `rule`s): reserved strictly for org-specific behavioral redlines — never for universal Meru Mind tool-usage instructions.
+### Progressive Disclosure & Entry-Surface Sync (Four-Layer Boundary)
+Never optimize the core engine while neglecting the entry surfaces that teach humans and agents how to use it — and never dump detailed manuals into top-level host files. Keep guidance strictly in the lightest layer that owns it:
+1. **Host Instruction Files (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`)**: Minimal, version-agnostic connection shell ONLY (daemon URL, host-scoped token path, active realm list, hard security redlines, "load the symlinked `meru-mind` Skill", and runtime `规矩` footer obedience). Never hardcode static verb tables, version numbers, or flag reference lists here so new capabilities do not cause cross-host drift or upfront context bloat.
+2. **Official Skill (`skills/meru-mind/SKILL.md`, hard cap `<= 25` lines, symlinked to `current/skills/meru-mind`)**: Everyday orientation rhythm, routing between capabilities (e.g., `search` vs `grep`, `write` kinds), and limits — updated in the same release as any everyday capability change.
+3. **Runtime On-Demand Surface (`--help`, `TOP_LEVEL_HELP <= 30` lines, MCP tool descriptions `<= 6000` wire JSON chars, error `try:` hints, write echoes, and `admin doctor`)**: Discloses exact flags, pairing rules, and hygiene diagnostics only when an agent invokes that command or hits an edge case.
+4. **Org-Specific Binding Rules (`/` and realm/object `rule`s)**: Reserved strictly for org-specific behavioral redlines — never for universal Meru Mind tool-usage instructions.
+5. **Repository Entry Docs (`README.md`, `README.zh-CN.md`, `docs/deployment-and-frontend.md`)**: Treated as part of the release surface; whenever user/agent-facing verbs or operational commands evolve, update the top-level architecture diagram, Quick Start, onboarding template, and smoke-check examples in the same release (not only bottom changelog entries).
 
 ---
 

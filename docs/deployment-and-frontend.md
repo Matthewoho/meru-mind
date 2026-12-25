@@ -160,6 +160,8 @@ MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru
   node "$HOME/.local/share/meru-mind/current/dist/cli.js" whoami
 MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru-mind/secrets/agent-smoke.token")" \
   node "$HOME/.local/share/meru-mind/current/dist/cli.js" show /
+MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru-mind/secrets/agent-smoke.token")" \
+  node "$HOME/.local/share/meru-mind/current/dist/cli.js" grep "smoke|health" --limit 3
 ```
 
 **Pre-upgrade snapshot & offline `v18 -> v19` migration (`v0.9.11` Schema `v18` -> `v0.10.0` Schema `v19`)**: Because `v0.9.11` predates `admin backup --bundle` / `admin restore-verify` and Schema `v19` migrates vector storage off legacy `vec_items`, note the fail-closed upgrade contract: **if a `v18` store contains legacy `vec_items` and the `v0.10.0` runtime cannot load native `sqlite-vec`, starting `meru-mind serve` directly against the `v18` directory fails closed before migration** (leaving the `v18` store untouched). To upgrade safely and deterministically on every host (with or without native `sqlite-vec`), use the **offline staged migration workflow BEFORE cutover**:

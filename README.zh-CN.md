@@ -25,8 +25,8 @@ flowchart LR
     end
 
     subgraph SURFACE["极简人机交互面"]
-        CLI["7 个日常 CLI 动词<br/>whoami · tree · ls · show · search · changes · write"]
-        MCP["7 工具 MCP Server + 精简官方 Skill（<= 25 行）<br/>支持 Claude Code · Codex · Cursor · Antigravity"]
+        CLI["日常 CLI 动词 + 字面/OR grep<br/>whoami · tree · ls · show · search · grep · changes · write"]
+        MCP["7 工具 MCP Server（mind_search mode: grep）+ 官方 Skill（<= 25 行）<br/>支持 Claude Code · Codex · Cursor · Antigravity"]
     end
 
     REALM --> SEA --> SURFACE
@@ -39,7 +39,7 @@ flowchart LR
 - **树状空间隔离与继承（`open | tree`）**：所有读写、检索、向量查询与只读切片导出均经过同一套纯函数策略引擎（`src/policy.ts`）。`tree` 模式下兄弟分支在 Top-K 之前即被 SQL/分区键物理排除；祖先规矩向下继承；跨分支访问必须经人类显式 `@mount`。
 - **单真相库，证据（`Seabed`）与定论（`Ledger`）分层**：在同一座 SQLite 真相库内，不可变原始证据（`seabed_entries` + `0o444` 内容寻址 `blobs/`）与水上定论（带原子 `supersedes` 取代链和合规级 `redact` 字节抹除的 `records`）严格分层；FTS5 与可选 `sqlite-vec` 等派生索引随时可用 `admin rebuild` 无损重建。
 - **引擎本身零 Docker、云端可选一键栈**：直接构建于 Node.js 22+ 内置 `node:sqlite`（WAL + CJK 双字 FTS5 + 局部滑动窗口覆盖度），无需 Docker、无需外部数据库即可在本地或裸机毫秒级运行；云端团队部署另提供可选 Docker Compose 一键栈（Caddy HTTPS + Pocket ID / Dex OIDC SSO）。
-- **极简 7 工具 MCP + 精简官方 Skill（`<= 25` 行）**：引导 Agent 稳定执行 `whoami -> tree -> show <realm> -> search` 冷启动节奏，不浪费上下文预算。
+- **极简 7 工具 MCP + 精简官方 Skill（`<= 25` 行）**：严格遵循渐进式披露——宿主规则文件只留极简连接壳，软链 Skill 教日常节奏（`whoami -> tree -> show -> search / grep`），详细参数由 CLI `--help` 与 MCP 工具描述按需披露，避免一上来灌爆上下文。
 
 ---
 
@@ -75,8 +75,9 @@ node dist/cli.js whoami
 node dist/cli.js tree
 node dist/cli.js show /backend
 
-# 5. 作用域全文检索（局部窗口覆盖度 + 自动压制被取代旧结论；加 --sort recent 可按最新时间排序）
+# 5. 作用域词法检索 + 精准字面/OR grep（同时覆盖结论、海床与已索引的 .md/.txt 附件正文）
 node dist/cli.js search "SQLite WAL" --in /backend
+node dist/cli.js grep "SQLite|WAL" --in /backend -C 1
 
 # 6. 人工分拣 /inbox 与归档旧域
 node dist/cli.js entry move <rec_id> --to /backend --dry-run --as-human
@@ -100,7 +101,7 @@ docker compose -f deploy/docker-compose.yml run --rm meru-mind token create --ac
 MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 ```
 
-更多关于 Pocket ID / Dex OIDC SSO、灾备备份（`admin backup` 仅通过 `VACUUM INTO` 快照 `mind.sqlite`——其中包含 SQLite `meta` 表及按组织存放的 `origin_session_hmac_key:v1:<orgId>` 密钥，而只读 `exportSlice` 严格排除该密钥；SQLite 运行在 WAL 模式，切勿单独拷贝 `mind.sqlite`——启用附件时须对整个 `<MERU_MIND_HOME>`（含 `mind.sqlite`、`mind.sqlite-wal`、`mind.sqlite-shm`、`attachments/blobs/`、`blobs/` 与 `drive/`）做原子文件系统/卷快照，或停止 `meru-mind serve`（或冻结全部待备份面上的所有写入与 `redact`/清理路径），停服离线执行 `MERU_MIND_HOME=<data-dir> meru-mind admin backup --out <snapshot.sqlite> --as-human`（若在线全量静默则执行 `admin backup`），并在恢复写入前拷贝 `attachments/blobs/`（以及 `blobs/` 与 `drive/`））、`meru-mind upgrade` 及多 Harness `/swarm` 会话透传配置，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
+更多关于 Pocket ID / Dex OIDC SSO、四面原子备份包（`meru-mind admin backup --bundle` + 离线校验 `meru-mind admin restore-verify` + `meru-mind admin restore`，配合 `examples/ops/backup.sh` 定时自动备份）、离线 `v18 -> v19` `admin migrate`、`meru-mind upgrade` 及多 Harness `/swarm` 会话透传配置，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
 
 ---
 
@@ -126,18 +127,16 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ### 首次宿主接入指引（`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`）
 
-除安装精简官方 `meru-mind` Skill（`<= 25` 行；使用发布软链接布局时建议将各宿主 Skill 目录指向 `<install-root>/current/skills/meru-mind`）与接入 CLI 或 MCP Server 外，将下面这段简短持久块粘贴进全局或工作区规则文件（`AGENTS.md`、`GEMINI.md` 或 `CLAUDE.md`）：
+遵循**渐进式披露**：宿主规则文件只放跨版本不变的极简连接壳（绝不往 `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` 里硬编码动词清单或参数手册），将各宿主 Skill 目录软链至 `<install-root>/current/skills/meru-mind`（`<= 25` 行）让新能力（如 `grep`）随发版自动同步，具体参数由 `--help` 与 MCP 工具描述按需披露：
 
 ```markdown
 ## Meru Mind 记忆与规矩接入
-- 加载精简官方 `meru-mind` Skill（`skills/meru-mind/SKILL.md`，`<= 25` 行；优先软链接至 `<install-root>/current/skills/meru-mind`）。
-- 每次会话开始以及**上下文压缩（compaction）之后**，立即执行 `whoami` → `tree` → `show <realm>` / `search` 恢复上下文，再展开操作。
-- 当存在生效硬规矩、方法论或非 `complete` 状态时，严格遵守读写末尾 `规矩` 尾注中的所有 `[rule]` 行（`complete` 且为空时会省略页脚）；若同一作用域内 `digest` 发生变化，重跑 `show <realm>`。注意 `digest` 仅覆盖硬规矩，即使 `digest` 未变，行动前仍需核对匹配的方法论触发条件并调用 `show <rec_id>`。
-- 按 Skill 与写入面约定写回持久结论（新规矩统一通过 `--kind proposal` 提议，由人类执行 `rule approve` 审批）。
-- 仅接入 MCP 的宿主无法上传文件：如有未绑定制品须显式说明（需要挂载已定稿文件时改用 CLI `write --attach`）。
+- 加载并遵循精简官方 `meru-mind` Skill（`skills/meru-mind/SKILL.md`，`<= 25` 行；软链接至 `<install-root>/current/skills/meru-mind`）。动词清单、检索策略与参数用法由 Skill 和 `--help` / MCP 描述渐进式披露。
+- 每次会话开始及**上下文压缩（compaction）之后**，立即按 Skill 完成定向、检索与持久结论写回。
+- 严格遵守读写末尾 `规矩` 尾注中的所有 `[rule]` 行（`complete` 且为空时会省略页脚）；同一作用域内 `digest` 变化时重跑 `show <realm>`；`digest` 仅覆盖硬规矩，行动前仍须核对方法论触发条件并调用 `show <rec_id>`。
 ```
 
-**四层职责分离**：Skill 负责教日常用法，写入面（`write --help` 与 MCP 工具描述）在写入当场澄清语义，诊断工具（`admin doctor`）捕获可识别错误，`/` 硬规矩仅保留给组织专属行为红线——不要把通用工具使用说明塞进 `/` 规矩。如需在单机多宿主环境运行持久化 `launchd`/`systemd` 守护进程或使用 [`examples/ops/backup.sh`](./examples/ops/backup.sh) 做自动校验 SQLite 备份，详见 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
+**渐进式披露四层边界**：宿主规则文件只留连接/身份/红线壳，软链 Skill 负责日常节奏与路由（`search` vs `grep`、`write` 分类），CLI `--help` 与 MCP 描述在调用当场披露参数细节，诊断工具（`admin doctor`）捕获结构错误，`/` 硬规矩仅保留给组织专属行为红线——详见 [`docs/REALM_METHOD.md`](./docs/REALM_METHOD.md) 与 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。
 
 ### Agent 派发意图与写入强校验（`v0.8.2`）
 

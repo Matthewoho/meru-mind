@@ -25,8 +25,8 @@ flowchart LR
     end
 
     subgraph SURFACE["Compact Agent Surface"]
-        CLI["7 Everyday CLI Verbs<br/>whoami · tree · ls · show · search · changes · write"]
-        MCP["7-Tool MCP Server + Compact Skill (<= 25 lines)<br/>Claude Code · Codex · Cursor · Antigravity"]
+        CLI["Everyday CLI Verbs + Literal/OR grep<br/>whoami · tree · ls · show · search · grep · changes · write"]
+        MCP["7-Tool MCP Server (mind_search mode: grep) + Compact Skill (<= 25 lines)<br/>Claude Code · Codex · Cursor · Antigravity"]
     end
 
     REALM --> SEA --> SURFACE
@@ -39,7 +39,7 @@ flowchart LR
 - **Tree-scoped visibility (`open | tree`)**: Every read, search, vector KNN query, and slice export passes through one pure policy engine (`src/policy.ts`). In `tree` mode, sibling branches are excluded **before Top-K**; ancestor rules inherit downward; cross-branch reads require explicit `@mount`.
 - **Single truth store, layered into Evidence (`Seabed`) and Conclusions (`Ledger`)**: Inside one canonical SQLite store, immutable raw evidence (`seabed_entries` + `0o444` content-addressed `blobs/`) stays layered beneath structured conclusions (`records` with atomic `supersedes` chains and compliance-grade `redact`). All derived indexes (FTS5, optional `sqlite-vec`) can be destroyed and reconstructed via `admin rebuild`.
 - **Zero-Docker engine, optional cloud stacks**: Built directly on Node.js 22+ built-in `node:sqlite` (WAL + FTS5 + local-passage windowed coverage) with optional `sqlite-vec` embeddings — no Docker or external DB required to run locally or bare-metal, plus optional Docker Compose stacks (Caddy HTTPS + Pocket ID / Dex SSO) for one-command cloud deployment.
-- **Minimal 7-tool MCP + compact official skill (`<= 25` lines)**: Agents follow a deterministic `whoami -> tree -> show <realm> -> search` rhythm without burning context budget.
+- **Minimal 7-tool MCP + compact official skill (`<= 25` lines)**: Progressive-disclosure surface — host instruction files stay a minimal connection shell, the symlinked Skill teaches everyday rhythm (`whoami -> tree -> show -> search / grep`), and CLI `--help` / MCP schemas disclose flags on demand.
 
 ---
 
@@ -75,8 +75,9 @@ node dist/cli.js whoami
 node dist/cli.js tree
 node dist/cli.js show /backend
 
-# 5. Scoped full-text search (local-passage windowed coverage + supersede suppression; add --sort recent for newest lexical matches)
+# 5. Scoped lexical search + exact literal/OR grep across conclusions, seabed, and indexed .md/.txt attachments
 node dist/cli.js search "SQLite WAL" --in /backend
+node dist/cli.js grep "SQLite|WAL" --in /backend -C 1
 
 # 6. Triage /inbox and archive obsolete realms (human-only)
 node dist/cli.js entry move <rec_id> --to /backend --dry-run --as-human
@@ -100,7 +101,7 @@ docker compose -f deploy/docker-compose.yml run --rm meru-mind token create --ac
 MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 ```
 
-See [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md) for optional Pocket ID / Dex OIDC SSO stacks, disaster-recovery backups (`admin backup` runs `VACUUM INTO` on `mind.sqlite` only — which includes SQLite `meta` and its per-org `origin_session_hmac_key:v1:<orgId>` HMAC key, unlike `exportSlice` which strictly excludes it; SQLite uses WAL mode (`mind.sqlite-wal`/`mind.sqlite-shm`), so never copy `mind.sqlite` alone — for consistent multi-surface backups take an atomic filesystem/volume snapshot covering `<MERU_MIND_HOME>` or stop `meru-mind serve` (or freeze all writers and `redact`/purge paths across every captured surface), run offline `MERU_MIND_HOME=<data-dir> meru-mind admin backup --out <snapshot.sqlite> --as-human` (or online `admin backup` while fully quiesced), and copy `<MERU_MIND_HOME>/attachments/blobs/` plus `blobs/` and `drive/` (if present) before resuming writes), `meru-mind upgrade`, and multi-harness `/swarm` session hooks.
+See [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md) for optional Pocket ID / Dex OIDC SSO stacks, atomic 4-surface backup bundles (`meru-mind admin backup --bundle` + offline `meru-mind admin restore-verify` + `meru-mind admin restore`, plus `examples/ops/backup.sh` for automated scheduled backups), offline `v18 -> v19` `admin migrate`, `meru-mind upgrade`, and multi-harness `/swarm` session hooks.
 
 ---
 
@@ -126,18 +127,16 @@ Pair it with the compact official skill (`<= 25` lines) at [`skills/meru-mind/SK
 
 ### First-Time Host Onboarding (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`)
 
-In addition to installing the compact official `meru-mind` skill (`<= 25` lines; symlink each host's skill folder to `<install-root>/current/skills/meru-mind` when using the release-symlink layout) and connecting the CLI or MCP server, paste this short persistent block into your host's global or workspace instruction file (`AGENTS.md`, `GEMINI.md`, or `CLAUDE.md`):
+Follow **progressive disclosure**: keep host instruction files as a minimal, version-agnostic connection shell (never duplicate verb tables or CLI flag manuals into `AGENTS.md` / `GEMINI.md` / `CLAUDE.md`), symlink each host's skill directory to `<install-root>/current/skills/meru-mind` (`<= 25` lines) so everyday verbs (`search`, `grep`, `write`, etc.) evolve automatically on upgrade, and let `--help` / MCP schemas disclose flags on demand:
 
 ```markdown
 ## Meru Mind Memory & Rules
-- Load the official `meru-mind` skill (`skills/meru-mind/SKILL.md`, `<= 25` lines; prefer symlinking to `<install-root>/current/skills/meru-mind`).
-- At session start AND immediately after context compaction, orient via `whoami` → `tree` → `show <realm>` / `search` before acting or re-deriving prior work.
-- When rules, methodologies, or a non-`complete` status apply, obey all `[rule]` lines in the `规矩` footer (omitted when `complete` and empty). If `digest` changed within the same scope, re-run `show <realm>`; `digest` covers binding rules only, so still check matching methodology triggers and call `show <rec_id>` before acting even when `digest` is unchanged.
-- Write back durable conclusions following the skill and write surface (propose new rules via `--kind proposal`; a human approves via `rule approve`).
-- MCP-only hosts cannot upload files: disclose any unbound artifact explicitly (attach finalized files with CLI `write --attach` when available).
+- Load and follow the official `meru-mind` skill (`skills/meru-mind/SKILL.md`, `<= 25` lines; symlink to `<install-root>/current/skills/meru-mind`). Verb lists, retrieval modes, and flags are disclosed progressively by the Skill and `--help` / MCP schemas.
+- At session start AND immediately after context compaction, follow the Skill to orient, recall, and write back durable conclusions.
+- Obey all `[rule]` lines in the runtime `规矩` footer (omitted when `complete` and empty); re-run `show <realm>` when `digest` changes, and check matching methodology triggers (`show <rec_id>`) before acting even when `digest` is unchanged.
 ```
 
-**Four-layer separation**: the Skill teaches everyday usage, the write surface (`write --help` and MCP tool schemas) clarifies choices at write time, diagnostics (`admin doctor`) catch identifiable errors, and `/` binding rules stay strictly for org-specific behavioral redlines — do not put universal tool-usage instructions into `/` rules. For running a persistent local `launchd`/`systemd` daemon on a shared workstation and automated verified SQLite backups via [`examples/ops/backup.sh`](./examples/ops/backup.sh), see [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md).
+**Progressive-disclosure four-layer separation**: host files hold only connection/identity/boundary invariants, the symlinked Skill teaches everyday orientation and routing (`search` vs `grep`, `write` kinds), the CLI `--help` / MCP tool schemas clarify flags and pairing rules on demand, diagnostics (`admin doctor`) catch structural drift, and `/` binding rules stay strictly for org-specific behavioral redlines — see [`docs/REALM_METHOD.md`](./docs/REALM_METHOD.md) and [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md).
 
 ### Optional Semantic Vector Search (`sqlite-vec`)
 

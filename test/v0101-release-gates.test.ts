@@ -78,6 +78,11 @@ describe("v0.10.1 Canonical Release Gates", () => {
       `Shipped Capabilities (\`v0.2.0\` → \`v${RELEASE_VERSION}\`)`,
     );
     expect(readme).toContain(`- **\`v${RELEASE_VERSION}\`**:`);
+    // Entry-surface sync gate: top-level Quick Start & onboarding docs must expose `grep`
+    // and progressive-disclosure layering (not only bottom changelog entries).
+    const readmeTopHalf = readme.slice(0, Math.floor(readme.length * 0.7));
+    expect(readmeTopHalf).toContain("node dist/cli.js grep");
+    expect(readmeTopHalf).toContain("progressive disclosure");
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
     expect(readmeZh).toContain(`已知局限（\`v${RELEASE_VERSION}\`）`);
@@ -85,6 +90,21 @@ describe("v0.10.1 Canonical Release Gates", () => {
       `已交付能力演进（\`v0.2.0\` → \`v${RELEASE_VERSION}\`）`,
     );
     expect(readmeZh).toContain(`- **\`v${RELEASE_VERSION}\`**：`);
+    const readmeZhTopHalf = readmeZh.slice(0, Math.floor(readmeZh.length * 0.7));
+    expect(readmeZhTopHalf).toContain("node dist/cli.js grep");
+    expect(readmeZhTopHalf).toContain("渐进式披露");
+
+    const realmMethod = fs.readFileSync(
+      path.resolve("docs/REALM_METHOD.md"),
+      "utf8",
+    );
+    expect(realmMethod).toContain("Progressive Disclosure & Entry-Surface Sync");
+
+    const deployDoc = fs.readFileSync(
+      path.resolve("docs/deployment-and-frontend.md"),
+      "utf8",
+    );
+    expect(deployDoc).toContain('grep "smoke|health"');
 
     for (const rel of [
       "docs/deployment-and-frontend.md",

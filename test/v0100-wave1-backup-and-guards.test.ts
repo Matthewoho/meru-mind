@@ -1101,7 +1101,13 @@ describe("v0.10.0 Wave 1: Access Log ISO Timestamp, SQLite Safety Guards, 4-Surf
         /not empty/i,
       );
       expect(injected).toBe(true);
-      expect(rmdirSpy).not.toHaveBeenCalled();
+      // On Linux Node 22+, fs.rmSync(stagingDir, { recursive: true }) during error cleanup
+      // invokes fs.rmdirSync on the temporary `.meru-restore-staging-*` directory; the
+      // safety invariant is that `rmdirSync` is NEVER called on `targetDir` itself.
+      const targetRmdirCalls = rmdirSpy.mock.calls.filter(
+        ([p]) => path.resolve(String(p)) === path.resolve(targetDir),
+      );
+      expect(targetRmdirCalls).toEqual([]);
     } finally {
       renameSpy.mockRestore();
       rmdirSpy.mockRestore();
@@ -1115,14 +1121,17 @@ describe("v0.10.0 Wave 1: Access Log ISO Timestamp, SQLite Safety Guards, 4-Surf
       .filter((name) => name.startsWith(".meru-restore-staging-"));
     expect(leftovers).toEqual([]);
 
-    // Now verify restoring into an existing EMPTY directory succeeds in a single renameSync with zero rmdirSync calls
+    // Now verify restoring into an existing EMPTY directory succeeds in a single renameSync with zero rmdirSync calls on targetDir
     const emptyExistingDir = path.join(workDir, "empty-existing-atomic");
     fs.mkdirSync(emptyExistingDir, { recursive: true });
     const rmdirSpy2 = vi.spyOn(fs, "rmdirSync");
     try {
       const ok = restoreBackupBundle({ bundleDir, intoDir: emptyExistingDir });
       expect(ok.restored).toBe(true);
-      expect(rmdirSpy2).not.toHaveBeenCalled();
+      const emptyTargetRmdirCalls = rmdirSpy2.mock.calls.filter(
+        ([p]) => path.resolve(String(p)) === path.resolve(emptyExistingDir),
+      );
+      expect(emptyTargetRmdirCalls).toEqual([]);
       expect(fs.existsSync(path.join(emptyExistingDir, "mind.sqlite"))).toBe(true);
     } finally {
       rmdirSpy2.mockRestore();
