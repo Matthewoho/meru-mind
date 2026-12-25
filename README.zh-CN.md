@@ -134,6 +134,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - 加载并遵循精简官方 `meru-mind` Skill（`skills/meru-mind/SKILL.md`，`<= 25` 行；软链接至 `<install-root>/current/skills/meru-mind`）。动词清单、检索策略与参数用法由 Skill 和 `--help` / MCP 描述渐进式披露。
 - 每次会话开始及**上下文压缩（compaction）之后**，立即按 Skill 完成定向、检索与持久结论写回。
 - 严格遵守读写末尾 `规矩` 尾注中的所有 `[rule]` 行（`complete` 且为空时会省略页脚）；同一作用域内 `digest` 变化时重跑 `show <realm>`；`digest` 仅覆盖硬规矩，行动前仍须核对方法论触发条件并调用 `show <rec_id>`。
+- 仅接入 MCP 的宿主无法上传文件：如有未绑定制品须显式说明（需要挂载已定稿文件时改用 CLI `write --attach`）。
 ```
 
 **渐进式披露四层边界**：宿主规则文件只留连接/身份/红线壳，软链 Skill 负责日常节奏与路由（`search` vs `grep`、`write` 分类），CLI `--help` 与 MCP 描述在调用当场披露参数细节，诊断工具（`admin doctor`）捕获结构错误，`/` 硬规矩仅保留给组织专属行为红线——详见 [`docs/REALM_METHOD.md`](./docs/REALM_METHOD.md) 与 [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)。

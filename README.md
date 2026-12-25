@@ -133,7 +133,8 @@ Follow **progressive disclosure**: keep host instruction files as a minimal, ver
 ## Meru Mind Memory & Rules
 - Load and follow the official `meru-mind` skill (`skills/meru-mind/SKILL.md`, `<= 25` lines; symlink to `<install-root>/current/skills/meru-mind`). Verb lists, retrieval modes, and flags are disclosed progressively by the Skill and `--help` / MCP schemas.
 - At session start AND immediately after context compaction, follow the Skill to orient, recall, and write back durable conclusions.
-- Obey all `[rule]` lines in the runtime `规矩` footer (omitted when `complete` and empty); re-run `show <realm>` when `digest` changes, and check matching methodology triggers (`show <rec_id>`) before acting even when `digest` is unchanged.
+- Obey all `[rule]` lines in the runtime `规矩` footer (omitted when `complete` and empty); re-run `show <realm>` when `digest` changes — `digest` covers binding rules only, so still check matching methodology triggers (`show <rec_id>`) before acting even when `digest` is unchanged.
+- MCP-only hosts cannot upload files: disclose any unbound artifact explicitly (attach finalized files with CLI `write --attach` when available).
 ```
 
 **Progressive-disclosure four-layer separation**: host files hold only connection/identity/boundary invariants, the symlinked Skill teaches everyday orientation and routing (`search` vs `grep`, `write` kinds), the CLI `--help` / MCP tool schemas clarify flags and pairing rules on demand, diagnostics (`admin doctor`) catch structural drift, and `/` binding rules stay strictly for org-specific behavioral redlines — see [`docs/REALM_METHOD.md`](./docs/REALM_METHOD.md) and [`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md).
