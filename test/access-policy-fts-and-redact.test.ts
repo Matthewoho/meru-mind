@@ -1598,12 +1598,23 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
     const ids = multiConcept.items.map((i) => i.id);
     expect(ids).toContain(payGateway.id);
     expect(ids).toContain(tier2Body.id);
-    // v0.10.0: strong results (Tier 3) are not polluted with weaker Tier 1 partial hits
+    // v0.10.1: strong results (Tier 3) rank strictly above weak Tier 1 partial leads,
+    // while weak leads remain walkable and clearly marked `strength: "weak"`.
     expect(multiConcept.evidenceState).toBe("strong");
     expect(multiConcept.strongCount).toBe(2);
     expect(multiConcept.weakCount).toBe(1);
-    expect(ids).not.toContain(tier1Partial.id);
+    expect(ids).toContain(tier1Partial.id);
     expect(ids.indexOf(payGateway.id)).toBeLessThan(ids.indexOf(tier2Body.id));
+    expect(ids.indexOf(tier2Body.id)).toBeLessThan(ids.indexOf(tier1Partial.id));
+    expect(
+      multiConcept.items.find((i) => i.id === payGateway.id)?.strength,
+    ).toBe("strong");
+    expect(
+      multiConcept.items.find((i) => i.id === tier2Body.id)?.strength,
+    ).toBe("strong");
+    expect(
+      multiConcept.items.find((i) => i.id === tier1Partial.id)?.strength,
+    ).toBe("weak");
 
     // B) JS exact identifier boundary: "agent-worker" MUST NOT match "agent-worker-bridge"
     const exactIdent = await engine.ledger.appendRecord({

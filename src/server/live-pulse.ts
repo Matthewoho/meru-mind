@@ -4,6 +4,7 @@ import { parseRefSyntax, resolveUnifiedObjectRead } from "../engine/refs.js";
 import { createVisibilityHelpers } from "../engine/visibility.js";
 import { getAncestorIds, resolveAccessScope } from "../policy.js";
 import type { DbPort } from "../ports.js";
+import { grepResultHasSeabedMatch } from "../engine/grep.js";
 import type { MindSurface } from "../surface.js";
 import {
   isObjectInactive,
@@ -506,6 +507,90 @@ export function withLivePulse(
           realmRef: targetRealmId ? null : targetRealmRef,
           action: { op: "search", query: params.query },
           keys: searchKeys.length > 0 ? searchKeys : undefined,
+        });
+      }
+      return out;
+    },
+
+    async grep(params) {
+      const out = await inner.grep(params);
+      const org = ctx.db.getOrg(ctx.principal.orgId);
+      const isHuman = ctx.principal.actor.kind === "human";
+      let targetRealmId: string | null = null;
+      let targetRealmRef: string | null = null;
+      let targetIsRoot = true;
+
+      if (params.in?.trim()) {
+        targetRealmRef = params.in.trim();
+        if (org) {
+          try {
+            const realms = ctx.db.listRealms();
+            const mounts = ctx.db.listMounts();
+            const scope = resolveAccessScope({
+              realms,
+              mounts,
+              viewerRealmId: ctx.principal.boundRealmId,
+              orgPolicy: org.policy,
+              includeDescendantSeabed: false,
+            });
+            const resolved = resolveVisibleRealm({
+              realms,
+              orgId: org.id,
+              ref: targetRealmRef,
+              scope,
+            });
+            targetRealmId = resolved.id;
+            targetIsRoot = resolved.parentId === null;
+          } catch {
+            targetRealmId = null;
+            targetIsRoot = true;
+          }
+        }
+      } else {
+        targetRealmId = ctx.principal.boundRealmId;
+        const boundRealm = ctx.db.getRealm(ctx.principal.boundRealmId);
+        targetIsRoot = boundRealm ? boundRealm.parentId === null : true;
+      }
+
+      const suppressQuery =
+        isHuman || (org?.policy === "tree" && targetIsRoot);
+      const rawPattern = typeof params.pattern === "string" ? params.pattern : "";
+      const canonicalSeabedKinds = new Set([
+        "message",
+        "artifact",
+        "evidence",
+        "signal",
+      ]);
+      const anySeabedHitInScan =
+        grepResultHasSeabedMatch(out) ||
+        out.items.some((item) => item.sourceType === "seabed") ||
+        (out.countsByKind !== undefined &&
+          Object.entries(out.countsByKind).some(
+            ([k, count]) => count > 0 && canonicalSeabedKinds.has(k),
+          ));
+      // Fail-closed: suppress pattern/keys whenever ANY seabed entry matched across the
+      // entire scan (even off-page) OR when a capped scan leaves seabed coverage unknown.
+      const seabedUnsafe = anySeabedHitInScan || !out.scanComplete;
+      if (
+        suppressQuery ||
+        seabedUnsafe ||
+        (!isCredentialLikeText(rawPattern) && containsPrivateAssetRef(rawPattern))
+      ) {
+        safeObserve({
+          realmId: targetRealmId,
+          realmRef: targetRealmId ? null : targetRealmRef,
+          action: { op: "search" },
+        });
+      } else {
+        const patternSafe = sanitizeObservedActivity(rawPattern) !== null;
+        const grepKeys = patternSafe
+          ? extractSafeLedgerKeysFromText(rawPattern)
+          : [];
+        safeObserve({
+          realmId: targetRealmId,
+          realmRef: targetRealmId ? null : targetRealmRef,
+          action: { op: "search", query: rawPattern },
+          keys: grepKeys.length > 0 ? grepKeys : undefined,
         });
       }
       return out;

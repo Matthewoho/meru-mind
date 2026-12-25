@@ -36,10 +36,11 @@ import {
 } from "./engine/session-provenance.js";
 import { deduplicateMcpShowResult } from "./format/mcp-dedup.js";
 import {
+  assertValidMindSearchArgs,
   createMindChangesSinceSchema,
   createMindWriteInputSchema,
   MCP_TOOL_DESCRIPTIONS,
-  MIND_SEARCH_SORT_SCHEMA,
+  MIND_SEARCH_INPUT_SHAPE,
 } from "./format/mcp-meta.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
 import { MERU_MIND_VERSION } from "./version.js";
@@ -447,23 +448,35 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
   server.tool(
     "mind_search",
     MCP_TOOL_DESCRIPTIONS.mind_search,
-    {
-      query: z.string(),
-      in: z.string().optional(),
-      about: z.string().optional(),
-      kind: z.string().optional(),
-      since: z.string().optional(),
-      until: z.string().optional(),
-      sort: MIND_SEARCH_SORT_SCHEMA,
-      history: z.boolean().optional(),
-      include_descendant_seabed: z.boolean().optional(),
-      limit: z.number().int().positive().max(200).optional(),
-      cursor: z.string().optional(),
-    },
+    MIND_SEARCH_INPUT_SHAPE,
     async (args) => {
       try {
+        assertValidMindSearchArgs(args);
         const includeDescendantSeabed = args.include_descendant_seabed;
         const ctx = resolveCallContext(includeDescendantSeabed ?? true);
+        if (args.mode === "grep") {
+          return okResult(
+            await engine.sea.grep({
+              actor: boundActor,
+              viewerRealmId: boundViewerRealmId,
+              pattern: args.query,
+              in: args.in,
+              about: args.about,
+              kind: args.kind,
+              since: args.since,
+              until: args.until,
+              sort: args.sort,
+              history: args.history,
+              includeDescendantSeabed,
+              caseSensitive: args.case_sensitive,
+              literal: args.literal,
+              context: args.context,
+              limit: args.limit,
+              cursor: args.cursor,
+              scopeCeiling: ctx.boundScope,
+            }),
+          );
+        }
         return okResult(
           await engine.sea.search({
             actor: boundActor,

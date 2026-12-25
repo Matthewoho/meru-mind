@@ -254,6 +254,24 @@ export interface ActorActivityCandidateRow {
   createdAt: string;
 }
 
+export type RecordVisibilityMeta = Pick<
+  LedgerRecord,
+  | "id"
+  | "orgId"
+  | "realmId"
+  | "kind"
+  | "status"
+  | "sensitivity"
+  | "redactedAt"
+  | "thingId"
+  | "externalRef"
+>;
+
+export type SeabedVisibilityMeta = Pick<
+  SeabedEntry,
+  "id" | "orgId" | "realmId" | "sensitivity" | "redactedAt"
+>;
+
 export interface DbPort {
   readonly vecEnabled: boolean;
   readonly vectorDimensions: number;
@@ -344,6 +362,17 @@ export interface DbPort {
     limit?: number | null;
     offset?: number;
   }): { items: SeabedEntry[]; total: number };
+  listSeabedIdsForScan(filter: {
+    realmIds: string[];
+    kinds?: SeabedKind[];
+    includeArchived?: boolean;
+    since?: string;
+    until?: string;
+    excludeSensitivities?: Sensitivity[];
+    entryIds?: readonly string[];
+    limit?: number;
+  }): string[];
+  getSeabedVisibilityMetaByIds(ids: string[]): SeabedVisibilityMeta[];
   archiveSeabedEntries(
     params: ArchiveSeabedEntriesDbParams,
   ): ArchiveSeabedEntriesResult;
@@ -371,6 +400,21 @@ export interface DbPort {
   }): boolean;
   getRecord(id: string): LedgerRecord | null;
   getRecordsByIds(ids: string[]): LedgerRecord[];
+  getRecordVisibilityMetaByIds(ids: string[]): RecordVisibilityMeta[];
+  listRecordVisibilityMetaByExternalRef(
+    orgId: string,
+    externalRef: string,
+    realmIds?: string[],
+    excludeSensitivities?: Sensitivity[],
+    options?: { includeSuperseded?: boolean },
+  ): RecordVisibilityMeta[];
+  listRecordVisibilityMetaByThingIds(filter: {
+    orgId: string;
+    realmIds: string[];
+    thingIds: string[];
+    includeSuperseded?: boolean;
+    excludeSensitivities?: Sensitivity[];
+  }): RecordVisibilityMeta[];
   findActiveRecordBySourceRef(
     orgId: string,
     sourceRef: string,
@@ -445,6 +489,16 @@ export interface DbPort {
     limit?: number | null;
     offset?: number;
   }): { items: LedgerRecord[]; total: number };
+  listRecordIdsForScan(filter: {
+    realmIds: string[];
+    kinds?: RecordKind[];
+    includeSuperseded?: boolean;
+    since?: string;
+    until?: string;
+    excludeSensitivities?: Sensitivity[];
+    entryIds?: readonly string[];
+    limit?: number;
+  }): string[];
   listRecordsWindow(params: {
     realmIds: string[];
     anchorTime: string;

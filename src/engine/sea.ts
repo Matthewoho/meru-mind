@@ -2,9 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import { isEmbeddingTransientError } from "../adapters/embedder.js";
 import {
+  hasMalformedRecordPayload,
   parseSearchQuery,
   type DateConcept,
   type SearchConcept,
@@ -87,6 +89,10 @@ import {
   type DistillationLayer,
   type EntryAttachmentRecord,
   type EntryLinkedObjectRef,
+  type GrepItem,
+  type GrepMatchLine,
+  type GrepResult,
+  type GrepSort,
   type LedgerRecord,
   type LedgerRecordSummary,
   type LsDriveFileItem,
@@ -221,6 +227,37 @@ import {
   parseDriveSourceRef,
   type VisibilityHelpers,
 } from "./visibility.js";
+import {
+  anyTextMatchesGrep,
+  anyTextMatchesGrepAsync,
+  hasLongCombiningRun,
+  assertGrepCursorBinding,
+  collectSanitizedPayloadStrings,
+  compareGrepTimeDescIdAsc,
+  compareRankedGrepCandidates,
+  computeGrepCursorTags,
+  encodeGrepCursor,
+  formatGrepMessage,
+  GREP_DEFAULT_LIMIT,
+  GREP_MAX_LIMIT,
+  GREP_MAX_PAGE_BYTES,
+  markGrepResultHasSeabedMatch,
+  GREP_MAX_SCANNED_BYTES,
+  GREP_MAX_SCANNED_ENTRIES,
+  grepKindBucketAndPriority,
+  matchBlocksWithGrep,
+  matchBlocksWithGrepAsync,
+  parseGrepContext,
+  parseGrepCursorSyntax,
+  parseGrepPatterns,
+  parseGrepSort,
+  sanitizeCompactTitle,
+  sanitizeSingleLineControlChars,
+  toTimeSortMeta,
+  type GrepCursorScopeInput,
+  type GrepTextBlock,
+  type RankedGrepCandidate,
+} from "./grep.js";
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -2617,11 +2654,19 @@ export class SeaEngine {
         kind: "record",
         payload: clean.payload,
       });
-      const contentChars =
-        canonical.length > 0 ? canonical.length : clean.title.length;
       const guidanceKind = getRuleGuidanceKind(clean);
       const isMeth = isMethodologyRule(clean);
-      // Anti-leak: NEVER expose methodology body text via search snippets — caller sees trigger title + `show <id>`.
+      // Anti-leak: NEVER expose methodology body text OR body length via search snippets —
+      // caller sees trigger title + `show <id>`.
+      const contentChars = isMeth
+        ? clean.title.length
+        : passage
+          ? passage.totalLen
+          : canonical.trim().length > 0
+            ? Math.max(canonical.length, snippetMeta.sourceChars)
+            : snippetMeta.sourceChars > 0
+              ? snippetMeta.sourceChars
+              : clean.title.length;
       const finalSnippet = isMeth ? "" : snippet;
       const finalShownChars = isMeth ? 0 : finalSnippet.length;
       const finalTruncated = isMeth
@@ -2703,7 +2748,9 @@ export class SeaEngine {
             : "evidence",
         title: `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`,
         snippet,
-        contentChars: clean.text.length,
+        contentChars: passage
+          ? passage.totalLen
+          : Math.max(clean.text.length, snippetMeta.sourceChars),
         shownChars: snippet.length,
         truncated: snippetMeta.truncated || Boolean(passage),
         authorId: clean.authorId,
@@ -5090,19 +5137,24 @@ export class SeaEngine {
           return null;
         }
 
+        const recRefs = collectRecordRefsForPreload([rec]);
+        if (recRefs.length > 0) {
+          vis.preloadRefVisibilityMeta(recRefs);
+        }
+        const cleanRec = vis.sanitizeRecord(rec);
         const bodyText = appendAttachmentText(
-          buildRecordFtsBody(rec.payload),
+          buildRecordFtsBody(cleanRec.payload),
           attMap.get(rec.id) ?? [],
         );
         return evaluateCandidate({
           id: rec.id,
           sourceType: "record",
-          record: rec,
-          realmId: rec.realmId,
-          status: rec.status,
-          occurredAt: rec.occurredAt,
-          createdAt: rec.createdAt,
-          titleText: rec.title,
+          record: cleanRec,
+          realmId: cleanRec.realmId,
+          status: cleanRec.status,
+          occurredAt: cleanRec.occurredAt,
+          createdAt: cleanRec.createdAt,
+          titleText: cleanRec.title,
           bodyText,
           isFallback: overrideOpts?.isFallback,
           overrideFtsHit: overrideOpts?.overrideFtsHit,
@@ -5849,12 +5901,17 @@ export class SeaEngine {
           !query.recordKinds &&
           !query.seabedKinds &&
           limit >= LAYERED_QUOTA_FRONT_SIZE;
-        orderedCandidates = useLayeredQuota
+        const front = useLayeredQuota
           ? applyLayeredFrontQuota(strongCandidates)
           : strongCandidates;
+        orderedCandidates = [...front, ...weakCandidates];
         pageCandidates = orderedCandidates
           .slice(offset, offset + limit)
-          .map((cand) => ({ cand, strength: "strong" as const }));
+          .map((cand) => ({
+            cand,
+            strength:
+              cand.coverageTier >= 2 ? ("strong" as const) : ("weak" as const),
+          }));
       } else {
         orderedCandidates = weakCandidates;
         pageCandidates = orderedCandidates
@@ -6092,37 +6149,36 @@ export class SeaEngine {
     const page: RecallItem[] = annotateRecallPage(
       pageCandidates.map(({ cand: c, strength }) => {
         const displayScore = computeRankedCandidateDisplayScore(c);
-        if (c.record) {
-          return toRecordItem(
-            c.record,
-            c.matchedBy,
-            displayScore,
-            concepts,
-            c.bestPassage,
-            conceptDf,
-            strength,
-          );
-        }
-        if (c.seabed) {
-          return toSeabedItem(
-            c.seabed,
-            c.matchedBy,
-            displayScore,
-            concepts,
-            c.bestPassage,
-            conceptDf,
-            strength,
-          );
-        }
-        return toDistillationItem(
-          c.distillation!,
-          c.matchedBy,
-          displayScore,
-          concepts,
-          c.bestPassage,
-          conceptDf,
-          strength,
-        );
+        const item = c.record
+          ? toRecordItem(
+              c.record,
+              c.matchedBy,
+              displayScore,
+              concepts,
+              c.bestPassage,
+              conceptDf,
+              strength,
+            )
+          : c.seabed
+            ? toSeabedItem(
+                c.seabed,
+                c.matchedBy,
+                displayScore,
+                concepts,
+                c.bestPassage,
+                conceptDf,
+                strength,
+              )
+            : toDistillationItem(
+                c.distillation!,
+                c.matchedBy,
+                displayScore,
+                concepts,
+                c.bestPassage,
+                conceptDf,
+                strength,
+              );
+        return item;
       }),
       {
         objIdsByEntry: stepBObjMap,
@@ -6157,7 +6213,7 @@ export class SeaEngine {
                 : `No verified lexical matches found in searched scope (recent mode ranks verified lexical matches with coverageTier >= 2 and skips vector search; drop --sort recent to include semantic matches${!includeSuperseded ? `, or check excluded flags: --history` : ""}).`
         : evidenceState === "strong"
           ? page.length > 0
-            ? `Found ${totalMatched} strong matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
+            ? `Found ${strongCount} strong matching item(s)${weakCount > 0 ? ` (+ ${weakCount} weaker lead(s))` : ""}${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
             : "No more results at this cursor."
           : evidenceState === "weak_only"
             ? page.length > 0
@@ -10515,6 +10571,10 @@ export class SeaEngine {
       const candidateFilterSet = realmIdsFilter
         ? new Set(realmIdsFilter)
         : null;
+      // Filter candidate realm IDs through live `vis.canSeeRecord` / `vis.canSeeSeabed`
+      // BEFORE SQL `ORDER BY ... LIMIT` so realms excluded by policy precedence (e.g. a
+      // descendant realm mounted with `all` when descendant seabed dive is disabled) can
+      // never consume scan-limit slots ahead of visible realms.
       const candidateLedgerIds = (
         candidateFilterSet
           ? effectiveScope.readableLedgerIds.filter((id) =>
@@ -10522,6 +10582,19 @@ export class SeaEngine {
             )
           : effectiveScope.readableLedgerIds
       )
+        .filter(
+          (id) =>
+            vis.canSeeRecord({
+              realmId: id,
+              sensitivity: "internal",
+              kind: "finding",
+            }) ||
+            vis.canSeeRecord({
+              realmId: id,
+              sensitivity: "internal",
+              kind: "rule",
+            }),
+        )
         .slice()
         .sort(compareByteOrder);
       const candidateSeabedIds = (
@@ -10531,6 +10604,7 @@ export class SeaEngine {
             )
           : effectiveScope.readableSeabedIds
       )
+        .filter((id) => vis.canSeeSeabed({ realmId: id, sensitivity: "internal" }))
         .slice()
         .sort(compareByteOrder);
 
@@ -10933,6 +11007,1582 @@ export class SeaEngine {
       throw new MindError(
         "CONFLICT",
         "Search snapshot changed concurrently during read; please retry",
+        { reason: "cursor_stale" },
+      );
+    }
+    return attempt.output;
+  }
+
+  /**
+   * Agent-native literal / OR-alternation grep over the caller's authorized scope.
+   * Scans strictly visible, sanitized records & seabed in priority order
+   * (non-receipt conclusions/rules -> receipts -> seabed), yielding to the event loop
+   * on an 8ms time budget (with a 50-entry fallback) so concurrent HTTP requests never starve.
+   */
+  async grep(params: {
+    actor: Actor;
+    viewerRealmId: string;
+    pattern: string;
+    in?: string;
+    about?: string;
+    kind?: string;
+    kinds?: string[];
+    since?: string;
+    until?: string;
+    sort?: GrepSort;
+    history?: boolean;
+    includeDescendantSeabed?: boolean;
+    caseSensitive?: boolean;
+    literal?: boolean;
+    context?: number;
+    limit?: number;
+    cursor?: string;
+    scopeCeiling?: AccessScope;
+    /** Optional internal/test cap tightening (clamped <= GREP_MAX_SCANNED_ENTRIES). */
+    maxScannedEntries?: number;
+    /** Optional internal/test cap tightening (clamped <= GREP_MAX_SCANNED_BYTES). */
+    maxScannedBytes?: number;
+  }): Promise<GrepResult> {
+    const parsed = parseGrepPatterns(params.pattern, {
+      literal: params.literal,
+      caseSensitive: params.caseSensitive,
+    });
+    const sort = parseGrepSort(params.sort);
+    const context = parseGrepContext(params.context);
+    const isoRange = validateIsoRange(params.since, params.until);
+    const explicitIncludeDescendantSeabed =
+      params.includeDescendantSeabed !== undefined
+        ? Boolean(params.includeDescendantSeabed)
+        : undefined;
+    const effectiveIncludeDescendantSeabed =
+      explicitIncludeDescendantSeabed ?? true;
+
+    const rawIn = params.in?.trim() || undefined;
+    const rawAbout = params.about?.trim() || undefined;
+    const rawKinds = Array.from(
+      new Set(
+        [
+          ...(params.kinds ?? []),
+          ...(params.kind
+            ? params.kind
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : []),
+        ].map((k) => k.toLowerCase()),
+      ),
+    );
+    const recordKinds: RecordKind[] = [];
+    const seabedKinds: SeabedKind[] = [];
+    for (const k of rawKinds) {
+      if (VALID_RECORD_KINDS_SET.has(k)) {
+        recordKinds.push(k as RecordKind);
+      } else if (VALID_SEABED_KINDS_SET.has(k)) {
+        seabedKinds.push(k as SeabedKind);
+      } else {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Invalid kind filter "${k}". Allowed record kinds: decision, finding, receipt, claim, proposal, verdict, thing, rule; raw kinds: message, artifact, evidence, signal`,
+        );
+      }
+    }
+
+    if (
+      params.limit !== undefined &&
+      (!Number.isInteger(params.limit) || params.limit < 1)
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid limit "${String(params.limit)}": expected positive integer 1..${GREP_MAX_LIMIT}`,
+      );
+    }
+    const limit = Math.max(
+      1,
+      Math.min(params.limit ?? GREP_DEFAULT_LIMIT, GREP_MAX_LIMIT),
+    );
+    const maxScannedEntries =
+      params.maxScannedEntries !== undefined &&
+      Number.isFinite(params.maxScannedEntries)
+        ? Math.max(
+            1,
+            Math.min(
+              Math.trunc(params.maxScannedEntries),
+              GREP_MAX_SCANNED_ENTRIES,
+            ),
+          )
+        : GREP_MAX_SCANNED_ENTRIES;
+    const maxScannedBytes =
+      params.maxScannedBytes !== undefined &&
+      Number.isFinite(params.maxScannedBytes)
+        ? Math.max(
+            1,
+            Math.min(
+              Math.trunc(params.maxScannedBytes),
+              GREP_MAX_SCANNED_BYTES,
+            ),
+          )
+        : GREP_MAX_SCANNED_BYTES;
+
+    const kindDisplay = rawKinds.length > 0 ? rawKinds.join(",") : undefined;
+    const sinceDisplay =
+      params.since !== undefined ? params.since.trim() : undefined;
+    const untilDisplay =
+      params.until !== undefined ? params.until.trim() : undefined;
+    const includeHistory = Boolean(params.history);
+    const parsedCursor = parseGrepCursorSyntax(params.cursor);
+
+    const matchesOccurredAtRange = (rawOccurredAt: string | null): boolean => {
+      if (isoRange.sinceMs === undefined && isoRange.untilMs === undefined) {
+        return true;
+      }
+      const occMs = parseStrictSqlCompatibleIsoMs(rawOccurredAt);
+      if (occMs === null) return false;
+      if (isoRange.sinceMs !== undefined && occMs < isoRange.sinceMs) {
+        return false;
+      }
+      if (isoRange.untilMs !== undefined && occMs > isoRange.untilMs) {
+        return false;
+      }
+      return true;
+    };
+
+    const resolveGrepSnapshotContext = (skipCursorCheck = false) => {
+      const realms = this.db.listRealms();
+      const mounts = this.db.listMounts();
+      const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
+      if (!viewerRealm) {
+        throw new MindError("NOT_FOUND", OPAQUE_REALM_NOT_FOUND);
+      }
+      const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+      const baseScope = resolveAccessScope({
+        realms,
+        mounts,
+        viewerRealmId: viewerRealm.id,
+        orgPolicy,
+        includeDescendantSeabed: effectiveIncludeDescendantSeabed,
+      });
+      const boundScope = params.scopeCeiling
+        ? intersectAccessScopes(baseScope, params.scopeCeiling)
+        : baseScope;
+
+      let effectiveScope = boundScope;
+      let realmIdsFilter: string[] | undefined;
+      let inDisplay: string | undefined;
+      let inSelector: string | undefined;
+      let targetRealm: Realm | undefined;
+
+      if (rawIn) {
+        const resolvedRealm = resolveVisibleRealm({
+          realms,
+          orgId: viewerRealm.orgId,
+          ref: rawIn,
+          scope: boundScope,
+        });
+        targetRealm = resolvedRealm;
+        inDisplay = resolvedRealm.path;
+        if (rawIn !== inDisplay) {
+          inSelector = rawIn;
+        }
+        const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
+        const subtreeIds = [
+          resolvedRealm.id,
+          ...getDescendantIds(orgRealms, resolvedRealm.id),
+        ];
+        if (orgPolicy === "tree") {
+          const inScope = resolveAccessScope({
+            realms,
+            mounts,
+            viewerRealmId: resolvedRealm.id,
+            orgPolicy: "tree",
+            includeDescendantSeabed: effectiveIncludeDescendantSeabed,
+          });
+          effectiveScope = intersectAccessScopes(inScope, boundScope);
+        }
+        realmIdsFilter = subtreeIds;
+      }
+
+      const vis = this.buildVisibilityHelpers({
+        realms,
+        mounts,
+        actor: params.actor,
+        viewerRealmId: viewerRealm.id,
+        scope: effectiveScope,
+        ledgerRealmIds: effectiveScope.readableLedgerIds,
+        seabedRealmIds: effectiveScope.readableSeabedIds,
+        includeDescendantSeabed: effectiveIncludeDescendantSeabed,
+      });
+
+      let allowedEntryIds: string[] | undefined;
+      let aboutDisplay: string | undefined;
+      let aboutSelector: string | undefined;
+      let aboutPrimaryObj: GuidanceObjectRefTarget | undefined;
+      let aboutRealmId: string | undefined;
+
+      if (rawAbout) {
+        const parsedAbout = parseRefSyntax(rawAbout);
+        if (parsedAbout.kind !== "object") {
+          throw new MindError(
+            "INVALID_REF",
+            `Invalid --about reference "${params.about}": expected <kind>:<name>, /<realm>/<kind>:<name>, or obj_...`,
+            { try: `meru-mind grep "${parsed.raw}" --about service:api` },
+          );
+        }
+        const resolved = resolveUnifiedObjectRead({
+          db: this.db,
+          realms,
+          orgId: viewerRealm.orgId,
+          parsed: parsedAbout,
+          scope: effectiveScope,
+          vis,
+          verb: "search",
+          allowEmpty: true,
+          includeSuperseded: includeHistory,
+        });
+        allowedEntryIds = resolved.eligibleEntryIds;
+        aboutDisplay = resolved.canonicalRef;
+        if (rawAbout !== aboutDisplay) {
+          aboutSelector = rawAbout;
+        }
+        aboutPrimaryObj = {
+          object: resolved.object,
+          objectKind: resolved.objectKind,
+          objectName: resolved.objectName,
+          scopedRealmId: resolved.scopedRealmId,
+        };
+        aboutRealmId =
+          resolved.object?.realmId ?? resolved.scopedRealmId ?? undefined;
+      }
+
+      const candidateFilterSet = realmIdsFilter
+        ? new Set(realmIdsFilter)
+        : null;
+      // Filter candidate realm IDs through live `vis.canSeeRecord` / `vis.canSeeSeabed`
+      // BEFORE SQL `ORDER BY ... LIMIT` so realms excluded by policy precedence (e.g. a
+      // descendant realm mounted with `all` when descendant seabed dive is disabled) can
+      // never consume scan-limit slots ahead of visible realms.
+      const candidateLedgerIds = (
+        candidateFilterSet
+          ? effectiveScope.readableLedgerIds.filter((id) =>
+              candidateFilterSet.has(id),
+            )
+          : effectiveScope.readableLedgerIds
+      )
+        .filter(
+          (id) =>
+            vis.canSeeRecord({
+              realmId: id,
+              sensitivity: "internal",
+              kind: "finding",
+            }) ||
+            vis.canSeeRecord({
+              realmId: id,
+              sensitivity: "internal",
+              kind: "rule",
+            }),
+        )
+        .slice()
+        .sort(compareByteOrder);
+      const candidateSeabedIds = (
+        candidateFilterSet
+          ? effectiveScope.readableSeabedIds.filter((id) =>
+              candidateFilterSet.has(id),
+            )
+          : effectiveScope.readableSeabedIds
+      )
+        .filter((id) => vis.canSeeSeabed({ realmId: id, sensitivity: "internal" }))
+        .slice()
+        .sort(compareByteOrder);
+
+      const orgRealms = realms.filter((r) => r.orgId === viewerRealm.orgId);
+      const archivedRealmIds = new Set<string>(
+        orgRealms
+          .filter((r) => isRealmEffectivelyArchived(orgRealms, r.id))
+          .map((r) => r.id),
+      );
+      // Carry live orgPolicy explicitly into topology hash & cursor binding even when
+      // `params.scopeCeiling` carried an older policy snapshot (ceiling only bounds grants).
+      const visibleTopologyHash = computeVisibleTopologyHash({
+        policy: orgPolicy,
+        orgRealms,
+        mounts,
+        scope: boundScope,
+      });
+      const allowedEntryIdsHash = hashSortedEntryIds(allowedEntryIds);
+      // Cover the full caller-visible ledger & seabed realms used by `vis.sanitizeRecord` /
+      // `vis.preloadRefs` (not just `--in` narrowed candidate realms) so moving/redacting a
+      // cited record outside `--in` during an async yield invalidates the snapshot cleanly,
+      // while applying live visibility predicates so excluded realms (e.g. a descendant realm
+      // mounted with `all` when descendant seabed dive is disabled) never invalidate visible cursors.
+      const boundVis = this.buildVisibilityHelpers({
+        realms,
+        mounts,
+        actor: params.actor,
+        viewerRealmId: viewerRealm.id,
+        scope: boundScope,
+        ledgerRealmIds: boundScope.readableLedgerIds,
+        seabedRealmIds: boundScope.readableSeabedIds,
+        includeDescendantSeabed: effectiveIncludeDescendantSeabed,
+      });
+      const fingerprintLedgerIds = Array.from(
+        new Set([
+          ...effectiveScope.readableLedgerIds,
+          ...boundScope.readableLedgerIds,
+        ]),
+      ).filter(
+        (id) =>
+          boundVis.canSeeRecord({
+            realmId: id,
+            sensitivity: "internal",
+            kind: "finding",
+          }) ||
+          boundVis.canSeeRecord({
+            realmId: id,
+            sensitivity: "internal",
+            kind: "rule",
+          }),
+      );
+      const fingerprintSeabedIds = Array.from(
+        new Set([
+          ...effectiveScope.readableSeabedIds,
+          ...boundScope.readableSeabedIds,
+        ]),
+      ).filter((id) =>
+        boundVis.canSeeSeabed({ realmId: id, sensitivity: "internal" }),
+      );
+      const scopedRevLex = this.db.getScopedRetrievalFingerprint({
+        orgId: viewerRealm.orgId,
+        ledgerRealmIds: fingerprintLedgerIds,
+        seabedRealmIds: fingerprintSeabedIds,
+        includeVectors: false,
+      });
+
+      const cursorScopeInput: GrepCursorScopeInput = {
+        viewerRealmId: viewerRealm.id,
+        policy: orgPolicy,
+        candidateLedgerIds,
+        candidateSeabedIds,
+        pattern: parsed.raw,
+        literal: parsed.literal,
+        caseSensitive: parsed.caseSensitive,
+        sort,
+        in: rawIn ?? null,
+        about: rawAbout ?? null,
+        kind: rawKinds.length > 0 ? [...rawKinds].sort().join(",") : null,
+        since: isoRange.sinceIso ?? null,
+        until: isoRange.untilIso ?? null,
+        history: includeHistory,
+        includeDescendantSeabed: effectiveIncludeDescendantSeabed,
+        maxScannedEntries,
+        maxScannedBytes,
+      };
+
+      let offset = 0;
+      if (parsedCursor && !skipCursorCheck) {
+        assertGrepCursorBinding(params.cursor!, parsedCursor, cursorScopeInput, {
+          scopedRev: scopedRevLex,
+          visibleTopologyHash,
+          allowedEntryIdsHash,
+        });
+        offset = parsedCursor.offset;
+      }
+
+      return {
+        orgPolicy,
+        realms,
+        mounts,
+        viewerRealm,
+        effectiveScope,
+        boundScope,
+        inDisplay,
+        inSelector,
+        targetRealm,
+        vis,
+        allowedEntryIds,
+        aboutDisplay,
+        aboutSelector,
+        aboutPrimaryObj,
+        aboutRealmId,
+        candidateLedgerIds,
+        candidateSeabedIds,
+        archivedRealmIds,
+        visibleTopologyHash,
+        allowedEntryIdsHash,
+        scopedRevLex,
+        cursorScopeInput,
+        offset,
+      };
+    };
+
+    const ALL_NON_RECEIPT_KINDS: RecordKind[] = [
+      "rule",
+      "decision",
+      "finding",
+      "proposal",
+      "claim",
+      "verdict",
+      "thing",
+    ];
+    const hasKindFilter = rawKinds.length > 0;
+    const phase1Kinds: RecordKind[] = !hasKindFilter
+      ? ALL_NON_RECEIPT_KINDS
+      : recordKinds.filter((k) => k !== "receipt");
+    const wantReceipts = !hasKindFilter || recordKinds.includes("receipt");
+    const wantSeabed = !hasKindFilter || seabedKinds.length > 0;
+    const phase1KindSet = new Set<RecordKind>(phase1Kinds);
+    const phase3KindSet =
+      seabedKinds.length > 0 ? new Set<SeabedKind>(seabedKinds) : null;
+
+    const runGrepAttempt = async (): Promise<{
+      needsRetry: boolean;
+      output?: GrepResult;
+    }> => {
+      const ctx = this.db.readTransaction(() => resolveGrepSnapshotContext());
+      const ledgerSet = new Set(ctx.candidateLedgerIds);
+      const seabedSet = new Set(ctx.candidateSeabedIds);
+      const allowedEntrySet =
+        ctx.allowedEntryIds !== undefined ? new Set(ctx.allowedEntryIds) : null;
+
+      const DB_SCAN_BATCH = 100;
+      const GREP_ATTACHMENT_HYDRATE_MAX_ENTRIES = 20;
+      const GREP_ATTACHMENT_HYDRATE_MAX_BYTES = 1024 * 1024;
+      const GREP_YIELD_BUDGET_MS = 8;
+      const GREP_YIELD_COUNT_FALLBACK = 50;
+
+      let scannedEntries = 0;
+      let scannedBytes = 0;
+      let scanComplete = true;
+      let scanCapReached = false;
+      let malformedPayloadCount = 0;
+      let sinceLastYield = 0;
+      let lastYieldAt = performance.now();
+      const matchedCandidates: RankedGrepCandidate[] = [];
+
+      const yieldIfNeeded = async (): Promise<void> => {
+        if (
+          sinceLastYield >= GREP_YIELD_COUNT_FALLBACK ||
+          performance.now() - lastYieldAt >= GREP_YIELD_BUDGET_MS
+        ) {
+          sinceLastYield = 0;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          lastYieldAt = performance.now();
+        }
+      };
+
+      const isVisibleGrepRecord = (
+        rec: LedgerRecord,
+        allowedKinds: ReadonlySet<RecordKind>,
+      ): boolean => {
+        if (rec.orgId !== ctx.viewerRealm.orgId) return false;
+        if (rec.redactedAt !== null) return false;
+        if (rec.sensitivity === "secret") return false;
+        if (!ledgerSet.has(rec.realmId)) return false;
+        if (!ctx.vis.canSeeRecord(rec)) return false;
+        const statusMeta = RECORD_STATUS_META[rec.status];
+        if (!statusMeta.visibleInHistorySearch) return false;
+        if (!includeHistory && !statusMeta.visibleInDefaultSearch) return false;
+        if (!allowedKinds.has(rec.kind)) return false;
+        if (allowedEntrySet && !allowedEntrySet.has(rec.id)) return false;
+        if (!matchesOccurredAtRange(rec.occurredAt)) return false;
+        return true;
+      };
+
+      const isVisibleGrepSeabed = (sea: SeabedEntry): boolean => {
+        if (sea.orgId !== ctx.viewerRealm.orgId) return false;
+        if (sea.redactedAt !== null) return false;
+        if (sea.sensitivity === "secret") return false;
+        if (!seabedSet.has(sea.realmId)) return false;
+        if (!ctx.vis.canSeeSeabed(sea)) return false;
+        if (!includeHistory && sea.archivedAt !== null) return false;
+        if (phase3KindSet && !phase3KindSet.has(sea.kind)) return false;
+        if (allowedEntrySet && !allowedEntrySet.has(sea.id)) return false;
+        if (!matchesOccurredAtRange(sea.occurredAt)) return false;
+        return true;
+      };
+
+      const processVisibleRecords = async (
+        visibleRecs: LedgerRecord[],
+      ): Promise<boolean> => {
+        if (visibleRecs.length === 0) return true;
+        if (scannedEntries >= maxScannedEntries) {
+          scanCapReached = true;
+          scanComplete = false;
+          return false;
+        }
+        const maxPrepare = maxScannedEntries - scannedEntries + 1;
+        const boundedRecs =
+          visibleRecs.length > maxPrepare
+            ? visibleRecs.slice(0, maxPrepare)
+            : visibleRecs;
+
+        interface PreparedGrepRec {
+          rec: LedgerRecord;
+          clean: LedgerRecord;
+          isMeth: boolean;
+          appliesWhenStr: string | null;
+          payloadStrings: string[];
+          metaVisibleAtts: EntryAttachmentRecord[];
+          baseCandidateStrings: string[];
+          nonAttBodyBytes: number;
+          attBodyBytes: number;
+        }
+
+        let cursorIdx = 0;
+        while (cursorIdx < boundedRecs.length) {
+          if (scannedEntries >= maxScannedEntries) {
+            scanCapReached = true;
+            scanComplete = false;
+            return false;
+          }
+          // Yield cleanly BETWEEN atomic batch read transactions.
+          await yieldIfNeeded();
+
+          const remainingSlots = maxScannedEntries - scannedEntries;
+          const batchSlice = boundedRecs.slice(
+            cursorIdx,
+            cursorIdx + Math.min(DB_SCAN_BATCH, remainingSlots),
+          );
+
+          // Atomically measure attachment sizes, admit entries within the remaining byte
+          // budget, and hydrate admitted attachment bodies inside ONE read transaction so
+          // concurrent attachment backfill can never exceed `maxScannedBytes`.
+          const { subChunk, subBodyBlobs, advanced } = this.db.readTransaction(
+            () => {
+              const refs = collectRecordRefsForPreload(batchSlice);
+              if (refs.length > 0) ctx.vis.preloadRefVisibilityMeta(refs);
+
+              const eligibleIds: string[] = [];
+              for (const rec of batchSlice) {
+                if (
+                  !isMethodologyRule(rec) &&
+                  isRecordEligibleForAttachments(
+                    rec,
+                    ctx.viewerRealm.orgId,
+                    ctx.vis.canSeeRecord,
+                  )
+                ) {
+                  eligibleIds.push(rec.id);
+                }
+              }
+              const metaAttMap =
+                eligibleIds.length > 0
+                  ? this.db.listEntryBlobsByEntryIds(eligibleIds, {
+                      includeBodyText: false,
+                    })
+                  : new Map<string, EntryAttachmentRecord[]>();
+              const potentialBodyIds: string[] = [];
+              for (const eid of eligibleIds) {
+                const atts = metaAttMap.get(eid);
+                if (!atts || atts.length === 0) continue;
+                if (
+                  atts.some(
+                    (b) =>
+                      b.orgId === ctx.viewerRealm.orgId &&
+                      b.redactedAt === null &&
+                      isIndexableAttachmentCandidate(b.filename, b.mime),
+                  )
+                ) {
+                  potentialBodyIds.push(eid);
+                }
+              }
+              const bodySizeMap =
+                potentialBodyIds.length > 0
+                  ? this.db.listEntryBlobBodyTextSizesByEntryIds(potentialBodyIds)
+                  : new Map<string, number>();
+
+              const chunk: PreparedGrepRec[] = [];
+              const bodyIds: string[] = [];
+              let subBodyBytes = 0;
+              let plannedScannedBytes = scannedBytes;
+              let taken = 0;
+
+              for (const rec of batchSlice) {
+                const clean = ctx.vis.sanitizeRecord(rec);
+                const isMeth = isMethodologyRule(clean);
+                const baseCandidateStrings: string[] = [];
+                let nonAttBodyBytes = 0;
+
+                if (clean.title.length > 0) {
+                  baseCandidateStrings.push(
+                    sanitizeSingleLineControlChars(clean.title),
+                  );
+                  nonAttBodyBytes += Buffer.byteLength(clean.title, "utf8");
+                }
+
+                let appliesWhenStr: string | null = null;
+                let payloadStrings: string[] = [];
+                let metaVisibleAtts: EntryAttachmentRecord[] = [];
+                let attBodyBytes = 0;
+
+                if (!isMeth) {
+                  if (
+                    clean.kind === "decision" &&
+                    typeof clean.appliesWhen === "string" &&
+                    clean.appliesWhen.length > 0
+                  ) {
+                    appliesWhenStr = clean.appliesWhen;
+                    baseCandidateStrings.push(appliesWhenStr);
+                    nonAttBodyBytes += Buffer.byteLength(appliesWhenStr, "utf8");
+                  }
+
+                  payloadStrings = collectSanitizedPayloadStrings(clean.payload);
+                  for (let pIdx = 0; pIdx < payloadStrings.length; pIdx += 1) {
+                    const ps = payloadStrings[pIdx]!;
+                    baseCandidateStrings.push(ps);
+                    nonAttBodyBytes += Buffer.byteLength(ps, "utf8");
+                  }
+
+                  metaVisibleAtts = (metaAttMap.get(rec.id) ?? []).filter(
+                    (b) =>
+                      b.orgId === ctx.viewerRealm.orgId && b.redactedAt === null,
+                  );
+                  for (const att of metaVisibleAtts) {
+                    if (att.filename.length > 0) {
+                      baseCandidateStrings.push(
+                        sanitizeSingleLineControlChars(att.filename),
+                      );
+                      nonAttBodyBytes += Buffer.byteLength(att.filename, "utf8");
+                    }
+                    if (att.companionText.length > 0) {
+                      baseCandidateStrings.push(att.companionText);
+                      nonAttBodyBytes += Buffer.byteLength(
+                        att.companionText,
+                        "utf8",
+                      );
+                    }
+                  }
+                  attBodyBytes = bodySizeMap.get(rec.id) ?? 0;
+                }
+
+                const prep: PreparedGrepRec = {
+                  rec,
+                  clean,
+                  isMeth,
+                  appliesWhenStr,
+                  payloadStrings,
+                  metaVisibleAtts,
+                  baseCandidateStrings,
+                  nonAttBodyBytes,
+                  attBodyBytes,
+                };
+                const projectedEntryBytes = nonAttBodyBytes + attBodyBytes;
+                if (plannedScannedBytes + projectedEntryBytes > maxScannedBytes) {
+                  if (chunk.length === 0) {
+                    chunk.push(prep);
+                    taken += 1;
+                  }
+                  break;
+                }
+                if (
+                  attBodyBytes > 0 &&
+                  bodyIds.length > 0 &&
+                  (bodyIds.length >= GREP_ATTACHMENT_HYDRATE_MAX_ENTRIES ||
+                    subBodyBytes + attBodyBytes >
+                      GREP_ATTACHMENT_HYDRATE_MAX_BYTES)
+                ) {
+                  break;
+                }
+                chunk.push(prep);
+                taken += 1;
+                plannedScannedBytes += projectedEntryBytes;
+                if (attBodyBytes > 0) {
+                  bodyIds.push(rec.id);
+                  subBodyBytes += attBodyBytes;
+                }
+                if (
+                  bodyIds.length >= GREP_ATTACHMENT_HYDRATE_MAX_ENTRIES ||
+                  subBodyBytes >= GREP_ATTACHMENT_HYDRATE_MAX_BYTES
+                ) {
+                  break;
+                }
+              }
+
+              const hydrated =
+                bodyIds.length > 0
+                  ? this.db.listEntryBlobsByEntryIds(bodyIds, {
+                      includeBodyText: true,
+                    })
+                  : null;
+              return { subChunk: chunk, subBodyBlobs: hydrated, advanced: taken };
+            },
+          );
+          cursorIdx += advanced;
+
+          for (const prep of subChunk) {
+            if (scannedEntries >= maxScannedEntries) {
+              scanCapReached = true;
+              scanComplete = false;
+              return false;
+            }
+            const {
+              rec,
+              clean,
+              isMeth,
+              appliesWhenStr,
+              payloadStrings,
+              metaVisibleAtts,
+              baseCandidateStrings,
+              nonAttBodyBytes,
+              attBodyBytes,
+            } = prep;
+            const candidateStrings = baseCandidateStrings;
+            let entryBytes = nonAttBodyBytes;
+            let visibleAtts = metaVisibleAtts;
+
+            if (!isMeth) {
+              const hydratedAtts = subBodyBlobs?.get(rec.id);
+              if (hydratedAtts) {
+                visibleAtts = hydratedAtts.filter(
+                  (b) =>
+                    b.orgId === ctx.viewerRealm.orgId && b.redactedAt === null,
+                );
+                for (const att of visibleAtts) {
+                  if (
+                    typeof att.bodyText === "string" &&
+                    att.bodyText.length > 0
+                  ) {
+                    candidateStrings.push(att.bodyText);
+                    entryBytes += Buffer.byteLength(att.bodyText, "utf8");
+                  }
+                }
+              } else {
+                entryBytes += attBodyBytes;
+              }
+            }
+
+            // Prospective byte-cap check BEFORE admitting or matching this entry.
+            if (scannedBytes + entryBytes > maxScannedBytes) {
+              scanCapReached = true;
+              scanComplete = false;
+              return false;
+            }
+
+            if (hasMalformedRecordPayload(rec)) {
+              malformedPayloadCount += 1;
+              scanComplete = false;
+            }
+
+            scannedEntries += 1;
+            scannedBytes += entryBytes;
+            sinceLastYield += 1;
+
+            const needsAsyncMatch = candidateStrings.some(
+              (s) => s.length >= 16_384 || hasLongCombiningRun(s),
+            );
+            const preMatched = needsAsyncMatch
+              ? await anyTextMatchesGrepAsync(
+                  candidateStrings,
+                  parsed,
+                  yieldIfNeeded,
+                )
+              : anyTextMatchesGrep(candidateStrings, parsed);
+            if (preMatched) {
+              const blocks: GrepTextBlock[] = [];
+              if (clean.title.length > 0) {
+                blocks.push({ source: "title", lines: [clean.title] });
+              }
+              if (!isMeth) {
+                if (appliesWhenStr !== null) {
+                  blocks.push({
+                    source: "applies_when",
+                    lines: appliesWhenStr.split(/\r?\n/),
+                  });
+                }
+                if (payloadStrings.length > 0) {
+                  const payloadLines: string[] = [];
+                  for (let pIdx = 0; pIdx < payloadStrings.length; pIdx += 1) {
+                    const parts = payloadStrings[pIdx]!.split(/\r?\n/);
+                    for (let j = 0; j < parts.length; j += 1) {
+                      payloadLines.push(parts[j]!);
+                    }
+                  }
+                  if (payloadLines.length > 0) {
+                    blocks.push({ source: "body", lines: payloadLines });
+                  }
+                }
+                for (const att of visibleAtts) {
+                  const safeFilename = sanitizeSingleLineControlChars(
+                    att.filename,
+                  );
+                  if (att.filename.length > 0) {
+                    blocks.push({
+                      source: "attachment",
+                      attachmentId: att.id,
+                      filename: safeFilename,
+                      attachmentPart: "filename",
+                      lines: [att.filename],
+                    });
+                  }
+                  if (att.companionText.length > 0) {
+                    blocks.push({
+                      source: "attachment",
+                      attachmentId: att.id,
+                      filename: safeFilename,
+                      attachmentPart: "caption",
+                      lines: att.companionText.split(/\r?\n/),
+                    });
+                  }
+                  if (
+                    typeof att.bodyText === "string" &&
+                    att.bodyText.length > 0
+                  ) {
+                    blocks.push({
+                      source: "attachment",
+                      attachmentId: att.id,
+                      filename: safeFilename,
+                      attachmentPart: "body",
+                      lines: att.bodyText.split(/\r?\n/),
+                    });
+                  }
+                }
+              }
+
+              const match = needsAsyncMatch
+                ? await matchBlocksWithGrepAsync({
+                    blocks,
+                    parsed,
+                    context,
+                    yieldIfNeeded,
+                  })
+                : matchBlocksWithGrep({ blocks, parsed, context });
+              if (match) {
+                const guidanceKind = getRuleGuidanceKind(clean);
+                const { bucket, kindPriority } = grepKindBucketAndPriority(
+                  "record",
+                  clean.kind,
+                );
+                const { occMs, createdMs } = toTimeSortMeta(clean);
+                const item: GrepItem = {
+                  id: clean.id,
+                  behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
+                  sourceType: "record",
+                  kind: clean.kind,
+                  ...(clean.extKind ? { extKind: clean.extKind } : {}),
+                  ...(guidanceKind ? { guidanceKind } : {}),
+                  realmId: clean.realmId,
+                  realmPath: ctx.vis.getSanitizedRealmPath(clean.realmId),
+                  ...(ctx.archivedRealmIds.has(clean.realmId)
+                    ? { realmArchived: true }
+                    : {}),
+                  status: clean.status,
+                  title: sanitizeSingleLineControlChars(clean.title).trim(),
+                  authorId: clean.authorId,
+                  createdAt: clean.createdAt,
+                  occurredAt: clean.occurredAt,
+                  matchedPatterns: match.matchedPatterns,
+                  totalMatchLines: match.totalMatchLines,
+                  lines: match.lines,
+                };
+                matchedCandidates.push({
+                  item,
+                  bucket,
+                  kindPriority,
+                  occMs,
+                  createdMs,
+                  thingId: clean.thingId ?? null,
+                });
+              }
+            }
+
+            await yieldIfNeeded();
+          }
+        }
+        return true;
+      };
+
+      const processVisibleSeabed = async (
+        visibleSeas: SeabedEntry[],
+      ): Promise<boolean> => {
+        if (visibleSeas.length === 0) return true;
+        if (scannedEntries >= maxScannedEntries) {
+          scanCapReached = true;
+          scanComplete = false;
+          return false;
+        }
+        const maxPrepare = maxScannedEntries - scannedEntries + 1;
+        const boundedSeas =
+          visibleSeas.length > maxPrepare
+            ? visibleSeas.slice(0, maxPrepare)
+            : visibleSeas;
+
+        interface PreparedGrepSea {
+          sea: SeabedEntry;
+          clean: SeabedEntry;
+          metaVisibleAtts: EntryAttachmentRecord[];
+          baseCandidateStrings: string[];
+          nonAttBodyBytes: number;
+          attBodyBytes: number;
+        }
+
+        let cursorIdx = 0;
+        while (cursorIdx < boundedSeas.length) {
+          if (scannedEntries >= maxScannedEntries) {
+            scanCapReached = true;
+            scanComplete = false;
+            return false;
+          }
+          // Yield cleanly BETWEEN atomic batch read transactions.
+          await yieldIfNeeded();
+
+          const remainingSlots = maxScannedEntries - scannedEntries;
+          const batchSlice = boundedSeas.slice(
+            cursorIdx,
+            cursorIdx + Math.min(DB_SCAN_BATCH, remainingSlots),
+          );
+
+          // Atomically measure attachment sizes, admit entries within the remaining byte
+          // budget, and hydrate admitted attachment bodies inside ONE read transaction so
+          // concurrent attachment backfill can never exceed `maxScannedBytes`.
+          const { subChunk, subBodyBlobs, advanced } = this.db.readTransaction(
+            () => {
+              const refs: string[] = [];
+              const eligibleIds: string[] = [];
+              for (const sea of batchSlice) {
+                if (sea.sourceRef) refs.push(sea.sourceRef);
+                if (
+                  isSeabedEligibleForAttachments(
+                    sea,
+                    ctx.viewerRealm.orgId,
+                    ctx.vis.canSeeSeabed,
+                  )
+                ) {
+                  eligibleIds.push(sea.id);
+                }
+              }
+              if (refs.length > 0) ctx.vis.preloadRefVisibilityMeta(refs);
+              const metaAttMap =
+                eligibleIds.length > 0
+                  ? this.db.listEntryBlobsByEntryIds(eligibleIds, {
+                      includeBodyText: false,
+                    })
+                  : new Map<string, EntryAttachmentRecord[]>();
+              const potentialBodyIds: string[] = [];
+              for (const eid of eligibleIds) {
+                const atts = metaAttMap.get(eid);
+                if (!atts || atts.length === 0) continue;
+                if (
+                  atts.some(
+                    (b) =>
+                      b.orgId === ctx.viewerRealm.orgId &&
+                      b.redactedAt === null &&
+                      isIndexableAttachmentCandidate(b.filename, b.mime),
+                  )
+                ) {
+                  potentialBodyIds.push(eid);
+                }
+              }
+              const bodySizeMap =
+                potentialBodyIds.length > 0
+                  ? this.db.listEntryBlobBodyTextSizesByEntryIds(potentialBodyIds)
+                  : new Map<string, number>();
+
+              const chunk: PreparedGrepSea[] = [];
+              const bodyIds: string[] = [];
+              let subBodyBytes = 0;
+              let plannedScannedBytes = scannedBytes;
+              let taken = 0;
+
+              for (const sea of batchSlice) {
+                const clean = ctx.vis.sanitizeSeabed(sea);
+                const baseCandidateStrings: string[] = [];
+                let nonAttBodyBytes = 0;
+
+                if (clean.text.length > 0) {
+                  baseCandidateStrings.push(clean.text);
+                  nonAttBodyBytes += Buffer.byteLength(clean.text, "utf8");
+                }
+
+                const metaVisibleAtts = (metaAttMap.get(sea.id) ?? []).filter(
+                  (b) =>
+                    b.orgId === ctx.viewerRealm.orgId && b.redactedAt === null,
+                );
+                for (const att of metaVisibleAtts) {
+                  if (att.filename.length > 0) {
+                    baseCandidateStrings.push(
+                      sanitizeSingleLineControlChars(att.filename),
+                    );
+                    nonAttBodyBytes += Buffer.byteLength(att.filename, "utf8");
+                  }
+                  if (att.companionText.length > 0) {
+                    baseCandidateStrings.push(att.companionText);
+                    nonAttBodyBytes += Buffer.byteLength(
+                      att.companionText,
+                      "utf8",
+                    );
+                  }
+                }
+                const attBodyBytes = bodySizeMap.get(sea.id) ?? 0;
+
+                const prep: PreparedGrepSea = {
+                  sea,
+                  clean,
+                  metaVisibleAtts,
+                  baseCandidateStrings,
+                  nonAttBodyBytes,
+                  attBodyBytes,
+                };
+                const projectedEntryBytes = nonAttBodyBytes + attBodyBytes;
+                if (plannedScannedBytes + projectedEntryBytes > maxScannedBytes) {
+                  if (chunk.length === 0) {
+                    chunk.push(prep);
+                    taken += 1;
+                  }
+                  break;
+                }
+                if (
+                  attBodyBytes > 0 &&
+                  bodyIds.length > 0 &&
+                  (bodyIds.length >= GREP_ATTACHMENT_HYDRATE_MAX_ENTRIES ||
+                    subBodyBytes + attBodyBytes >
+                      GREP_ATTACHMENT_HYDRATE_MAX_BYTES)
+                ) {
+                  break;
+                }
+                chunk.push(prep);
+                taken += 1;
+                plannedScannedBytes += projectedEntryBytes;
+                if (attBodyBytes > 0) {
+                  bodyIds.push(sea.id);
+                  subBodyBytes += attBodyBytes;
+                }
+                if (
+                  bodyIds.length >= GREP_ATTACHMENT_HYDRATE_MAX_ENTRIES ||
+                  subBodyBytes >= GREP_ATTACHMENT_HYDRATE_MAX_BYTES
+                ) {
+                  break;
+                }
+              }
+
+              const hydrated =
+                bodyIds.length > 0
+                  ? this.db.listEntryBlobsByEntryIds(bodyIds, {
+                      includeBodyText: true,
+                    })
+                  : null;
+              return { subChunk: chunk, subBodyBlobs: hydrated, advanced: taken };
+            },
+          );
+          cursorIdx += advanced;
+
+          for (const prep of subChunk) {
+            if (scannedEntries >= maxScannedEntries) {
+              scanCapReached = true;
+              scanComplete = false;
+              return false;
+            }
+
+            const {
+              sea,
+              clean,
+              metaVisibleAtts,
+              baseCandidateStrings,
+              nonAttBodyBytes,
+              attBodyBytes,
+            } = prep;
+            const candidateStrings = baseCandidateStrings;
+            let entryBytes = nonAttBodyBytes;
+            let visibleAtts = metaVisibleAtts;
+
+            const hydratedAtts = subBodyBlobs?.get(sea.id);
+            if (hydratedAtts) {
+              visibleAtts = hydratedAtts.filter(
+                (b) =>
+                  b.orgId === ctx.viewerRealm.orgId && b.redactedAt === null,
+              );
+              for (const att of visibleAtts) {
+                if (typeof att.bodyText === "string" && att.bodyText.length > 0) {
+                  candidateStrings.push(att.bodyText);
+                  entryBytes += Buffer.byteLength(att.bodyText, "utf8");
+                }
+              }
+            } else {
+              entryBytes += attBodyBytes;
+            }
+
+            // Prospective byte-cap check BEFORE admitting or matching this entry.
+            if (scannedBytes + entryBytes > maxScannedBytes) {
+              scanCapReached = true;
+              scanComplete = false;
+              return false;
+            }
+
+            scannedEntries += 1;
+            scannedBytes += entryBytes;
+            sinceLastYield += 1;
+
+            const needsAsyncMatch = candidateStrings.some(
+              (s) => s.length >= 16_384 || hasLongCombiningRun(s),
+            );
+            const preMatched = needsAsyncMatch
+              ? await anyTextMatchesGrepAsync(
+                  candidateStrings,
+                  parsed,
+                  yieldIfNeeded,
+                )
+              : anyTextMatchesGrep(candidateStrings, parsed);
+            if (preMatched) {
+              const blocks: GrepTextBlock[] = [];
+              if (clean.text.length > 0) {
+                blocks.push({
+                  source: "body",
+                  lines: clean.text.split(/\r?\n/),
+                });
+              }
+              for (const att of visibleAtts) {
+                const safeFilename = sanitizeSingleLineControlChars(
+                  att.filename,
+                );
+                if (att.filename.length > 0) {
+                  blocks.push({
+                    source: "attachment",
+                    attachmentId: att.id,
+                    filename: safeFilename,
+                    attachmentPart: "filename",
+                    lines: [att.filename],
+                  });
+                }
+                if (att.companionText.length > 0) {
+                  blocks.push({
+                    source: "attachment",
+                    attachmentId: att.id,
+                    filename: safeFilename,
+                    attachmentPart: "caption",
+                    lines: att.companionText.split(/\r?\n/),
+                  });
+                }
+                if (
+                  typeof att.bodyText === "string" &&
+                  att.bodyText.length > 0
+                ) {
+                  blocks.push({
+                    source: "attachment",
+                    attachmentId: att.id,
+                    filename: safeFilename,
+                    attachmentPart: "body",
+                    lines: att.bodyText.split(/\r?\n/),
+                  });
+                }
+              }
+
+              const match = needsAsyncMatch
+                ? await matchBlocksWithGrepAsync({
+                    blocks,
+                    parsed,
+                    context,
+                    yieldIfNeeded,
+                  })
+                : matchBlocksWithGrep({ blocks, parsed, context });
+              if (match) {
+                const { bucket, kindPriority } = grepKindBucketAndPriority(
+                  "seabed",
+                  clean.kind,
+                );
+                const { occMs, createdMs } = toTimeSortMeta(clean);
+                const fallbackTitle = `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`;
+                const title =
+                  sanitizeCompactTitle(clean.text, 64) ||
+                  sanitizeCompactTitle(fallbackTitle, 64) ||
+                  clean.kind;
+                const item: GrepItem = {
+                  id: clean.id,
+                  behaviorClass: "raw",
+                  sourceType: "seabed",
+                  kind: clean.kind,
+                  realmId: clean.realmId,
+                  realmPath: ctx.vis.getSanitizedRealmPath(clean.realmId),
+                  ...(ctx.archivedRealmIds.has(clean.realmId)
+                    ? { realmArchived: true }
+                    : {}),
+                  status: clean.redactedAt
+                    ? "retracted"
+                    : clean.archivedAt
+                      ? "archived"
+                      : "evidence",
+                  title,
+                  authorId: clean.authorId,
+                  createdAt: clean.createdAt,
+                  occurredAt: clean.occurredAt,
+                  matchedPatterns: match.matchedPatterns,
+                  totalMatchLines: match.totalMatchLines,
+                  lines: match.lines,
+                };
+                matchedCandidates.push({
+                  item,
+                  bucket,
+                  kindPriority,
+                  occMs,
+                  createdMs,
+                  thingId: null,
+                });
+              }
+            }
+
+            await yieldIfNeeded();
+          }
+        }
+        return true;
+      };
+
+      const receiptKindSet = new Set<RecordKind>(["receipt"]);
+      const hasEmptyAllowedFilter =
+        allowedEntrySet !== null && allowedEntrySet.size === 0;
+
+      // Unified ordered ID scan & bounded chunked hydration for BOTH ordinary and `--about` scans
+      // (guarantees identical tie-break ordering and bounded hydration under scan caps).
+      if (!hasEmptyAllowedFilter) {
+        let keepGoing = true;
+
+        // Phase 1: Visible non-receipt conclusions & rules
+        if (keepGoing && phase1Kinds.length > 0 && ctx.candidateLedgerIds.length > 0) {
+          const phaseLimit = Math.max(1, maxScannedEntries - scannedEntries + 1);
+          const ids = this.db.readTransaction(() =>
+            this.db.listRecordIdsForScan({
+              realmIds: ctx.candidateLedgerIds,
+              kinds: phase1Kinds,
+              includeSuperseded: includeHistory,
+              since: sinceDisplay,
+              until: untilDisplay,
+              excludeSensitivities: ["secret"],
+              ...(ctx.allowedEntryIds !== undefined
+                ? { entryIds: ctx.allowedEntryIds }
+                : {}),
+              limit: phaseLimit,
+            }),
+          );
+          for (let i = 0; keepGoing && i < ids.length; ) {
+            await yieldIfNeeded();
+            const step = Math.min(
+              DB_SCAN_BATCH,
+              Math.max(1, maxScannedEntries - scannedEntries + 1),
+            );
+            const chunk = ids.slice(i, i + step);
+            i += chunk.length;
+            const batch = this.db.readTransaction(() => {
+              const fetched = this.db.getRecordsByIds(chunk);
+              const byId = new Map<string, LedgerRecord>();
+              for (const r of fetched) byId.set(r.id, r);
+              const ordered: LedgerRecord[] = [];
+              for (const id of chunk) {
+                const r = byId.get(id);
+                if (r) ordered.push(r);
+              }
+              return ordered;
+            });
+            const visible = batch.filter((r) =>
+              isVisibleGrepRecord(r, phase1KindSet),
+            );
+            keepGoing = await processVisibleRecords(visible);
+          }
+        }
+
+        // Phase 2: Visible receipt records
+        if (keepGoing && wantReceipts && ctx.candidateLedgerIds.length > 0) {
+          const phaseLimit = Math.max(1, maxScannedEntries - scannedEntries + 1);
+          const ids = this.db.readTransaction(() =>
+            this.db.listRecordIdsForScan({
+              realmIds: ctx.candidateLedgerIds,
+              kinds: ["receipt"],
+              includeSuperseded: includeHistory,
+              since: sinceDisplay,
+              until: untilDisplay,
+              excludeSensitivities: ["secret"],
+              ...(ctx.allowedEntryIds !== undefined
+                ? { entryIds: ctx.allowedEntryIds }
+                : {}),
+              limit: phaseLimit,
+            }),
+          );
+          for (let i = 0; keepGoing && i < ids.length; ) {
+            await yieldIfNeeded();
+            const step = Math.min(
+              DB_SCAN_BATCH,
+              Math.max(1, maxScannedEntries - scannedEntries + 1),
+            );
+            const chunk = ids.slice(i, i + step);
+            i += chunk.length;
+            const batch = this.db.readTransaction(() => {
+              const fetched = this.db.getRecordsByIds(chunk);
+              const byId = new Map<string, LedgerRecord>();
+              for (const r of fetched) byId.set(r.id, r);
+              const ordered: LedgerRecord[] = [];
+              for (const id of chunk) {
+                const r = byId.get(id);
+                if (r) ordered.push(r);
+              }
+              return ordered;
+            });
+            const visible = batch.filter((r) =>
+              isVisibleGrepRecord(r, receiptKindSet),
+            );
+            keepGoing = await processVisibleRecords(visible);
+          }
+        }
+
+        // Phase 3: Visible seabed entries
+        if (keepGoing && wantSeabed && ctx.candidateSeabedIds.length > 0) {
+          const phaseLimit = Math.max(1, maxScannedEntries - scannedEntries + 1);
+          const ids = this.db.readTransaction(() =>
+            this.db.listSeabedIdsForScan({
+              realmIds: ctx.candidateSeabedIds,
+              kinds: seabedKinds.length > 0 ? seabedKinds : undefined,
+              includeArchived: includeHistory,
+              since: sinceDisplay,
+              until: untilDisplay,
+              excludeSensitivities: ["secret"],
+              ...(ctx.allowedEntryIds !== undefined
+                ? { entryIds: ctx.allowedEntryIds }
+                : {}),
+              limit: phaseLimit,
+            }),
+          );
+          for (let i = 0; keepGoing && i < ids.length; ) {
+            await yieldIfNeeded();
+            const step = Math.min(
+              DB_SCAN_BATCH,
+              Math.max(1, maxScannedEntries - scannedEntries + 1),
+            );
+            const chunk = ids.slice(i, i + step);
+            i += chunk.length;
+            const batch = this.db.readTransaction(() => {
+              const fetched = this.db.getSeabedEntriesByIds(chunk);
+              const byId = new Map<string, SeabedEntry>();
+              for (const s of fetched) byId.set(s.id, s);
+              const ordered: SeabedEntry[] = [];
+              for (const id of chunk) {
+                const s = byId.get(id);
+                if (s) ordered.push(s);
+              }
+              return ordered;
+            });
+            const visible = batch.filter((s) => isVisibleGrepSeabed(s));
+            keepGoing = await processVisibleSeabed(visible);
+          }
+        }
+      }
+
+      return this.db.readTransaction(() => {
+        // Re-resolve LIVE org policy, access scope (keeping params.scopeCeiling as max grant),
+        // target realm/object filters, visible topology hash, and scoped retrieval fingerprint.
+        // Any in-flight revocation (e.g. open -> tree policy switch, mount removal, archive, or
+        // content mutation) forces a fresh retry on page 1 or rejects stale cursors.
+        let after: ReturnType<typeof resolveGrepSnapshotContext>;
+        try {
+          after = resolveGrepSnapshotContext(true);
+        } catch (err) {
+          if (parsedCursor !== null) {
+            throw new MindError(
+              "CONFLICT",
+              `Cursor "${params.cursor}" is stale because the underlying index or visibility changed`,
+              {
+                reason: "cursor_stale",
+                try: "Restart from page 1 without --cursor",
+              },
+            );
+          }
+          throw err;
+        }
+        const scopeOrContentChanged =
+          after.orgPolicy !== ctx.orgPolicy ||
+          after.boundScope.policy !== ctx.boundScope.policy ||
+          after.effectiveScope.policy !== ctx.effectiveScope.policy ||
+          after.visibleTopologyHash !== ctx.visibleTopologyHash ||
+          after.scopedRevLex !== ctx.scopedRevLex ||
+          after.allowedEntryIdsHash !== ctx.allowedEntryIdsHash ||
+          after.candidateLedgerIds.length !== ctx.candidateLedgerIds.length ||
+          after.candidateSeabedIds.length !== ctx.candidateSeabedIds.length ||
+          after.candidateLedgerIds.some(
+            (id, idx) => id !== ctx.candidateLedgerIds[idx],
+          ) ||
+          after.candidateSeabedIds.some(
+            (id, idx) => id !== ctx.candidateSeabedIds[idx],
+          );
+        if (scopeOrContentChanged) {
+          if (parsedCursor !== null) {
+            throw new MindError(
+              "CONFLICT",
+              `Cursor "${params.cursor}" is stale because the underlying index or visibility changed`,
+              {
+                reason: "cursor_stale",
+                try: "Restart from page 1 without --cursor",
+              },
+            );
+          }
+          return { needsRetry: true };
+        }
+
+        matchedCandidates.sort((a, b) => compareRankedGrepCandidates(a, b, sort));
+        const totalMatched = matchedCandidates.length;
+
+        let countsByKind: Record<string, number> | undefined;
+        if (totalMatched > 0) {
+          const rawCounts = new Map<string, number>();
+          for (const c of matchedCandidates) {
+            rawCounts.set(c.item.kind, (rawCounts.get(c.item.kind) ?? 0) + 1);
+          }
+          countsByKind = {};
+          for (const k of Array.from(rawCounts.keys()).sort(compareByteOrder)) {
+            countsByKind[k] = rawCounts.get(k)!;
+          }
+        }
+
+        const pageCandidates = matchedCandidates.slice(
+          ctx.offset,
+          ctx.offset + limit,
+        );
+        const pageItems: GrepItem[] = [];
+        const pageSelectedCandidates: RankedGrepCandidate[] = [];
+        let serializedLinesBytes = 0;
+        for (const cand of pageCandidates) {
+          const item = cand.item;
+          const itemLinesBytes = Buffer.byteLength(
+            JSON.stringify(item.lines),
+            "utf8",
+          );
+          if (
+            pageItems.length > 0 &&
+            serializedLinesBytes + itemLinesBytes > GREP_MAX_PAGE_BYTES
+          ) {
+            break;
+          }
+          pageItems.push(item);
+          pageSelectedCandidates.push(cand);
+          serializedLinesBytes += itemLinesBytes;
+        }
+
+        const omittedCount = Math.max(
+          0,
+          totalMatched - ctx.offset - pageItems.length,
+        );
+        const hasMore =
+          pageItems.length > 0 && ctx.offset + pageItems.length < totalMatched;
+        const nextCursor = hasMore
+          ? encodeGrepCursor(
+              ctx.offset + pageItems.length,
+              computeGrepCursorTags({
+                ...ctx.cursorScopeInput,
+                offset: ctx.offset + pageItems.length,
+                scopedRev: ctx.scopedRevLex,
+                visibleTopologyHash: ctx.visibleTopologyHash,
+                allowedEntryIdsHash: ctx.allowedEntryIdsHash,
+              }).binding,
+            )
+          : null;
+
+        const primaryGrepRealmId =
+          ctx.aboutRealmId ?? ctx.targetRealm?.id ?? ctx.viewerRealm.id;
+        const primaryGrepRealmPath =
+          ctx.vis.getSanitizedRealmPath(primaryGrepRealmId);
+        const grepPrimaryScope: GuidanceTargetScope = {
+          realmId: primaryGrepRealmId,
+          realmPath: primaryGrepRealmPath,
+          ...(ctx.aboutPrimaryObj
+            ? { primaryObject: ctx.aboutPrimaryObj }
+            : {}),
+        };
+        const {
+          scopes: grepAdditionalScopes,
+          preloadedObjIdsByEntry: grepPreloadedObjIds,
+          preloadedTagsByEntry: grepPreloadedTags,
+        } = resolveRecordGovernanceScopes({
+          db: this.db,
+          orgId: ctx.viewerRealm.orgId,
+          scope: ctx.effectiveScope,
+          vis: ctx.vis,
+          entries: pageSelectedCandidates.map((c) => ({
+            sourceType: c.item.sourceType,
+            id: c.item.id,
+            realmId: c.item.realmId,
+            realmPath: c.item.realmPath,
+            thingId: c.thingId,
+          })),
+        });
+        const grepScopeLabel =
+          ctx.aboutDisplay && ctx.inDisplay
+            ? `${ctx.inDisplay} · ${ctx.aboutDisplay}`
+            : ctx.aboutDisplay ?? ctx.inDisplay ?? primaryGrepRealmPath;
+        const grepApplicableGuidance = collectApplicableGuidance({
+          db: this.db,
+          realms: ctx.realms,
+          orgId: ctx.viewerRealm.orgId,
+          scope: ctx.effectiveScope,
+          vis: ctx.vis,
+          primaryScope: grepPrimaryScope,
+          additionalScopes: grepAdditionalScopes,
+          scopeLabel: grepScopeLabel,
+          maxBindingRules: MAX_GUIDANCE_BINDING_RULES,
+          preloadedObjIdsByEntry: grepPreloadedObjIds,
+          preloadedTagsByEntry: grepPreloadedTags,
+        });
+
+        const scanIncompleteReason: GrepResult["scanIncompleteReason"] =
+          scanComplete
+            ? undefined
+            : scanCapReached && malformedPayloadCount > 0
+              ? "cap_and_malformed_payload"
+              : malformedPayloadCount > 0
+                ? "malformed_payload"
+                : "cap";
+
+        const output: GrepResult = {
+          mode: "grep",
+          pattern: parsed.raw,
+          patterns: parsed.patterns,
+          literal: parsed.literal,
+          caseSensitive: parsed.caseSensitive,
+          sort,
+          ...(ctx.inDisplay ? { in: ctx.inDisplay } : {}),
+          ...(ctx.inSelector ? { inSelector: ctx.inSelector } : {}),
+          ...(ctx.aboutDisplay ? { about: ctx.aboutDisplay } : {}),
+          ...(ctx.aboutSelector ? { aboutSelector: ctx.aboutSelector } : {}),
+          ...(kindDisplay ? { kind: kindDisplay } : {}),
+          ...(includeHistory ? { history: true } : {}),
+          ...(explicitIncludeDescendantSeabed !== undefined
+            ? { includeDescendantSeabed: explicitIncludeDescendantSeabed }
+            : {}),
+          ...(sinceDisplay ? { since: sinceDisplay } : {}),
+          ...(untilDisplay ? { until: untilDisplay } : {}),
+          context,
+          limit,
+          items: pageItems,
+          totalMatched,
+          omittedCount,
+          ...(countsByKind ? { countsByKind } : {}),
+          scannedEntries,
+          scanComplete,
+          ...(scanIncompleteReason ? { scanIncompleteReason } : {}),
+          attachmentCoverage: "extracted-text-only",
+          ...(parsed.literalMetacharNotice
+            ? { literalMetacharNotice: parsed.literalMetacharNotice }
+            : {}),
+          nextCursor,
+          ...(shouldAttachApplicableGuidance(grepApplicableGuidance)
+            ? { applicableGuidance: grepApplicableGuidance }
+            : {}),
+          message: formatGrepMessage({
+            totalMatched,
+            scannedEntries,
+            scanComplete,
+            includeHistory,
+            scanCapReached,
+            malformedPayloadCount,
+          }),
+        };
+
+        if (matchedCandidates.some((c) => c.item.sourceType === "seabed")) {
+          markGrepResultHasSeabedMatch(output);
+        }
+
+        return { needsRetry: false, output };
+      });
+    };
+
+    let attempt = await runGrepAttempt();
+    if (attempt.needsRetry) {
+      attempt = await runGrepAttempt();
+    }
+    if (!attempt.output) {
+      throw new MindError(
+        "CONFLICT",
+        "Grep snapshot changed concurrently during read; please retry",
         { reason: "cursor_stale" },
       );
     }

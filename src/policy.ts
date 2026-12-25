@@ -280,11 +280,14 @@ export function computeVisibleScope(params: {
     ...mountedDriveIds,
   ]);
 
+  const descendantSet = new Set(descendantIds);
   const readableSeabedIds = dedup([
     viewerRealmId,
     ...ancestorIds,
     ...(includeDescendantSeabed ? descendantIds : []),
-    ...mountedSeabedIds,
+    ...(includeDescendantSeabed
+      ? mountedSeabedIds
+      : mountedSeabedIds.filter((id) => !descendantSet.has(id))),
   ]);
 
   return {

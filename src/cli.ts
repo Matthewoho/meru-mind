@@ -86,6 +86,7 @@ import {
   type ActorKind,
   type ActorRole,
   type ExplicitInRealm,
+  type GrepSort,
   type LocalActorRetryFlags,
   type DistillationLayer,
   type ImportMappingConfig,
@@ -107,7 +108,10 @@ import {
   type TokenWriteScope,
 } from "./index.js";
 import { recordRestoreVerificationOnRawDb } from "./adapters/sqlite-db.js";
-import { formatWriteResultMarkdown } from "./format/markdown.js";
+import {
+  formatGrepMarkdown,
+  formatWriteResultMarkdown,
+} from "./format/markdown.js";
 import {
   assertAllowedEverydayFlags,
   assertAllowedFlags,
@@ -185,6 +189,8 @@ const BOOLEAN_FLAGS = new Set([
   "bundle",
   "unarchive",
   "retry-failed",
+  "case-sensitive",
+  "literal",
   // Legacy boolean flags parsed without swallowing the next token so UNKNOWN_FLAG reports cleanly
   "include-superseded",
   "include-history",
@@ -220,7 +226,6 @@ const REMOVED_COMMAND_HINTS: Record<string, string> = {
   log: "meru-mind changes",
   add: 'meru-mind write --in <realm> --title "<title>" --body "<body>"',
   find: 'meru-mind search "<query>"',
-  grep: 'meru-mind search "<query>"',
   query: 'meru-mind search "<query>"',
   list: "meru-mind ls",
   get: "meru-mind show <ref>",
@@ -265,6 +270,21 @@ function parseArgs(
       }
     } else if (token.startsWith("-L=")) {
       recordFlag("depth", token.slice(3));
+    } else if (token === "-C") {
+      if (i + 1 < argv.length) {
+        recordFlag("context", argv[i + 1]!);
+        i += 1;
+      } else if (!tolerant) {
+        throw new MindError("INVALID_INPUT", "Flag -C requires a value", {
+          try: 'meru-mind grep "<A|B>" -C 1',
+        });
+      }
+    } else if (token.startsWith("-C=")) {
+      recordFlag("context", token.slice(3));
+    } else if (/^-C\d+$/.test(token)) {
+      recordFlag("context", token.slice(2));
+    } else if (token === "-F") {
+      recordFlag("literal", true);
     } else if (token === "-h") {
       recordFlag("help", true);
     } else if (token === "-v") {
@@ -505,6 +525,36 @@ function parseSearchSortFlag(
   );
 }
 
+function parseGrepSortFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+): GrepSort | undefined {
+  const rawList = multiFlags["sort"];
+  if (rawList && rawList.length > 1) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --sort cannot be repeated on "grep" (got ${rawList.length} values)`,
+      { try: 'meru-mind grep "<A|B>" --sort recent' },
+    );
+  }
+  if ("sort" in flags && typeof flags["sort"] === "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Flag --sort requires a value ("relevance" or "recent")',
+      { try: 'meru-mind grep "<A|B>" --sort recent' },
+    );
+  }
+  const raw =
+    rawList && rawList.length === 1 ? rawList[0] : flagStr(flags, "sort");
+  if (raw === undefined) return undefined;
+  if (raw === "relevance" || raw === "recent") return raw;
+  throw new MindError(
+    "INVALID_INPUT",
+    `Invalid --sort value "${raw}". Allowed values: relevance, recent`,
+    { try: 'meru-mind grep "<A|B>" --sort recent' },
+  );
+}
+
 function parseCsvFlag(
   flags: Record<string, string | boolean>,
   key: string,
@@ -549,7 +599,7 @@ REFS (any ref printed in output can be pasted back as input):
   att_...                              Immutable entry attachment
 
 READ [read]:
-  whoami | tree [ref] | ls [ref] | show <ref> | search <query> | changes
+  whoami | tree [ref] | ls [ref] | show <ref> | search <query> | grep <A|B> | changes
 
 RECORD [write]:
   write [--in <realm>] --title T --body B [--kind finding|receipt|decision|proposal|claim|verdict]
@@ -648,6 +698,31 @@ Flags:
 Examples:
   meru-mind search "deployment rollback"
   meru-mind search "latency" --in /ops --about service:api --sort recent --limit 5
+`,
+  grep: `Risk: read
+When to use: Exact literal/OR substring grep across visible active records, seabed, and indexed .md/.txt attachment text (no regex engine; case-insensitive by default; pass --history for superseded/retired).
+Usage: meru-mind grep <pattern> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed] [--literal|-F] [--case-sensitive] [--context|-C <0..2>] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]... [--json]
+Pattern syntax:
+  A|B                    OR alternation matching lines containing A or B (both | and \\| split OR alternatives; use -F/--literal for a literal |)
+  -F, --literal          Treat entire pattern as a single literal substring (disables | alternation)
+Flags:
+  -F, --literal          Match pattern literally without | alternation
+  --case-sensitive       Case-sensitive matching (default: case-insensitive)
+  -C, --context <0..2>   Context lines before/after each matching line (0..2, default: 0)
+  --in <realm>           Narrow grep to visible realm subtree
+  --about <objRef>       Restrict to entries linked/tagged to unified object ref
+  --kind <k1,k2>         Filter by record/raw kinds (e.g. decision,finding,receipt,proposal)
+  --since / --until      Filter by declared occurred_at ISO range
+  --sort <mode>          relevance (default) | recent (newest occurred_at/created_at)
+  --history              Include superseded & retired entries
+  --include-descendant-seabed  Include/exclude authorized descendant seabed (pass =false to exclude)
+  --limit <n>            Page size (default: 20, max: 200)
+  --cursor <c>           Pagination cursor
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown
+  --json                 Output JSON
+Examples:
+  meru-mind grep "WAL|sqlite-vec" --in /ops -C 1
+  meru-mind grep "a|b" -F --case-sensitive --sort recent --limit 10
 `,
   changes: `Risk: read
 When to use: Poll incremental visible change log entries after a monotonic change-log integer sequence number. For ISO timestamp filtering over occurred_at, use 'ls --since <iso>' or 'search "<query>" --since <iso>'.
@@ -1197,6 +1272,7 @@ async function main(): Promise<void> {
     "ls",
     "show",
     "search",
+    "grep",
     "changes",
     "write",
     "realm",
@@ -1937,6 +2013,9 @@ async function main(): Promise<void> {
   const isRemote = Boolean(remoteUrl);
   let ifRulesChangedDigests: string[] = [];
   let searchSort: SearchSort | undefined;
+  let grepSort: GrepSort | undefined;
+  let grepContext: number | undefined;
+  let grepLimit: number | undefined;
   let changesSinceSeq = 0;
   if (isEverydayVerb(cmd)) {
     assertAllowedEverydayFlags(cmd, flags, isRemote ? "remote" : "local", {
@@ -1946,12 +2025,17 @@ async function main(): Promise<void> {
       cmd === "ls" ||
       cmd === "show" ||
       cmd === "search" ||
+      cmd === "grep" ||
       cmd === "write"
     ) {
       ifRulesChangedDigests = parseIfRulesChangedFlag(flags, multiFlags);
     }
     if (cmd === "search") {
       searchSort = parseSearchSortFlag(flags, multiFlags);
+    } else if (cmd === "grep") {
+      grepSort = parseGrepSortFlag(flags, multiFlags);
+      grepContext = parseIntFlag(flags, "context", { min: 0, max: 2 });
+      grepLimit = parseIntFlag(flags, "limit", { min: 1, max: 200 });
     } else if (cmd === "changes") {
       changesSinceSeq = parseChangesSinceFlag(flags, multiFlags, {
         inRef: flagStr(flags, "in") ?? sub,
@@ -2225,6 +2309,56 @@ async function main(): Promise<void> {
           ? { ...res, includeDescendantSeabed }
           : res;
       output(res, formatSearchMarkdown(resForFormat, guidanceOpts));
+      return;
+    }
+
+    if (cmd === "grep") {
+      const includeDescendantSeabed = flagOptBool(
+        flags,
+        "include-descendant-seabed",
+      );
+      const ctx = resolveSessionContext({
+        engine,
+        flags,
+        includeDescendantSeabed: includeDescendantSeabed ?? true,
+      });
+      const pattern = positionals.slice(1).join(" ");
+      if (!pattern.trim()) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'grep requires a <pattern> argument (e.g. meru-mind grep "foo|bar")',
+          { try: 'meru-mind grep "foo|bar"' },
+        );
+      }
+      const grepKind =
+        multiFlags["kind"] && multiFlags["kind"].length > 0
+          ? multiFlags["kind"].join(",")
+          : flagStr(flags, "kind");
+      const res = await engine.sea.grep({
+        actor,
+        viewerRealmId: ctx.boundViewerRealmId,
+        pattern,
+        in: flagStr(flags, "in"),
+        about: flagStr(flags, "about"),
+        kind: grepKind,
+        since: flagStr(flags, "since"),
+        until: flagStr(flags, "until"),
+        sort: grepSort,
+        history: flagBool(flags, "history"),
+        includeDescendantSeabed,
+        caseSensitive: flagOptBool(flags, "case-sensitive"),
+        literal: flagOptBool(flags, "literal"),
+        context: grepContext,
+        limit: grepLimit,
+        cursor: flagStr(flags, "cursor"),
+        scopeCeiling: ctx.boundScope,
+      });
+      const resForFormat =
+        includeDescendantSeabed !== undefined &&
+        res.includeDescendantSeabed === undefined
+          ? { ...res, includeDescendantSeabed }
+          : res;
+      output(res, formatGrepMarkdown(resForFormat, guidanceOpts));
       return;
     }
 

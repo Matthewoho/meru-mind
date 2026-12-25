@@ -154,7 +154,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.10.0`）
+### 已知局限（`v0.10.1`）
 1. **默认纯字面检索（可选本机向量混合）**：未配置 Embedding 端点（如本机 `llama-server` / `MERU_MIND_EMBED_URL`）时仅使用 CJK 双字 + 拉丁 FTS5、作用域 IDF 与局部窗口覆盖度。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入已提供中性相似条目回显，方便 Agent 显式挂取代链）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
@@ -185,7 +185,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.10.0`）
+## 已交付能力演进（`v0.2.0` → `v0.10.1`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -234,6 +234,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.9.10`**：零迁移搜索、读取与写入 UX 加固（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；`src/policy.ts`、`src/server/ui-assets.ts` 与 `src/ui/shell/` 零字节改动；冻结 `SEARCH_RANKING_SPEC`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` `<= 25` 行）——修复时区安全 ISO `since`/`until` SQL 比较与严格 `--occurred-at` 写入校验；全链路统一严格整数解析并给 `changes --since <iso>` 提供可执行的 `ls`/`search` 指路提示；新增按最新时间排序的字面检索（`search --sort recent`，跳过向量检索、带查询绑定 `r1:` 游标与诚实截断元数据，默认 `relevance` 权重零改动）；在 `show <realm>` 简报暴露仅限调用方可见范围的 `mountedRealms`；在 CLI 读/写动词支持可重复 `--if-rules-changed <digest>` 在硬规矩未变时折叠重复页脚（保留方法论触发行与非 `complete` 状态）；统一本地与远程 CLI 日常动词参数白名单、REST `refs`/`because` 校验及 MCP `mind_write` `.strict()` 拒绝未知字段；并在写入回显提供零查库词法 `unlinkedBodyMentions` 提示。
 - **`v0.9.11`**：零迁移内置 Studio 规矩治理、正交 `orgRuleAdmin` 授权与两阶段评审落库（保持 Schema `v18`：`33` 核心表 / `38` 核心索引 / `0` `sqlite_stat%`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 零改动保持 `25` 行）——引入与对象/令牌 `orgAdmin` 正交的规矩治理授权（`assertRuleGovernancePermission`、`isOrgRootHumanRuleAdmin`，维持 `isOrgRootHumanAdmin` 对 Cookie 恒为 `false`），允许经实时核验的根人类管理员治理后代识界规矩；在官方内置 Studio（`cookieRuleGovernanceAllowed`，启用 `--web-dir`、`extraRouteHandler` 或自定义 `cookieAuthenticator` 时自动关闭）开放强制 `preview -> commit`（带 `reviewSha` 与确定性 `idempotencyKey`）的规矩新建/修订、提案批复与提案驳回，叠加精确协议+主机+端口 Origin 校验（`isExactOriginAllowed`）、强制 `Sec-Fetch-Site: same-origin`、`/` 及跨识界实时 DB `admin` 角色核验与 `Cache-Control: private, no-store`；新增显式 `--binding-mode <preserve|realm|explicit>` 与不可见绑定防误伤拦截、隐藏控制字符检测与方法论四段结构检查、`whoami.write.ruleScope`、零神谕 `show.actions`、预览态静默 Live Pulse，以及 `GET /_meru/auth` 安全同源相对路径 `return_to` 跳转。
 - **`v0.10.0`**：共享大脑核心升级——原子四面备份包、Schema `v19` 生命周期（`receipt` / `retired` / `applies_when`）、分层检索与本机混合向量、写入治理、双向引证链与 Studio UI 全面适配（Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`，以可移植 BLOB `vec_embeddings` 取代 `vec_items`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——交付原子四面备份包（`admin backup --bundle`、`admin restore-verify` 与升级版 `examples/ops/backup.sh`）、SQLite 安全护栏与访问日志时间戳；引入编译期穷尽 `receipt`/`retired` 语义（`src/record-semantics.ts`）、`vec_embeddings` BLOB 向量扫描与 PKA 归档原语；打通 `.md`/`.txt` 附件正文索引、默认检索活跃授权后代海床、作用域 IDF、诚实 `evidenceState`（`strong` / `weak_only` / `none`）+ `absentTerms` + 自动有界历史线索兜底及可选本机 `llama-server` 混合向量；上线写入硬门禁（`decision` 必填 `--when`/`appliesWhen`、`receipt` 必填 `--about`/`--because` 锚点、保护人类所写决定/规矩不被 Agent 取代或停用）、`--retires` 无替代停用、人类专属 `admin reclassify`、`rec_` 双向 `referencedBy` 反查与 `admin doctor` 五项感知信号；同步修复 Studio 跨识界批复规矩导航失配与阅读器工具栏悬停串色两项实测缺陷，并补齐 `receipt` / `appliesWhen` / `retired` / `referencedBy` / 弱命中诊断栏等 `v0.10.0` 完整界面适配。
+- **`v0.10.1`**：零迁移 Agent 原生字面/OR `grep`、弱命中尾部保留与摘要长度修正（保持 Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——修复 `search` 在存在强命中时丢弃弱线索尾部的问题并保持强优先精确分页（写入回显 `relatedActive` 保持纯强命中、`--sort recent` 始终暴露 `filteredWeakCount`）；修复附件/方法论/空白正文摘要的 `[shown/total chars]` 倒挂；并在 CLI（`meru-mind grep`）、HTTP（`GET /v1/grep`）与 MCP（`mind_search` `mode: "grep"`）三端上线零正则纯 JS 字面与 `|`/`\|` OR 全量扫描 `grep`，配备 100 行分块主键水化、整串预过滤、纯元数据 `--about` 可见性校验、与排序一致的 UTC+`id ASC` 扫描序、8ms 事件循环让出、扫描中实时令牌/策略/引用可见性重验、全扫海床 Pulse 隐私抑制、旧版服务端路由 404 失败关闭提示，以及同步更新的 25 行 `skills/meru-mind/SKILL.md`。
 
 ## 开源协议
 

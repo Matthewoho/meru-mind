@@ -27,6 +27,8 @@ import type {
   CreateObjectResult,
   Distillation,
   DistillationLayer,
+  GrepResult,
+  GrepSort,
   ImportBatchInput,
   ImportBatchResult,
   LedgerRecord,
@@ -122,6 +124,23 @@ export interface SurfaceSearchParams {
   sort?: SearchSort;
   history?: boolean;
   includeDescendantSeabed?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SurfaceGrepParams {
+  pattern: string;
+  in?: string;
+  about?: string;
+  kind?: string;
+  since?: string;
+  until?: string;
+  sort?: GrepSort;
+  history?: boolean;
+  includeDescendantSeabed?: boolean;
+  caseSensitive?: boolean;
+  literal?: boolean;
+  context?: number;
   limit?: number;
   cursor?: string;
 }
@@ -419,6 +438,7 @@ export interface MindSurface {
   ls(params?: SurfaceLsParams): Promise<LsResult>;
   show(params: SurfaceShowParams): Promise<ShowResult>;
   search(params: SurfaceSearchParams): Promise<SearchResult>;
+  grep(params: SurfaceGrepParams): Promise<GrepResult>;
   changes(params?: SurfaceChangesParams): Promise<ChangesResult>;
   write(params: SurfaceWriteInput): Promise<SurfaceWriteResult>;
   rawAdd(params: SurfaceRawAddInput): Promise<SeabedEntry>;

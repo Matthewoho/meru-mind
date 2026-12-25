@@ -887,8 +887,11 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
       expect(hybridRes.strongCount).toBe(1);
       expect(hybridRes.weakCount).toBe(1);
       expect(hybridRes.items[0]?.id).toBe(vecDoc.id);
-      // v0.10.0: weak Tier 1 lexical partial hit is excluded when strong results exist
-      expect(hybridRes.items.some((i) => i.id === weakLex.id)).toBe(false);
+      // v0.10.1: weak Tier 1 lexical partial hit is preserved behind strong hits (never silently dropped)
+      const weakLexHit = hybridRes.items.find((i) => i.id === weakLex.id);
+      expect(weakLexHit).toBeDefined();
+      expect(weakLexHit?.strength).toBe("weak");
+      expect(hybridRes.items.findIndex((i) => i.id === weakLex.id)).toBeGreaterThan(0);
     }
 
     // C) isOlderSameObjectSibling strict total-order transitivity across overlapping objectIds

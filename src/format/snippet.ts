@@ -22,6 +22,8 @@ export interface SnippetConceptLike {
 export interface SnippetWithMeta {
   snippet: string;
   truncated: boolean;
+  /** Length of the raw source string actually selected before truncation. */
+  sourceChars: number;
 }
 
 export interface WindowTextResult {
@@ -870,11 +872,12 @@ export function buildSnippetWithMeta(params: {
   concepts?: SnippetConceptLike[];
   /** Pre-limit candidate-pool document frequency per concept index (tie-breaker only when >1 uncovered concept) */
   conceptDf?: ReadonlyArray<number> | Int32Array;
-  /** Optional prefix/suffix ellipsis chars reserved by caller (applied ONLY in multi-segment mode) */
+  /** Optional prefix/suffix ellipsis chars reserved by caller across single- and multi-segment modes */
   reservedEdgeChars?: number;
   maxLen?: number;
 }): SnippetWithMeta {
   const maxLen = Math.max(40, params.maxLen ?? 240);
+  const effectiveBudget = Math.max(1, maxLen - (params.reservedEdgeChars ?? 0));
 
   let rawSource = "";
   if (typeof params.text === "string" && params.text.trim()) {
@@ -886,17 +889,43 @@ export function buildSnippetWithMeta(params: {
   }
 
   const source = collapseWhitespace(stripMarkdownForSnippet(rawSource));
+  const sourceChars = rawSource.length;
 
-  if (!source) return { snippet: "", truncated: false };
-  if (source.length <= maxLen) return { snippet: source, truncated: false };
+  if (!source) return { snippet: "", truncated: false, sourceChars: 0 };
+  if (source.length <= effectiveBudget) {
+    return { snippet: source, truncated: false, sourceChars };
+  }
+
+  const buildFallbackPrefixSnippet = (): SnippetWithMeta => {
+    if (effectiveBudget <= 3) {
+      const clipped = clipCodePointPrefix(source, effectiveBudget);
+      return {
+        snippet: clipped.trimEnd() || clipped,
+        truncated: true,
+        sourceChars,
+      };
+    }
+    const bodyBudget = effectiveBudget - 3;
+    const end = snapWindowEnd(source, bodyBudget);
+    let body = clipCodePointPrefix(source.slice(0, Math.max(1, end)), bodyBudget).trimEnd();
+    if (!body) {
+      const plain = clipCodePointPrefix(source, effectiveBudget);
+      return {
+        snippet: plain.trimEnd() || plain,
+        truncated: true,
+        sourceChars,
+      };
+    }
+    return {
+      snippet: `${body}...`,
+      truncated: true,
+      sourceChars,
+    };
+  };
 
   const concepts = params.concepts ?? [];
   if (concepts.length === 0) {
-    const end = snapWindowEnd(source, maxLen - 3);
-    return {
-      snippet: `${source.slice(0, Math.max(1, end)).trimEnd()}...`,
-      truncated: true,
-    };
+    return buildFallbackPrefixSnippet();
   }
 
   const lower = source.toLowerCase();
@@ -911,16 +940,17 @@ export function buildSnippetWithMeta(params: {
   };
   const spans = collectMatchSpans(source, lower, concepts, getFoldMap);
   if (spans.length === 0) {
-    const end = snapWindowEnd(source, maxLen - 3);
-    return {
-      snippet: `${source.slice(0, Math.max(1, end)).trimEnd()}...`,
-      truncated: true,
-    };
+    return buildFallbackPrefixSnippet();
   }
 
-  const bestStart = pickBestSingleWindow(spans, source.length, maxLen, concepts.length);
+  const bestStart = pickBestSingleWindow(
+    spans,
+    source.length,
+    effectiveBudget,
+    concepts.length,
+  );
   const snappedStart = snapWindowStart(source, bestStart);
-  const rawEnd = Math.min(source.length, snappedStart + maxLen);
+  const rawEnd = Math.min(source.length, snappedStart + effectiveBudget);
   const snappedEnd = snapWindowEnd(source, rawEnd, snappedStart);
 
   // Check true concept coverage: only genuinely matched concepts (score >= threshold, never stray single CJK bigrams)
@@ -938,14 +968,82 @@ export function buildSnippetWithMeta(params: {
     uncovered.push(idx);
   }
 
-  // Fast path: 1 window + title already covers every genuinely matched concept -> 100% byte-identical output!
-  if (uncovered.length === 0 || maxLen < 80) {
-    const prefix = snappedStart > 0 ? "..." : "";
-    const suffix = snappedEnd < source.length ? "..." : "";
-    const body = win1Slice.trim();
+  // Fast path: 1 window + title already covers every genuinely matched concept,
+  // or effectiveBudget is too tight (< 80) for a 2-segment split.
+  if (uncovered.length === 0 || effectiveBudget < 80) {
+    const wantPrefix = snappedStart > 0;
+    const wantSuffix = snappedEnd < source.length;
+    let body = win1Slice.trim();
+    if (!body) {
+      body =
+        clipCodePointPrefix(source.slice(snappedStart), effectiveBudget).trim() ||
+        clipCodePointPrefix(source, effectiveBudget).trim() ||
+        clipCodePointPrefix(source, effectiveBudget);
+    }
+    if (effectiveBudget <= 3) {
+      const clipped = clipCodePointPrefix(body, effectiveBudget);
+      return {
+        snippet: clipped.trimEnd() || clipped,
+        truncated: true,
+        sourceChars,
+      };
+    }
+    let prefix = wantPrefix ? "..." : "";
+    let suffix = wantSuffix ? "..." : "";
+    if (prefix.length + suffix.length >= effectiveBudget) {
+      // Budget too tight for both ellipsis markers plus at least 1 body char: keep trailing only if space allows.
+      prefix = "";
+      if (suffix.length >= effectiveBudget) {
+        suffix = "";
+      }
+    }
+    const maxBodyChars = Math.max(
+      1,
+      effectiveBudget - prefix.length - suffix.length,
+    );
+    if (body.length > maxBodyChars) {
+      const clampedEnd = snapWindowEnd(
+        source,
+        Math.min(source.length, snappedStart + maxBodyChars),
+        snappedStart,
+      );
+      body = source.slice(snappedStart, clampedEnd).trim();
+      if (body.length > maxBodyChars) {
+        body = clipCodePointPrefix(body, maxBodyChars).trimEnd();
+      }
+    }
+    let finalSuffix =
+      snappedStart + body.length < source.length && effectiveBudget > prefix.length + 3
+        ? "..."
+        : suffix;
+    if (prefix.length + body.length + finalSuffix.length > effectiveBudget) {
+      const allow = effectiveBudget - prefix.length - finalSuffix.length;
+      if (allow >= 1) {
+        body = clipCodePointPrefix(body, allow).trimEnd();
+      } else {
+        prefix = "";
+        finalSuffix = effectiveBudget > 3 ? "..." : "";
+        body = clipCodePointPrefix(
+          body,
+          Math.max(1, effectiveBudget - finalSuffix.length),
+        ).trimEnd();
+      }
+    }
+    if (!body) {
+      const plain = clipCodePointPrefix(
+        win1Slice.trim() || source.slice(snappedStart) || source,
+        effectiveBudget,
+      );
+      return {
+        snippet: plain.trimEnd() || plain,
+        truncated: true,
+        sourceChars,
+      };
+    }
     return {
-      snippet: `${prefix}${body}${suffix}`,
+      snippet: `${prefix}${body}${finalSuffix}`,
       truncated: true,
+      sourceChars,
     };
   }
 
@@ -1122,6 +1220,7 @@ export function buildSnippetWithMeta(params: {
   return {
     snippet: finalText,
     truncated: true,
+    sourceChars,
   };
 }
 
@@ -1148,6 +1247,26 @@ function isHighSurrogate(code: number): boolean {
 
 function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Truncates `text` strictly to `<= maxUnits` UTF-16 code units without ever
+ * splitting a surrogate pair. Returns `""` if even the first full code point
+ * exceeds `maxUnits` (e.g. a 2-unit emoji under a 1-unit budget).
+ */
+function clipCodePointPrefix(text: string, maxUnits: number): string {
+  if (maxUnits <= 0 || text.length === 0) return "";
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  if (
+    end > 0 &&
+    end < text.length &&
+    isHighSurrogate(text.charCodeAt(end - 1)) &&
+    isLowSurrogate(text.charCodeAt(end))
+  ) {
+    end -= 1;
+  }
+  return text.slice(0, end);
 }
 
 function safeStart(text: string, i: number): number {

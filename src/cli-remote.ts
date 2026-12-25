@@ -5,7 +5,10 @@ import {
   assertAllowedEverydayFlags,
   isEverydayVerb,
 } from "./cli-flags.js";
-import { formatWriteResultMarkdown } from "./format/markdown.js";
+import {
+  formatGrepMarkdown,
+  formatWriteResultMarkdown,
+} from "./format/markdown.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
 import {
   formatChangesSinceError,
@@ -51,6 +54,7 @@ import {
   type DefaultAboutHint,
   type DistillationLayer,
   type DoctorReport,
+  type GrepSort,
   type ImportBatchItemResult,
   type ImportBatchRealmProjection,
   type ImportBatchResult,
@@ -263,6 +267,36 @@ function parseSearchSortFlag(
   );
 }
 
+function parseGrepSortFlag(
+  flags: Record<string, string | boolean>,
+  multiFlags: Record<string, string[]>,
+): GrepSort | undefined {
+  const rawList = multiFlags["sort"];
+  if (rawList && rawList.length > 1) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Flag --sort cannot be repeated on "grep" (got ${rawList.length} values)`,
+      { try: 'meru-mind grep "<A|B>" --sort recent' },
+    );
+  }
+  if ("sort" in flags && typeof flags["sort"] === "boolean") {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Flag --sort requires a value ("relevance" or "recent")',
+      { try: 'meru-mind grep "<A|B>" --sort recent' },
+    );
+  }
+  const raw =
+    rawList && rawList.length === 1 ? rawList[0] : str(flags, "sort");
+  if (raw === undefined) return undefined;
+  if (raw === "relevance" || raw === "recent") return raw;
+  throw new MindError(
+    "INVALID_INPUT",
+    `Invalid --sort value "${raw}". Allowed values: relevance, recent`,
+    { try: 'meru-mind grep "<A|B>" --sort recent' },
+  );
+}
+
 /**
  * Dispatches CLI commands to a remote `meru-mind serve` instance through `RemoteMindSurface`.
  * Strictly forbids `--as-human` (remote actor identity is fixed by the server token).
@@ -292,6 +326,9 @@ export async function runRemoteCliCommand(
   let showContext: number | undefined;
   let searchSort: SearchSort | undefined;
   let searchLimit: number | undefined;
+  let grepSort: GrepSort | undefined;
+  let grepContext: number | undefined;
+  let grepLimit: number | undefined;
   let changesSinceSeq = 0;
   let changesGeneration: number | undefined;
   let changesLimit: number | undefined;
@@ -302,6 +339,7 @@ export async function runRemoteCliCommand(
       cmd === "ls" ||
       cmd === "show" ||
       cmd === "search" ||
+      cmd === "grep" ||
       cmd === "write"
     ) {
       ifRulesChangedDigests = parseIfRulesChangedFlag(flags, multiFlags);
@@ -317,6 +355,10 @@ export async function runRemoteCliCommand(
     } else if (cmd === "search") {
       searchSort = parseSearchSortFlag(flags, multiFlags);
       searchLimit = intFlag(flags, "limit", { min: 1 });
+    } else if (cmd === "grep") {
+      grepSort = parseGrepSortFlag(flags, multiFlags);
+      grepContext = intFlag(flags, "context", { min: 0, max: 2 });
+      grepLimit = intFlag(flags, "limit", { min: 1, max: 200 });
     } else if (cmd === "changes") {
       changesSinceSeq = parseChangesSinceFlag(flags, multiFlags, {
         inRef: str(flags, "in") ?? sub,
@@ -491,6 +533,48 @@ export async function runRemoteCliCommand(
           ? { ...res, includeDescendantSeabed }
           : res;
       output(res, formatSearchMarkdown(resForFormat, guidanceOpts));
+      return;
+    }
+
+    if (cmd === "grep") {
+      const pattern = positionals.slice(1).join(" ");
+      if (!pattern.trim()) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'grep requires a <pattern> argument (e.g. meru-mind grep "foo|bar")',
+          { try: 'meru-mind grep "foo|bar"' },
+        );
+      }
+      const includeDescendantSeabed = flagOptBool(
+        flags,
+        "include-descendant-seabed",
+      );
+      const grepKind =
+        multiFlags["kind"] && multiFlags["kind"].length > 0
+          ? multiFlags["kind"].join(",")
+          : str(flags, "kind");
+      const res = await surface.grep({
+        pattern,
+        in: str(flags, "in"),
+        about: str(flags, "about"),
+        kind: grepKind,
+        since: str(flags, "since"),
+        until: str(flags, "until"),
+        sort: grepSort,
+        history: bool(flags, "history"),
+        includeDescendantSeabed,
+        caseSensitive: flagOptBool(flags, "case-sensitive"),
+        literal: flagOptBool(flags, "literal"),
+        context: grepContext,
+        limit: grepLimit,
+        cursor: str(flags, "cursor"),
+      });
+      const resForFormat =
+        includeDescendantSeabed !== undefined &&
+        res.includeDescendantSeabed === undefined
+          ? { ...res, includeDescendantSeabed }
+          : res;
+      output(res, formatGrepMarkdown(resForFormat, guidanceOpts));
       return;
     }
 

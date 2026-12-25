@@ -34,6 +34,8 @@ import {
   type CatResult,
   type ChangesResult,
   type ExportMdResult,
+  type GrepMatchLine,
+  type GrepResult,
   type ImportBatchResult,
   type ImportConsistencyResult,
   type ImportDryRunResult,
@@ -2343,8 +2345,15 @@ export function formatSearchMarkdown(
     );
   }
   const scopeSuffix = scopeParts.length > 0 ? ` [${scopeParts.join(", ")}]` : "";
+  const splitSuffix =
+    typeof res.strongCount === "number" &&
+    typeof res.weakCount === "number" &&
+    res.strongCount > 0 &&
+    res.weakCount > 0
+      ? ` · ${res.strongCount} strong + ${res.weakCount} weak`
+      : "";
   const lines: string[] = [
-    `# Search "${res.query}"${scopeSuffix} (${res.items.length}/${res.totalMatched}, omitted: ${res.omittedCount})`,
+    `# Search "${res.query}"${scopeSuffix} (${res.items.length}/${res.totalMatched}${splitSuffix}, omitted: ${res.omittedCount})`,
     "",
   ];
   const diagParts: string[] = [];
@@ -2362,6 +2371,21 @@ export function formatSearchMarkdown(
     } else {
       diagParts.push("No strong or weak active matches found");
     }
+  }
+  const alreadyReportedFilteredWeak =
+    res.evidenceState === "none" &&
+    !(res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) &&
+    Boolean(res.filteredWeakCount && res.filteredWeakCount > 0);
+  if (
+    !alreadyReportedFilteredWeak &&
+    res.sort === "recent" &&
+    res.items.length > 0 &&
+    res.filteredWeakCount &&
+    res.filteredWeakCount > 0
+  ) {
+    diagParts.push(
+      `${res.filteredWeakCount} weak match(es) excluded by --sort recent`,
+    );
   }
   if (res.absentTerms && res.absentTerms.length > 0) {
     diagParts.push(
@@ -2513,6 +2537,246 @@ export function formatSearchMarkdown(
   );
   if (searchGuidanceFooter) {
     lines.push("", searchGuidanceFooter);
+  }
+  return lines.join("\n");
+}
+
+function formatGrepMatchLocation(m: GrepMatchLine): string {
+  if (m.source === "title") return "title";
+  if (m.source === "applies_when") return "applies_when";
+  if (m.source === "attachment") {
+    const idPart = m.attachmentId ?? "att";
+    const namePart = m.filename ? ` (${m.filename})` : "";
+    if (m.attachmentPart === "filename") {
+      return `att:${idPart}${namePart} filename`;
+    }
+    if (m.attachmentPart === "caption") {
+      return `att:${idPart}${namePart} caption L${m.line}`;
+    }
+    return `att:${idPart}${namePart} L${m.line}`;
+  }
+  return `L${m.line}`;
+}
+
+function buildGrepNextPageCommand(
+  res: GrepResult,
+  nextCursor: string,
+): string | null {
+  const inArg = res.inSelector ?? res.in;
+  const aboutArg = res.aboutSelector ?? res.about;
+  const dynamicArgs = [
+    inArg,
+    aboutArg,
+    res.kind,
+    res.since,
+    res.until,
+    res.pattern,
+    nextCursor,
+  ];
+  for (const arg of dynamicArgs) {
+    if (arg !== undefined && hasNonRepresentableShellChar(arg)) {
+      return null;
+    }
+  }
+  const parts: string[] = ["meru-mind", "grep"];
+  if (inArg) {
+    parts.push("--in", formatLosslessShellArg(inArg));
+  }
+  if (aboutArg) {
+    parts.push("--about", formatLosslessShellArg(aboutArg));
+  }
+  if (res.kind) {
+    parts.push("--kind", formatLosslessShellArg(res.kind));
+  }
+  if (res.since) {
+    parts.push("--since", formatLosslessShellArg(res.since));
+  }
+  if (res.until) {
+    parts.push("--until", formatLosslessShellArg(res.until));
+  }
+  if (res.sort === "recent") {
+    parts.push("--sort", "recent");
+  }
+  if (res.literal) {
+    parts.push("--literal");
+  }
+  if (res.caseSensitive) {
+    parts.push("--case-sensitive");
+  }
+  if (res.context > 0) {
+    parts.push("-C", String(res.context));
+  }
+  if (res.history) {
+    parts.push("--history");
+  }
+  if (res.includeDescendantSeabed === true) {
+    parts.push("--include-descendant-seabed");
+  } else if (res.includeDescendantSeabed === false) {
+    parts.push("--include-descendant-seabed=false");
+  }
+  if (res.limit !== undefined) {
+    parts.push("--limit", formatLosslessShellArg(String(res.limit)));
+  }
+  parts.push("--cursor", formatLosslessShellArg(nextCursor));
+  parts.push("--", formatLosslessShellArg(res.pattern));
+  return parts.join(" ");
+}
+
+export function formatGrepMarkdown(
+  res: GrepResult,
+  opts?: GuidanceFormatOptions,
+): string {
+  const scopeParts: string[] = [];
+  if (res.in) scopeParts.push(`in=\`${res.in}\``);
+  if (res.about) scopeParts.push(`about=\`${res.about}\``);
+  if (res.sort === "recent") scopeParts.push("sort=recent");
+  if (res.literal) scopeParts.push("literal");
+  if (res.caseSensitive) scopeParts.push("case-sensitive");
+  const scopeSuffix = scopeParts.length > 0 ? ` [${scopeParts.join(", ")}]` : "";
+
+  const kindEntries = Object.entries(res.countsByKind ?? {})
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const kindSummary =
+    kindEntries.length > 0
+      ? `; ${kindEntries.map(([k, c]) => `${k}=${c}`).join(", ")}`
+      : "";
+
+  const incompleteReason = res.scanComplete
+    ? null
+    : (res.scanIncompleteReason ?? "cap");
+  const totalLabel = res.scanComplete
+    ? String(res.totalMatched)
+    : `at least ${res.totalMatched}`;
+  const scanLabel = res.scanComplete
+    ? "complete"
+    : incompleteReason === "malformed_payload"
+      ? "incomplete: malformed payload JSON"
+      : incompleteReason === "cap_and_malformed_payload"
+        ? "incomplete: scan cap & malformed payload JSON"
+        : "scan cap reached";
+
+  const lines: string[] = [
+    `# Grep "${res.pattern}"${scopeSuffix} (${res.items.length}/${totalLabel}${kindSummary}, ${res.scannedEntries} scanned, ${scanLabel})`,
+    "",
+  ];
+
+  const notices: string[] = [];
+  const scopeNoticeParts: string[] = [];
+  if (res.message) {
+    scopeNoticeParts.push(res.message);
+  }
+  if (
+    res.attachmentCoverage &&
+    (!res.message || !/attachment|extracted-text-only/i.test(res.message))
+  ) {
+    scopeNoticeParts.push(
+      `Attachments: ${res.attachmentCoverage} (indexed text only; unindexed/binary attachments not scanned).`,
+    );
+  }
+  if (scopeNoticeParts.length > 0) {
+    notices.push(`> **Scope**: ${scopeNoticeParts.join(" ")}`);
+  }
+  if (res.literalMetacharNotice) {
+    notices.push(`> **Notice**: ${res.literalMetacharNotice}`);
+  }
+  if (!res.scanComplete) {
+    if (incompleteReason === "malformed_payload") {
+      notices.push(
+        "> **Notice**: Scan incomplete because one or more records had malformed stored payload JSON; inspect storage or run meru-mind admin doctor.",
+      );
+    } else if (incompleteReason === "cap_and_malformed_payload") {
+      notices.push(
+        "> **Notice**: Scan incomplete because the scan cap was reached and one or more records had malformed stored payload JSON; narrow with --in, --about, or --kind and inspect storage.",
+      );
+    } else {
+      notices.push(
+        "> **Notice**: Scan cap reached before scanning all visible entries; results and ranking may be incomplete — narrow with --in, --about, or --kind.",
+      );
+    }
+  }
+  if (notices.length > 0) {
+    lines.push(...notices, "");
+  }
+
+  if (res.items.length === 0) {
+    lines.push(
+      res.totalMatched > 0
+        ? "_(no more results at this cursor)_"
+        : !res.scanComplete
+          ? incompleteReason === "malformed_payload"
+            ? "_(no matches; scan incomplete due to malformed stored payload JSON)_"
+            : incompleteReason === "cap_and_malformed_payload"
+              ? "_(no matches; scan incomplete due to scan cap and malformed stored payload JSON)_"
+              : "_(no matches within scan cap)_"
+          : "_(no matches)_",
+    );
+  } else {
+    for (const item of res.items) {
+      const badge = formatBehaviorBadge(
+        item.behaviorClass,
+        item.kind,
+        item.extKind,
+      );
+      const archivedSuffix = item.realmArchived ? " [archived]" : "";
+      const dateLabel = formatDateLabel(item.occurredAt);
+      lines.push(
+        `- ${badge} \`${item.id}\` **${item.title}** in \`${item.realmPath}\`${archivedSuffix} (${item.status}, @ ${dateLabel}) [${item.matchedPatterns.length}/${res.patterns.length}: ${item.matchedPatterns.join(", ")}]`,
+      );
+      for (const m of item.lines) {
+        if (m.contextBefore && m.contextBefore.length > 0) {
+          const baseLine = m.line - m.contextBefore.length;
+          for (let idx = 0; idx < m.contextBefore.length; idx += 1) {
+            const ctxLineNo = baseLine + idx;
+            const prefix =
+              (m.source === "body" || m.source === "attachment") &&
+              ctxLineNo > 0
+                ? `L${ctxLineNo}: `
+                : "";
+            lines.push(`    ${prefix}${m.contextBefore[idx]!}`);
+          }
+        }
+        lines.push(`  - ${formatGrepMatchLocation(m)}: ${m.text}`);
+        if (m.contextAfter && m.contextAfter.length > 0) {
+          for (let idx = 0; idx < m.contextAfter.length; idx += 1) {
+            const ctxLineNo = m.line + 1 + idx;
+            const prefix =
+              m.source === "body" || m.source === "attachment"
+                ? `L${ctxLineNo}: `
+                : "";
+            lines.push(`    ${prefix}${m.contextAfter[idx]!}`);
+          }
+        }
+      }
+      if (item.totalMatchLines > item.lines.length) {
+        lines.push(
+          `  - _(+${item.totalMatchLines - item.lines.length} more matching line(s); inspect: \`meru-mind show ${item.id}\`)_`,
+        );
+      }
+    }
+
+    if (res.omittedCount > 0 && res.nextCursor) {
+      const nextCmd = buildGrepNextPageCommand(res, res.nextCursor);
+      if (nextCmd === null) {
+        lines.push(
+          `... and ${res.omittedCount} more (next cursor: \`${res.nextCursor}\`; CLI replay unavailable for NUL or lone-surrogate input; pass cursor via API/MCP; inspect: \`meru-mind show <id>\`)`,
+        );
+      } else {
+        lines.push(
+          `... and ${res.omittedCount} more (next page below; inspect: \`meru-mind show <id>\`)`,
+          "",
+          formatSafeMarkdownCodeFence(nextCmd, "sh"),
+        );
+      }
+    }
+  }
+
+  const grepGuidanceFooter = formatApplicableGuidanceFooter(
+    res.applicableGuidance,
+    opts,
+  );
+  if (grepGuidanceFooter) {
+    lines.push("", grepGuidanceFooter);
   }
   return lines.join("\n");
 }

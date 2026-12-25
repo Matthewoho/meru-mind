@@ -77,6 +77,7 @@ import {
   type ActorRole,
   type AuthKind,
   type DistillationLayer,
+  type GrepSort,
   type ImportBatchInput,
   type LsMode,
   type LsOnlyFilter,
@@ -2250,6 +2251,69 @@ export async function startMindServer(
                   sp.get("include_descendant_seabed"),
                 ),
                 limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
+                cursor: sp.get("cursor") ?? undefined,
+              });
+              sendJson(res, 200, out);
+              return;
+            }
+
+            if (method === "GET" && pathname === "/v1/grep") {
+              const pattern = sp.get("pattern");
+              if (!pattern) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Query parameter "pattern" is required',
+                );
+              }
+              const sortVals = sp.getAll("sort");
+              if (sortVals.length > 1) {
+                throw new MindError(
+                  "INVALID_INPUT",
+                  'Duplicate query parameter "sort"',
+                  { try: "Use a single sort parameter: relevance or recent" },
+                );
+              }
+              let sort: GrepSort | undefined;
+              if (sortVals.length === 1) {
+                const rawSort = sortVals[0]!;
+                if (rawSort !== "relevance" && rawSort !== "recent") {
+                  throw new MindError(
+                    "INVALID_INPUT",
+                    `Invalid sort parameter "${rawSort}". Allowed values: relevance, recent`,
+                    { try: "Use sort=relevance or sort=recent" },
+                  );
+                }
+                sort = rawSort;
+              }
+              const grepKindParams = sp
+                .getAll("kind")
+                .map((v) => v.trim())
+                .filter(Boolean);
+              const out = await surface.grep({
+                pattern,
+                in: sp.get("in") ?? undefined,
+                about: sp.get("about") ?? undefined,
+                kind:
+                  grepKindParams.length > 0
+                    ? grepKindParams.join(",")
+                    : undefined,
+                since: sp.get("since") ?? undefined,
+                until: sp.get("until") ?? undefined,
+                sort,
+                history: parseOptionalBool(sp.get("history")),
+                includeDescendantSeabed: parseOptionalBool(
+                  sp.get("include_descendant_seabed"),
+                ),
+                caseSensitive: parseOptionalBool(sp.get("case_sensitive")),
+                literal: parseOptionalBool(sp.get("literal")),
+                context: parseOptionalInt(sp.get("context"), "context", {
+                  min: 0,
+                  max: 2,
+                }),
+                limit: parseOptionalInt(sp.get("limit"), "limit", {
+                  min: 1,
+                  max: 200,
+                }),
                 cursor: sp.get("cursor") ?? undefined,
               });
               sendJson(res, 200, out);
@@ -4434,6 +4498,7 @@ export async function startMindServer(
             sendJson(res, 404, {
               error: "not_found",
               message: `Unknown API route: ${method} ${pathname}`,
+              details: { reason: "route_not_found" },
             });
             return;
           } finally {
@@ -4469,6 +4534,7 @@ export async function startMindServer(
         sendJson(res, 404, {
           error: "not_found",
           message: `Route not found: ${method} ${pathname}`,
+          details: { reason: "route_not_found" },
         });
       } catch (err) {
         if (effectiveContentBoundary) {

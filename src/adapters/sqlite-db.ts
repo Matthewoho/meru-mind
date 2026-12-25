@@ -41,6 +41,8 @@ import type {
   FtsRecentSearchResult,
   PendingVectorItem,
   RealmRecordCountRow,
+  RecordVisibilityMeta,
+  SeabedVisibilityMeta,
   UnifiedEntryRef,
   UnifiedFtsSearchParams,
   UnifiedFtsSearchResult,
@@ -2430,6 +2432,13 @@ function sleepSyncMs(ms: number): void {
 function isSqliteBusyError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /database is locked|SQLITE_BUSY/i.test(msg);
+}
+
+const RECORDS_WITH_MALFORMED_PAYLOAD = new WeakSet<LedgerRecord>();
+
+/** Returns true if a mapped LedgerRecord had unparseable or non-object `payload_json`. */
+export function hasMalformedRecordPayload(rec: LedgerRecord): boolean {
+  return RECORDS_WITH_MALFORMED_PAYLOAD.has(rec);
 }
 
 export class SqliteDb implements DbPort {
@@ -5789,6 +5798,95 @@ export class SqliteDb implements DbPort {
     };
   }
 
+  listSeabedIdsForScan(filter: {
+    realmIds: string[];
+    kinds?: SeabedKind[];
+    includeArchived?: boolean;
+    since?: string;
+    until?: string;
+    excludeSensitivities?: Sensitivity[];
+    entryIds?: readonly string[];
+    limit?: number;
+  }): string[] {
+    if (filter.realmIds.length === 0) {
+      return [];
+    }
+    if (filter.entryIds !== undefined && filter.entryIds.length === 0) {
+      return [];
+    }
+    const where: string[] = [
+      `realm_id IN (${placeholders(filter.realmIds.length)})`,
+      `redacted_at IS NULL`,
+      ...(filter.includeArchived ? [] : [`archived_at IS NULL`]),
+    ];
+    const params: SQLInputValue[] = [...filter.realmIds];
+
+    const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    appendSensitivityExclusion(where, params, "sensitivity", excludeSens);
+
+    if (filter.kinds && filter.kinds.length > 0) {
+      where.push(`kind IN (${placeholders(filter.kinds.length)})`);
+      params.push(...filter.kinds);
+    }
+    if (filter.entryIds !== undefined) {
+      const uniqueEntryIds = Array.from(new Set(filter.entryIds));
+      if (uniqueEntryIds.length === 0) return [];
+      if (uniqueEntryIds.length <= 400) {
+        where.push(`id IN (${placeholders(uniqueEntryIds.length)})`);
+        params.push(...uniqueEntryIds);
+      } else {
+        where.push(`id IN (SELECT value FROM json_each(?))`);
+        params.push(JSON.stringify(uniqueEntryIds));
+      }
+    }
+    appendOccurredAtRangeFilter(
+      where,
+      params,
+      "occurred_at",
+      filter.since,
+      filter.until,
+    );
+
+    const whereSql = where.join(" AND ");
+    const hasLimit =
+      typeof filter.limit === "number" &&
+      Number.isInteger(filter.limit) &&
+      filter.limit > 0;
+    const limitSql = hasLimit ? " LIMIT ?" : "";
+    if (hasLimit) params.push(filter.limit!);
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM seabed_entries WHERE ${whereSql} ORDER BY (meru_iso_ms(occurred_at) IS NULL) ASC, meru_iso_ms(occurred_at) DESC, (meru_iso_ms(created_at) IS NULL) ASC, meru_iso_ms(created_at) DESC, created_at DESC, id ASC${limitSql}`,
+      )
+      .all(...params) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
+  getSeabedVisibilityMetaByIds(ids: string[]): SeabedVisibilityMeta[] {
+    if (ids.length === 0) return [];
+    const unique = Array.from(new Set(ids));
+    const out: SeabedVisibilityMeta[] = [];
+    const CHUNK = 400;
+    for (let i = 0; i < unique.length; i += CHUNK) {
+      const slice = unique.slice(i, i + CHUNK);
+      const rows = this.db
+        .prepare(
+          `SELECT id, org_id, realm_id, sensitivity, redacted_at FROM seabed_entries WHERE id IN (${placeholders(slice.length)})`,
+        )
+        .all(...slice) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        out.push({
+          id: String(r.id),
+          orgId: String(r.org_id),
+          realmId: String(r.realm_id),
+          sensitivity: (r.sensitivity as Sensitivity | null) ?? "internal",
+          redactedAt: r.redacted_at ? String(r.redacted_at) : null,
+        });
+      }
+    }
+    return out;
+  }
+
   listAllSeabedEntries(): SeabedEntry[] {
     const rows = this.db
       .prepare(`SELECT * FROM seabed_entries ORDER BY created_at ASC, rowid ASC`)
@@ -6661,6 +6759,188 @@ export class SqliteDb implements DbPort {
       items: rows.map((r) => this.mapRecord(r)),
       total: Number(totalRow.c),
     };
+  }
+
+  listRecordIdsForScan(filter: {
+    realmIds: string[];
+    kinds?: RecordKind[];
+    includeSuperseded?: boolean;
+    since?: string;
+    until?: string;
+    excludeSensitivities?: Sensitivity[];
+    entryIds?: readonly string[];
+    limit?: number;
+  }): string[] {
+    if (filter.realmIds.length === 0) {
+      return [];
+    }
+    if (filter.entryIds !== undefined && filter.entryIds.length === 0) {
+      return [];
+    }
+    const where: string[] = [
+      `realm_id IN (${placeholders(filter.realmIds.length)})`,
+      `redacted_at IS NULL`,
+      filter.includeSuperseded ? `status != 'retracted'` : `status = 'active'`,
+    ];
+    const params: SQLInputValue[] = [...filter.realmIds];
+
+    const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    appendSensitivityExclusion(where, params, "sensitivity", excludeSens);
+
+    if (filter.kinds && filter.kinds.length > 0) {
+      where.push(`kind IN (${placeholders(filter.kinds.length)})`);
+      params.push(...filter.kinds);
+    }
+    if (filter.entryIds !== undefined) {
+      const uniqueEntryIds = Array.from(new Set(filter.entryIds));
+      if (uniqueEntryIds.length === 0) return [];
+      if (uniqueEntryIds.length <= 400) {
+        where.push(`id IN (${placeholders(uniqueEntryIds.length)})`);
+        params.push(...uniqueEntryIds);
+      } else {
+        where.push(`id IN (SELECT value FROM json_each(?))`);
+        params.push(JSON.stringify(uniqueEntryIds));
+      }
+    }
+    appendOccurredAtRangeFilter(
+      where,
+      params,
+      "occurred_at",
+      filter.since,
+      filter.until,
+    );
+
+    const whereSql = where.join(" AND ");
+    const hasLimit =
+      typeof filter.limit === "number" &&
+      Number.isInteger(filter.limit) &&
+      filter.limit > 0;
+    const limitSql = hasLimit ? " LIMIT ?" : "";
+    if (hasLimit) params.push(filter.limit!);
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM records WHERE ${whereSql} ORDER BY (meru_iso_ms(occurred_at) IS NULL) ASC, meru_iso_ms(occurred_at) DESC, (meru_iso_ms(created_at) IS NULL) ASC, meru_iso_ms(created_at) DESC, created_at DESC, id ASC${limitSql}`,
+      )
+      .all(...params) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
+  getRecordVisibilityMetaByIds(ids: string[]): RecordVisibilityMeta[] {
+    if (ids.length === 0) return [];
+    const unique = Array.from(new Set(ids));
+    const out: RecordVisibilityMeta[] = [];
+    const CHUNK = 400;
+    for (let i = 0; i < unique.length; i += CHUNK) {
+      const slice = unique.slice(i, i + CHUNK);
+      const rows = this.db
+        .prepare(
+          `SELECT id, org_id, realm_id, kind, status, sensitivity, redacted_at, thing_id, external_ref FROM records WHERE id IN (${placeholders(slice.length)})`,
+        )
+        .all(...slice) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        out.push({
+          id: String(r.id),
+          orgId: String(r.org_id),
+          realmId: String(r.realm_id),
+          kind: r.kind as RecordKind,
+          status: r.status as LedgerRecord["status"],
+          sensitivity: (r.sensitivity as Sensitivity | null) ?? "internal",
+          redactedAt: r.redacted_at ? String(r.redacted_at) : null,
+          thingId: r.thing_id ? String(r.thing_id) : null,
+          externalRef: r.external_ref ? String(r.external_ref) : null,
+        });
+      }
+    }
+    return out;
+  }
+
+  listRecordVisibilityMetaByExternalRef(
+    orgId: string,
+    externalRef: string,
+    realmIds?: string[],
+    excludeSensitivities: Sensitivity[] = ["secret"],
+    options?: { includeSuperseded?: boolean },
+  ): RecordVisibilityMeta[] {
+    if (realmIds && realmIds.length === 0) return [];
+    const where: string[] = [
+      `org_id = ?`,
+      `external_ref = ?`,
+      options?.includeSuperseded
+        ? `status IN ('active', 'superseded', 'retired')`
+        : `status = 'active'`,
+      `redacted_at IS NULL`,
+    ];
+    const params: SQLInputValue[] = [orgId, externalRef];
+    if (realmIds && realmIds.length > 0) {
+      where.push(`realm_id IN (${placeholders(realmIds.length)})`);
+      params.push(...realmIds);
+    }
+    appendSensitivityExclusion(where, params, "sensitivity", excludeSensitivities);
+    const rows = this.db
+      .prepare(
+        `SELECT id, org_id, realm_id, kind, status, sensitivity, redacted_at, thing_id, external_ref FROM records WHERE ${where.join(" AND ")} ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      orgId: String(r.org_id),
+      realmId: String(r.realm_id),
+      kind: r.kind as RecordKind,
+      status: r.status as LedgerRecord["status"],
+      sensitivity: (r.sensitivity as Sensitivity | null) ?? "internal",
+      redactedAt: r.redacted_at ? String(r.redacted_at) : null,
+      thingId: r.thing_id ? String(r.thing_id) : null,
+      externalRef: r.external_ref ? String(r.external_ref) : null,
+    }));
+  }
+
+  listRecordVisibilityMetaByThingIds(filter: {
+    orgId: string;
+    realmIds: string[];
+    thingIds: string[];
+    includeSuperseded?: boolean;
+    excludeSensitivities?: Sensitivity[];
+  }): RecordVisibilityMeta[] {
+    if (filter.realmIds.length === 0 || filter.thingIds.length === 0) return [];
+    const uniqueThingIds = Array.from(new Set(filter.thingIds));
+    const excludeSens = filter.excludeSensitivities ?? ["secret"];
+    const out: RecordVisibilityMeta[] = [];
+    const CHUNK = 400;
+    for (let i = 0; i < uniqueThingIds.length; i += CHUNK) {
+      const slice = uniqueThingIds.slice(i, i + CHUNK);
+      const where: string[] = [
+        `org_id = ?`,
+        `realm_id IN (${placeholders(filter.realmIds.length)})`,
+        `thing_id IN (${placeholders(slice.length)})`,
+        `redacted_at IS NULL`,
+        filter.includeSuperseded ? `status != 'retracted'` : `status = 'active'`,
+      ];
+      const params: SQLInputValue[] = [
+        filter.orgId,
+        ...filter.realmIds,
+        ...slice,
+      ];
+      appendSensitivityExclusion(where, params, "sensitivity", excludeSens);
+      const rows = this.db
+        .prepare(
+          `SELECT id, org_id, realm_id, kind, status, sensitivity, redacted_at, thing_id, external_ref FROM records WHERE ${where.join(" AND ")}`,
+        )
+        .all(...params) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        out.push({
+          id: String(r.id),
+          orgId: String(r.org_id),
+          realmId: String(r.realm_id),
+          kind: r.kind as RecordKind,
+          status: r.status as LedgerRecord["status"],
+          sensitivity: (r.sensitivity as Sensitivity | null) ?? "internal",
+          redactedAt: r.redacted_at ? String(r.redacted_at) : null,
+          thingId: r.thing_id ? String(r.thing_id) : null,
+          externalRef: r.external_ref ? String(r.external_ref) : null,
+        });
+      }
+    }
+    return out;
   }
 
   listRecordsWindow(params: {
@@ -8370,14 +8650,20 @@ export class SqliteDb implements DbPort {
     }
 
     let payload: Record<string, unknown> = {};
-    if (row.payload_json) {
+    let malformedPayload = false;
+    if (typeof row.payload_json !== "string" || row.payload_json.trim().length === 0) {
+      malformedPayload = true;
+    } else {
       try {
-        const parsed = JSON.parse(String(row.payload_json)) as unknown;
+        const parsed = JSON.parse(row.payload_json) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           payload = parsed as Record<string, unknown>;
+        } else {
+          malformedPayload = true;
         }
       } catch {
         payload = {};
+        malformedPayload = true;
       }
     }
     let refs: string[] = [];
@@ -8392,7 +8678,7 @@ export class SqliteDb implements DbPort {
       }
     }
 
-    return {
+    const mapped: LedgerRecord = {
       id: String(row.id),
       orgId: String(row.org_id ?? ""),
       realmId: String(row.realm_id),
@@ -8435,6 +8721,10 @@ export class SqliteDb implements DbPort {
       redactedReason: row.redacted_reason ? String(row.redacted_reason) : null,
       createdAt: String(row.created_at),
     };
+    if (malformedPayload) {
+      RECORDS_WITH_MALFORMED_PAYLOAD.add(mapped);
+    }
+    return mapped;
   }
 
   // ---- Objects, Entry-Object Links & Resource Tags (Migration v3) ----

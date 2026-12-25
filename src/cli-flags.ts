@@ -6,6 +6,7 @@ export type EverydayVerb =
   | "ls"
   | "show"
   | "search"
+  | "grep"
   | "changes"
   | "write";
 
@@ -17,6 +18,7 @@ export const EVERYDAY_VERBS: readonly EverydayVerb[] = [
   "ls",
   "show",
   "search",
+  "grep",
   "changes",
   "write",
 ];
@@ -121,6 +123,24 @@ export const EVERYDAY_VERB_FLAGS: Readonly<
       "limit",
       "cursor",
       "sort",
+      "if-rules-changed",
+    ],
+  },
+  grep: {
+    common: [
+      "in",
+      "about",
+      "kind",
+      "since",
+      "until",
+      "sort",
+      "history",
+      "include-descendant-seabed",
+      "case-sensitive",
+      "literal",
+      "context",
+      "limit",
+      "cursor",
       "if-rules-changed",
     ],
   },

@@ -1,5 +1,9 @@
 import { getAncestorIds, resolveAccess } from "../policy.js";
-import type { DbPort } from "../ports.js";
+import type {
+  DbPort,
+  RecordVisibilityMeta,
+  SeabedVisibilityMeta,
+} from "../ports.js";
 import {
   isRuleAsset,
   type AccessScope,
@@ -195,12 +199,16 @@ export function sanitizeRealmsForScope(
 }
 
 export interface VisibilityHelpers {
-  canSeeRecord(rec: LedgerRecord): boolean;
-  canSeeSeabed(sea: SeabedEntry): boolean;
+  canSeeRecord(
+    rec: Pick<LedgerRecord, "realmId" | "sensitivity" | "kind">,
+  ): boolean;
+  canSeeSeabed(sea: Pick<SeabedEntry, "realmId" | "sensitivity">): boolean;
   canSeeDistillation(dist: Distillation): boolean;
   canSeeDriveRealm(realmId: string): boolean;
   isRefVisible(ref: string): boolean;
   preloadRefs(refs: string[]): void;
+  /** Lightweight metadata-only ref preloader for `sanitizeRecord`/`sanitizeSeabed` (zero payload/text hydration). */
+  preloadRefVisibilityMeta(refs: string[]): void;
   sanitizeRealm(realm: Realm): Realm;
   sanitizeRealms(realms: Realm[]): Realm[];
   getSanitizedRealmPath(realmId: string): string;
@@ -285,9 +293,11 @@ export function createVisibilityHelpers(params: {
     return key;
   };
 
-  // Per-call caches populated by preloadRefs() to keep ref sanitization strictly O(1) SQL queries
+  // Per-call caches populated by preloadRefs() (full rows) and preloadRefVisibilityMeta() (metadata-only)
   const recordCache = new Map<string, LedgerRecord | null>();
   const seabedCache = new Map<string, SeabedEntry | null>();
+  const recordVisCache = new Map<string, RecordVisibilityMeta | null>();
+  const seabedVisCache = new Map<string, SeabedVisibilityMeta | null>();
   const distCache = new Map<string, Distillation | null>();
 
   const getCachedRecord = (rawId: string): LedgerRecord | null => {
@@ -308,6 +318,56 @@ export function createVisibilityHelpers(params: {
     return sea;
   };
 
+  const getCachedRecordVisMeta = (rawId: string): RecordVisibilityMeta | null => {
+    const id = normalizeRefValue(rawId);
+    if (!id) return null;
+    if (recordVisCache.has(id)) return recordVisCache.get(id)!;
+    if (recordCache.has(id)) {
+      const full = recordCache.get(id)!;
+      const meta: RecordVisibilityMeta | null = full
+        ? {
+            id: full.id,
+            orgId: full.orgId,
+            realmId: full.realmId,
+            kind: full.kind,
+            status: full.status,
+            sensitivity: full.sensitivity,
+            redactedAt: full.redactedAt,
+            thingId: full.thingId,
+            externalRef: full.externalRef,
+          }
+        : null;
+      recordVisCache.set(id, meta);
+      return meta;
+    }
+    const meta = db.getRecordVisibilityMetaByIds([id])[0] ?? null;
+    recordVisCache.set(id, meta);
+    return meta;
+  };
+
+  const getCachedSeabedVisMeta = (rawId: string): SeabedVisibilityMeta | null => {
+    const id = normalizeRefValue(rawId);
+    if (!id) return null;
+    if (seabedVisCache.has(id)) return seabedVisCache.get(id)!;
+    if (seabedCache.has(id)) {
+      const full = seabedCache.get(id)!;
+      const meta: SeabedVisibilityMeta | null = full
+        ? {
+            id: full.id,
+            orgId: full.orgId,
+            realmId: full.realmId,
+            sensitivity: full.sensitivity,
+            redactedAt: full.redactedAt,
+          }
+        : null;
+      seabedVisCache.set(id, meta);
+      return meta;
+    }
+    const meta = db.getSeabedVisibilityMetaByIds([id])[0] ?? null;
+    seabedVisCache.set(id, meta);
+    return meta;
+  };
+
   const getCachedDistillation = (rawId: string): Distillation | null => {
     const id = normalizeRefValue(rawId);
     if (!id) return null;
@@ -315,6 +375,66 @@ export function createVisibilityHelpers(params: {
     const dist = db.getDistillation(id);
     distCache.set(id, dist);
     return dist;
+  };
+
+  const preloadRefVisibilityMeta = (refs: string[]): void => {
+    const toCheck: string[] = [];
+    for (const rawRef of refs) {
+      if (!rawRef) continue;
+      const ref = normalizeRefValue(rawRef);
+      if (!ref || parseDriveSourceRef(ref) || realmIdSet.has(ref)) continue;
+      if (
+        !recordVisCache.has(ref) &&
+        !recordCache.has(ref) &&
+        !seabedVisCache.has(ref) &&
+        !seabedCache.has(ref) &&
+        !distCache.has(ref)
+      ) {
+        toCheck.push(ref);
+      }
+    }
+    const unique = Array.from(new Set(toCheck));
+    if (unique.length === 0) return;
+
+    const recs = db.getRecordVisibilityMetaByIds(unique);
+    const foundRecIds = new Set<string>();
+    for (const r of recs) {
+      recordVisCache.set(r.id, r);
+      foundRecIds.add(r.id);
+    }
+
+    const remainingForSea = unique.filter((id) => !foundRecIds.has(id));
+    for (const id of remainingForSea) {
+      recordVisCache.set(id, null);
+    }
+    if (remainingForSea.length === 0) return;
+
+    const seas = db.getSeabedVisibilityMetaByIds(remainingForSea);
+    const foundSeaIds = new Set<string>();
+    for (const s of seas) {
+      seabedVisCache.set(s.id, s);
+      foundSeaIds.add(s.id);
+    }
+
+    const remainingForDist = remainingForSea.filter(
+      (id) => !foundSeaIds.has(id),
+    );
+    for (const id of remainingForDist) {
+      seabedVisCache.set(id, null);
+    }
+    if (remainingForDist.length === 0) return;
+
+    const dists = db.getDistillationsByIds(remainingForDist);
+    const foundDistIds = new Set<string>();
+    for (const d of dists) {
+      distCache.set(d.id, d);
+      foundDistIds.add(d.id);
+    }
+    for (const id of remainingForDist) {
+      if (!foundDistIds.has(id)) {
+        distCache.set(id, null);
+      }
+    }
   };
 
   const preloadRefs = (refs: string[]): void => {
@@ -375,7 +495,9 @@ export function createVisibilityHelpers(params: {
     }
   };
 
-  const canSeeRecord = (rec: LedgerRecord): boolean => {
+  const canSeeRecord = (
+    rec: Pick<LedgerRecord, "realmId" | "sensitivity" | "kind">,
+  ): boolean => {
     if (explicitExcludedSet && explicitExcludedSet.has(rec.sensitivity)) {
       return false;
     }
@@ -392,7 +514,9 @@ export function createVisibilityHelpers(params: {
     return access !== "none";
   };
 
-  const canSeeSeabed = (sea: SeabedEntry): boolean => {
+  const canSeeSeabed = (
+    sea: Pick<SeabedEntry, "realmId" | "sensitivity">,
+  ): boolean => {
     if (explicitExcludedSet && explicitExcludedSet.has(sea.sensitivity)) {
       return false;
     }
@@ -417,7 +541,7 @@ export function createVisibilityHelpers(params: {
   const isStrictCardSourceVisible = (rawSid: string): boolean => {
     const sid = normalizeRefValue(rawSid);
     if (!sid) return false;
-    const rec = getCachedRecord(sid);
+    const rec = getCachedRecordVisMeta(sid);
     if (rec) {
       if (
         rec.orgId !== scope.orgId ||
@@ -429,7 +553,7 @@ export function createVisibilityHelpers(params: {
       }
       return canSeeRecord(rec);
     }
-    const sea = getCachedSeabed(sid);
+    const sea = getCachedSeabedVisMeta(sid);
     if (sea) {
       if (
         sea.orgId !== scope.orgId ||
@@ -468,7 +592,7 @@ export function createVisibilityHelpers(params: {
         return false;
       }
       if (dist.sourceIds.length > 0) {
-        preloadRefs(dist.sourceIds);
+        preloadRefVisibilityMeta(dist.sourceIds);
         for (const sid of dist.sourceIds) {
           if (!isStrictCardSourceVisible(sid)) {
             return false;
@@ -478,13 +602,13 @@ export function createVisibilityHelpers(params: {
     } else if (explicitExcludedSet && explicitExcludedSet.size > 0) {
       const distRefs = collectDistillationRefsForPreload([dist]);
       if (distRefs.length > 0) {
-        preloadRefs(distRefs);
+        preloadRefVisibilityMeta(distRefs);
         for (const sid of distRefs) {
-          const rec = getCachedRecord(sid);
+          const rec = getCachedRecordVisMeta(sid);
           if (rec && explicitExcludedSet.has(rec.sensitivity)) {
             return false;
           }
-          const sea = rec ? null : getCachedSeabed(sid);
+          const sea = rec ? null : getCachedSeabedVisMeta(sid);
           if (sea && explicitExcludedSet.has(sea.sensitivity)) {
             return false;
           }
@@ -516,12 +640,12 @@ export function createVisibilityHelpers(params: {
     if (driveRef) {
       return canSeeDriveRealm(driveRef.realmId);
     }
-    const rec = getCachedRecord(ref);
+    const rec = getCachedRecordVisMeta(ref);
     if (rec) {
       if (refExcludedSet.has(rec.sensitivity)) return false;
       return canSeeRecord(rec);
     }
-    const sea = getCachedSeabed(ref);
+    const sea = getCachedSeabedVisMeta(ref);
     if (sea) {
       if (refExcludedSet.has(sea.sensitivity)) return false;
       return canSeeSeabed(sea);
@@ -581,7 +705,7 @@ export function createVisibilityHelpers(params: {
       }
     }
     if (evidenceIds.length > 0) {
-      preloadRefs(evidenceIds);
+      preloadRefVisibilityMeta(evidenceIds);
     }
     const fullReadableLedger = new Set(scope.readableLedgerIds);
     return objects.map((o) => {
@@ -1132,6 +1256,7 @@ export function createVisibilityHelpers(params: {
     canSeeDriveRealm,
     isRefVisible,
     preloadRefs,
+    preloadRefVisibilityMeta,
     sanitizeRealm,
     sanitizeRealms,
     getSanitizedRealmPath,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MindError } from "../types.js";
 
 export const MCP_TOOL_DESCRIPTIONS = {
   mind_whoami:
@@ -10,7 +11,7 @@ export const MCP_TOOL_DESCRIPTIONS = {
   mind_show:
     "[read] Inspect any ref: /realm (brief), kind:name (object brief + optional with), rec_/sea_/att_ (bounded window), or file:/realm/path.",
   mind_search:
-    "[read] Search visible memory (FTS5 + vector). Optional in (/realm) narrows scope; about (kind:name) filters by object; sort (relevance|recent).",
+    "[read] Search visible memory (FTS5) or exact literal/OR grep (mode=grep, A|B). Optional in (/realm), about (kind:name), sort (relevance|recent), context (0-2 for grep).",
   mind_changes:
     "[read] Read incremental visible change log after since (integer seq, not ISO; time filters: mind_ls/mind_search since). Optional in (/realm) or about (kind:name) filters in SQL.",
   mind_write:
@@ -40,6 +41,53 @@ export const MIND_SEARCH_SORT_SCHEMA = z
   .describe(
     "Ranking mode: relevance (default) or recent (newest verified lexical matches, skips vector).",
   );
+
+export const MIND_SEARCH_MODE_SCHEMA = z.enum(["search", "grep"]).optional();
+export const MIND_SEARCH_CONTEXT_SCHEMA = z
+  .number()
+  .int()
+  .min(0)
+  .max(2)
+  .optional();
+export const MIND_SEARCH_CASE_SENSITIVE_SCHEMA = z.boolean().optional();
+export const MIND_SEARCH_LITERAL_SCHEMA = z.boolean().optional();
+
+export const MIND_SEARCH_INPUT_SHAPE = {
+  query: z.string(),
+  mode: MIND_SEARCH_MODE_SCHEMA,
+  in: z.string().optional(),
+  about: z.string().optional(),
+  kind: z.string().optional(),
+  since: z.string().optional(),
+  until: z.string().optional(),
+  sort: MIND_SEARCH_SORT_SCHEMA,
+  history: z.boolean().optional(),
+  include_descendant_seabed: z.boolean().optional(),
+  context: MIND_SEARCH_CONTEXT_SCHEMA,
+  case_sensitive: MIND_SEARCH_CASE_SENSITIVE_SCHEMA,
+  literal: MIND_SEARCH_LITERAL_SCHEMA,
+  limit: z.number().int().positive().max(200).optional(),
+  cursor: z.string().optional(),
+};
+
+export function assertValidMindSearchArgs(args: {
+  mode?: "search" | "grep";
+  context?: number;
+  case_sensitive?: boolean;
+  literal?: boolean;
+}): void {
+  if (
+    args.mode !== "grep" &&
+    (args.context !== undefined ||
+      args.case_sensitive !== undefined ||
+      args.literal !== undefined)
+  ) {
+    throw new MindError(
+      "INVALID_INPUT",
+      'Parameters context, case_sensitive, and literal require mode="grep"',
+    );
+  }
+}
 
 export function createMindWriteInputSchema() {
   return z

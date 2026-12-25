@@ -26,6 +26,7 @@ import type {
   SurfaceCreateTokenInput,
   SurfaceCreateTokenResult,
   SurfaceDeleteObjectInput,
+  SurfaceGrepParams,
   SurfaceLinkObjectInput,
   SurfaceLsParams,
   SurfaceMountRealmInput,
@@ -58,6 +59,7 @@ import {
   type ChangesResult,
   type CreateObjectResult,
   type Distillation,
+  type GrepResult,
   type ImportBatchInput,
   type ImportBatchResult,
   type LedgerRecord,
@@ -114,6 +116,18 @@ function isErrorLikePayload(value: unknown): boolean {
     isPlainObject(value) &&
     typeof value.error === "string" &&
     typeof value.message === "string"
+  );
+}
+
+const BARE_HTTP_404_ERRORS = new WeakSet<MindError>();
+
+function isUnsupportedGrepEndpointNotFound(err: MindError): boolean {
+  if (err.code !== "NOT_FOUND") return false;
+  if (BARE_HTTP_404_ERRORS.has(err)) return true;
+  if (err.details?.reason === "route_not_found") return true;
+  const msg = err.message.trim();
+  return (
+    msg.startsWith("Unknown API route:") || msg.startsWith("Route not found:")
   );
 }
 
@@ -430,6 +444,7 @@ export class RemoteMindSurface implements MindSurface {
           },
         );
       }
+      const structuredError = parsedIsJson && isErrorLikePayload(parsed);
       const engineCode =
         (errObj.error ? WIRE_TO_ENGINE_CODE[errObj.error] : undefined) ??
         (res.status === 401 || res.status === 403
@@ -439,7 +454,7 @@ export class RemoteMindSurface implements MindSurface {
             : res.status === 409
               ? "CONFLICT"
               : "INVALID_INPUT");
-      throw new MindError(
+      const mindErr = new MindError(
         engineCode,
         typeof errObj.message === "string" && errObj.message.length > 0
           ? errObj.message
@@ -454,6 +469,10 @@ export class RemoteMindSurface implements MindSurface {
           ...(errObj.try ? { try: errObj.try } : {}),
         },
       );
+      if (res.status === 404 && !structuredError) {
+        BARE_HTTP_404_ERRORS.add(mindErr);
+      }
+      throw mindErr;
     }
 
     if (!parsedIsJson || parsed === null || typeof parsed !== "object") {
@@ -585,6 +604,51 @@ export class RemoteMindSurface implements MindSurface {
       );
     }
     return res;
+  }
+
+  async grep(params: SurfaceGrepParams): Promise<GrepResult> {
+    if (
+      params.sort !== undefined &&
+      params.sort !== "relevance" &&
+      params.sort !== "recent"
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid --sort value "${String(params.sort)}". Allowed values: relevance, recent`,
+        { try: 'meru-mind grep "<A|B>" --sort recent' },
+      );
+    }
+    try {
+      return await this.request<GrepResult>("GET", "/v1/grep", {
+        query: {
+          pattern: params.pattern,
+          in: params.in,
+          about: params.about,
+          kind: params.kind,
+          since: params.since,
+          until: params.until,
+          sort: params.sort,
+          history: params.history,
+          include_descendant_seabed: params.includeDescendantSeabed,
+          case_sensitive: params.caseSensitive,
+          literal: params.literal,
+          context: params.context,
+          limit: params.limit,
+          cursor: params.cursor,
+        },
+        validate: (v) =>
+          isPlainObject(v) && v.mode === "grep" && Array.isArray(v.items),
+      });
+    } catch (err) {
+      if (err instanceof MindError && isUnsupportedGrepEndpointNotFound(err)) {
+        throw new MindError(
+          "INVALID_INPUT",
+          'Remote server does not support grep (GET /v1/grep returned 404). Upgrade the remote meru-mind server or use "meru-mind search".',
+          { try: 'meru-mind search "<words>"' },
+        );
+      }
+      throw err;
+    }
   }
 
   async changes(params?: SurfaceChangesParams): Promise<ChangesResult> {

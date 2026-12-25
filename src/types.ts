@@ -1744,6 +1744,72 @@ export interface SearchResult extends RecallResult {
   applicableGuidance?: ApplicableGuidance;
 }
 
+export type GrepSort = "relevance" | "recent";
+
+export interface GrepMatchLine {
+  source: "title" | "body" | "applies_when" | "attachment";
+  attachmentId?: string;
+  filename?: string;
+  attachmentPart?: "filename" | "caption" | "body";
+  line: number;
+  text: string;
+  contextBefore?: string[];
+  contextAfter?: string[];
+  matchedPatterns: string[];
+}
+
+export interface GrepItem {
+  id: string;
+  behaviorClass: BehaviorClass;
+  sourceType: "record" | "seabed";
+  kind: string;
+  extKind?: string | null;
+  guidanceKind?: RuleGuidanceKind;
+  realmId: string;
+  realmPath: string;
+  realmArchived?: boolean;
+  status: RecallItemStatus;
+  title: string;
+  authorId: string;
+  createdAt: string;
+  occurredAt: string | null;
+  matchedPatterns: string[];
+  totalMatchLines: number;
+  lines: GrepMatchLine[];
+}
+
+export interface GrepResult {
+  mode: "grep";
+  pattern: string;
+  patterns: string[];
+  literal: boolean;
+  caseSensitive: boolean;
+  sort: GrepSort;
+  in?: string;
+  inSelector?: string;
+  about?: string;
+  aboutSelector?: string;
+  kind?: string;
+  history?: boolean;
+  includeDescendantSeabed?: boolean;
+  since?: string;
+  until?: string;
+  context: number;
+  limit: number;
+  items: GrepItem[];
+  totalMatched: number;
+  omittedCount: number;
+  countsByKind?: Record<string, number>;
+  scannedEntries: number;
+  scanComplete: boolean;
+  scanIncompleteReason?: "cap" | "malformed_payload" | "cap_and_malformed_payload";
+  attachmentCoverage: "extracted-text-only";
+  literalMetacharNotice?: string;
+  nextCursor: string | null;
+  applicableGuidance?: ApplicableGuidance;
+  message: string;
+}
+
 export type CatResult =
   | {
       kind: "record";

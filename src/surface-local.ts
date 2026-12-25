@@ -107,6 +107,7 @@ import type {
   SurfaceCreateTokenInput,
   SurfaceCreateTokenResult,
   SurfaceDeleteObjectInput,
+  SurfaceGrepParams,
   SurfaceLinkObjectInput,
   SurfaceLsParams,
   SurfaceMountRealmInput,
@@ -142,6 +143,7 @@ import {
   type CreateObjectResult,
   type Distillation,
   type EntryGovernanceActions,
+  type GrepResult,
   type ImportBatchInput,
   type ImportBatchResult,
   type LedgerRecord,
@@ -858,28 +860,129 @@ export class LocalMindSurface implements MindSurface {
     return Object.keys(actions).length > 0 ? actions : undefined;
   }
 
+  private isSameAccessScope(a: AccessScope, b: AccessScope): boolean {
+    if (a.orgId !== b.orgId || a.policy !== b.policy) return false;
+    if (
+      a.readableLedgerIds.length !== b.readableLedgerIds.length ||
+      a.readableSeabedIds.length !== b.readableSeabedIds.length ||
+      a.readableDriveIds.length !== b.readableDriveIds.length
+    ) {
+      return false;
+    }
+    const ledgerSet = new Set(a.readableLedgerIds);
+    for (const id of b.readableLedgerIds) {
+      if (!ledgerSet.has(id)) return false;
+    }
+    const seabedSet = new Set(a.readableSeabedIds);
+    for (const id of b.readableSeabedIds) {
+      if (!seabedSet.has(id)) return false;
+    }
+    const driveSet = new Set(a.readableDriveIds);
+    for (const id of b.readableDriveIds) {
+      if (!driveSet.has(id)) return false;
+    }
+    return true;
+  }
+
   async search(params: SurfaceSearchParams): Promise<SearchResult> {
     const effectiveIncludeDescendantSeabed =
       params.includeDescendantSeabed ?? true;
-    const ctx = this.resolveScopeContext(effectiveIncludeDescendantSeabed);
-    const res = await this.engine.sea.search({
-      actor: this.principal.actor,
-      viewerRealmId: this.principal.boundRealmId,
-      query: params.query,
-      in: params.in,
-      about: params.about,
-      kind: params.kind,
-      since: params.since,
-      until: params.until,
-      sort: params.sort,
-      history: params.history,
-      includeDescendantSeabed: params.includeDescendantSeabed,
-      limit: params.limit,
-      cursor: params.cursor,
-      scopeCeiling: ctx.scope,
-    });
-    this.updateLastReadSeq(ctx.scope);
-    return res;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const ctx = this.resolveScopeContext(effectiveIncludeDescendantSeabed);
+      const res = await this.engine.sea.search({
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        query: params.query,
+        in: params.in,
+        about: params.about,
+        kind: params.kind,
+        since: params.since,
+        until: params.until,
+        sort: params.sort,
+        history: params.history,
+        includeDescendantSeabed: params.includeDescendantSeabed,
+        limit: params.limit,
+        cursor: params.cursor,
+        scopeCeiling: ctx.scope,
+      });
+      // Revalidate principal & live read scope after async embedding/search work
+      // (prevents returning data projected under a revoked token or narrowed scope).
+      this.assertActivePrincipal();
+      const afterCtx = this.resolveScopeContext(
+        effectiveIncludeDescendantSeabed,
+      );
+      if (this.isSameAccessScope(ctx.scope, afterCtx.scope)) {
+        this.updateLastReadSeq(afterCtx.scope);
+        return res;
+      }
+      if (params.cursor) {
+        throw new MindError(
+          "CONFLICT",
+          `Cursor "${params.cursor}" is stale because the underlying index or visibility changed`,
+          {
+            reason: "cursor_stale",
+            try: "Restart from page 1 without --cursor",
+          },
+        );
+      }
+    }
+    throw new MindError(
+      "CONFLICT",
+      "Search visibility scope changed concurrently during read; please retry",
+      { reason: "cursor_stale" },
+    );
+  }
+
+  async grep(params: SurfaceGrepParams): Promise<GrepResult> {
+    const effectiveIncludeDescendantSeabed =
+      params.includeDescendantSeabed ?? true;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const ctx = this.resolveScopeContext(effectiveIncludeDescendantSeabed);
+      const res = await this.engine.sea.grep({
+        actor: this.principal.actor,
+        viewerRealmId: this.principal.boundRealmId,
+        pattern: params.pattern,
+        in: params.in,
+        about: params.about,
+        kind: params.kind,
+        since: params.since,
+        until: params.until,
+        sort: params.sort,
+        history: params.history,
+        includeDescendantSeabed: params.includeDescendantSeabed,
+        caseSensitive: params.caseSensitive,
+        literal: params.literal,
+        context: params.context,
+        limit: params.limit,
+        cursor: params.cursor,
+        scopeCeiling: ctx.scope,
+      });
+      // Revalidate principal & live read scope after async yields (prevents returning data
+      // projected under a revoked token or narrowed scope).
+      this.assertActivePrincipal();
+      const afterCtx = this.resolveScopeContext(
+        effectiveIncludeDescendantSeabed,
+      );
+      if (this.isSameAccessScope(ctx.scope, afterCtx.scope)) {
+        this.updateLastReadSeq(afterCtx.scope);
+        return res;
+      }
+      if (params.cursor) {
+        throw new MindError(
+          "CONFLICT",
+          `Cursor "${params.cursor}" is stale because the underlying index or visibility changed`,
+          {
+            reason: "cursor_stale",
+            try: "Restart from page 1 without --cursor",
+          },
+        );
+      }
+    }
+    throw new MindError(
+      "CONFLICT",
+      "Grep visibility scope changed concurrently during read; please retry",
+      { reason: "cursor_stale" },
+    );
   }
 
   async changes(params?: SurfaceChangesParams): Promise<ChangesResult> {

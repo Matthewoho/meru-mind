@@ -1131,6 +1131,7 @@ export async function findRelatedActiveForEcho(params: {
     });
     const out: RelatedActiveEcho[] = [];
     for (const item of res.items) {
+      if (item.strength === "weak") continue;
       if (item.sourceType !== "record") continue;
       if (item.id === params.newRecord.id) continue;
       if (item.status !== "active") continue;

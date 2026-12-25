@@ -769,11 +769,23 @@ export function resolveUnifiedObjectRead(params: {
         countedSeabedIds: new Set<string>(),
       };
     }
-    const recs = db.getRecordsByIds(unique);
+    const CHUNK_SIZE = 100;
+    const recs: ReturnType<DbPort["getRecordVisibilityMetaByIds"]> = [];
+    for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+      recs.push(
+        ...db.getRecordVisibilityMetaByIds(unique.slice(i, i + CHUNK_SIZE)),
+      );
+    }
     const foundRecIds = new Set(recs.map((r) => r.id));
     const remainingForSea = unique.filter((id) => !foundRecIds.has(id));
-    const seas =
-      remainingForSea.length > 0 ? db.getSeabedEntriesByIds(remainingForSea) : [];
+    const seas: ReturnType<DbPort["getSeabedVisibilityMetaByIds"]> = [];
+    for (let i = 0; i < remainingForSea.length; i += CHUNK_SIZE) {
+      seas.push(
+        ...db.getSeabedVisibilityMetaByIds(
+          remainingForSea.slice(i, i + CHUNK_SIZE),
+        ),
+      );
+    }
 
     const visible = new Set<string>();
     const countedRecordIds = new Set<string>();
@@ -938,8 +950,8 @@ export function resolveUnifiedObjectRead(params: {
     scopedRealm ? scopedRealm.id : null,
   );
 
-  // 3. Entries via records WHERE kind='thing' matching external_ref
-  //    Uncapped (`limit: null`) and history-aware via `params.includeSuperseded` across `show`, `ls`, and `search`
+  // 3. Entries via records WHERE kind='thing' matching external_ref (metadata-only: zero full payload hydration)
+  //    Uncapped and history-aware via `params.includeSuperseded` across `show`, `ls`, and `search`
   //    (strictly active-only when `includeSuperseded` is false/omitted).
   const thingLedgerRealmIds = scopedRealm
     ? readableLedgerSet.has(scopedRealm.id)
@@ -948,7 +960,7 @@ export function resolveUnifiedObjectRead(params: {
     : scope.readableLedgerIds;
 
   const thingCandidates = [
-    ...db.findRecordsByExternalRef(
+    ...db.listRecordVisibilityMetaByExternalRef(
       orgId,
       normalizedTag,
       thingLedgerRealmIds,
@@ -956,7 +968,7 @@ export function resolveUnifiedObjectRead(params: {
       includeSupersededForCounts ? { includeSuperseded: true } : undefined,
     ),
     ...(objectKind === "thing"
-      ? db.findRecordsByExternalRef(
+      ? db.listRecordVisibilityMetaByExternalRef(
           orgId,
           objectName,
           thingLedgerRealmIds,
@@ -980,28 +992,27 @@ export function resolveUnifiedObjectRead(params: {
   const seenThingIds = new Set<string>();
   for (const t of thingCandidates) {
     thingEntryIdSet.add(t.id);
-    const tid = t.thingId ?? t.id;
-    if (!seenThingIds.has(tid)) {
-      seenThingIds.add(tid);
-      const linked = db.listRecords({
-        realmIds: thingLedgerRealmIds,
-        thingId: tid,
-        includeSuperseded: includeSupersededForCounts,
-        excludeSensitivities: excludedSensitivities,
-        limit: null,
-      });
-      for (const r of linked.items) {
-        if (
-          r.orgId === orgId &&
-          !excludedSensitivitySet.has(r.sensitivity) &&
-          r.redactedAt === null &&
-          r.status !== "retracted" &&
-          (includeSupersededForCounts || r.status === "active") &&
-          readableLedgerSet.has(r.realmId) &&
-          vis.canSeeRecord(r)
-        ) {
-          thingEntryIdSet.add(r.id);
-        }
+    seenThingIds.add(t.thingId ?? t.id);
+  }
+  if (seenThingIds.size > 0 && thingLedgerRealmIds.length > 0) {
+    const linkedMeta = db.listRecordVisibilityMetaByThingIds({
+      orgId,
+      realmIds: thingLedgerRealmIds,
+      thingIds: Array.from(seenThingIds),
+      includeSuperseded: includeSupersededForCounts,
+      excludeSensitivities: excludedSensitivities,
+    });
+    for (const r of linkedMeta) {
+      if (
+        r.orgId === orgId &&
+        !excludedSensitivitySet.has(r.sensitivity) &&
+        r.redactedAt === null &&
+        r.status !== "retracted" &&
+        (includeSupersededForCounts || r.status === "active") &&
+        readableLedgerSet.has(r.realmId) &&
+        vis.canSeeRecord(r)
+      ) {
+        thingEntryIdSet.add(r.id);
       }
     }
   }

@@ -1851,7 +1851,7 @@ function expandTargetScopeObjects(params: {
   }
 
   if (target.thingId) {
-    const thingRec = db.getRecord(target.thingId);
+    const thingRec = db.getRecordVisibilityMetaByIds([target.thingId])[0] ?? null;
     if (
       thingRec &&
       thingRec.orgId === orgId &&
@@ -1866,7 +1866,8 @@ function expandTargetScopeObjects(params: {
         sourceRef: thingRec.id,
       });
       if (thingRec.thingId && thingRec.thingId !== thingRec.id) {
-        const anchorRec = db.getRecord(thingRec.thingId);
+        const anchorRec =
+          db.getRecordVisibilityMetaByIds([thingRec.thingId])[0] ?? null;
         if (
           anchorRec &&
           anchorRec.orgId === orgId &&

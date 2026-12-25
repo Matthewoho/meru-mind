@@ -716,11 +716,16 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     });
     expect(res.items[0]?.id).toBe(fullFinding.id);
     expect(Math.floor(res.items[0]!.score / 1000)).toBe(3);
-    // v0.10.0: weak Tier 1 rule is excluded when strong Tier 3 finding exists (zero weak noise pollution)
+    // v0.10.1: weak Tier 1 rule is preserved after strong Tier 3 hits (never silently dropped)
     expect(res.evidenceState).toBe("strong");
     expect(res.strongCount).toBe(1);
     expect(res.weakCount).toBe(1);
-    expect(res.items.find((i) => i.id === weakRule.id)).toBeUndefined();
+    const weakHit = res.items.find((i) => i.id === weakRule.id);
+    expect(weakHit).toBeDefined();
+    expect(weakHit?.strength).toBe("weak");
+    expect(res.items.findIndex((i) => i.id === weakRule.id)).toBeGreaterThan(
+      res.items.findIndex((i) => i.id === fullFinding.id),
+    );
   });
 
   it("6. Capped candidate pool (520 high-TF findings + 1 low-TF rule, limit 4): authoritative supplement pool recovers the rule and ranks it #1", async () => {
