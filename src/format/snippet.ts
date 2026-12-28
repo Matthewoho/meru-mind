@@ -243,19 +243,46 @@ export function stripMarkdownForSnippet(text: string): string {
   return outLines.join("\n");
 }
 
+export const RECORD_PAYLOAD_REF_KEYS = [
+  "proposalId",
+  "ruleId",
+  "sourceId",
+  "sourceRef",
+] as const;
+
+const RECORD_PAYLOAD_REF_KEY_SET: ReadonlySet<string> = new Set(
+  RECORD_PAYLOAD_REF_KEYS,
+);
+
+const INTERNAL_MERU_REF_RE =
+  /^(?:drive:\/\/|rec_|sea_|dist_|dst_|realm_|obj_|att_)/i;
+
+export function isInternalMeruRef(value: string): boolean {
+  return INTERNAL_MERU_REF_RE.test(value.trim());
+}
+
 /**
  * Single shared pure record-payload FTS text builder reused across ledger writes,
  * recall JS concept coverage checks, rebuild(), and Migration v6 backfill.
+ * Omits internal meru-mind refs in `RECORD_PAYLOAD_REF_KEYS` so hidden/restricted
+ * refs stripped by `sanitizeRecord` never enter `fts_docs` or leak via BM25/caps.
  */
 export function buildRecordFtsBody(
   payload: Record<string, unknown> | null | undefined,
 ): string {
   if (!payload || typeof payload !== "object") return "";
-  return Object.entries(payload)
-    .map(
-      ([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`,
-    )
-    .join("\n");
+  const lines: string[] = [];
+  for (const [k, v] of Object.entries(payload)) {
+    if (
+      RECORD_PAYLOAD_REF_KEY_SET.has(k) &&
+      typeof v === "string" &&
+      isInternalMeruRef(v)
+    ) {
+      continue;
+    }
+    lines.push(`${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
+  }
+  return lines.join("\n");
 }
 
 /**

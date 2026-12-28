@@ -883,14 +883,19 @@ describe("V0.2a-Polish: P0-1 zero-leak, O(1) queries, CJK bigrams, lexicographic
         viewerRealmId: realmA.id,
         query: "lextoken nonexistentalpha nonexistentbeta",
       });
-      expect(hybridRes.evidenceState).toBe("strong");
-      expect(hybridRes.strongCount).toBe(1);
-      expect(hybridRes.weakCount).toBe(1);
+      expect("evidenceState" in hybridRes).toBe(false);
+      expect("strongCount" in hybridRes).toBe(false);
+      expect("weakCount" in hybridRes).toBe(false);
+      expect(hybridRes.matchedTerms).toEqual([{ term: "lextoken", docCount: 1 }]);
+      expect(hybridRes.absentTerms).toEqual([
+        "nonexistentalpha",
+        "nonexistentbeta",
+      ]);
       expect(hybridRes.items[0]?.id).toBe(vecDoc.id);
-      // v0.10.1: weak Tier 1 lexical partial hit is preserved behind strong hits (never silently dropped)
+      // Partial Tier 1 lexical hit is preserved behind vector Tier 2 hit (never silently dropped)
       const weakLexHit = hybridRes.items.find((i) => i.id === weakLex.id);
       expect(weakLexHit).toBeDefined();
-      expect(weakLexHit?.strength).toBe("weak");
+      expect("strength" in weakLexHit!).toBe(false);
       expect(hybridRes.items.findIndex((i) => i.id === weakLex.id)).toBeGreaterThan(0);
     }
 

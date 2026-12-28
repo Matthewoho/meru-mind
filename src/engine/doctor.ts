@@ -72,8 +72,25 @@ export type DoctorFindingCode =
   | "decision_stale_citations"
   | "decision_on_inactive_object"
   | "decision_missing_applies_when"
+  | "partial_supersede_suspects"
   | "index_coverage_gaps"
   | "backup_freshness";
+
+export interface DoctorPartialSupersedeSuspectItem {
+  successorId: string;
+  supersededId: string;
+  suspectId: string;
+  realmId: string;
+  realmPath: string;
+  suspectTitle: string;
+  objectIds: string[];
+  deltaMinutes: number;
+}
+
+export interface DoctorPartialSupersedeSuspectsSummary {
+  totalCount: number;
+  items: DoctorPartialSupersedeSuspectItem[];
+}
 
 export interface DoctorStaleCitationItem {
   decisionId: string;
@@ -123,6 +140,7 @@ export interface DoctorSensingSignals {
   decisionStaleCitations: DoctorStaleCitationItem[];
   decisionOnInactiveObject: DoctorDecisionOnInactiveObjectItem[];
   decisionMissingAppliesWhen: DoctorMissingAppliesWhenRealmRow[];
+  partialSupersedeSuspects: DoctorPartialSupersedeSuspectsSummary;
   indexCoverageGaps: DoctorIndexCoverageGaps;
   backupFreshness?: DoctorBackupFreshness;
 }
@@ -1163,6 +1181,338 @@ export function runRealmDoctor(
       });
     }
 
+    // 10c-2. partialSupersedeSuspects (advisory "info" ONLY — never "warn" or "error")
+    const PARTIAL_SUPERSEDE_WINDOW_MS = 24 * 60 * 60 * 1000;
+    const PARTIAL_SUPERSEDE_MAX_OBJECT_BUCKET = 250;
+    const PARTIAL_SUPERSEDE_OVERLAP_GATE_BUCKET = 20;
+    const PARTIAL_SUPERSEDE_TITLE_STOP = new Set<string>([
+      "cst",
+      "utc",
+      "prod",
+      "stage",
+      "test",
+      "done",
+      "pass",
+      "fail",
+      "ok",
+      "vip",
+      "say",
+      "ask",
+      "更新",
+      "确认",
+      "完成",
+      "核验",
+      "复核",
+      "补齐",
+      "同步",
+      "推进",
+      "收口",
+      "结论",
+      "记录",
+      "问题",
+      "处理",
+      "修复",
+      "方案",
+      "定案",
+      "拍板",
+      "发版",
+      "发布",
+      "上线",
+      "生产",
+      "测试",
+      "国内",
+      "海外",
+      "中国",
+      "今天",
+      "本周",
+    ]);
+    const extractPartialSuspectTitleTokens = (title: string): Set<string> => {
+      const cleaned = title
+        .replace(/\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b/g, " ")
+        .replace(/\b\d{1,2}:\d{2}(:\d{2})?\b/g, " ")
+        .toLowerCase();
+      const out = new Set<string>();
+      for (const m of cleaned.matchAll(
+        /[a-z][a-z0-9_.-]{2,}|\d+[a-z][a-z0-9_.-]*|[a-z]+\d+[a-z0-9_.-]*/g,
+      )) {
+        if (!PARTIAL_SUPERSEDE_TITLE_STOP.has(m[0])) {
+          out.add(m[0]);
+        }
+      }
+      for (const m of cleaned.matchAll(/[\p{Script=Han}]{2,}/gu)) {
+        const s = m[0];
+        for (let i = 0; i < s.length - 1; i++) {
+          const bg = s.slice(i, i + 2);
+          if (!PARTIAL_SUPERSEDE_TITLE_STOP.has(bg)) {
+            out.add(bg);
+          }
+        }
+      }
+      return out;
+    };
+    const rawActiveConclusions =
+      visibleRealmIds.length > 0
+        ? db.listRecords({
+            realmIds: visibleRealmIds,
+            kinds: ["finding", "decision", "proposal", "verdict", "claim"],
+            includeSuperseded: false,
+            excludeSensitivities: ["secret"],
+            limit: null,
+          }).items
+        : [];
+    const activeConclusions = rawActiveConclusions.filter(
+      (r) =>
+        r.orgId === orgId &&
+        r.status === "active" &&
+        r.supersededById === null &&
+        r.retiredById == null &&
+        r.redactedAt === null &&
+        r.sensitivity !== "secret" &&
+        visibleRealmSet.has(r.realmId) &&
+        (vis ? vis.canSeeRecord(r) : true),
+    );
+    const activeFindingsAndDecisions = activeConclusions.filter(
+      (r) => r.kind === "finding" || r.kind === "decision",
+    );
+    const activeSuccessors = activeConclusions.filter(
+      (r) => r.supersedesIds.length > 0,
+    );
+
+    const partialSuspectsAll: DoctorPartialSupersedeSuspectItem[] = [];
+    if (
+      activeSuccessors.length > 0 &&
+      activeFindingsAndDecisions.length > 0 &&
+      visibleObjectsById.size > 0
+    ) {
+      const allSupersededIds = Array.from(
+        new Set(activeSuccessors.flatMap((b) => b.supersedesIds)),
+      );
+      const visibleSupersededById = new Map<string, LedgerRecord>();
+      if (allSupersededIds.length > 0) {
+        for (const rec of db.getRecordsByIds(allSupersededIds)) {
+          if (
+            rec.orgId === orgId &&
+            rec.redactedAt === null &&
+            rec.sensitivity !== "secret" &&
+            visibleRealmSet.has(rec.realmId) &&
+            (vis ? vis.canSeeRecord(rec) : true)
+          ) {
+            visibleSupersededById.set(rec.id, rec);
+          }
+        }
+      }
+
+      const objFetchEntryIds = Array.from(
+        new Set<string>([
+          ...activeSuccessors.map((b) => b.id),
+          ...visibleSupersededById.keys(),
+          ...activeFindingsAndDecisions.map((a) => a.id),
+        ]),
+      );
+      const rawObjsForPartial =
+        objFetchEntryIds.length > 0
+          ? db.listObjectIdsByEntryIds(orgId, objFetchEntryIds)
+          : new Map<string, string[]>();
+      const visibleObjsByEntryId = new Map<string, string[]>();
+      for (const [eid, oids] of rawObjsForPartial.entries()) {
+        const filtered = Array.from(
+          new Set(oids.filter((oid) => visibleObjectsById.has(oid))),
+        ).sort();
+        if (filtered.length > 0) {
+          visibleObjsByEntryId.set(eid, filtered);
+        }
+      }
+
+      // Index active findings/decisions by (realmId, visibleObjectId) for O(N) lookup
+      const activeByRealmAndObj = new Map<string, LedgerRecord[]>();
+      for (const a of activeFindingsAndDecisions) {
+        const aObjs = visibleObjsByEntryId.get(a.id);
+        if (!aObjs || aObjs.length === 0) continue;
+        for (const oid of aObjs) {
+          const bucketKey = `${a.realmId}\0${oid}`;
+          const list = activeByRealmAndObj.get(bucketKey);
+          if (list) list.push(a);
+          else activeByRealmAndObj.set(bucketKey, [a]);
+        }
+      }
+
+      const titleTokenCache = new Map<string, Set<string>>();
+      const getTitleTokens = (rec: LedgerRecord): Set<string> => {
+        let cached = titleTokenCache.get(rec.id);
+        if (!cached) {
+          cached = extractPartialSuspectTitleTokens(rec.title);
+          titleTokenCache.set(rec.id, cached);
+        }
+        return cached;
+      };
+
+      const bestByPair = new Map<
+        string,
+        { item: DoctorPartialSupersedeSuspectItem; overlapRatio: number }
+      >();
+      for (const b of activeSuccessors) {
+        const bMs = Date.parse(b.createdAt);
+        if (!Number.isFinite(bMs)) continue;
+        const bObjs = visibleObjsByEntryId.get(b.id) ?? [];
+        const baseExcludedIds = new Set<string>([
+          b.id,
+          ...b.supersedesIds,
+          ...b.refs,
+        ]);
+
+        for (const xId of b.supersedesIds) {
+          const x = visibleSupersededById.get(xId);
+          if (!x) continue;
+          const xMs = Date.parse(x.createdAt);
+          const xObjs = visibleObjsByEntryId.get(x.id) ?? [];
+          const sharedPool = new Set<string>([...bObjs, ...xObjs]);
+          if (sharedPool.size === 0) continue;
+
+          // Skip catch-all hub objects (>250 active records in the same realm) to avoid O(N^2) noise.
+          const qualifyingBuckets: Array<{
+            oid: string;
+            bucket: LedgerRecord[];
+          }> = [];
+          for (const oid of sharedPool) {
+            const bucket = activeByRealmAndObj.get(`${b.realmId}\0${oid}`);
+            if (
+              bucket &&
+              bucket.length <= PARTIAL_SUPERSEDE_MAX_OBJECT_BUCKET
+            ) {
+              qualifyingBuckets.push({ oid, bucket });
+            }
+          }
+          if (qualifyingBuckets.length === 0) continue;
+          // Evaluate smallest (most specific) object buckets first
+          qualifyingBuckets.sort((u, v) => u.bucket.length - v.bucket.length);
+
+          let refToks: Set<string> | null = null;
+          const seenCandidates = new Set<string>();
+          for (const { bucket } of qualifyingBuckets) {
+            const needsOverlapGate =
+              bucket.length > PARTIAL_SUPERSEDE_OVERLAP_GATE_BUCKET;
+            for (const a of bucket) {
+              if (seenCandidates.has(a.id)) continue;
+              if (
+                a.id === b.id ||
+                a.id === x.id ||
+                baseExcludedIds.has(a.id)
+              ) {
+                continue;
+              }
+              const aMs = Date.parse(a.createdAt);
+              if (!Number.isFinite(aMs) || aMs >= bMs) continue;
+              const deltaFromX = Number.isFinite(xMs)
+                ? Math.abs(aMs - xMs)
+                : Number.POSITIVE_INFINITY;
+              const deltaFromB = Math.abs(aMs - bMs);
+              if (
+                deltaFromX > PARTIAL_SUPERSEDE_WINDOW_MS &&
+                deltaFromB > PARTIAL_SUPERSEDE_WINDOW_MS
+              ) {
+                continue;
+              }
+              if (!refToks) {
+                refToks = new Set<string>([
+                  ...getTitleTokens(b),
+                  ...getTitleTokens(x),
+                ]);
+              }
+              const aToks = getTitleTokens(a);
+              let overlap = 0;
+              for (const tk of aToks) {
+                if (refToks.has(tk)) overlap += 1;
+              }
+              const denom = Math.min(aToks.size, refToks.size);
+              const overlapRatio = denom > 0 ? overlap / denom : 0;
+              if (needsOverlapGate && (overlap < 2 || overlapRatio < 0.2)) {
+                continue;
+              }
+              seenCandidates.add(a.id);
+
+              const aObjs = visibleObjsByEntryId.get(a.id) ?? [];
+              const sharedObjIds = aObjs.filter((id) => sharedPool.has(id));
+              if (sharedObjIds.length === 0) continue;
+
+              const deltaMinutes = Math.round(
+                Math.min(deltaFromX, deltaFromB) / 60_000,
+              );
+              const pairKey = `${b.id}\0${a.id}`;
+              const candidateItem: DoctorPartialSupersedeSuspectItem = {
+                successorId: b.id,
+                supersededId: x.id,
+                suspectId: a.id,
+                realmId: b.realmId,
+                realmPath: resolveRealmPath(b.realmId),
+                suspectTitle: a.title,
+                objectIds: sharedObjIds,
+                deltaMinutes,
+              };
+              const prev = bestByPair.get(pairKey);
+              if (
+                !prev ||
+                overlapRatio > prev.overlapRatio ||
+                (overlapRatio === prev.overlapRatio &&
+                  candidateItem.deltaMinutes < prev.item.deltaMinutes) ||
+                (overlapRatio === prev.overlapRatio &&
+                  candidateItem.deltaMinutes === prev.item.deltaMinutes &&
+                  candidateItem.supersededId.localeCompare(
+                    prev.item.supersededId,
+                  ) < 0)
+              ) {
+                bestByPair.set(pairKey, { item: candidateItem, overlapRatio });
+              }
+            }
+          }
+        }
+      }
+
+      const rankedSuspects = Array.from(bestByPair.values());
+      rankedSuspects.sort(
+        (u, v) =>
+          v.overlapRatio - u.overlapRatio ||
+          u.item.deltaMinutes - v.item.deltaMinutes ||
+          u.item.realmPath.localeCompare(v.item.realmPath) ||
+          u.item.successorId.localeCompare(v.item.successorId) ||
+          u.item.suspectId.localeCompare(v.item.suspectId),
+      );
+      for (const entry of rankedSuspects) {
+        partialSuspectsAll.push(entry.item);
+      }
+    }
+
+    const partialSupersedeSuspectsTop = partialSuspectsAll.slice(0, 20);
+    const partialSupersedeSuspects: DoctorPartialSupersedeSuspectsSummary = {
+      totalCount: partialSuspectsAll.length,
+      items: partialSupersedeSuspectsTop,
+    };
+    if (partialSuspectsAll.length > 0) {
+      const sample = partialSupersedeSuspectsTop
+        .slice(0, 5)
+        .map(
+          (item) =>
+            `${item.suspectId} (sibling of ${item.supersededId} -> ${item.successorId}, Δ${item.deltaMinutes}m)`,
+        )
+        .join("; ");
+      findings.push({
+        code: "partial_supersede_suspects",
+        severity: "info",
+        realmPath: partialSupersedeSuspectsTop[0]!.realmPath,
+        summary: `${partialSuspectsAll.length} active finding/decision sibling(s) share visible object(s) within 24h of a supersede without being superseded/retired/cited: ${sample}${partialSuspectsAll.length > 5 ? "; ..." : ""}.`,
+        metrics: {
+          totalCount: partialSuspectsAll.length,
+          sampleCount: partialSupersedeSuspectsTop.length,
+          suspectIds: partialSupersedeSuspectsTop
+            .map((s) => s.suspectId)
+            .join(","),
+          successorIds: Array.from(
+            new Set(partialSupersedeSuspectsTop.map((s) => s.successorId)),
+          ).join(","),
+        },
+        try: `meru-mind show ${partialSupersedeSuspectsTop[0]!.suspectId}`,
+      });
+    }
+
     // 10d. indexCoverageGaps
     const missingBodyBlobs = db.listVisibleEntryBlobsMissingBodyText({
       orgId,
@@ -1312,6 +1662,7 @@ export function runRealmDoctor(
       decisionStaleCitations,
       decisionOnInactiveObject,
       decisionMissingAppliesWhen,
+      partialSupersedeSuspects,
       indexCoverageGaps,
       ...(backupFreshness ? { backupFreshness } : {}),
     };

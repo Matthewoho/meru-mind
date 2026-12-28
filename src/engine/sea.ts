@@ -6,7 +6,9 @@ import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
 import { isEmbeddingTransientError } from "../adapters/embedder.js";
 import {
+  CURRENT_FTS_BODY_VERSION,
   hasMalformedRecordPayload,
+  META_KEY_FTS_BODY_VERSION,
   parseSearchQuery,
   type DateConcept,
   type SearchConcept,
@@ -17,7 +19,9 @@ import {
   normalizePreservingFullwidthDelimiters,
   PASSAGE_SEAM_WORD_RE,
   type DiacriticFoldMap,
+  type SearchAliasExpansionInput,
 } from "../query/fts-query.js";
+import { normalizeAlias } from "../format/inactive-badges.js";
 import {
   compareByteOrder,
   normalizeExactTitle,
@@ -114,10 +118,8 @@ import {
   type RealmMount,
   type RealmTreeCounts,
   type RealmTreeNode,
-  type RecallEvidenceState,
   type RecallItem,
   type RecallItemLayer,
-  type RecallItemStrength,
   type RecallQuery,
   type RecallResult,
   type RecallRetrievalMode,
@@ -130,6 +132,8 @@ import {
   type SeabedEntry,
   type SeabedKind,
   type SeabedScopeHint,
+  type SearchAliasHint,
+  type SearchMatchedTerm,
   type SearchResult,
   type SearchScopeSummary,
   type SearchSort,
@@ -160,11 +164,14 @@ import {
 import { sha256Bytes } from "./content-hash.js";
 import {
   getDescendantObjectIds,
+  matchVisibleObjectAliasesInPatterns,
+  matchVisibleObjectAliasesInText,
   normalizeResourceTag,
   OPAQUE_ENTRY_NOT_FOUND,
   OPAQUE_OBJECT_NOT_FOUND,
   OPAQUE_REALM_NOT_FOUND,
   resolveVisibleRealm,
+  type VisibleAliasMatchResult,
 } from "./objects.js";
 import {
   computeDuplicateObjectKeys,
@@ -382,6 +389,305 @@ function buildByteBoundedEntryBatches(
   }
   return batches;
 }
+
+export const MAX_CJK_SPAN_RUN_CHARS = 128;
+export const CJK_SPAN_WINDOW_STRIDE = 112;
+export const MAX_CJK_SPAN_WINDOWS = 4;
+/** Covered prefix per single CJK run across up to 4 overlapping 128-char windows (stride 112, overlap 16). */
+export const MAX_CJK_SPAN_SCANNED_CHARS =
+  MAX_CJK_SPAN_RUN_CHARS +
+  (MAX_CJK_SPAN_WINDOWS - 1) * CJK_SPAN_WINDOW_STRIDE; // 464
+/** Max non-absent CJK runs scanned in one batched post-sanitization pass. */
+export const MAX_CJK_PROBE_RUNS = 24;
+/** Max cumulative scanned CJK code points across all runs in one batched pass. */
+export const MAX_CJK_PROBE_TOTAL_CHARS = 2000;
+export const MAX_MATCHED_TERMS = 25;
+
+interface CjkRunComboEntry {
+  intervals: Array<[number, number]>;
+  count: number;
+}
+
+interface PreparedCjkRun {
+  run: string;
+  lowerRun: string;
+  fullL: number;
+  effectiveL: number;
+  boundedLower: string;
+  lowerOff: Int32Array;
+  origOff: Int32Array;
+  /** Packed BMP bigram index into the batch accumulator's `docBigramEpoch` (`-1` for non-BMP surrogate pairs). */
+  bigramIds: Int32Array;
+  /** Packed BMP index of the first 2 code points of `lowerRun` (`-1` if `< 2` chars or non-BMP). */
+  firstFullBigramId: number;
+  spanDocCounts: Map<string, number>;
+  comboCounts: Map<string, CjkRunComboEntry>;
+}
+
+/**
+ * Batched single-pass CJK span accumulator across multiple runs:
+ * - Precomputes per-run code-point offsets and a shared packed 32-bit UTF-16 BMP bigram index ONCE.
+ * - Scans each sanitized visible document ONCE in O(docLen) with zero per-doc allocations.
+ * - Covers up to `MAX_CJK_SPAN_SCANNED_CHARS` (464 = 4 overlapping 128-char windows, stride 112)
+ *   per run seamlessly without boundary drops, while still checking exact full-run containment first.
+ */
+class CjkRunSpanBatchAccumulator {
+  private readonly runsByKey = new Map<string, PreparedCjkRun>();
+  private readonly preparedRuns: PreparedCjkRun[] = [];
+  private readonly queryBigramMap = new Map<number, number>();
+  private readonly docBigramEpoch: Int32Array;
+  private curEpoch = 0;
+
+  constructor(runs: readonly string[]) {
+    const registerBmpBigram = (a: string, b: string): number => {
+      if (a.length !== 1 || b.length !== 1) return -1;
+      const key = (a.charCodeAt(0) << 16) | b.charCodeAt(0);
+      let id = this.queryBigramMap.get(key);
+      if (id === undefined) {
+        id = this.queryBigramMap.size;
+        this.queryBigramMap.set(key, id);
+      }
+      return id;
+    };
+
+    for (const run of runs) {
+      if (!run || this.runsByKey.has(run)) continue;
+      const chars = Array.from(run);
+      const fullL = chars.length;
+      if (fullL === 0) continue;
+      const effectiveL = Math.min(fullL, MAX_CJK_SPAN_SCANNED_CHARS);
+      const boundedChars =
+        effectiveL < fullL ? chars.slice(0, effectiveL) : chars;
+      const lowerChars = boundedChars.map((ch) => ch.toLowerCase());
+      const boundedLower = lowerChars.join("");
+      const lowerRun = run.toLowerCase();
+      const lowerOff = new Int32Array(effectiveL + 1);
+      const origOff = new Int32Array(effectiveL + 1);
+      for (let i = 0; i < effectiveL; i += 1) {
+        lowerOff[i + 1] = lowerOff[i]! + lowerChars[i]!.length;
+        origOff[i + 1] = origOff[i]! + boundedChars[i]!.length;
+      }
+      const bgCount = Math.max(0, effectiveL - 1);
+      const bigramIds = new Int32Array(bgCount);
+      for (let s = 0; s < bgCount; s += 1) {
+        bigramIds[s] = registerBmpBigram(lowerChars[s]!, lowerChars[s + 1]!);
+      }
+      const firstFullBigramId = bgCount > 0 ? bigramIds[0]! : -1;
+
+      const prepared: PreparedCjkRun = {
+        run,
+        lowerRun,
+        fullL,
+        effectiveL,
+        boundedLower,
+        lowerOff,
+        origOff,
+        bigramIds,
+        firstFullBigramId,
+        spanDocCounts: new Map<string, number>(),
+        comboCounts: new Map<string, CjkRunComboEntry>(),
+      };
+      this.runsByKey.set(run, prepared);
+      this.preparedRuns.push(prepared);
+    }
+    this.docBigramEpoch = new Int32Array(this.queryBigramMap.size);
+  }
+
+  get size(): number {
+    return this.preparedRuns.length;
+  }
+
+  has(run: string): boolean {
+    return this.runsByKey.has(run);
+  }
+
+  getRunData(run: string):
+    | {
+        spanDocCounts: Map<string, number>;
+        comboCounts: Map<string, CjkRunComboEntry>;
+      }
+    | undefined {
+    const entry = this.runsByKey.get(run);
+    if (!entry) return undefined;
+    return {
+      spanDocCounts: entry.spanDocCounts,
+      comboCounts: entry.comboCounts,
+    };
+  }
+
+  addDocument(normalizedLowerDocText: string): void {
+    if (!normalizedLowerDocText || this.preparedRuns.length === 0) return;
+
+    // Single O(docLen) pass indexing which query BMP bigrams exist in this document.
+    let epoch = 0;
+    if (this.queryBigramMap.size > 0) {
+      this.curEpoch += 1;
+      if (this.curEpoch >= 0x7fffffff) {
+        this.docBigramEpoch.fill(0);
+        this.curEpoch = 1;
+      }
+      epoch = this.curEpoch;
+      const docLen = normalizedLowerDocText.length;
+      for (let p = 0; p < docLen - 1; p += 1) {
+        const key =
+          (normalizedLowerDocText.charCodeAt(p) << 16) |
+          normalizedLowerDocText.charCodeAt(p + 1);
+        const id = this.queryBigramMap.get(key);
+        if (id !== undefined) {
+          this.docBigramEpoch[id] = epoch;
+        }
+      }
+    }
+
+    for (let ri = 0; ri < this.preparedRuns.length; ri += 1) {
+      const pr = this.preparedRuns[ri]!;
+      const {
+        run,
+        lowerRun,
+        fullL,
+        effectiveL,
+        boundedLower,
+        lowerOff,
+        origOff,
+        bigramIds,
+        firstFullBigramId,
+        spanDocCounts,
+        comboCounts,
+      } = pr;
+
+      if (fullL <= 2) {
+        const present =
+          firstFullBigramId >= 0
+            ? this.docBigramEpoch[firstFullBigramId] === epoch
+            : normalizedLowerDocText.includes(lowerRun);
+        if (present) {
+          spanDocCounts.set(run, (spanDocCounts.get(run) ?? 0) + 1);
+          const key = `0:${fullL}`;
+          const existing = comboCounts.get(key);
+          if (existing) existing.count += 1;
+          else comboCounts.set(key, { intervals: [[0, fullL]], count: 1 });
+        }
+        continue;
+      }
+
+      if (
+        (firstFullBigramId < 0 ||
+          this.docBigramEpoch[firstFullBigramId] === epoch) &&
+        normalizedLowerDocText.includes(lowerRun)
+      ) {
+        spanDocCounts.set(run, (spanDocCounts.get(run) ?? 0) + 1);
+        const key = `0:${fullL}`;
+        const existing = comboCounts.get(key);
+        if (existing) existing.count += 1;
+        else comboCounts.set(key, { intervals: [[0, fullL]], count: 1 });
+        continue;
+      }
+
+      const docSpanSet = new Set<string>();
+      const docIntervals: Array<[number, number]> = [];
+      let maxEnd = 0;
+
+      for (let s = 0; s <= effectiveL - 2; s += 1) {
+        if (s + 2 <= maxEnd) {
+          if (maxEnd >= effectiveL) break;
+          const tailBgId = bigramIds[maxEnd - 1]!;
+          if (tailBgId >= 0 && this.docBigramEpoch[tailBgId] !== epoch) {
+            continue;
+          }
+          const probeSlice = boundedLower.slice(
+            lowerOff[s]!,
+            lowerOff[maxEnd + 1]!,
+          );
+          if (normalizedLowerDocText.indexOf(probeSlice) < 0) {
+            continue;
+          }
+          let e = maxEnd + 1;
+          while (e < effectiveL) {
+            const extBgId = bigramIds[e - 1]!;
+            if (extBgId >= 0 && this.docBigramEpoch[extBgId] !== epoch) {
+              break;
+            }
+            if (
+              normalizedLowerDocText.indexOf(
+                boundedLower.slice(lowerOff[s]!, lowerOff[e + 1]!),
+              ) < 0
+            ) {
+              break;
+            }
+            e += 1;
+          }
+          docSpanSet.add(run.slice(origOff[s]!, origOff[e]!));
+          docIntervals.push([s, e]);
+          maxEnd = e;
+        } else {
+          const bgId = bigramIds[s]!;
+          if (bgId >= 0) {
+            if (this.docBigramEpoch[bgId] !== epoch) continue;
+          } else {
+            const bigram = boundedLower.slice(lowerOff[s]!, lowerOff[s + 2]!);
+            if (normalizedLowerDocText.indexOf(bigram) < 0) continue;
+          }
+          let e = s + 2;
+          while (e < effectiveL) {
+            const extBgId = bigramIds[e - 1]!;
+            if (extBgId >= 0 && this.docBigramEpoch[extBgId] !== epoch) {
+              break;
+            }
+            if (
+              normalizedLowerDocText.indexOf(
+                boundedLower.slice(lowerOff[s]!, lowerOff[e + 1]!),
+              ) < 0
+            ) {
+              break;
+            }
+            e += 1;
+          }
+          docSpanSet.add(run.slice(origOff[s]!, origOff[e]!));
+          docIntervals.push([s, e]);
+          maxEnd = e;
+        }
+      }
+
+      if (docSpanSet.size === 0) continue;
+      for (const span of docSpanSet) {
+        spanDocCounts.set(span, (spanDocCounts.get(span) ?? 0) + 1);
+      }
+      if (docIntervals.length > 0) {
+        let comboKey = "";
+        for (let i = 0; i < docIntervals.length; i += 1) {
+          if (i > 0) comboKey += ",";
+          comboKey += `${docIntervals[i]![0]}:${docIntervals[i]![1]}`;
+        }
+        const existing = comboCounts.get(comboKey);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          comboCounts.set(comboKey, { intervals: docIntervals, count: 1 });
+        }
+      }
+    }
+  }
+}
+
+function intervalListContainsSpan(
+  intervals: readonly [number, number][],
+  s: number,
+  e: number,
+): boolean {
+  let lo = 0;
+  let hi = intervals.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (intervals[mid]![0] <= s) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best >= 0 && intervals[best]![1] >= e;
+}
 const LAYERED_QUOTA_FRONT_SIZE = 10;
 const LAYERED_QUOTA_LIMITS: Readonly<Record<RecallItemLayer, number>> = {
   conclusion: 5,
@@ -578,12 +884,210 @@ function countBoundedOccurrences(
   return count;
 }
 
+interface PreparedCjkLexRelevance {
+  pairMap: Map<number, number> | null;
+  singleMap: Map<number, number> | null;
+  extras: Array<{ lower: string; weight: number }>;
+  weights: Float64Array;
+  seenEpoch: Int32Array;
+  titleCounts: Int32Array;
+  bodyCounts: Int32Array;
+  lastEnd: Int32Array;
+  touchedIndices: Int32Array;
+  curEpoch: number;
+}
+
+function prepareCjkLexRelevanceMap(
+  concepts: readonly SearchConcept[],
+  termWeights: ReadonlyMap<string, number>,
+): Map<number, PreparedCjkLexRelevance> {
+  const out = new Map<number, PreparedCjkLexRelevance>();
+  for (let i = 0; i < concepts.length; i += 1) {
+    const c = concepts[i]!;
+    if (!c.isCjk || (c.aliasVariants && c.aliasVariants.length > 0)) continue;
+    if (c.terms.length <= 64) continue;
+    const pairMap = new Map<number, number>();
+    const singleMap = new Map<number, number>();
+    const extras: Array<{ lower: string; weight: number }> = [];
+    const weights = new Float64Array(c.terms.length);
+    for (let ti = 0; ti < c.terms.length; ti += 1) {
+      const term = c.terms[ti]!;
+      const lower = term.toLowerCase();
+      const tw = termWeights.get(term) ?? termWeights.get(lower) ?? 1;
+      weights[ti] = tw;
+      if (lower.length === 2) {
+        const key = (lower.charCodeAt(0) << 16) | lower.charCodeAt(1);
+        if (!pairMap.has(key)) {
+          pairMap.set(key, ti);
+        } else {
+          extras.push({ lower, weight: tw });
+        }
+      } else if (lower.length === 1) {
+        const key = lower.charCodeAt(0);
+        if (!singleMap.has(key)) {
+          singleMap.set(key, ti);
+        } else {
+          extras.push({ lower, weight: tw });
+        }
+      } else {
+        extras.push({ lower, weight: tw });
+      }
+    }
+    if (pairMap.size > 0 || singleMap.size > 0) {
+      out.set(i, {
+        pairMap: pairMap.size > 0 ? pairMap : null,
+        singleMap: singleMap.size > 0 ? singleMap : null,
+        extras,
+        weights,
+        seenEpoch: new Int32Array(c.terms.length),
+        titleCounts: new Int32Array(c.terms.length),
+        bodyCounts: new Int32Array(c.terms.length),
+        lastEnd: new Int32Array(c.terms.length),
+        touchedIndices: new Int32Array(c.terms.length),
+        curEpoch: 0,
+      });
+    }
+  }
+  return out;
+}
+
+function scorePreparedCjkLexRelevance(
+  prep: PreparedCjkLexRelevance,
+  titleLower: string,
+  bodyLower: string,
+  k1: number,
+  lenNorm: number,
+): number {
+  prep.curEpoch += 1;
+  if (prep.curEpoch >= 0x7fffffff) {
+    prep.seenEpoch.fill(0);
+    prep.curEpoch = 1;
+  }
+  const epoch = prep.curEpoch;
+  const { pairMap, singleMap, seenEpoch, titleCounts, bodyCounts, lastEnd, touchedIndices, weights } =
+    prep;
+  let touchedLen = 0;
+
+  const scanText = (
+    text: string,
+    counts: Int32Array,
+    cap: number,
+    isTitle: boolean,
+  ): void => {
+    const len = text.length;
+    if (len === 0) return;
+    // Reset lastEnd on second pass (body) only for terms touched in title.
+    if (!isTitle) {
+      for (let ti = 0; ti < touchedLen; ti += 1) {
+        lastEnd[touchedIndices[ti]!] = 0;
+      }
+    }
+    if (pairMap && !singleMap) {
+      for (let p = 0; p < len - 1; p += 1) {
+        const key = (text.charCodeAt(p) << 16) | text.charCodeAt(p + 1);
+        const idx = pairMap.get(key);
+        if (idx === undefined) continue;
+        if (seenEpoch[idx] !== epoch) {
+          seenEpoch[idx] = epoch;
+          titleCounts[idx] = 0;
+          bodyCounts[idx] = 0;
+          lastEnd[idx] = 0;
+          touchedIndices[touchedLen] = idx;
+          touchedLen += 1;
+        }
+        if (counts[idx]! < cap && p >= lastEnd[idx]!) {
+          counts[idx] = counts[idx]! + 1;
+          lastEnd[idx] = p + 2;
+        }
+      }
+    } else {
+      for (let p = 0; p < len; p += 1) {
+        const c0 = text.charCodeAt(p);
+        if (pairMap && p < len - 1) {
+          const key = (c0 << 16) | text.charCodeAt(p + 1);
+          const idx = pairMap.get(key);
+          if (idx !== undefined) {
+            if (seenEpoch[idx] !== epoch) {
+              seenEpoch[idx] = epoch;
+              titleCounts[idx] = 0;
+              bodyCounts[idx] = 0;
+              lastEnd[idx] = 0;
+              touchedIndices[touchedLen] = idx;
+              touchedLen += 1;
+            }
+            if (counts[idx]! < cap && p >= lastEnd[idx]!) {
+              counts[idx] = counts[idx]! + 1;
+              lastEnd[idx] = p + 2;
+            }
+          }
+        }
+        if (singleMap) {
+          const sIdx = singleMap.get(c0);
+          if (sIdx !== undefined) {
+            if (seenEpoch[sIdx] !== epoch) {
+              seenEpoch[sIdx] = epoch;
+              titleCounts[sIdx] = 0;
+              bodyCounts[sIdx] = 0;
+              lastEnd[sIdx] = 0;
+              touchedIndices[touchedLen] = sIdx;
+              touchedLen += 1;
+            }
+            if (counts[sIdx]! < cap && p >= lastEnd[sIdx]!) {
+              counts[sIdx] = counts[sIdx]! + 1;
+              lastEnd[sIdx] = p + 1;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  scanText(titleLower, titleCounts, 10, true);
+  scanText(bodyLower, bodyCounts, 20, false);
+
+  let bestTermScore = 0;
+  let extraSum = 0;
+  let matchedCount = 0;
+  for (let ti = 0; ti < touchedLen; ti += 1) {
+    const idx = touchedIndices[ti]!;
+    const tf = titleCounts[idx]! * 2 + bodyCounts[idx]!;
+    if (tf > 0) {
+      const score = weights[idx]! * ((tf * (k1 + 1)) / (tf + lenNorm));
+      if (score > bestTermScore) {
+        extraSum += bestTermScore;
+        bestTermScore = score;
+      } else {
+        extraSum += score;
+      }
+      matchedCount += 1;
+    }
+  }
+  for (let ei = 0; ei < prep.extras.length; ei += 1) {
+    const ex = prep.extras[ei]!;
+    const titleHits = countBoundedOccurrences(titleLower, ex.lower, 10);
+    const bodyHits = countBoundedOccurrences(bodyLower, ex.lower, 20);
+    const tf = titleHits * 2 + bodyHits;
+    if (tf > 0) {
+      const score = ex.weight * ((tf * (k1 + 1)) / (tf + lenNorm));
+      if (score > bestTermScore) {
+        extraSum += bestTermScore;
+        bestTermScore = score;
+      } else {
+        extraSum += score;
+      }
+      matchedCount += 1;
+    }
+  }
+  return matchedCount > 0 ? bestTermScore + 0.15 * extraSum : 0;
+}
+
 function computeVisibleLexicalRelevance(params: {
   concepts: SearchConcept[];
   conceptWeights: Float64Array;
   termWeights: ReadonlyMap<string, number>;
   titleLower: string;
   bodyLower: string;
+  preparedCjkLex?: ReadonlyMap<number, PreparedCjkLexRelevance>;
 }): number {
   const docLen = Math.max(1, params.titleLower.length + params.bodyLower.length);
   const k1 = 1.2;
@@ -595,30 +1099,64 @@ function computeVisibleLexicalRelevance(params: {
   for (let i = 0; i < params.concepts.length; i += 1) {
     const c = params.concepts[i]!;
     const cw = params.conceptWeights[i] ?? 1;
-    if (c.isCjk) {
-      let bestTermScore = 0;
-      let extraSum = 0;
-      let matchedCount = 0;
-      for (const term of c.terms) {
-        const lowerTerm = term.toLowerCase();
-        const tw =
-          params.termWeights.get(term) ?? params.termWeights.get(lowerTerm) ?? 1;
-        const titleHits = countBoundedOccurrences(params.titleLower, lowerTerm, 10);
-        const bodyHits = countBoundedOccurrences(params.bodyLower, lowerTerm, 20);
+    if (c.aliasVariants && c.aliasVariants.length > 0) {
+      let bestTf = 0;
+      for (const term of c.prefilterTerms ?? c.terms) {
+        const needle = term.toLowerCase();
+        if (!needle) continue;
+        const titleHits = countBoundedOccurrences(params.titleLower, needle, 10);
+        const bodyHits = countBoundedOccurrences(params.bodyLower, needle, 20);
         const tf = titleHits * 2 + bodyHits;
-        if (tf > 0) {
-          const score = tw * ((tf * (k1 + 1)) / (tf + lenNorm));
-          if (score > bestTermScore) {
-            extraSum += bestTermScore;
-            bestTermScore = score;
-          } else {
-            extraSum += score;
-          }
-          matchedCount += 1;
-        }
+        if (tf > bestTf) bestTf = tf;
       }
-      if (matchedCount > 0) {
-        total += bestTermScore + 0.15 * extraSum;
+      if (bestTf > 0) {
+        total += cw * ((bestTf * (k1 + 1)) / (bestTf + lenNorm));
+      }
+    } else if (c.isCjk) {
+      const prep = params.preparedCjkLex?.get(i);
+      if (prep) {
+        total += scorePreparedCjkLexRelevance(
+          prep,
+          params.titleLower,
+          params.bodyLower,
+          k1,
+          lenNorm,
+        );
+      } else {
+        let bestTermScore = 0;
+        let extraSum = 0;
+        let matchedCount = 0;
+        for (const term of c.terms) {
+          const lowerTerm = term.toLowerCase();
+          const tw =
+            params.termWeights.get(term) ??
+            params.termWeights.get(lowerTerm) ??
+            1;
+          const titleHits = countBoundedOccurrences(
+            params.titleLower,
+            lowerTerm,
+            10,
+          );
+          const bodyHits = countBoundedOccurrences(
+            params.bodyLower,
+            lowerTerm,
+            20,
+          );
+          const tf = titleHits * 2 + bodyHits;
+          if (tf > 0) {
+            const score = tw * ((tf * (k1 + 1)) / (tf + lenNorm));
+            if (score > bestTermScore) {
+              extraSum += bestTermScore;
+              bestTermScore = score;
+            } else {
+              extraSum += score;
+            }
+            matchedCount += 1;
+          }
+        }
+        if (matchedCount > 0) {
+          total += bestTermScore + 0.15 * extraSum;
+        }
       }
     } else {
       const needle = (c.prefilterTerms?.[0] ?? c.raw).toLowerCase();
@@ -1011,6 +1549,7 @@ function computeRelevanceCursorTags(
     visibleTopologyHash: string;
     allowedEntryIdsHash: string | null;
     historicalAllowedEntryIdsHash: string | null;
+    aliasExpansionSig: string;
     embeddingProfile: RelevanceCursorEmbeddingProfile | null;
   },
 ): { scopeTag: string; revTag: string; binding: string } {
@@ -1045,6 +1584,7 @@ function computeRelevanceCursorTags(
     visibleTopologyHash: input.visibleTopologyHash,
     allowedEntryIdsHash: input.allowedEntryIdsHash,
     historicalAllowedEntryIdsHash: input.historicalAllowedEntryIdsHash,
+    aliasExpansionSig: input.aliasExpansionSig,
     embeddingProfile:
       input.mode === "hybrid" ? input.embeddingProfile : null,
     scopeTag,
@@ -1095,6 +1635,7 @@ function assertRelevanceCursorBinding(
     visibleTopologyHash: string;
     allowedEntryIdsHash: string | null;
     historicalAllowedEntryIdsHash: string | null;
+    aliasExpansionSig: string;
     embeddingProfile: RelevanceCursorEmbeddingProfile | null;
   },
 ): void {
@@ -1106,6 +1647,7 @@ function assertRelevanceCursorBinding(
     visibleTopologyHash: revState.visibleTopologyHash,
     allowedEntryIdsHash: revState.allowedEntryIdsHash,
     historicalAllowedEntryIdsHash: revState.historicalAllowedEntryIdsHash,
+    aliasExpansionSig: revState.aliasExpansionSig,
     embeddingProfile: revState.embeddingProfile,
   });
   if (parsed.binding.slice(0, 8) !== expected.scopeTag) {
@@ -1143,6 +1685,7 @@ function computeRecentCursorBinding(input: {
   until: string | null;
   history: boolean;
   includeDescendantSeabed: boolean;
+  aliasExpansionSig: string;
 }): string {
   const canonical = JSON.stringify({
     v: 1,
@@ -1159,6 +1702,7 @@ function computeRecentCursorBinding(input: {
     until: input.until,
     history: input.history,
     includeDescendantSeabed: input.includeDescendantSeabed,
+    aliasExpansionSig: input.aliasExpansionSig,
   });
   return crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 16);
 }
@@ -2500,6 +3044,7 @@ export class SeaEngine {
   private recallInternalSync(
     query: RecallQuery,
     precomputedQueryEmbedding: Float32Array | null,
+    precomputedAliasMatch?: VisibleAliasMatchResult,
   ): {
     result: RecallResult;
     hasMore: boolean;
@@ -2613,7 +3158,6 @@ export class SeaEngine {
       concepts?: SearchConcept[],
       passage?: { text: string; start: number; end: number; totalLen: number },
       conceptDf?: Int32Array,
-      strength: RecallItemStrength = "strong",
     ): RecallItem => {
       const clean = vis.sanitizeRecord(rec);
       const originSessionHash = vis.projectEntryOriginSessionHash(clean);
@@ -2699,7 +3243,6 @@ export class SeaEngine {
         ...(clean.aboutExplicitNone ? { aboutExplicitNone: true } : {}),
         ...(archivedRealmIds.has(clean.realmId) ? { realmArchived: true } : {}),
         layer: classifyItemLayer("record", clean.kind),
-        strength,
         matchedBy,
         score,
       };
@@ -2712,7 +3255,6 @@ export class SeaEngine {
       concepts?: SearchConcept[],
       passage?: { text: string; start: number; end: number; totalLen: number },
       conceptDf?: Int32Array,
-      strength: RecallItemStrength = "strong",
     ): RecallItem => {
       const clean = vis.sanitizeSeabed(sea);
       const originSessionHash = vis.projectEntryOriginSessionHash(clean);
@@ -2767,7 +3309,6 @@ export class SeaEngine {
           : [],
         ...(archivedRealmIds.has(clean.realmId) ? { realmArchived: true } : {}),
         layer: "material",
-        strength,
         matchedBy,
         score,
       };
@@ -2780,7 +3321,6 @@ export class SeaEngine {
       concepts?: SearchConcept[],
       passage?: { text: string; start: number; end: number; totalLen: number },
       conceptDf?: Int32Array,
-      strength: RecallItemStrength = "strong",
     ): RecallItem => {
       const clean = vis.sanitizeDistillation(dist);
       const canonical = clean.narrativeMd || JSON.stringify(clean.hardFacts);
@@ -2821,7 +3361,6 @@ export class SeaEngine {
         sourceRefs: clean.sourceIds,
         ...(archivedRealmIds.has(clean.realmId) ? { realmArchived: true } : {}),
         layer: "conclusion",
-        strength,
         matchedBy,
         score,
       };
@@ -3300,9 +3839,6 @@ export class SeaEngine {
           totalMatched: items.length,
           omittedCount: 0,
           vectorUsed: false,
-          evidenceState: items.length > 0 ? "strong" : "none",
-          strongCount: items.length,
-          weakCount: 0,
           message:
             items.length > 0
               ? `Resolved exact entry ${query.id}.`
@@ -3342,9 +3878,6 @@ export class SeaEngine {
           totalMatched: res.total,
           omittedCount: Math.max(0, res.total - offset - items.length),
           vectorUsed: false,
-          evidenceState: res.total > 0 ? "strong" : "none",
-          strongCount: res.total,
-          weakCount: 0,
           message:
             items.length > 0
               ? `Found ${res.total} ledger record(s) for thing ${query.thingId}.`
@@ -3436,9 +3969,6 @@ export class SeaEngine {
           totalMatched,
           omittedCount: Math.max(0, totalMatched - offset - page.length),
           vectorUsed: false,
-          evidenceState: totalMatched > 0 ? "strong" : "none",
-          strongCount: totalMatched,
-          weakCount: 0,
           message:
             page.length > 0
               ? `Returned ${page.length} of ${totalMatched} filtered entries.`
@@ -3469,16 +3999,53 @@ export class SeaEngine {
           totalMatched: 0,
           omittedCount: 0,
           vectorUsed: false,
-          evidenceState: "none",
-          strongCount: 0,
-          weakCount: 0,
           message: emptyRecallMessage,
         },
         hasMore: false,
       };
     }
 
-    const parsedQuery = parseSearchQuery(query.query, { extractDates: true });
+    // Query-time visible `object_aliases` bridging (strictly inside caller-visible scope; max 3 resolved objects).
+    const aliasMatchResult =
+      precomputedAliasMatch ??
+      (viewerRealm
+        ? matchVisibleObjectAliasesInText({
+            db: this.db,
+            orgId: viewerRealm.orgId,
+            readableLedgerIds: scope.readableLedgerIds,
+            vis,
+            rawText: query.query,
+          })
+        : { resolved: [], ambiguous: [], hints: [] });
+    const aliasHints: SearchAliasHint[] = aliasMatchResult.hints;
+    const aliasExpansions: SearchAliasExpansionInput[] =
+      aliasMatchResult.resolved.map((r) => {
+        const alternatives: string[] = [];
+        if (r.canonicalNameUnique) {
+          alternatives.push(r.canonicalName);
+          const normCanonical = normalizeAlias(r.canonicalName);
+          if (
+            normCanonical &&
+            normCanonical.toLowerCase() !== r.canonicalName.toLowerCase()
+          ) {
+            alternatives.push(normCanonical);
+          }
+        }
+        // Only expand unambiguous visible explicit aliases so an alias shared with another
+        // visible object never pulls unrelated records into this concept.
+        alternatives.push(...r.expandableOtherAliases);
+        return {
+          matchedAlias: r.alias,
+          alternatives,
+          objectId: r.objectId,
+          objectRef: r.objectRef,
+        };
+      });
+
+    const parsedQuery = parseSearchQuery(query.query, {
+      extractDates: true,
+      ...(aliasExpansions.length > 0 ? { aliasExpansions } : {}),
+    });
     const concepts = parsedQuery.concepts;
     const dateConcepts = parsedQuery.dateConcepts ?? [];
     const hasDates = dateConcepts.length > 0;
@@ -3487,10 +4054,76 @@ export class SeaEngine {
     // ranked snapshot with zero duplicates or skips between pages and single-shot queries.
     const candidateLimit = Math.max(SEARCH_CANDIDATE_POOL_CAP, limit);
 
+    // Bounded object-linked candidate recall for uniquely resolved visible alias objects (max 3).
+    // When > 200 matching entries exist, take the newest 200, flag resultsCapped, and mark
+    // the concept as capped (`atLeast: true`) rather than silently dropping recall.
+    const ALIAS_OBJECT_LINK_RECALL_CAP = 200;
+    const aliasLinkedCandidates = new Map<
+      string,
+      "record" | "seabed"
+    >();
+    const aliasLinkedConceptIdxsByEntryId = new Map<string, Set<number>>();
+    const aliasLinkedVisibleCountByConceptIdx = new Map<number, number>();
+    const aliasLinkedRefsByConceptIdx = new Map<
+      number,
+      Array<{ itemId: string; sourceType: "record" | "seabed" }>
+    >();
+    const aliasLinkedCappedByConceptIdx = new Set<number>();
+    let aliasLinkedCapped = false;
+    if (viewerRealm && concepts.length > 0) {
+      for (let i = 0; i < concepts.length; i += 1) {
+        const c = concepts[i]!;
+        if (!c.aliasObjectId) continue;
+        const linkedRefs = this.db.listVisibleLinkedEntryRefsForObject({
+          orgId: viewerRealm.orgId,
+          objectId: c.aliasObjectId,
+          ledgerRealmIds,
+          seabedRealmIds,
+          includeSuperseded,
+          recordKinds: query.recordKinds,
+          seabedKinds: query.seabedKinds,
+          since: query.since,
+          until: query.until,
+          allowedEntryIds: query.allowedEntryIds,
+          limit: ALIAS_OBJECT_LINK_RECALL_CAP + 1,
+        });
+        if (linkedRefs.length === 0) continue;
+        const capped = linkedRefs.length > ALIAS_OBJECT_LINK_RECALL_CAP;
+        const selectedRefs = capped
+          ? linkedRefs.slice(0, ALIAS_OBJECT_LINK_RECALL_CAP)
+          : linkedRefs;
+        if (capped) {
+          aliasLinkedCappedByConceptIdx.add(i);
+          aliasLinkedCapped = true;
+        }
+        aliasLinkedVisibleCountByConceptIdx.set(i, selectedRefs.length);
+        aliasLinkedRefsByConceptIdx.set(i, selectedRefs);
+        for (const ref of selectedRefs) {
+          if (!aliasLinkedCandidates.has(ref.itemId)) {
+            aliasLinkedCandidates.set(ref.itemId, ref.sourceType);
+          }
+          let conceptSet = aliasLinkedConceptIdxsByEntryId.get(ref.itemId);
+          if (!conceptSet) {
+            conceptSet = new Set<number>();
+            aliasLinkedConceptIdxsByEntryId.set(ref.itemId, conceptSet);
+          }
+          conceptSet.add(i);
+        }
+      }
+    }
+
     // Compute visible-scoped N_vis & df_vis (strictly inside caller's authorized scope: zero sibling oracle!)
+    const aliasStatsKey = (conceptIdx: number): string =>
+      `__alias_concept_${conceptIdx}`;
     const visibleStatsTerms: Array<{ key: string; ftsExpr: string }> = [];
-    for (const c of concepts) {
-      if (c.isCjk) {
+    for (let i = 0; i < concepts.length; i += 1) {
+      const c = concepts[i]!;
+      if (c.aliasVariants && c.aliasVariants.length > 0) {
+        visibleStatsTerms.push({
+          key: aliasStatsKey(i),
+          ftsExpr: c.ftsGroupExpr,
+        });
+      } else if (c.isCjk) {
         for (const t of c.terms) {
           visibleStatsTerms.push({ key: t, ftsExpr: formatCjkFtsTerm(t) });
         }
@@ -3522,8 +4155,15 @@ export class SeaEngine {
     const useCoh = query.disableCoh !== true;
     const termWeights = new Map<string, number>();
 
-    for (const c of concepts) {
-      if (c.isCjk) {
+    for (let i = 0; i < concepts.length; i += 1) {
+      const c = concepts[i]!;
+      if (c.aliasVariants && c.aliasVariants.length > 0) {
+        const df = Math.max(
+          visibleTermStats.termDf.get(aliasStatsKey(i)) ?? 0,
+          aliasLinkedVisibleCountByConceptIdx.get(i) ?? 0,
+        );
+        termWeights.set(c.raw, idfOf(df));
+      } else if (c.isCjk) {
         if (useCoh && c.cjkRuns && c.cjkRuns.length > 0) {
           for (const run of c.cjkRuns) {
             const runChars = Array.from(run);
@@ -3577,7 +4217,9 @@ export class SeaEngine {
     for (let i = 0; i < concepts.length; i += 1) {
       const c = concepts[i]!;
       let cw = 1;
-      if (c.isCjk) {
+      if (c.aliasVariants && c.aliasVariants.length > 0) {
+        cw = termWeights.get(c.raw) ?? 1;
+      } else if (c.isCjk) {
         let maxW = 0;
         for (const t of c.terms) {
           const w = termWeights.get(t) ?? 1;
@@ -3800,6 +4442,67 @@ export class SeaEngine {
           const targetMap = usePass1 ? pass1Map : pass2Map;
           for (const m of recentRes.rows) {
             targetMap.set(m.itemId, { sourceType: m.sourceType, rank: m.rank });
+          }
+        }
+        if (aliasLinkedCandidates.size > 0) {
+          const existingRecentIds = new Set(recentSqlRows.map((r) => r.itemId));
+          const extraRecIds: string[] = [];
+          const extraSeaIds: string[] = [];
+          for (const [eid, st] of aliasLinkedCandidates.entries()) {
+            if (existingRecentIds.has(eid)) continue;
+            if (st === "record") extraRecIds.push(eid);
+            else extraSeaIds.push(eid);
+          }
+          const extraRows: FtsRecentMatch[] = [];
+          if (extraRecIds.length > 0) {
+            for (const r of this.db.getRecordsByIds(extraRecIds)) {
+              extraRows.push({
+                itemId: r.id,
+                sourceType: "record",
+                realmId: r.realmId,
+                status: r.status,
+                rank: 0,
+                occurredAt: r.occurredAt,
+                createdAt: r.createdAt,
+              });
+            }
+          }
+          if (extraSeaIds.length > 0) {
+            for (const s of this.db.getSeabedEntriesByIds(extraSeaIds)) {
+              extraRows.push({
+                itemId: s.id,
+                sourceType: "seabed",
+                realmId: s.realmId,
+                status: s.archivedAt ? "archived" : "evidence",
+                rank: 0,
+                occurredAt: s.occurredAt,
+                createdAt: s.createdAt,
+              });
+            }
+          }
+          if (extraRows.length > 0) {
+            const combinedRecent = [...recentSqlRows, ...extraRows];
+            combinedRecent.sort((a, b) =>
+              compareRecentOrderKeys(
+                makeRecentOrderKey({
+                  occurredAt: a.occurredAt,
+                  createdAt: a.createdAt,
+                  id: a.itemId,
+                }),
+                makeRecentOrderKey({
+                  occurredAt: b.occurredAt,
+                  createdAt: b.createdAt,
+                  id: b.itemId,
+                }),
+              ),
+            );
+            sqlTotal += extraRows.length;
+            if (combinedRecent.length > RECENT_SQL_SCAN_CAP) {
+              recentSqlRows = combinedRecent.slice(0, RECENT_SQL_SCAN_CAP);
+              ftsCapped = true;
+            } else {
+              recentSqlRows = combinedRecent;
+            }
           }
         }
       }
@@ -4213,6 +4916,11 @@ export class SeaEngine {
           candidateSourceMap.set(id, info.sourceType);
         }
       }
+      for (const [id, sourceType] of aliasLinkedCandidates.entries()) {
+        if (!candidateSourceMap.has(id)) {
+          candidateSourceMap.set(id, sourceType);
+        }
+      }
 
       for (const [id, sourceType] of candidateSourceMap.entries()) {
         if (sourceType === "record") recordCandIds.push(id);
@@ -4276,6 +4984,56 @@ export class SeaEngine {
     const totalConceptCount = concepts.length + dateConcepts.length;
     const normalizedRawQuery = normalizeExactTitle(query.query);
     const conceptDf = new Int32Array(concepts.length);
+    const preparedCjkLex =
+      sort === "recent"
+        ? undefined
+        : prepareCjkLexRelevanceMap(concepts, termWeights);
+    const fullPassVerified =
+      !ftsCapped &&
+      sort !== "recent" &&
+      !query.authorId &&
+      !query.thingId;
+    const isCjkRunRawAllZero = (run: string, chars: readonly string[]): boolean => {
+      if (chars.length <= 2) {
+        return (visibleTermStats.termDf.get(run) ?? 0) === 0;
+      }
+      for (let j = 0; j <= chars.length - 2; j += 1) {
+        const bg = `${chars[j]!}${chars[j + 1]!}`;
+        if ((visibleTermStats.termDf.get(bg) ?? 0) > 0) {
+          return false;
+        }
+      }
+      return true;
+    };
+    let cjkRunSpanAccumulator: CjkRunSpanBatchAccumulator | null = null;
+    if (fullPassVerified) {
+      const fullPassRuns: string[] = [];
+      const seenFullPassRuns = new Set<string>();
+      let fullPassChars = 0;
+      for (const c of concepts) {
+        if (!c.isCjk) continue;
+        const runs = c.cjkRuns && c.cjkRuns.length > 0 ? c.cjkRuns : [c.raw];
+        for (const run of runs) {
+          if (!run || seenFullPassRuns.has(run)) continue;
+          seenFullPassRuns.add(run);
+          const chars = Array.from(run);
+          if (chars.length === 0 || isCjkRunRawAllZero(run, chars)) continue;
+          const runCost = Math.min(chars.length, MAX_CJK_SPAN_SCANNED_CHARS);
+          if (
+            fullPassRuns.length >= MAX_CJK_PROBE_RUNS ||
+            (fullPassRuns.length > 0 &&
+              fullPassChars + runCost > MAX_CJK_PROBE_TOTAL_CHARS)
+          ) {
+            continue;
+          }
+          fullPassRuns.push(run);
+          fullPassChars += runCost;
+        }
+      }
+      if (fullPassRuns.length > 0) {
+        cjkRunSpanAccumulator = new CjkRunSpanBatchAccumulator(fullPassRuns);
+      }
+    }
     let ftsRejectedByJsCount = 0;
     let vectorOnlyHydratedCount = 0;
 
@@ -4298,8 +5056,12 @@ export class SeaEngine {
       const p2 = params.overrideFtsHit ?? pass2Map.get(params.id);
       const vec = params.isFallback ? undefined : vecMap.get(params.id);
       const inDateWindow = params.isFallback ? false : dateWindowMap.has(params.id);
+      const linkedAliasConceptSet = params.isFallback
+        ? undefined
+        : aliasLinkedConceptIdxsByEntryId.get(params.id);
       const hasFts = Boolean(p1 || p2);
       const hasVector = Boolean(vec);
+      let hasVerifiedAliasLink = false;
 
       // Pre-compute NFKC-normalized & lowercased title & body ONCE per candidate while preserving
       // fullwidth delimiter provenance (`：` -> `\uFF1A`, `／` -> `\uFF0F`) so prose labels
@@ -4352,22 +5114,32 @@ export class SeaEngine {
         | { text: string; start: number; end: number; totalLen: number }
         | undefined;
       const matchedConceptFlags = new Uint8Array(concepts.length);
-      const fullTextIdentifierMatchedFlags = new Uint8Array(concepts.length);
+      const fullTextConceptMatchedFlags = new Uint8Array(concepts.length);
+      const checkedFullBodyIdentifier = new Uint8Array(concepts.length);
+      let fullCombinedNormCached: string | undefined;
+      let fullCombinedLowerCached: string | undefined;
 
       const bodyLen = bodyForScore.length;
       if (bodyLen <= PASSAGE_WINDOW_CHARS) {
         const fullText = `${titleForScore}\n${bodyForScore}`;
         const fullLower = `${titleLower}\n${bodyLower}`;
+        fullCombinedNormCached = fullText;
+        fullCombinedLowerCached = fullLower;
         for (let i = 0; i < concepts.length; i += 1) {
           const c = concepts[i]!;
+          if (linkedAliasConceptSet?.has(i)) {
+            hasVerifiedAliasLink = true;
+            matchedConceptFlags[i] = 1;
+            fullTextConceptMatchedFlags[i] = 1;
+            scoreSum += conceptWeights[i]! * 1.0;
+            continue;
+          }
           const ev = c.evaluateText(fullText, fullLower, termWeights);
           if (!ev.covered) {
             textFullAllCovered = false;
           } else {
             matchedConceptFlags[i] = 1;
-            if (c.isIdentifier) {
-              fullTextIdentifierMatchedFlags[i] = 1;
-            }
+            fullTextConceptMatchedFlags[i] = 1;
           }
           scoreSum += conceptWeights[i]! * ev.ratio;
         }
@@ -4417,28 +5189,35 @@ export class SeaEngine {
           const cw = conceptWeights[i]!;
           const ts = titleScores[i]!;
           const tc = titleCovered[i]!;
+          if (linkedAliasConceptSet?.has(i)) {
+            hasVerifiedAliasLink = true;
+            baseTitleScoreSum += cw * 1.0;
+            baseTitleCoveredCount += 1;
+            matchedConceptFlags[i] = 1;
+            fullTextConceptMatchedFlags[i] = 1;
+            continue;
+          }
           if (ts >= 1.0) {
             // Only ratio === 1.0 guarantees no later body window can improve ratio or coverage.
             baseTitleScoreSum += cw * ts;
             baseTitleCoveredCount += 1;
             matchedConceptFlags[i] = 1;
-            if (c.isIdentifier) {
-              fullTextIdentifierMatchedFlags[i] = 1;
-            }
+            fullTextConceptMatchedFlags[i] = 1;
             continue;
           }
-          if (c.isIdentifier && tc) {
-            fullTextIdentifierMatchedFlags[i] = 1;
+          if (tc) {
+            fullTextConceptMatchedFlags[i] = 1;
           }
           let identifierSpans: TextSpan[] | undefined;
           if (c.isIdentifier && c.matchRegex) {
+            checkedFullBodyIdentifier[i] = 1;
             identifierSpans = collectFullBodyIdentifierSpans(
               bodyForScore,
               c.matchRegex,
               getBodyFoldMap(),
             );
             if (identifierSpans.length > 0) {
-              fullTextIdentifierMatchedFlags[i] = 1;
+              fullTextConceptMatchedFlags[i] = 1;
             }
             if (identifierSpans.length === 0) {
               baseTitleScoreSum += cw * ts;
@@ -4449,13 +5228,6 @@ export class SeaEngine {
                 baseTitleLexAll = false;
               }
               continue;
-            }
-          } else if (c.isIdentifier) {
-            if (
-              !tc &&
-              c.evaluateText(bodyForScore, bodyLower, termWeights).covered
-            ) {
-              fullTextIdentifierMatchedFlags[i] = 1;
             }
           } else if (
             hasDates &&
@@ -4815,10 +5587,55 @@ export class SeaEngine {
         }
       }
 
+      // Accumulate post-sanitization full-document concept presence (including concepts outside
+      // the winning 2000-char passage window on long docs) and verbatim CJK run spans.
+      if (!params.isFallback) {
+        for (let i = 0; i < concepts.length; i += 1) {
+          if (matchedConceptFlags[i] === 1) {
+            fullTextConceptMatchedFlags[i] = 1;
+          }
+        }
+        if (bodyLen > PASSAGE_WINDOW_CHARS) {
+          for (let i = 0; i < concepts.length; i += 1) {
+            if (
+              fullTextConceptMatchedFlags[i] === 1 ||
+              checkedFullBodyIdentifier[i] === 1
+            ) {
+              continue;
+            }
+            if (fullCombinedNormCached === undefined) {
+              fullCombinedNormCached = `${titleForScore}\n${bodyForScore}`;
+              fullCombinedLowerCached = `${titleLower}\n${bodyLower}`;
+            }
+            if (
+              concepts[i]!.evaluateText(
+                fullCombinedNormCached,
+                fullCombinedLowerCached,
+                termWeights,
+              ).covered
+            ) {
+              fullTextConceptMatchedFlags[i] = 1;
+            }
+          }
+        }
+        for (let i = 0; i < concepts.length; i += 1) {
+          if (fullTextConceptMatchedFlags[i] === 1) {
+            conceptDf[i] = conceptDf[i]! + 1;
+          }
+        }
+        if (fullPassVerified && cjkRunSpanAccumulator) {
+          if (fullCombinedLowerCached === undefined) {
+            fullCombinedLowerCached = `${titleLower}\n${bodyLower}`;
+          }
+          cjkRunSpanAccumulator.addDocument(fullCombinedLowerCached);
+        }
+      }
+
       const dateSatisfied = dateSatisfiedCount > 0;
       const hasFilterDate = inDateWindow && dateSatisfied;
       const hasVerifiedFts = hasFts && (scoreSum > 0 || dateLiteralSatisfied);
-      const hasLexicalOrDate = hasVerifiedFts || hasFilterDate;
+      const hasLexicalOrDate =
+        hasVerifiedFts || hasFilterDate || hasVerifiedAliasLink;
 
       const titleAllCovered =
         concepts.length > 0 && hasDates
@@ -4851,6 +5668,7 @@ export class SeaEngine {
         hasFts &&
         !hasVerifiedFts &&
         !hasFilterDate &&
+        !hasVerifiedAliasLink &&
         totalConceptCount > 0
       ) {
         if (!params.isFallback) ftsRejectedByJsCount += 1;
@@ -4883,19 +5701,23 @@ export class SeaEngine {
       const hasEffectiveVector = hasVector && sem > 0;
 
       const matchedBy: Array<"filter" | "fts" | "vector"> = [];
-      if (hasFilterDate) matchedBy.push("filter");
+      if (hasFilterDate || (hasVerifiedAliasLink && !hasVerifiedFts)) {
+        matchedBy.push("filter");
+      }
       if (hasVerifiedFts) matchedBy.push("fts");
       if (hasEffectiveVector) matchedBy.push("vector");
 
-      const visibleLexRelevance = hasVerifiedFts
-        ? computeVisibleLexicalRelevance({
-            concepts,
-            conceptWeights,
-            termWeights,
-            titleLower,
-            bodyLower,
-          })
-        : 0;
+      const visibleLexRelevance =
+        hasVerifiedFts && sort !== "recent"
+          ? computeVisibleLexicalRelevance({
+              concepts,
+              conceptWeights,
+              termWeights,
+              titleLower,
+              bodyLower,
+              preparedCjkLex,
+            })
+          : 0;
 
       // Tier 4 is strictly reserved for active exact record title matches;
       // Tier 2 fuses weighted lexical coverage + calibrated semantic score via `rel = 1 - (1 - cov)(1 - sem)`;
@@ -4989,21 +5811,6 @@ export class SeaEngine {
 
       if (!params.isFallback && !hasFts && !hasFilterDate && hasEffectiveVector) {
         vectorOnlyHydratedCount += 1;
-      }
-
-      // Accumulate pre-limit candidate-pool document frequencies for snippet tie-breaking
-      // and visible identifier presence (identifiers check FULL candidate text including attachments,
-      // never only the winning 2000-char passage).
-      if (!params.isFallback) {
-        for (let i = 0; i < concepts.length; i += 1) {
-          const c = concepts[i]!;
-          if (
-            matchedConceptFlags[i] === 1 ||
-            (c.isIdentifier && fullTextIdentifierMatchedFlags[i] === 1)
-          ) {
-            conceptDf[i] = conceptDf[i]! + 1;
-          }
-        }
       }
 
       const dated = params.occurredAt !== null;
@@ -5496,27 +6303,59 @@ export class SeaEngine {
       }
     }
 
-    // Pure-fact absentTerms:
-    // - non-CJK regular concepts with df_vis === 0
-    // - non-CJK identifier concepts (`c.isIdentifier`) confirmed with boundary-aware identifier
-    //   matching so FTS punctuation folding (`"agent worker"` vs `"agent-worker"`) never hides absence
-    // - contiguous >=2-char CJK spans uncovered by any visible bigram
+    // Pure-fact post-sanitization matchedTerms & absentTerms:
+    // - single post-sanitization truth source across relevance & recent modes (zero raw FTS5 / stripped-ref oracle)
+    // - non-CJK, identifier, alias, and CJK concepts all verified against full sanitized text (+ visible attachments)
+    // - CJK runs emit ONLY maximal verbatim contiguous spans (>= 2 chars) occurring in >= 1 sanitized visible doc
+    // - capped scans emit `atLeast: true` when verifiedCount > 0 and stay silent (never falsely absent) when 0
     const absentTerms: string[] = [];
     const seenAbsent = new Set<string>();
+    const seenAbsentLower = new Set<string>();
     const pushAbsentTerm = (term: string): void => {
       const clean = term.trim();
       if (!clean || seenAbsent.has(clean)) return;
       seenAbsent.add(clean);
+      seenAbsentLower.add(clean.toLowerCase());
       absentTerms.push(clean);
     };
+    const matchedTermMap = new Map<string, SearchMatchedTerm>();
+    const pushMatchedTerm = (
+      term: string,
+      docCount: number,
+      atLeast = false,
+    ): void => {
+      const clean = term.trim();
+      if (!clean || !Number.isFinite(docCount) || docCount <= 0) return;
+      const key = clean.toLowerCase();
+      const prev = matchedTermMap.get(key);
+      if (
+        !prev ||
+        docCount > prev.docCount ||
+        (docCount === prev.docCount && atLeast && !prev.atLeast)
+      ) {
+        matchedTermMap.set(key, {
+          term: clean,
+          docCount,
+          ...(atLeast ? { atLeast: true } : {}),
+        });
+      }
+    };
     const ABSENT_TRIM_PARTICLES = new Set(["的", "了", "吗", "呢", "啊"]);
+    const PROBE_PER_BUCKET_LIMIT = SEARCH_CANDIDATE_POOL_CAP;
 
-    const confirmVisibleIdentifierMatch = (concept: SearchConcept): boolean => {
+    const scanSanitizedFtsEntries = (
+      ftsExpression: string,
+      onSanitizedEntry: (
+        entryId: string,
+        combinedNorm: string,
+        combinedLower: string,
+      ) => void,
+    ): { complete: boolean; total: number; scannedRows: number } => {
       if (ledgerRealmIds.length === 0 && seabedRealmIds.length === 0) {
-        return false;
+        return { complete: true, total: 0, scannedRows: 0 };
       }
       const probeRes = this.db.searchFtsUnified({
-        ftsExpression: concept.ftsGroupExpr,
+        ftsExpression,
         ledgerRealmIds,
         seabedRealmIds,
         includeSuperseded,
@@ -5525,9 +6364,12 @@ export class SeaEngine {
         since: query.since,
         until: query.until,
         allowedEntryIds: query.allowedEntryIds,
-        perBucketLimit: 50,
+        perBucketLimit: PROBE_PER_BUCKET_LIMIT,
       });
-      if (probeRes.rows.length === 0) return false;
+      const complete = probeRes.total <= probeRes.rows.length;
+      if (probeRes.rows.length === 0) {
+        return { complete, total: probeRes.total, scannedRows: 0 };
+      }
 
       const probeRecIds: string[] = [];
       const probeSeaIds: string[] = [];
@@ -5548,13 +6390,6 @@ export class SeaEngine {
           ? this.db.getDistillationsByIds(probeDistIds)
           : [];
 
-      const textMatches = (titleText: string, bodyText: string): boolean => {
-        const titleNorm = normalizePreservingFullwidthDelimiters(titleText);
-        const bodyNorm = normalizePreservingFullwidthDelimiters(bodyText);
-        const combined = `${titleNorm}\n${bodyNorm}`;
-        return concept.evaluateText(combined, combined.toLowerCase()).covered;
-      };
-
       const visibleRecs = probeRecs.filter((r) => {
         if (r.sensitivity === "secret" || r.redactedAt !== null) return false;
         if (!vis.canSeeRecord(r)) return false;
@@ -5565,6 +6400,10 @@ export class SeaEngine {
         if (query.authorId && r.authorId !== query.authorId) return false;
         return matchesOccurredAtRange(r.occurredAt);
       });
+      const probeRecRefs = collectRecordRefsForPreload(visibleRecs);
+      if (probeRecRefs.length > 0) {
+        vis.preloadRefVisibilityMeta(probeRecRefs);
+      }
       const visibleSeas = probeSeas.filter((s) => {
         if (s.sensitivity === "secret" || s.redactedAt !== null) return false;
         if (!vis.canSeeSeabed(s)) return false;
@@ -5582,123 +6421,510 @@ export class SeaEngine {
         return matchesOccurredAtRange(d.createdAt);
       });
 
+      const entryTextById = new Map<
+        string,
+        { titleText: string; baseBodyText: string }
+      >();
       for (const r of visibleRecs) {
-        if (textMatches(r.title, buildRecordFtsBody(r.payload))) return true;
+        // Strictly sanitize record payload before evaluating so hidden/stripped ref keys
+        // (proposalId, ruleId, sourceId, sourceRef) NEVER leak via matchedTerms!
+        const cleanRec = vis.sanitizeRecord(r);
+        entryTextById.set(r.id, {
+          titleText: cleanRec.title,
+          baseBodyText: buildRecordFtsBody(cleanRec.payload),
+        });
       }
       for (const s of visibleSeas) {
-        if (textMatches(`${s.kind}:${s.topicId ?? s.realmId}`, s.text)) {
-          return true;
-        }
+        entryTextById.set(s.id, {
+          titleText: `${s.kind}:${s.topicId ?? s.realmId}`,
+          baseBodyText: s.text,
+        });
       }
       for (const d of visibleDists) {
-        if (textMatches(`${d.layer}:${d.periodKey}`, d.narrativeMd)) {
-          return true;
-        }
+        const combined = `${normalizePreservingFullwidthDelimiters(`${d.layer}:${d.periodKey}`)}\n${normalizePreservingFullwidthDelimiters(d.narrativeMd)}`;
+        onSanitizedEntry(d.id, combined, combined.toLowerCase());
       }
 
-      // Check visible attachments (metadata + byte-bounded body_text)
-      const visibleEntryIds = [
-        ...visibleRecs.map((r) => r.id),
-        ...visibleSeas.map((s) => s.id),
-      ];
-      if (visibleEntryIds.length > 0) {
-        const metaMap = this.db.listEntryBlobsByEntryIds(visibleEntryIds, {
+      const attCandidateIds = Array.from(entryTextById.keys());
+      if (attCandidateIds.length > 0) {
+        const metaMap = this.db.listEntryBlobsByEntryIds(attCandidateIds, {
           includeBodyText: false,
         });
-        for (const atts of metaMap.values()) {
-          if (textMatches("", appendAttachmentText("", atts))) return true;
-        }
         const potentialIds = collectPotentialBodyEntryIds(
-          visibleEntryIds,
+          attCandidateIds,
           metaMap,
         );
-        if (potentialIds.length > 0) {
-          const sizeMap =
-            this.db.listEntryBlobBodyTextSizesByEntryIds(potentialIds);
-          const withBody = potentialIds.filter((id) => sizeMap.has(id));
+        const sizeMap =
+          potentialIds.length > 0
+            ? this.db.listEntryBlobBodyTextSizesByEntryIds(potentialIds)
+            : new Map<string, number>();
+
+        const withBodyIds: string[] = [];
+        for (const eid of attCandidateIds) {
+          if (sizeMap.has(eid)) {
+            withBodyIds.push(eid);
+            continue;
+          }
+          const info = entryTextById.get(eid)!;
+          const bodyWithMeta = appendAttachmentText(
+            info.baseBodyText,
+            metaMap.get(eid) ?? [],
+          );
+          const combined = `${normalizePreservingFullwidthDelimiters(info.titleText)}\n${normalizePreservingFullwidthDelimiters(bodyWithMeta)}`;
+          onSanitizedEntry(eid, combined, combined.toLowerCase());
+        }
+
+        if (withBodyIds.length > 0) {
           for (const batchIds of buildByteBoundedEntryBatches(
-            withBody,
+            withBodyIds,
             sizeMap,
           )) {
             const fullBlobs = this.db.listEntryBlobsByEntryIds(batchIds, {
               includeBodyText: true,
             });
-            for (const atts of fullBlobs.values()) {
-              if (textMatches("", appendAttachmentText("", atts))) return true;
+            for (const eid of batchIds) {
+              const info = entryTextById.get(eid)!;
+              const bodyWithFullAtts = appendAttachmentText(
+                info.baseBodyText,
+                fullBlobs.get(eid) ?? [],
+              );
+              const combined = `${normalizePreservingFullwidthDelimiters(info.titleText)}\n${normalizePreservingFullwidthDelimiters(bodyWithFullAtts)}`;
+              onSanitizedEntry(eid, combined, combined.toLowerCase());
             }
           }
         }
       }
-      // If the bounded FTS probe hit its scan cap without finding a match inside the scanned
-      // prefix, the probe is inconclusive — never falsely report the identifier as absent.
-      if (probeRes.total > probeRes.rows.length) {
-        return true;
+
+      return {
+        complete,
+        total: probeRes.total,
+        scannedRows: probeRes.rows.length,
+      };
+    };
+
+    const probeSanitizedVisibleConcept = (
+      concept: SearchConcept,
+    ): { matchedEntryIds: Set<string>; complete: boolean } => {
+      const matchedEntryIds = new Set<string>();
+      const scan = scanSanitizedFtsEntries(
+        concept.ftsGroupExpr,
+        (entryId, combinedNorm, combinedLower) => {
+          if (concept.evaluateText(combinedNorm, combinedLower).covered) {
+            matchedEntryIds.add(entryId);
+          }
+        },
+      );
+      return { matchedEntryIds, complete: scan.complete };
+    };
+
+    const probeSanitizedVisibleCjkRuns = (
+      runsToProbe: readonly string[],
+    ): {
+      accumulator: CjkRunSpanBatchAccumulator;
+      complete: boolean;
+    } => {
+      const accumulator = new CjkRunSpanBatchAccumulator(runsToProbe);
+      if (runsToProbe.length === 0) {
+        return { accumulator, complete: true };
       }
-      return false;
+      const uniq = new Set<string>();
+      const clauses: string[] = [];
+      for (const run of runsToProbe) {
+        const chars = Array.from(run);
+        const effectiveLen = Math.min(chars.length, MAX_CJK_SPAN_SCANNED_CHARS);
+        if (effectiveLen <= 2) {
+          if ((visibleTermStats.termDf.get(run) ?? 0) === 0) continue;
+          if (uniq.has(run)) continue;
+          uniq.add(run);
+          clauses.push(formatCjkFtsTerm(run));
+        } else {
+          for (let j = 0; j <= effectiveLen - 2; j += 1) {
+            const bg = `${chars[j]!}${chars[j + 1]!}`;
+            if ((visibleTermStats.termDf.get(bg) ?? 0) === 0) continue;
+            if (uniq.has(bg)) continue;
+            uniq.add(bg);
+            clauses.push(formatCjkFtsTerm(bg));
+          }
+        }
+      }
+      if (clauses.length === 0) {
+        return { accumulator, complete: true };
+      }
+      const ftsExpr =
+        clauses.length === 1 ? clauses[0]! : `(${clauses.join(" OR ")})`;
+      const scan = scanSanitizedFtsEntries(
+        ftsExpr,
+        (_entryId, _combinedNorm, combinedLower) => {
+          accumulator.addDocument(combinedLower);
+        },
+      );
+      return { accumulator, complete: scan.complete };
+    };
+
+    const collectVerifiedLinkedEntryIds = (conceptIdx: number): string[] => {
+      const refs = aliasLinkedRefsByConceptIdx.get(conceptIdx);
+      if (!refs || refs.length === 0) return [];
+      const recIds: string[] = [];
+      const seaIds: string[] = [];
+      for (const ref of refs) {
+        if (ref.sourceType === "record") recIds.push(ref.itemId);
+        else seaIds.push(ref.itemId);
+      }
+      const verified: string[] = [];
+      if (recIds.length > 0) {
+        for (const r of this.db.getRecordsByIds(recIds)) {
+          if (r.sensitivity === "secret" || r.redactedAt !== null) continue;
+          if (!vis.canSeeRecord(r)) continue;
+          const sm = RECORD_STATUS_META[r.status];
+          if (!sm.visibleInHistorySearch) continue;
+          if (!includeSuperseded && !sm.visibleInDefaultSearch) continue;
+          if (query.thingId && r.thingId !== query.thingId) continue;
+          if (query.authorId && r.authorId !== query.authorId) continue;
+          if (!matchesOccurredAtRange(r.occurredAt)) continue;
+          verified.push(r.id);
+        }
+      }
+      if (seaIds.length > 0) {
+        for (const s of this.db.getSeabedEntriesByIds(seaIds)) {
+          if (s.sensitivity === "secret" || s.redactedAt !== null) continue;
+          if (!vis.canSeeSeabed(s)) continue;
+          if (!includeSuperseded && s.archivedAt !== null) continue;
+          if (query.thingId) continue;
+          if (query.authorId && s.authorId !== query.authorId) continue;
+          if (!matchesOccurredAtRange(s.occurredAt)) continue;
+          verified.push(s.id);
+        }
+      }
+      return verified;
+    };
+
+    let cjkTermsTruncated = false;
+
+    const emitCjkRunStats = (
+      run: string,
+      spanDocCounts: Map<string, number>,
+      comboCounts: Map<string, CjkRunComboEntry>,
+      scanCapped: boolean,
+    ): void => {
+      const fullChars = Array.from(run);
+      if (fullChars.length === 0) return;
+
+      const fullCount = spanDocCounts.get(run) ?? 0;
+      if (fullCount > 0) {
+        pushMatchedTerm(run, fullCount, scanCapped);
+        return;
+      }
+
+      if (fullChars.length <= 2) {
+        const rawDf = visibleTermStats.termDf.get(run) ?? 0;
+        if (!scanCapped || rawDf === 0) {
+          pushAbsentTerm(run);
+        }
+        return;
+      }
+
+      const effectiveL = Math.min(
+        fullChars.length,
+        MAX_CJK_SPAN_SCANNED_CHARS,
+      );
+      if (effectiveL < fullChars.length) {
+        cjkTermsTruncated = true;
+      }
+      const chars =
+        effectiveL < fullChars.length
+          ? fullChars.slice(0, effectiveL)
+          : fullChars;
+      const boundedRun =
+        effectiveL < fullChars.length ? chars.join("") : run;
+
+      const utf16ToCp = new Int32Array(boundedRun.length + 1);
+      let u16 = 0;
+      for (let cp = 0; cp < effectiveL; cp += 1) {
+        utf16ToCp[u16] = cp;
+        u16 += chars[cp]!.length;
+      }
+      utf16ToCp[u16] = effectiveL;
+
+      const findOccurrences = (span: string): Array<[number, number]> => {
+        const occs: Array<[number, number]> = [];
+        const spanCpLen = Array.from(span).length;
+        let pos = boundedRun.indexOf(span);
+        while (pos >= 0) {
+          const cpStart = utf16ToCp[pos]!;
+          occs.push([cpStart, cpStart + spanCpLen]);
+          pos = boundedRun.indexOf(span, pos + 1);
+        }
+        return occs;
+      };
+
+      const comboList =
+        comboCounts.size > 0 ? Array.from(comboCounts.values()) : [];
+      const candidates: Array<{
+        span: string;
+        cnt: number;
+        cpLen: number;
+        occs: Array<[number, number]>;
+      }> = [];
+      for (const [span, rawCnt] of spanDocCounts.entries()) {
+        const occs = findOccurrences(span);
+        if (occs.length === 0) continue;
+        let cnt = rawCnt;
+        if (comboList.length > 0) {
+          cnt = 0;
+          for (let ci = 0; ci < comboList.length; ci += 1) {
+            const combo = comboList[ci]!;
+            let hit = false;
+            for (let oi = 0; oi < occs.length; oi += 1) {
+              const [os, oe] = occs[oi]!;
+              if (intervalListContainsSpan(combo.intervals, os, oe)) {
+                hit = true;
+                break;
+              }
+            }
+            if (hit) cnt += combo.count;
+          }
+        }
+        if (cnt > 0) {
+          const [os, oe] = occs[0]!;
+          candidates.push({ span, cnt, cpLen: oe - os, occs });
+        }
+      }
+
+      // O(S log S + S log L) interval sweep via Fenwick prefix-max tree:
+      // Processing `cnt DESC, cpLen DESC` ensures every previously kept span satisfies
+      // `otherCnt >= cnt` and is strictly longer on equal counts, so `span` is subsumed
+      // iff any occurrence `[s, e)` has `max_{s_prev <= s} e_prev >= e`.
+      candidates.sort(
+        (a, b) =>
+          b.cnt - a.cnt ||
+          b.cpLen - a.cpLen ||
+          a.span.localeCompare(b.span),
+      );
+      const bitSize = effectiveL + 2;
+      const bit = new Int32Array(bitSize);
+      const bitUpdateMax = (idx0: number, val: number): void => {
+        for (let i = idx0 + 1; i < bitSize; i += i & -i) {
+          if (val > bit[i]!) bit[i] = val;
+        }
+      };
+      const bitQueryMax = (idx0: number): number => {
+        let res = 0;
+        for (let i = idx0 + 1; i > 0; i -= i & -i) {
+          if (bit[i]! > res) res = bit[i]!;
+        }
+        return res;
+      };
+
+      const covered = new Uint8Array(effectiveL);
+      let anyCovered = false;
+      for (const cand of candidates) {
+        let subsumed = false;
+        for (let oi = 0; oi < cand.occs.length; oi += 1) {
+          const [s, e] = cand.occs[oi]!;
+          if (bitQueryMax(s) >= e) {
+            subsumed = true;
+            break;
+          }
+        }
+        if (!subsumed) {
+          pushMatchedTerm(cand.span, cand.cnt, scanCapped);
+          for (let oi = 0; oi < cand.occs.length; oi += 1) {
+            const [s, e] = cand.occs[oi]!;
+            bitUpdateMax(s, e);
+            for (let k = s; k < e; k += 1) covered[k] = 1;
+            anyCovered = true;
+          }
+        }
+      }
+
+      let spanStart = -1;
+      for (let j = 0; j <= effectiveL; j += 1) {
+        const isUncovered = j < effectiveL && covered[j] === 0;
+        if (isUncovered) {
+          if (spanStart < 0) spanStart = j;
+        } else if (spanStart >= 0) {
+          let s = spanStart;
+          let e = j;
+          if (anyCovered) {
+            while (s < e && ABSENT_TRIM_PARTICLES.has(chars[s]!)) s += 1;
+            while (e > s && ABSENT_TRIM_PARTICLES.has(chars[e - 1]!)) e -= 1;
+          }
+          if (e - s >= 2) {
+            let absenceProved = !scanCapped;
+            if (!absenceProved) {
+              absenceProved = true;
+              for (let k = s; k <= e - 2; k += 1) {
+                const bg = `${chars[k]!}${chars[k + 1]!}`;
+                if ((visibleTermStats.termDf.get(bg) ?? 0) > 0) {
+                  absenceProved = false;
+                  break;
+                }
+              }
+            }
+            if (absenceProved) {
+              pushAbsentTerm(chars.slice(s, e).join(""));
+            }
+          }
+          spanStart = -1;
+        }
+      }
     };
 
     if (totalVisibleDocs > 0) {
+      const seenCjkRuns = new Set<string>();
+      const cjkRunsToProbe: string[] = [];
+      let cjkProbeChars = 0;
+
       for (let i = 0; i < concepts.length; i += 1) {
         const c = concepts[i]!;
-        if (!c.isCjk) {
-          const df = visibleTermStats.termDf.get(c.raw) ?? 0;
-          if (df === 0) {
+        if (c.aliasVariants && c.aliasVariants.length > 0) {
+          const isLinkedCapped = aliasLinkedCappedByConceptIdx.has(i);
+          if (fullPassVerified) {
+            const verifiedUnionDf = conceptDf[i] ?? 0;
+            if (isLinkedCapped) {
+              pushMatchedTerm(
+                c.raw,
+                Math.max(verifiedUnionDf, ALIAS_OBJECT_LINK_RECALL_CAP),
+                true,
+              );
+            } else if (verifiedUnionDf > 0) {
+              pushMatchedTerm(c.raw, verifiedUnionDf, false);
+            } else {
+              pushAbsentTerm(c.raw);
+            }
+            continue;
+          }
+
+          const rawLexDf = visibleTermStats.termDf.get(aliasStatsKey(i)) ?? 0;
+          const probe =
+            rawLexDf > 0
+              ? probeSanitizedVisibleConcept(c)
+              : { matchedEntryIds: new Set<string>(), complete: true };
+          for (const linkedId of collectVerifiedLinkedEntryIds(i)) {
+            probe.matchedEntryIds.add(linkedId);
+          }
+          const verifiedCount = probe.matchedEntryIds.size;
+          if (isLinkedCapped) {
+            if (!query.authorId && !query.thingId) {
+              pushMatchedTerm(
+                c.raw,
+                Math.max(verifiedCount, ALIAS_OBJECT_LINK_RECALL_CAP),
+                true,
+              );
+            } else if (verifiedCount > 0) {
+              pushMatchedTerm(c.raw, verifiedCount, true);
+            }
+          } else if (!probe.complete) {
+            if (verifiedCount > 0) {
+              pushMatchedTerm(c.raw, verifiedCount, true);
+            }
+          } else if (verifiedCount > 0) {
+            pushMatchedTerm(c.raw, verifiedCount, false);
+          } else {
             pushAbsentTerm(c.raw);
-          } else if (c.isIdentifier && conceptDf[i] === 0) {
-            // If uncapped in relevance mode without JS-only author/thing filter, every visible
-            // FTS hit for `c.ftsGroupExpr` was already evaluated above with strict boundaries.
-            const needsProbe =
-              ftsCapped ||
-              sort === "recent" ||
-              Boolean(query.authorId) ||
-              Boolean(query.thingId);
-            if (!needsProbe || !confirmVisibleIdentifierMatch(c)) {
+          }
+          continue;
+        }
+
+        if (!c.isCjk) {
+          const rawDf = visibleTermStats.termDf.get(c.raw) ?? 0;
+          const verifiedMainDf = conceptDf[i] ?? 0;
+          if (rawDf === 0) {
+            pushAbsentTerm(c.raw);
+          } else if (fullPassVerified) {
+            if (verifiedMainDf > 0) {
+              pushMatchedTerm(c.raw, verifiedMainDf, false);
+            } else {
+              pushAbsentTerm(c.raw);
+            }
+          } else if (verifiedMainDf >= rawDf && verifiedMainDf > 0) {
+            pushMatchedTerm(c.raw, verifiedMainDf, false);
+          } else if (verifiedMainDf >= PROBE_PER_BUCKET_LIMIT) {
+            pushMatchedTerm(c.raw, verifiedMainDf, true);
+          } else {
+            const probe = probeSanitizedVisibleConcept(c);
+            const verifiedCount = probe.matchedEntryIds.size;
+            if (!probe.complete) {
+              if (verifiedCount > 0) {
+                pushMatchedTerm(c.raw, verifiedCount, true);
+              }
+            } else if (verifiedCount > 0) {
+              pushMatchedTerm(c.raw, verifiedCount, false);
+            } else {
               pushAbsentTerm(c.raw);
             }
           }
           continue;
         }
+
         const runs = c.cjkRuns && c.cjkRuns.length > 0 ? c.cjkRuns : [c.raw];
         for (const run of runs) {
+          if (!run || seenCjkRuns.has(run)) continue;
+          seenCjkRuns.add(run);
           const chars = Array.from(run);
           if (chars.length === 0) continue;
-          if (chars.length <= 2) {
-            if ((visibleTermStats.termDf.get(run) ?? 0) === 0) {
-              pushAbsentTerm(run);
-            }
+
+          // Fast-path raw absence check (sanitized df <= raw FTS df).
+          if (isCjkRunRawAllZero(run, chars)) {
+            pushAbsentTerm(run);
             continue;
           }
-          const covered = new Uint8Array(chars.length);
-          let anyCovered = false;
-          for (let j = 0; j <= chars.length - 2; j += 1) {
-            const bg = `${chars[j]!}${chars[j + 1]!}`;
-            if ((visibleTermStats.termDf.get(bg) ?? 0) > 0) {
-              covered[j] = 1;
-              covered[j + 1] = 1;
-              anyCovered = true;
+
+          if (fullPassVerified) {
+            const data = cjkRunSpanAccumulator?.getRunData(run);
+            if (!data) {
+              cjkTermsTruncated = true;
+              continue;
             }
-          }
-          let spanStart = -1;
-          for (let j = 0; j <= chars.length; j += 1) {
-            const isUncovered = j < chars.length && covered[j] === 0;
-            if (isUncovered) {
-              if (spanStart < 0) spanStart = j;
-            } else if (spanStart >= 0) {
-              let s = spanStart;
-              let e = j;
-              if (anyCovered) {
-                while (s < e && ABSENT_TRIM_PARTICLES.has(chars[s]!)) s += 1;
-                while (e > s && ABSENT_TRIM_PARTICLES.has(chars[e - 1]!)) e -= 1;
-              }
-              if (e - s >= 2) {
-                pushAbsentTerm(chars.slice(s, e).join(""));
-              }
-              spanStart = -1;
+            emitCjkRunStats(run, data.spanDocCounts, data.comboCounts, false);
+          } else {
+            const runCost = Math.min(chars.length, MAX_CJK_SPAN_SCANNED_CHARS);
+            if (
+              cjkRunsToProbe.length >= MAX_CJK_PROBE_RUNS ||
+              (cjkRunsToProbe.length > 0 &&
+                cjkProbeChars + runCost > MAX_CJK_PROBE_TOTAL_CHARS)
+            ) {
+              cjkTermsTruncated = true;
+              continue;
             }
+            cjkRunsToProbe.push(run);
+            cjkProbeChars += runCost;
           }
         }
       }
+
+      // Execute ONE single batched sanitized document scan for ALL probed CJK runs.
+      if (cjkRunsToProbe.length > 0) {
+        const batched = probeSanitizedVisibleCjkRuns(cjkRunsToProbe);
+        for (const run of cjkRunsToProbe) {
+          const data = batched.accumulator.getRunData(run);
+          emitCjkRunStats(
+            run,
+            data?.spanDocCounts ?? new Map<string, number>(),
+            data?.comboCounts ?? new Map<string, CjkRunComboEntry>(),
+            !batched.complete,
+          );
+        }
+      }
     }
+
+    const allMatchedTerms: SearchMatchedTerm[] = Array.from(
+      matchedTermMap.values(),
+    )
+      .filter((m) => m.docCount > 0 && !seenAbsentLower.has(m.term.toLowerCase()))
+      .sort(
+        (a, b) =>
+          a.docCount - b.docCount ||
+          a.term.toLowerCase().localeCompare(b.term.toLowerCase()),
+      );
+    const matchedTermsOmittedCount = Math.max(
+      0,
+      allMatchedTerms.length - MAX_MATCHED_TERMS,
+    );
+    const matchedTerms =
+      matchedTermsOmittedCount > 0
+        ? allMatchedTerms.slice(0, MAX_MATCHED_TERMS)
+        : allMatchedTerms;
 
     // Step A: Compute comparable relevanceBand strictly within each (coverageTier, matchSource) group
     // (In `--sort recent`, keep relevanceBand corpus-independent so global FTS5 IDF changes never alter scores.)
@@ -5865,38 +7091,33 @@ export class SeaEngine {
       });
     }
 
-    // Partition verified candidates into strong (coverageTier >= 2) vs weak (coverageTier < 2),
-    // compute honest evidenceState, apply layered front-page quotas for multi-layer strong results,
-    // and run one bounded read-only historical/archived fallback sweep when strongCount === 0.
-    let strongCount: number;
-    let weakCount: number;
+    // Optional internal minimum coverageTier filter (e.g. write-echo lexical fallback)
+    if (query.minCoverageTier !== undefined && query.minCoverageTier > 0) {
+      const minTier = query.minCoverageTier;
+      for (let i = candidates.length - 1; i >= 0; i -= 1) {
+        if (candidates[i]!.coverageTier < minTier) {
+          candidates.splice(i, 1);
+        }
+      }
+    }
+
+    // Partition verified candidates internally by coverageTier (>= 2 vs < 2) for layered
+    // front-page quotas and read-only historical/archived fallback sweep (never emitted as
+    // opaque quality-tier labels on the public result).
     let filteredWeakCount = 0;
-    let evidenceState: RecallEvidenceState;
     let orderedCandidates: RankedCandidate[];
-    let pageCandidates: Array<{
-      cand: RankedCandidate;
-      strength: RecallItemStrength;
-    }>;
+    let pageCandidates: RankedCandidate[];
     let fallbackHistoricalCount = 0;
 
     if (sort === "recent") {
-      strongCount = candidates.length;
-      weakCount = 0;
       filteredWeakCount = recentFilteredWeakCount;
-      evidenceState = strongCount > 0 ? "strong" : "none";
       orderedCandidates = candidates;
-      pageCandidates = orderedCandidates
-        .slice(offset, offset + limit)
-        .map((cand) => ({ cand, strength: "strong" as const }));
+      pageCandidates = orderedCandidates.slice(offset, offset + limit);
     } else {
       const strongCandidates = candidates.filter((c) => c.coverageTier >= 2);
       const weakCandidates = candidates.filter((c) => c.coverageTier < 2);
-      strongCount = strongCandidates.length;
-      weakCount = weakCandidates.length;
-      evidenceState =
-        strongCount > 0 ? "strong" : weakCount > 0 ? "weak_only" : "none";
 
-      if (strongCount > 0) {
+      if (strongCandidates.length > 0) {
         const useLayeredQuota =
           !query.recordKinds &&
           !query.seabedKinds &&
@@ -5905,18 +7126,10 @@ export class SeaEngine {
           ? applyLayeredFrontQuota(strongCandidates)
           : strongCandidates;
         orderedCandidates = [...front, ...weakCandidates];
-        pageCandidates = orderedCandidates
-          .slice(offset, offset + limit)
-          .map((cand) => ({
-            cand,
-            strength:
-              cand.coverageTier >= 2 ? ("strong" as const) : ("weak" as const),
-          }));
+        pageCandidates = orderedCandidates.slice(offset, offset + limit);
       } else {
         orderedCandidates = weakCandidates;
-        pageCandidates = orderedCandidates
-          .slice(offset, offset + limit)
-          .map((cand) => ({ cand, strength: "weak" as const }));
+        pageCandidates = orderedCandidates.slice(offset, offset + limit);
 
         // Auto Historical/Archived Fallback Sweep (strictly within caller-authorized scope!)
         const fallbackSlots = Math.min(
@@ -6068,7 +7281,7 @@ export class SeaEngine {
             const pickedFallback = fbCandidates.slice(0, fallbackSlots);
             fallbackHistoricalCount = pickedFallback.length;
             for (const cand of pickedFallback) {
-              pageCandidates.push({ cand, strength: "weak" });
+              pageCandidates.push(cand);
             }
           }
         }
@@ -6076,7 +7289,8 @@ export class SeaEngine {
     }
 
     const recentResultsCapped =
-      sort === "recent" && (ftsCapped || recentUnscannedSqlRemaining);
+      sort === "recent" &&
+      (ftsCapped || recentUnscannedSqlRemaining || aliasLinkedCapped);
     const candidateBound =
       sort === "recent"
         ? recentResultsCapped
@@ -6095,7 +7309,7 @@ export class SeaEngine {
 
     // Preload refs ONLY for the returned page (O(1) SQL queries)
     const pageRefs: string[] = [];
-    for (const { cand: c } of pageCandidates) {
+    for (const c of pageCandidates) {
       if (c.record) {
         collectRecordRefsForPreload([c.record], pageRefs);
       } else if (c.seabed) {
@@ -6108,7 +7322,7 @@ export class SeaEngine {
 
     const pageRecordsById = new Map<string, LedgerRecord>();
     const pageSeabedById = new Map<string, SeabedEntry>();
-    for (const { cand: c } of pageCandidates) {
+    for (const c of pageCandidates) {
       if (c.record) pageRecordsById.set(c.record.id, c.record);
       else if (c.seabed) pageSeabedById.set(c.seabed.id, c.seabed);
     }
@@ -6117,8 +7331,8 @@ export class SeaEngine {
     if (fallbackHistoricalCount > 0 && viewerRealm) {
       const fbEntryIds = pageCandidates
         .slice(pageCandidates.length - fallbackHistoricalCount)
-        .filter(({ cand }) => cand.sourceType !== "distillation")
-        .map(({ cand }) => cand.id);
+        .filter((cand) => cand.sourceType !== "distillation")
+        .map((cand) => cand.id);
       if (fbEntryIds.length > 0) {
         const fbObjMap = this.db.listObjectIdsByEntryIds(
           viewerRealm.orgId,
@@ -6147,7 +7361,7 @@ export class SeaEngine {
     }
 
     const page: RecallItem[] = annotateRecallPage(
-      pageCandidates.map(({ cand: c, strength }) => {
+      pageCandidates.map((c) => {
         const displayScore = computeRankedCandidateDisplayScore(c);
         const item = c.record
           ? toRecordItem(
@@ -6157,7 +7371,6 @@ export class SeaEngine {
               concepts,
               c.bestPassage,
               conceptDf,
-              strength,
             )
           : c.seabed
             ? toSeabedItem(
@@ -6167,7 +7380,6 @@ export class SeaEngine {
                 concepts,
                 c.bestPassage,
                 conceptDf,
-                strength,
               )
             : toDistillationItem(
                 c.distillation!,
@@ -6176,7 +7388,6 @@ export class SeaEngine {
                 concepts,
                 c.bestPassage,
                 conceptDf,
-                strength,
               );
         return item;
       }),
@@ -6194,40 +7405,39 @@ export class SeaEngine {
       sort === "recent"
         ? recentResultsCapped
         : vectorCapped ||
+          aliasLinkedCapped ||
           candidates.length < candidateBound;
 
     const absentSuffix =
       absentTerms.length > 0
-        ? `; absent in visible scope: ${absentTerms.join(", ")}`
+        ? `; absent in indexed text (use grep to check raw refs): ${absentTerms.join(", ")}`
         : "";
     const message =
       sort === "recent"
         ? page.length > 0
-          ? `Found ${totalMatched} matching item(s) (FTS5, sorted by recent${recentFilteredWeakCount > 0 ? `; ${recentFilteredWeakCount} weaker match(es) below coverage threshold excluded` : ""}).`
+          ? `Found ${totalMatched} matching item(s) (FTS5, sorted by recent${recentFilteredWeakCount > 0 ? `; ${recentFilteredWeakCount} partial match(es) below coverage threshold excluded` : ""}).`
           : totalMatched > 0
             ? "No more results at this cursor."
             : resultsCapped
-              ? `No verified lexical matches (coverageTier >= 2) within the ${recentScannedSqlCount} most recent scanned candidates (recent mode skips vector search${recentFilteredWeakCount > 0 ? `; ${recentFilteredWeakCount} weaker lexical match(es) filtered` : ""}). Drop --sort recent or refine query terms / add --since, --until, or --about.`
+              ? `No verified lexical matches (coverageTier >= 2) within the ${recentScannedSqlCount} most recent scanned candidates (recent mode skips vector search${recentFilteredWeakCount > 0 ? `; ${recentFilteredWeakCount} partial lexical match(es) filtered` : ""}). Drop --sort recent or refine query terms / add --since, --until, or --about.`
               : recentFilteredWeakCount > 0
-                ? `No recent matches met the lexical coverage threshold (recent mode ranks verified lexical matches with coverageTier >= 2 and skips vector search; ${recentFilteredWeakCount} weaker match(es) were filtered). Drop --sort recent or refine query terms.`
+                ? `No recent matches met the lexical coverage threshold (recent mode ranks verified lexical matches with coverageTier >= 2 and skips vector search; ${recentFilteredWeakCount} partial match(es) were filtered). Drop --sort recent or refine query terms.`
                 : `No verified lexical matches found in searched scope (recent mode ranks verified lexical matches with coverageTier >= 2 and skips vector search; drop --sort recent to include semantic matches${!includeSuperseded ? `, or check excluded flags: --history` : ""}).`
-        : evidenceState === "strong"
-          ? page.length > 0
-            ? `Found ${strongCount} strong matching item(s)${weakCount > 0 ? ` (+ ${weakCount} weaker lead(s))` : ""}${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}.`
-            : "No more results at this cursor."
-          : evidenceState === "weak_only"
-            ? page.length > 0
-              ? `No strong matches found; returning ${page.length - fallbackHistoricalCount} weak lead(s)${fallbackHistoricalCount > 0 ? ` + ${fallbackHistoricalCount} historical/archived lead(s)` : ""}${absentSuffix}.`
-              : "No more results at this cursor."
-            : fallbackHistoricalCount > 0
-              ? `No active matches found in searched scope; returning ${fallbackHistoricalCount} historical/archived lead(s)${absentSuffix}.`
-              : resultsCapped
-                ? formatEmptyRecallMessage({
-                    includeSuperseded,
-                    includeDescendantSeabed,
-                    capped: true,
-                  })
-                : emptyRecallMessage;
+        : page.length > 0
+          ? fallbackHistoricalCount > 0
+            ? orderedCandidates.length > 0
+              ? `Found ${orderedCandidates.length} active matching item(s) + ${fallbackHistoricalCount} historical/archived lead(s)${absentSuffix}.`
+              : `No active matches found in searched scope; returning ${fallbackHistoricalCount} historical/archived lead(s)${absentSuffix}.`
+            : `Found ${totalMatched} matching item(s)${vectorUsed ? " (FTS5 + vector hybrid)" : " (FTS5)"}${absentSuffix}.`
+          : totalMatched > 0
+            ? "No more results at this cursor."
+            : resultsCapped
+              ? formatEmptyRecallMessage({
+                  includeSuperseded,
+                  includeDescendantSeabed,
+                  capped: true,
+                })
+              : emptyRecallMessage;
 
     const walkableCount = orderedCandidates.length;
     const hasMore =
@@ -6242,11 +7452,12 @@ export class SeaEngine {
         totalMatched,
         omittedCount: Math.max(0, totalMatched - offset - page.length),
         vectorUsed,
-        evidenceState,
-        strongCount,
-        weakCount,
         ...(filteredWeakCount > 0 ? { filteredWeakCount } : {}),
+        ...(matchedTerms.length > 0 ? { matchedTerms } : {}),
+        ...(matchedTermsOmittedCount > 0 ? { matchedTermsOmittedCount } : {}),
         ...(absentTerms.length > 0 ? { absentTerms } : {}),
+        ...(cjkTermsTruncated ? { termsTruncated: true } : {}),
+        ...(aliasHints.length > 0 ? { aliasHints } : {}),
         ...(fallbackHistoricalCount > 0 ? { fallbackHistoricalCount } : {}),
         ...(hasDates
           ? { interpretedDates: dateConcepts.map((d) => d.label) }
@@ -6255,7 +7466,7 @@ export class SeaEngine {
           ? {
               resultsCapped: true,
               walkableCount,
-              ...(!vectorCapped
+              ...(!vectorCapped && !aliasLinkedCapped
                 ? { candidateBound: Math.max(walkableCount, candidateBound) }
                 : {}),
             }
@@ -6269,6 +7480,205 @@ export class SeaEngine {
       ...(annotatedVisibleObjects
         ? { preloadedSanitizedVisibleObjects: annotatedVisibleObjects }
         : {}),
+    };
+  }
+
+  /**
+   * Returns up to `limit` (default 3) active visible `finding`/`decision` sibling records
+   * in the same `realmId` as `newRecord` sharing at least one visible object with `newRecord`
+   * OR any visible record in `newRecord.supersedesIds`, created within 24h of `newRecord.createdAt`
+   * or any visible superseded target's `createdAt`.
+   */
+  findObjectSiblingCandidatesForWrite(params: {
+    actor: Actor;
+    viewerRealmId: string;
+    newRecord: LedgerRecord;
+    retiredIds?: readonly string[];
+    scopeCeiling?: AccessScope;
+    limit?: number;
+  }): {
+    hasVisibleObjects: boolean;
+    items: Array<{
+      id: string;
+      kind: RecordKind;
+      realmPath: string;
+      title: string;
+      occurredAt: string | null;
+    }>;
+  } {
+    const { newRecord } = params;
+    const maxItems = Math.max(1, Math.min(params.limit ?? 3, 5));
+    const realms = this.db.listRealms();
+    const mounts = this.db.listMounts();
+    const viewerRealm = realms.find((r) => r.id === params.viewerRealmId);
+    if (!viewerRealm || viewerRealm.orgId !== newRecord.orgId) {
+      return { hasVisibleObjects: false, items: [] };
+    }
+    const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
+    const baseScope = resolveAccessScope({
+      realms,
+      mounts,
+      viewerRealmId: viewerRealm.id,
+      orgPolicy,
+      includeDescendantSeabed: false,
+    });
+    const scope = params.scopeCeiling
+      ? intersectAccessScopes(baseScope, params.scopeCeiling)
+      : baseScope;
+    const readableLedgerSet = new Set(scope.readableLedgerIds);
+    const vis = this.buildVisibilityHelpers({
+      realms,
+      mounts,
+      actor: params.actor,
+      viewerRealmId: viewerRealm.id,
+      scope,
+      ledgerRealmIds: scope.readableLedgerIds,
+      seabedRealmIds: scope.readableSeabedIds,
+      includeDescendantSeabed: false,
+    });
+
+    const visibleSuperseded =
+      newRecord.supersedesIds.length > 0
+        ? this.db
+            .getRecordsByIds(newRecord.supersedesIds)
+            .filter(
+              (r) =>
+                r.orgId === newRecord.orgId &&
+                r.redactedAt === null &&
+                r.sensitivity !== "secret" &&
+                readableLedgerSet.has(r.realmId) &&
+                vis.canSeeRecord(r),
+            )
+        : [];
+
+    const sourceEntryIds = [
+      newRecord.id,
+      ...visibleSuperseded.map((r) => r.id),
+    ];
+    const objIdsByEntry = this.db.listObjectIdsByEntryIds(
+      newRecord.orgId,
+      sourceEntryIds,
+    );
+    const rawUnionObjIds = Array.from(
+      new Set(Array.from(objIdsByEntry.values()).flat()),
+    );
+    if (rawUnionObjIds.length === 0) {
+      return { hasVisibleObjects: false, items: [] };
+    }
+
+    const visibleUnionObjIds = this.db
+      .getObjectsByIds(rawUnionObjIds)
+      .filter(
+        (o) =>
+          o.orgId === newRecord.orgId && readableLedgerSet.has(o.realmId),
+      )
+      .map((o) => o.id);
+    if (visibleUnionObjIds.length === 0) {
+      return { hasVisibleObjects: false, items: [] };
+    }
+
+    const retiredIds =
+      params.retiredIds !== undefined
+        ? params.retiredIds
+        : this.db.listRecordIdsRetiredBy(newRecord.orgId, newRecord.id);
+    const excludedIds = new Set<string>([
+      newRecord.id,
+      ...newRecord.supersedesIds,
+      ...retiredIds,
+      ...newRecord.refs,
+    ]);
+
+    const WINDOW_MS = 24 * 60 * 60 * 1000;
+    const anchorMsList: number[] = [];
+    const newMs = Date.parse(newRecord.createdAt);
+    if (Number.isFinite(newMs)) anchorMsList.push(newMs);
+    for (const s of visibleSuperseded) {
+      const sMs = Date.parse(s.createdAt);
+      if (Number.isFinite(sMs)) anchorMsList.push(sMs);
+    }
+    if (anchorMsList.length === 0) {
+      return { hasVisibleObjects: true, items: [] };
+    }
+
+    const linkedEntryIds = this.db
+      .listEntryIdsForObjects(newRecord.orgId, visibleUnionObjIds)
+      .filter((eid) => eid.startsWith("rec_") && !excludedIds.has(eid));
+    if (linkedEntryIds.length === 0) {
+      return { hasVisibleObjects: true, items: [] };
+    }
+
+    const matched = this.db
+      .getRecordsByIds(linkedEntryIds)
+      .filter((c) => {
+        if (
+          c.orgId !== newRecord.orgId ||
+          c.realmId !== newRecord.realmId ||
+          (c.kind !== "finding" && c.kind !== "decision") ||
+          c.status !== "active" ||
+          c.supersededById !== null ||
+          c.retiredById != null ||
+          c.redactedAt !== null ||
+          c.sensitivity === "secret" ||
+          excludedIds.has(c.id) ||
+          !readableLedgerSet.has(c.realmId) ||
+          !vis.canSeeRecord(c)
+        ) {
+          return false;
+        }
+        const candMs = Date.parse(c.createdAt);
+        if (!Number.isFinite(candMs)) return false;
+        return anchorMsList.some(
+          (anchorMs) => Math.abs(candMs - anchorMs) <= WINDOW_MS,
+        );
+      });
+
+    const newSessionHash =
+      vis.projectEntryOriginSessionHash(newRecord) ??
+      (!newRecord.originSessionHash && !newRecord.originSessionId
+        ? (() => {
+            const rawNew = this.db.getRecord(newRecord.id);
+            return rawNew
+              ? vis.projectEntryOriginSessionHash(rawNew)
+              : undefined;
+          })()
+        : undefined);
+    const candSessionHashById = new Map<string, string | undefined>();
+    if (newSessionHash) {
+      for (const c of matched) {
+        candSessionHashById.set(c.id, vis.projectEntryOriginSessionHash(c));
+      }
+    }
+
+    const affinityRank = (c: LedgerRecord): number => {
+      if (newSessionHash) {
+        const candSessionHash = candSessionHashById.get(c.id);
+        if (candSessionHash && candSessionHash === newSessionHash) {
+          return 2;
+        }
+      }
+      if (c.authorId === newRecord.authorId) {
+        return 1;
+      }
+      return 0;
+    };
+
+    matched.sort((a, b) => {
+      const affDiff = affinityRank(b) - affinityRank(a);
+      if (affDiff !== 0) return affDiff;
+      const msDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      if (msDiff !== 0) return msDiff;
+      return b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id);
+    });
+
+    return {
+      hasVisibleObjects: true,
+      items: matched.slice(0, maxItems).map((c) => ({
+        id: c.id,
+        kind: c.kind,
+        realmPath: vis.getSanitizedRealmPath(c.realmId),
+        title: c.title,
+        occurredAt: c.occurredAt,
+      })),
     };
   }
 
@@ -8069,19 +9479,18 @@ export class SeaEngine {
 
     const sea = this.db.getSeabedEntry(target);
     if (sea) {
+      let effectiveSeaVis = vis;
       if (sea.orgId !== viewerRealm.orgId || !vis.canSeeSeabed(sea)) {
-        // Dogfood (b): Only emit a descendant-seabed dive hint when:
-        // 1. Caller did NOT already pass --include-descendant-seabed,
-        // 2. Entry is in the same org, non-secret, and non-redacted,
-        // 3. Entry's realm is ALREADY in the caller's readableLedgerIds (no new realm/sibling info!),
-        // 4. Entry becomes readable under the principal's dive-enabled scope ceiling (never ledger-only mounts/ancestors).
+        // Tri-state exact-ID `sea_...` visibility:
+        // - `includeDescendantSeabed === undefined`: evaluate with effective `includeDescendantSeabed = true`
+        //   strictly obeying exact caller `scopeCeiling` (NEVER widening!), `orgId`, `tree`/`@mount`,
+        //   `secret`, and `redactedAt`.
+        // - `includeDescendantSeabed === false`: strictly enforced -> descendant seabed returns NOT_FOUND.
         if (
-          !params.includeDescendantSeabed &&
+          params.includeDescendantSeabed === undefined &&
           sea.orgId === viewerRealm.orgId &&
           sea.sensitivity !== "secret" &&
-          !(params.excludeSensitivities?.includes(sea.sensitivity) ?? false) &&
-          sea.redactedAt === null &&
-          readableLedgerSet.has(sea.realmId)
+          sea.redactedAt === null
         ) {
           const diveBaseScope = resolveAccessScope({
             realms,
@@ -8090,46 +9499,35 @@ export class SeaEngine {
             orgPolicy,
             includeDescendantSeabed: true,
           });
-          const diveCeilingScope = params.scopeCeiling
-            ? resolveAccessScope({
-                realms,
-                mounts,
-                viewerRealmId: params.scopeCeiling.viewerRealmId,
-                orgPolicy,
-                includeDescendantSeabed: true,
-              })
-            : null;
-          const effectiveDiveScope = diveCeilingScope
-            ? intersectAccessScopes(diveBaseScope, diveCeilingScope)
+          const effectiveDiveScope = params.scopeCeiling
+            ? intersectAccessScopes(diveBaseScope, params.scopeCeiling)
             : diveBaseScope;
-          const diveAccess = resolveAccess({
+          const diveVis = this.buildVisibilityHelpers({
             realms,
             mounts,
             actor: params.actor,
             viewerRealmId: viewerRealm.id,
-            targetRealmId: sea.realmId,
-            assetKind: "seabed",
-            explicitDescendantDive: true,
-            orgPolicy,
+            scope: effectiveDiveScope,
+            ledgerRealmIds: effectiveDiveScope.readableLedgerIds,
+            seabedRealmIds: effectiveDiveScope.readableSeabedIds,
+            includeDescendantSeabed: true,
+            excludeSensitivities: params.excludeSensitivities,
           });
-          if (
-            effectiveDiveScope.readableSeabedIds.includes(sea.realmId) &&
-            diveAccess !== "none"
-          ) {
-            throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND, {
-              try: `meru-mind show ${sea.id} --include-descendant-seabed`,
-            });
+          if (!diveVis.canSeeSeabed(sea)) {
+            throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
           }
+          effectiveSeaVis = diveVis;
+        } else {
+          throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
         }
-        throw new MindError("NOT_FOUND", OPAQUE_ENTRY_NOT_FOUND);
       }
-      if (sea.sourceRef) vis.preloadRefs([sea.sourceRef]);
-      const clean = vis.sanitizeSeabed(sea);
+      if (sea.sourceRef) effectiveSeaVis.preloadRefs([sea.sourceRef]);
+      const clean = effectiveSeaVis.sanitizeSeabed(sea);
       const linked = resolveVisibleLinkedObjects(clean.id, clean.orgId);
       const seabedAttachments = isSeabedEligibleForAttachments(
         sea,
         viewerRealm.orgId,
-        vis.canSeeSeabed,
+        effectiveSeaVis.canSeeSeabed,
       )
         ? this.db
             .listEntryBlobsByEntryId(clean.id)
@@ -8152,7 +9550,7 @@ export class SeaEngine {
         kind: "seabed",
         behaviorClass: "raw",
         seabed: clean,
-        realmPath: vis.getSanitizedRealmPath(clean.realmId),
+        realmPath: effectiveSeaVis.getSanitizedRealmPath(clean.realmId),
         objectIds: linked.objectIds,
         ...(linked.objectRefs.length > 0 ? { objectRefs: linked.objectRefs } : {}),
         resourceTags: this.db.listResourceTagsForEntry(clean.id, clean.orgId),
@@ -8960,7 +10358,8 @@ export class SeaEngine {
       throw new MindError("NOT_FOUND", OPAQUE_ATTACHMENT_NOT_FOUND);
     }
     const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
-    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
+    // Tri-state exact-ID `att_...` lookup: default true when unspecified, strictly false when explicitly false.
+    const includeDescendantSeabed = params.includeDescendantSeabed ?? true;
 
     const baseScope = resolveAccessScope({
       realms,
@@ -9154,7 +10553,10 @@ export class SeaEngine {
       throw new MindError("NOT_FOUND", OPAQUE_REALM_NOT_FOUND);
     }
     const orgPolicy = this.getOrgPolicy(viewerRealm.orgId);
-    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
+    // Preserve tri-state `rawIncludeDescendantSeabed` for exact-ID `sea_...` & `att_...` lookups
+    // while keeping `show <realm>` (brief) and `show <object>` strictly default `false`.
+    const rawIncludeDescendantSeabed = params.includeDescendantSeabed;
+    const includeDescendantSeabed = Boolean(rawIncludeDescendantSeabed);
 
     const baseScope = resolveAccessScope({
       realms,
@@ -9914,7 +11316,7 @@ export class SeaEngine {
         actor: params.actor,
         viewerRealmId: viewerRealm.id,
         attachmentId: parsed.attachmentId,
-        includeDescendantSeabed,
+        includeDescendantSeabed: rawIncludeDescendantSeabed,
         scopeCeiling: params.scopeCeiling,
         sandboxAllowed: params.sandboxAllowed,
         markdownPreviewAllowed: params.markdownPreviewAllowed,
@@ -9994,7 +11396,7 @@ export class SeaEngine {
       target: parsed.entryId,
       history: params.history,
       includeEnrichment: !hasPositiveCursor,
-      includeDescendantSeabed,
+      includeDescendantSeabed: rawIncludeDescendantSeabed,
       scopeCeiling: params.scopeCeiling,
       diveScopeCeiling: params.diveScopeCeiling,
       sandboxAllowed: params.sandboxAllowed,
@@ -10162,8 +11564,11 @@ export class SeaEngine {
         viewerRealmId: viewerRealm.id,
         entryId: parsed.entryId,
         window: params.context,
-        includeDescendantSeabed,
-        scopeCeiling: scope,
+        includeDescendantSeabed:
+          catRes.kind === "seabed"
+            ? (rawIncludeDescendantSeabed ?? true)
+            : includeDescendantSeabed,
+        scopeCeiling: catRes.kind === "seabed" ? params.scopeCeiling : scope,
         excludeSensitivities: explicitExcludeSensitivities,
       });
     }
@@ -10634,6 +12039,21 @@ export class SeaEngine {
         includeVectors: true,
       });
 
+      const aliasMatchResult = matchVisibleObjectAliasesInText({
+        db: this.db,
+        orgId: viewerRealm.orgId,
+        readableLedgerIds: effectiveScope.readableLedgerIds,
+        vis,
+        rawText: queryText,
+      });
+      const aliasExpansionSig = aliasMatchResult.resolved
+        .map(
+          (r) =>
+            `${r.objectId}:${r.alias.toLowerCase()}:${r.canonicalNameUnique ? r.canonicalName.toLowerCase() : ""}:${r.expandableOtherAliases.map((a) => a.toLowerCase()).join(",")}`,
+        )
+        .sort()
+        .join("|");
+
       const recentCursorBinding =
         sort === "recent"
           ? computeRecentCursorBinding({
@@ -10649,6 +12069,7 @@ export class SeaEngine {
               until: isoRange.untilIso ?? null,
               history: Boolean(params.history),
               includeDescendantSeabed: effectiveIncludeDescendantSeabed,
+              aliasExpansionSig,
             })
           : null;
       const relevanceCursorScopeInput: RelevanceCursorScopeInput | null =
@@ -10685,6 +12106,7 @@ export class SeaEngine {
             visibleTopologyHash,
             allowedEntryIdsHash,
             historicalAllowedEntryIdsHash,
+            aliasExpansionSig,
             embeddingProfile:
               parsedRelevanceCursor.mode === "hybrid" ? embeddingProfile : null,
           },
@@ -10731,6 +12153,8 @@ export class SeaEngine {
         historicalAllowedEntryIdsHash,
         scopedRevLex,
         scopedRevVec,
+        aliasMatchResult,
+        aliasExpansionSig,
         recentCursorBinding,
         relevanceCursorScopeInput,
         offset,
@@ -10824,6 +12248,7 @@ export class SeaEngine {
           ctx.pinnedRetrievalMode === "lexical"
             ? null
             : precomputedQueryEmbedding,
+          ctx.aliasMatchResult,
         );
 
         const actualRetrievalMode: RecallRetrievalMode = recallRes.vectorUsed
@@ -10985,6 +12410,7 @@ export class SeaEngine {
                       allowedEntryIdsHash: ctx.allowedEntryIdsHash,
                       historicalAllowedEntryIdsHash:
                         ctx.historicalAllowedEntryIdsHash,
+                      aliasExpansionSig: ctx.aliasExpansionSig,
                       embeddingProfile:
                         actualRetrievalMode === "hybrid"
                           ? finalEmbeddingProfile
@@ -12522,6 +13948,15 @@ export class SeaEngine {
                 ? "malformed_payload"
                 : "cap";
 
+        // Non-expanding visible alias tip matcher over literal grep pattern branches (never alters grep matching).
+        const grepAliasHints = matchVisibleObjectAliasesInPatterns({
+          db: this.db,
+          orgId: ctx.viewerRealm.orgId,
+          readableLedgerIds: ctx.effectiveScope.readableLedgerIds,
+          vis: ctx.vis,
+          patterns: parsed.patterns,
+        });
+
         const output: GrepResult = {
           mode: "grep",
           pattern: parsed.raw,
@@ -12553,6 +13988,7 @@ export class SeaEngine {
           ...(parsed.literalMetacharNotice
             ? { literalMetacharNotice: parsed.literalMetacharNotice }
             : {}),
+          ...(grepAliasHints.length > 0 ? { aliasHints: grepAliasHints } : {}),
           nextCursor,
           ...(shouldAttachApplicableGuidance(grepApplicableGuidance)
             ? { applicableGuidance: grepApplicableGuidance }
@@ -13803,6 +15239,7 @@ export class SeaEngine {
         lastDistId = batch[batch.length - 1]!.id;
         if (batch.length < BATCH) break;
       }
+      this.db.setMeta(META_KEY_FTS_BODY_VERSION, CURRENT_FTS_BODY_VERSION);
       });
     } finally {
       if (stagedDisk !== null) {

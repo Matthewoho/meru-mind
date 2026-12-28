@@ -18,9 +18,9 @@ When multiple local coding-agent hosts (Claude Code, Codex, Antigravity, Cursor,
 ```text
 <install-root>/              # e.g. $HOME/.local/share/meru-mind
 ├── releases/
-│   ├── v0.10.0/             # pre-built release (pnpm install --frozen-lockfile && pnpm build)
-│   └── v0.10.1/
-├── current -> releases/v0.10.1
+│   ├── v0.10.1/             # previous pre-built release (instant binary rollback)
+│   └── v0.10.2/             # current pre-built release (pnpm install --frozen-lockfile && pnpm build)
+├── current -> releases/v0.10.2
 └── logs/
 <data-root>/                 # MERU_MIND_HOME, e.g. $HOME/.meru-mind-data (always outside repo)
 <backup-root>/               # e.g. $HOME/.meru-mind-backups (mode 0700)
@@ -115,10 +115,12 @@ Point each host's skill directory at `<install-root>/current/skills/meru-mind` (
 pre-build new release -> verified backup -> stop old daemon -> atomic switch current -> start daemon -> health-poll (version === <target>) -> whoami + read-only realm smoke check
 ```
 
+- **Automatic `v0.10.2` FTS scrub**: On the first writable open of a pre-`v0.10.2` store, `meru-mind` automatically scrubs only records carrying internal Meru refs (`drive://`, `rec_`, `sea_`, etc.) from `fts_docs` and stamps `meta.fts_body_version = 2` while preserving `vec_embeddings` (read-only opens remain strictly read-only). For a manual full FTS rebuild, run `meru-mind admin rebuild --no-restore-drive` (note: full rebuild also clears vectors, so run `meru-mind admin sync-embeddings` afterward if vectors are enabled).
+
 Switch `current` atomically by creating a sibling symlink and renaming it over `current` (`ln -s "$INSTALL_ROOT/releases/$TARGET" "$INSTALL_ROOT/current.next"`, then `mv -hf` on macOS/BSD or `mv -Tf` on GNU/Linux) after stopping the old daemon (`launchctl bootout` on macOS or `systemctl --user stop meru-mind.service` on Linux). After starting the new daemon, poll `/v1/health` with a timeout and parse `version === "<target>"` (do **not** rely on `sleep 2` or HTTP `200` alone):
 
 ```bash
-TARGET_VERSION="0.10.1"
+TARGET_VERSION="0.10.2"
 HEALTH_URL="http://127.0.0.1:3800/v1/health"
 TIMEOUT_MS=30000
 
@@ -195,18 +197,18 @@ MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru
 
 A 1 vCPU / 1 GB RAM instance handles a small-to-medium human-AI team comfortably with zero heavy middleware (no Kafka, no Elasticsearch, no Neo4j, no CockroachDB).
 
-All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.10.1}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
+All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.10.2}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
 
 Bind address & port environment variables (`v0.8.11`):
-- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.10.1 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
+- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.10.2 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
 - When mapping a non-`3800` host port (e.g. `-p 127.0.0.1:8080:3800`), pass `-e MERU_MIND_PUBLIC_URL=http://localhost:8080` so printed UI, REST, WS, MCP, Mermaid CSP, and 60-second login URLs match the external host port:
   ```bash
   docker run --rm -p 127.0.0.1:8080:3800 -e MERU_MIND_PUBLIC_URL=http://localhost:8080 \
-    ghcr.io/matthewoho/meru-mind:v0.10.1 serve --demo
+    ghcr.io/matthewoho/meru-mind:v0.10.2 serve --demo
   ```
 
 Upgrading CLI & Server (`v0.6.2`):

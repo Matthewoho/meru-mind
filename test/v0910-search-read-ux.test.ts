@@ -1041,7 +1041,7 @@ describe("S04–S08 / S16 — Topic 2a --sort recent & Default Freeze", () => {
     });
     expect(zeroFiltered.items).toHaveLength(0);
     expect(zeroFiltered.totalMatched).toBe(0);
-    expect(zeroFiltered.message).toMatch(/1 weaker match\(es\) were filtered/i);
+    expect(zeroFiltered.message).toMatch(/1 partial match\(es\) were filtered/i);
     expect(zeroFiltered.message).toContain("Drop --sort recent");
   });
 

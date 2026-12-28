@@ -1848,9 +1848,19 @@ export async function startMindServer(
             return;
           }
           const rawDive = parsedUrl.searchParams.get("include_descendant_seabed");
-          const wantsDive =
-            rawDive !== null &&
-            (rawDive.trim().toLowerCase() === "true" || rawDive.trim() === "1");
+          const parsedDiveForRedirect = (() => {
+            try {
+              return parseOptionalBool(rawDive);
+            } catch {
+              return undefined;
+            }
+          })();
+          const diveQuerySuffix =
+            parsedDiveForRedirect === true
+              ? "include_descendant_seabed=true"
+              : parsedDiveForRedirect === false
+                ? "include_descendant_seabed=false"
+                : "";
           const cookiePrincipal = resolveCookiePrincipal(req);
           if (cookiePrincipal) {
             actorId = cookiePrincipal.actor.id;
@@ -1881,7 +1891,7 @@ export async function startMindServer(
 
           if (parsedUrl.searchParams.get("b") !== "1") {
             // Identical same-origin bounce HTML regardless of whether `attId` exists
-            const bounceUrl = `/_meru/file/${encodeURIComponent(attId)}?b=1${wantsDive ? "&include_descendant_seabed=true" : ""}`;
+            const bounceUrl = `/_meru/file/${encodeURIComponent(attId)}?b=1${diveQuerySuffix ? `&${diveQuerySuffix}` : ""}`;
             const escapedUrl = escapeBounceHtmlAttr(bounceUrl);
             const bounceHtml = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${escapedUrl}"><title>Loading — Meru Mind</title></head><body><p><a href="${escapedUrl}">Continue</a></p></body></html>`;
             res.writeHead(200, {
@@ -1897,7 +1907,7 @@ export async function startMindServer(
           }
 
           if (oidcManager) {
-            const returnTo = `/_meru/file/${encodeURIComponent(attId)}${wantsDive ? "?include_descendant_seabed=true" : ""}`;
+            const returnTo = `/_meru/file/${encodeURIComponent(attId)}${diveQuerySuffix ? `?${diveQuerySuffix}` : ""}`;
             res.writeHead(302, {
               Location: `/_meru/oidc/login?return_to=${encodeURIComponent(returnTo)}`,
               "Cache-Control": "no-store",
@@ -3415,6 +3425,7 @@ export async function startMindServer(
                 kind: reqBodyStr(raw, "kind"),
                 name: reqBodyStr(raw, "name"),
                 parentRef: optBodyNullableStr(raw, "parentRef"),
+                aliases: optBodyStrArray(raw, "aliases"),
                 ifNotExists: optBodyBool(raw, "ifNotExists"),
               };
               const out = await surface.createObject(validated);

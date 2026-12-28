@@ -353,6 +353,23 @@ export interface ObjectCreateDrift {
     existing: string | null;
     requested: string | null;
   };
+  aliases?: {
+    missing: string[];
+  };
+}
+
+export interface CreateObjectInput {
+  actor: Actor;
+  viewerRealmId: string;
+  targetRealmRef?: string;
+  parentObjectId?: string | null;
+  kind: string;
+  name: string;
+  id?: string;
+  aliases?: string[];
+  ifNotExists?: boolean;
+  writeScope?: TokenWriteScope;
+  scopeCeiling?: AccessScope;
 }
 
 export interface CreateObjectResult {
@@ -736,6 +753,8 @@ export interface RecallQuery {
   retrievalMode?: RecallRetrievalMode;
   /** Optional Wave 6 ablation switch disabling bounded interior CJK bigram coherence damping (default: false). */
   disableCoh?: boolean;
+  /** Optional internal/SDK minimum coverageTier threshold (e.g. 2 for write-echo lexical filtering). */
+  minCoverageTier?: number;
   limit?: number;
   offset?: number;
 }
@@ -750,9 +769,31 @@ export type RecallItemStatus =
 
 export type RecallItemLayer = "conclusion" | "receipt" | "material";
 
-export type RecallItemStrength = "strong" | "weak";
+export interface SearchMatchedTerm {
+  term: string;
+  docCount: number;
+  atLeast?: boolean;
+}
 
-export type RecallEvidenceState = "strong" | "weak_only" | "none";
+export type SearchAliasHint =
+  | {
+      alias: string;
+      ambiguous: false;
+      objectId: string;
+      objectRef: string;
+      canonicalName: string;
+      kind: string;
+      realmPath: string;
+      otherAliases: string[];
+    }
+  | {
+      alias: string;
+      ambiguous: true;
+      candidates: Array<{
+        objectRef: string;
+        realmPath: string;
+      }>;
+    };
 
 export interface MatchedAttachmentHint {
   id: string;
@@ -767,8 +808,6 @@ export interface RecallItem {
   sourceType: "record" | "seabed" | "distillation";
   /** Layered retrieval classification: conclusion (non-receipt records/distillations), receipt, or material (seabed). */
   layer?: RecallItemLayer;
-  /** Honest match strength classification: strong (tier >= 2) or weak (tier < 2 / historical fallback). */
-  strength?: RecallItemStrength;
   kind: string;
   extKind?: string | null;
   /** Server-authoritative rule classification when this hit is a rule asset; omitted for non-rules. */
@@ -820,16 +859,18 @@ export interface RecallResult {
   totalMatched: number;
   omittedCount: number;
   vectorUsed: boolean;
-  /** Honest evidence quality verdict computed strictly from the primary active search. */
-  evidenceState?: RecallEvidenceState;
-  /** Number of verified strong matches (coverageTier >= 2) in primary active search. */
-  strongCount?: number;
-  /** Number of verified weak matches (coverageTier < 2) in primary active search. */
-  weakCount?: number;
   /** Number of weak matches filtered out by `--sort recent`; omitted when 0. */
   filteredWeakCount?: number;
-  /** Query concepts / >=2-char CJK spans with df_vis === 0 across the caller's visible scope. */
+  /** Query concepts/terms with visible-scope document frequency > 0 (ordered rarest first, capped at MAX_MATCHED_TERMS). */
+  matchedTerms?: SearchMatchedTerm[];
+  /** Number of additional matched terms omitted beyond MAX_MATCHED_TERMS; omitted when 0. */
+  matchedTermsOmittedCount?: number;
+  /** Query concepts / >=2-char CJK spans with df_vis === 0 across indexed text in the caller's visible scope. */
   absentTerms?: string[];
+  /** True when a very long CJK query exceeded the per-run window or multi-run probe budget; omitted otherwise. */
+  termsTruncated?: boolean;
+  /** Visible object alias matches (resolved expansions and visible-only ambiguities). */
+  aliasHints?: SearchAliasHint[];
   /** Number of historical/archived leads automatically appended when active search found 0 strong hits. */
   fallbackHistoricalCount?: number;
   interpretedDates?: string[];
@@ -1383,6 +1424,8 @@ export interface ApplicableGuidanceRule {
   source: ScopedRuleSource;
   sourceRef: string;
   body?: string;
+  /** True when brought in exclusively via hit-attached additionalScopes (excluded from primary-scope digest). Omitted for primary-scope rules. */
+  fromHitObject?: boolean;
 }
 
 export interface ApplicableGuidanceMethodology {
@@ -1805,6 +1848,8 @@ export interface GrepResult {
   scanIncompleteReason?: "cap" | "malformed_payload" | "cap_and_malformed_payload";
   attachmentCoverage: "extracted-text-only";
   literalMetacharNotice?: string;
+  /** Non-expanding visible object alias tips matched against literal grep pattern branches. */
+  aliasHints?: SearchAliasHint[];
   nextCursor: string | null;
   applicableGuidance?: ApplicableGuidance;
   message: string;

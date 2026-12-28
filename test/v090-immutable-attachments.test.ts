@@ -1630,12 +1630,18 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       expect(fileRes.status).toBe(404);
     }
 
-    // Descendant seabed attachment requires include_descendant_seabed=true from parent /branch-a
-    const noDiveTicket = await fetch(
+    // v0.10.2: Exact-ID descendant seabed attachment opens by default from parent /branch-a,
+    // while explicit include_descendant_seabed=false strictly refuses with 404.
+    const defaultDiveTicket = await fetch(
       `${srv.url}/v1/attachments/${encodeURIComponent(attSubSea.id)}/ticket`,
       { headers: { Authorization: `Bearer ${tokA.token}` } },
     );
-    expect(noDiveTicket.status).toBe(404);
+    expect(defaultDiveTicket.status).toBe(200);
+    const explicitNoDiveTicket = await fetch(
+      `${srv.url}/v1/attachments/${encodeURIComponent(attSubSea.id)}/ticket?include_descendant_seabed=false`,
+      { headers: { Authorization: `Bearer ${tokA.token}` } },
+    );
+    expect(explicitNoDiveTicket.status).toBe(404);
     const withDiveTicket = await fetch(
       `${srv.url}/v1/attachments/${encodeURIComponent(attSubSea.id)}/ticket?include_descendant_seabed=1`,
       { headers: { Authorization: `Bearer ${tokA.token}` } },
@@ -3157,12 +3163,20 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       });
       const subAtt = srv.engine.db.listEntryBlobsByEntryId(subSea.id)[0]!;
 
-      const diveDeniedRes = await fetch(
+      // v0.10.2: default ticket succeeds for authorized descendant seabed attachment;
+      // explicit include_descendant_seabed=false returns byte-identical opaque 404 (no try leak).
+      const defaultAllowedRes = await fetch(
         `${srv.url}/v1/attachments/${encodeURIComponent(subAtt.id)}/ticket`,
         { headers: { Authorization: `Bearer ${tokA.token}` } },
       );
+      expect(defaultAllowedRes.status).toBe(200);
+
+      const diveDeniedRes = await fetch(
+        `${srv.url}/v1/attachments/${encodeURIComponent(subAtt.id)}/ticket?include_descendant_seabed=false`,
+        { headers: { Authorization: `Bearer ${tokA.token}` } },
+      );
       const nonexistentRes = await fetch(
-        `${srv.url}/v1/attachments/att_definitely_missing_999/ticket`,
+        `${srv.url}/v1/attachments/att_definitely_missing_999/ticket?include_descendant_seabed=false`,
         { headers: { Authorization: `Bearer ${tokA.token}` } },
       );
       expect(diveDeniedRes.status).toBe(404);
@@ -3173,7 +3187,7 @@ describe("v0.9.0 — Immutable Entry Attachments, Streaming Adapter & Legacy Dri
       expect(diveDeniedJson).not.toContain("include-descendant-seabed");
       expect(diveDeniedJson).not.toContain('"try"');
 
-      // Explicit dive succeeds cleanly
+      // Explicit dive=true also succeeds cleanly
       const diveAllowedRes = await fetch(
         `${srv.url}/v1/attachments/${encodeURIComponent(subAtt.id)}/ticket?include_descendant_seabed=true`,
         { headers: { Authorization: `Bearer ${tokA.token}` } },

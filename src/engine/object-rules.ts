@@ -2695,20 +2695,25 @@ export function collectApplicableGuidance(params: {
 
   const allDedupedBinding: ResolvedScopeGuidanceItem[] = [];
   const seenBindingIds = new Set<string>();
+  const primaryBindingIds = new Set<string>();
   const deliveredMethodologies: ApplicableGuidanceMethodology[] = [];
   const deliveredMethIds = new Set<string>();
 
-  const toGuidanceRule = (item: {
-    rec: LedgerRecord;
-    source: ScopedRuleSource;
-    sourceRef: string;
-  }): ApplicableGuidanceRule => ({
+  const toGuidanceRule = (
+    item: {
+      rec: LedgerRecord;
+      source: ScopedRuleSource;
+      sourceRef: string;
+    },
+    fromHitObject: boolean,
+  ): ApplicableGuidanceRule => ({
     id: item.rec.id,
     realmPath: vis.getSanitizedRealmPath(item.rec.realmId),
     title: item.rec.title,
     source: item.source,
     sourceRef: item.sourceRef,
     ...(includeBody ? { body: extractRuleBodyText(item.rec) } : {}),
+    ...(fromHitObject ? { fromHitObject: true } : {}),
   });
 
   const toGuidanceMethodology = (item: {
@@ -2726,6 +2731,7 @@ export function collectApplicableGuidance(params: {
   // 1. Collect & deduplicate ALL visible binding rules and methodologies across primary + additional
   //    scopes, strictly preserving primary-scope-first ordering.
   for (let i = 0; i < expandedList.length; i += 1) {
+    const isPrimaryScope = i === 0;
     const resolved = resolveGuidanceForExpandedScope({
       expanded: expandedList[i]!,
       ctx: preloadCtx,
@@ -2738,6 +2744,9 @@ export function collectApplicableGuidance(params: {
     for (const item of resolved.binding) {
       if (seenBindingIds.has(item.rec.id)) continue;
       seenBindingIds.add(item.rec.id);
+      if (isPrimaryScope) {
+        primaryBindingIds.add(item.rec.id);
+      }
       allDedupedBinding.push(item);
     }
     for (const item of resolved.methodologies) {
@@ -2747,8 +2756,14 @@ export function collectApplicableGuidance(params: {
     }
   }
 
-  // 2. Compute deterministic digest over the FULL deduplicated visible binding set (never a truncated slice).
-  const digestInputs: GuidanceDigestRuleInput[] = allDedupedBinding.map(
+  // 2. Compute deterministic digest STRICTLY over the primary scope's visible binding rules
+  //    (`expandedList[0]`) — NEVER including hit-derived `additionalScopes` — so `search`,
+  //    `grep`, and `ls` share an invariant digest matching `show <realm>` (or `show <object>`
+  //    when `--about` explicitly scopes the primary query).
+  const primaryBindingForDigest = allDedupedBinding.filter((item) =>
+    primaryBindingIds.has(item.rec.id),
+  );
+  const digestInputs: GuidanceDigestRuleInput[] = primaryBindingForDigest.map(
     ({ rec }) => {
       const rawObjIds = preloadCtx.rawObjIdsByEntry.get(rec.id) ?? [];
       const visibleObjectIds = rawObjIds.filter((oid) =>
@@ -2781,7 +2796,9 @@ export function collectApplicableGuidance(params: {
     ? allDedupedBinding.slice(0, effectiveCap)
     : allDedupedBinding;
   const omittedItems = isPartial ? allDedupedBinding.slice(effectiveCap) : [];
-  const deliveredBinding = deliveredItems.map(toGuidanceRule);
+  const deliveredBinding = deliveredItems.map((item) =>
+    toGuidanceRule(item, !primaryBindingIds.has(item.rec.id)),
+  );
 
   const resolveGuaranteedExpandableOmittedTarget = (
     item: ResolvedScopeGuidanceItem,

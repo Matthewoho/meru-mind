@@ -32,7 +32,9 @@ export * from "./rule-semantics.js";
 export * from "./policy.js";
 export * from "./ports.js";
 export {
+  CURRENT_FTS_BODY_VERSION,
   CURRENT_SCHEMA_VERSION,
+  META_KEY_FTS_BODY_VERSION,
   SqliteDb,
   migrateV18StoreOffline,
   normalizeForFts,
@@ -782,7 +784,9 @@ export {
   buildSnippetWithMeta,
   DEFAULT_SHOW_LIMIT,
   extractReadableText,
+  isInternalMeruRef,
   MAX_SHOW_LIMIT,
+  RECORD_PAYLOAD_REF_KEYS,
   stripMarkdownForSnippet,
   windowText,
   type SnippetConceptLike,
@@ -798,6 +802,13 @@ export {
 } from "./engine/proposals.js";
 export {
   SeaEngine,
+  MAX_CJK_SPAN_RUN_CHARS,
+  CJK_SPAN_WINDOW_STRIDE,
+  MAX_CJK_SPAN_WINDOWS,
+  MAX_CJK_SPAN_SCANNED_CHARS,
+  MAX_CJK_PROBE_RUNS,
+  MAX_CJK_PROBE_TOTAL_CHARS,
+  MAX_MATCHED_TERMS,
   MAX_EMBED_CHUNK_CHARS,
   EMBED_CHUNK_OVERLAP,
   MAX_EMBED_CHUNKS,
@@ -826,6 +837,7 @@ export {
   formatImportMdMarkdown,
   formatImportVerifyMarkdown,
   formatLsMarkdown,
+  formatObjectCreateMarkdown,
   formatObjectsMarkdown,
   formatRecallMarkdown,
   formatReplayMarkdown,

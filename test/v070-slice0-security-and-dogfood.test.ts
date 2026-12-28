@@ -702,26 +702,29 @@ describe("v0.7.0 Commit 1: Slice 0 security fixes (L1/L2), remote rule --about, 
       ownsEngine: false,
     });
 
-    // 1. Descendant normal seabed without dive -> NOT_FOUND WITH dive hint!
+    // 1. v0.10.2: Default exact-ID show sea_<id> opens authorized descendant seabed;
+    //    explicit includeDescendantSeabed: false refuses with opaque NOT_FOUND (zero try leak).
+    const openedChild = await opsSurface.show({ ref: childSea.id });
+    expect(openedChild.refType).toBe("entry");
+    if (openedChild.refType !== "entry" || openedChild.entry.kind !== "seabed") {
+      throw new Error("Expected descendant seabed entry");
+    }
+    expect(openedChild.entry.seabed.id).toBe(childSea.id);
+
     let caughtChildErr: unknown;
     try {
-      await opsSurface.show({ ref: childSea.id });
+      await opsSurface.show({ ref: childSea.id, includeDescendantSeabed: false });
     } catch (err) {
       caughtChildErr = err;
     }
     expect(caughtChildErr).toBeInstanceOf(MindError);
     expect((caughtChildErr as MindError).code).toBe("NOT_FOUND");
-    expect((caughtChildErr as MindError).details?.try).toBe(
-      `meru-mind show ${childSea.id} --include-descendant-seabed`,
-    );
-    // MCP error formatter adapts the hint cleanly to mind_show with include_descendant_seabed: true
+    expect((caughtChildErr as MindError).details?.try).toBeUndefined();
     const mcpErr = toSurfaceError(caughtChildErr, { surface: "mcp" });
     expect(mcpErr.error).toBe("not_found");
-    expect(mcpErr.try).toBe(
-      `mind_show({ ref: "${childSea.id}", include_descendant_seabed: true })`,
-    );
+    expect(mcpErr.try).toBeUndefined();
 
-    // 2. Sibling, ledger-only mount, secret descendant, redacted descendant, nonexistent -> ZERO try hint!
+    // 2. Sibling, ledger-only mount, secret descendant, redacted descendant, nonexistent -> opaque NOT_FOUND & ZERO try hint on default & explicit false!
     for (const deniedId of [
       sibSea.id,
       mountedLedgerSea.id,
@@ -729,16 +732,40 @@ describe("v0.7.0 Commit 1: Slice 0 security fixes (L1/L2), remote rule --about, 
       childRedactedSea.id,
       "sea_0000000000000000",
     ]) {
+      for (const diveOpt of [undefined, false] as const) {
+        let errCaught: unknown;
+        try {
+          await opsSurface.show({
+            ref: deniedId,
+            ...(diveOpt !== undefined ? { includeDescendantSeabed: diveOpt } : {}),
+          });
+        } catch (err) {
+          errCaught = err;
+        }
+        expect(errCaught).toBeInstanceOf(MindError);
+        const me = errCaught as MindError;
+        expect(me.code).toBe("NOT_FOUND");
+        expect(me.details?.try).toBeUndefined();
+      }
+    }
+    // Sibling, ledger-only mount, and nonexistent remain strictly NOT_FOUND even with explicit includeDescendantSeabed: true!
+    for (const alwaysDeniedId of [
+      sibSea.id,
+      mountedLedgerSea.id,
+      "sea_0000000000000000",
+    ]) {
       let errCaught: unknown;
       try {
-        await opsSurface.show({ ref: deniedId });
+        await opsSurface.show({
+          ref: alwaysDeniedId,
+          includeDescendantSeabed: true,
+        });
       } catch (err) {
         errCaught = err;
       }
       expect(errCaught).toBeInstanceOf(MindError);
-      const me = errCaught as MindError;
-      expect(me.code).toBe("NOT_FOUND");
-      expect(me.details?.try).toBeUndefined();
+      expect((errCaught as MindError).code).toBe("NOT_FOUND");
+      expect((errCaught as MindError).details?.try).toBeUndefined();
     }
 
     await opsSurface.close();

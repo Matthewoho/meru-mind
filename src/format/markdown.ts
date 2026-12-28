@@ -6,10 +6,12 @@ import { RECENT_PROPOSAL_WINDOW_DAYS } from "../engine/proposals.js";
 import {
   computeDuplicateObjectKeys,
   formatCanonicalObjectRef,
+  formatLocalRetryFlagParts,
   formatLosslessShellArg,
   formatShellSafeArg,
   formatShellSafeObjectRef,
   type AboutAliasResolutionItem,
+  type LocalActorRetryFlags,
 } from "../engine/refs.js";
 import type {
   OpenProposalsOnObjectEcho,
@@ -33,6 +35,7 @@ import {
   type BriefOutput,
   type CatResult,
   type ChangesResult,
+  type CreateObjectResult,
   type ExportMdResult,
   type GrepMatchLine,
   type GrepResult,
@@ -55,6 +58,7 @@ import {
   type RejectRuleResult,
   type ReplayResult,
   type ResourceTagSummary,
+  type SearchAliasHint,
   type SearchResult,
   type ShowContextResult,
   type ShowResult,
@@ -159,9 +163,29 @@ export function formatApplicableGuidanceFooter(
   const digestPart = shortDigest ? ` · digest ${shortDigest}` : "";
   const partialPart = guidance.status === "partial" ? " [partial]" : "";
   if (canFoldBinding) {
-    lines.push(
-      `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart} · 未变，已折叠（去掉 --if-rules-changed 可展开）`,
+    const primaryBinding = guidance.binding.filter((r) => !r.fromHitObject);
+    const hitObjectBinding = guidance.binding.filter(
+      (r) => r.fromHitObject === true,
     );
+    if (hitObjectBinding.length === 0) {
+      lines.push(
+        `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart} · 未变，已折叠（去掉 --if-rules-changed 可展开）`,
+      );
+    } else if (primaryBinding.length > 0) {
+      lines.push(
+        `> 规矩 ${guidance.scopeLabel} · 主域硬规矩 ${primaryBinding.length}${digestPart} · 未变，已折叠（去掉 --if-rules-changed 可展开）· 命中对象附带硬规矩 ${hitObjectBinding.length}`,
+      );
+      for (const r of hitObjectBinding) {
+        lines.push(`> - [rule] \`${r.id}\` ${r.title} (${r.sourceRef})`);
+      }
+    } else {
+      lines.push(
+        `> 规矩 ${guidance.scopeLabel} · 主域硬规矩 0${digestPart} (unchanged) · 命中对象附带硬规矩 ${hitObjectBinding.length}`,
+      );
+      for (const r of hitObjectBinding) {
+        lines.push(`> - [rule] \`${r.id}\` ${r.title} (${r.sourceRef})`);
+      }
+    }
   } else {
     lines.push(
       `> 规矩 ${guidance.scopeLabel} · 硬规矩 ${guidance.bindingCount}${digestPart}${partialPart}`,
@@ -1439,6 +1463,46 @@ export function formatGenericMarkdown(title: string, data: unknown): string {
   return lines.join("\n");
 }
 
+export function formatObjectCreateMarkdown(
+  res: CreateObjectResult,
+  payload?: unknown,
+  localActor?: LocalActorRetryFlags,
+): string {
+  const title = res.created ? "Object Created" : "Object Already Exists";
+  const data =
+    payload ?? {
+      ...res.object,
+      created: res.created,
+      ...(res.drift ? { drift: res.drift } : {}),
+    };
+  const lines: string[] = [formatGenericMarkdown(title, data)];
+  if (!res.created && res.drift) {
+    const notes: string[] = [];
+    if (res.drift.parentObjectId) {
+      notes.push(
+        `> **Drift (parent)**: existing object kept \`${res.drift.parentObjectId.existing ?? "none"}\` (requested \`${res.drift.parentObjectId.requested ?? "none"}\`).`,
+      );
+    }
+    const missingAliases = res.drift.aliases?.missing ?? [];
+    if (missingAliases.length > 0) {
+      const refArg = formatShellSafeArg(res.object.id);
+      const addFlags = missingAliases
+        .map((a) => `--add ${formatShellSafeArg(a)}`)
+        .join(" ");
+      const localFlagParts = formatLocalRetryFlagParts(localActor, "write");
+      const localFlagSuffix =
+        localFlagParts.length > 0 ? ` ${localFlagParts.join(" ")}` : "";
+      notes.push(
+        `> **Drift (aliases)**: requested alias(es) were not added to existing object: ${missingAliases.map((a) => formatMarkdownCodeSpan(a)).join(", ")}. Add them with \`meru-mind object alias ${refArg} ${addFlags}${localFlagSuffix}\`.`,
+      );
+    }
+    if (notes.length > 0) {
+      lines.push("", ...notes);
+    }
+  }
+  return lines.join("\n");
+}
+
 function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -1598,16 +1662,26 @@ export function formatWriteResultMarkdown(params: {
     echo.unlinkedBodyMentions,
   );
   const relatedActive = echo.relatedActive ?? [];
-  const echoFooter =
-    relatedActive.length > 0
-      ? "\n\nRelated active entries (context only; if this supersedes one, re-run with `--supersedes <id>`):\n" +
-        relatedActive
-          .map(
-            (r) =>
-              `- [${r.kind}] \`${r.id}\` ${r.title} (${r.realmPath}${r.occurredAt ? ` @ ${r.occurredAt.slice(0, 10)}` : ""})`,
-          )
-          .join("\n")
-      : "";
+  const echoFooter = (() => {
+    if (relatedActive.length === 0) return "";
+    const rows = relatedActive.map(
+      (r) =>
+        `- [${r.kind}] \`${r.id}\` ${r.title} (${r.realmPath}${r.occurredAt ? ` @ ${r.occurredAt.slice(0, 10)}` : ""})`,
+    );
+    const firstRunnable = relatedActive.find(
+      (r) =>
+        typeof r.retireCommand === "string" &&
+        r.retireCommand.trim().length > 0,
+    );
+    if (firstRunnable) {
+      return (
+        "\n\nRelated active entries (context only; to retire one already replaced by this entry without creating a duplicate, run):\n" +
+        rows.join("\n") +
+        `\n\`${firstRunnable.retireCommand}\``
+      );
+    }
+    return "\n\nRelated active entries (context only):\n" + rows.join("\n");
+  })();
   return `${baseMd}${aliasFooter}${ruleFooter}${suggestFooter}${createHintFooter}${proposalHintFooter}${openProposalsFooter}${unlinkedMentionsFooter}${echoFooter}`;
 }
 
@@ -1913,7 +1987,13 @@ export function formatShowMarkdown(
       const wallRules = c.rules.filter((r) => r.scopeSource === "realm");
       const objRules = c.rules.filter((r) => r.scopeSource === "object");
       const withRules = c.rules.filter((r) => r.scopeSource === "with");
-      const emitRuleGroup = (label: string, items: typeof c.rules) => {
+      if (wallRules.length > 0) {
+        lines.push("### 墙");
+        for (const r of wallRules) {
+          lines.push(`- [rule] \`${r.id}\` ${r.title} (${r.realmPath})`);
+        }
+      }
+      const emitFullRuleGroup = (label: string, items: typeof c.rules) => {
         if (items.length === 0) return;
         lines.push(`### ${label}`);
         for (const r of items) {
@@ -1922,9 +2002,8 @@ export function formatShowMarkdown(
           );
         }
       };
-      emitRuleGroup("墙", wallRules);
-      emitRuleGroup("本对象及上级", objRules);
-      emitRuleGroup("--with", withRules);
+      emitFullRuleGroup("本对象及上级", objRules);
+      emitFullRuleGroup("--with", withRules);
     }
 
     // Section 2b: Methodologies (trigger titles ONLY — NEVER methodology body on object cards!)
@@ -2345,63 +2424,88 @@ export function formatSearchMarkdown(
     );
   }
   const scopeSuffix = scopeParts.length > 0 ? ` [${scopeParts.join(", ")}]` : "";
-  const splitSuffix =
-    typeof res.strongCount === "number" &&
-    typeof res.weakCount === "number" &&
-    res.strongCount > 0 &&
-    res.weakCount > 0
-      ? ` · ${res.strongCount} strong + ${res.weakCount} weak`
-      : "";
   const lines: string[] = [
-    `# Search "${res.query}"${scopeSuffix} (${res.items.length}/${res.totalMatched}${splitSuffix}, omitted: ${res.omittedCount})`,
+    `# Search "${res.query}"${scopeSuffix} (${res.items.length}/${res.totalMatched}, omitted: ${res.omittedCount})`,
     "",
   ];
-  const diagParts: string[] = [];
-  if (res.evidenceState === "weak_only") {
-    diagParts.push("No strong matches found — showing weak leads only");
-  } else if (res.evidenceState === "none") {
-    if (res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) {
-      diagParts.push(
-        "No active matches found — showing historical/archived leads only",
-      );
-    } else if (res.filteredWeakCount && res.filteredWeakCount > 0) {
-      diagParts.push(
-        `0 strong recent matches (${res.filteredWeakCount} weak match(es) filtered out by --sort recent; re-run without --sort recent to inspect weak leads)`,
-      );
-    } else {
-      diagParts.push("No strong or weak active matches found");
-    }
-  }
-  const alreadyReportedFilteredWeak =
-    res.evidenceState === "none" &&
-    !(res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) &&
-    Boolean(res.filteredWeakCount && res.filteredWeakCount > 0);
-  if (
-    !alreadyReportedFilteredWeak &&
-    res.sort === "recent" &&
-    res.items.length > 0 &&
-    res.filteredWeakCount &&
-    res.filteredWeakCount > 0
-  ) {
-    diagParts.push(
-      `${res.filteredWeakCount} weak match(es) excluded by --sort recent`,
+  const headerCallouts: string[] = [];
+  const termParts: string[] = [];
+  if (res.matchedTerms && res.matchedTerms.length > 0) {
+    const omittedSuffix =
+      res.matchedTermsOmittedCount && res.matchedTermsOmittedCount > 0
+        ? ` (+${res.matchedTermsOmittedCount} more)`
+        : "";
+    termParts.push(
+      `matched ${res.matchedTerms.map((t) => `${formatMarkdownCodeSpan(t.term)} (${t.atLeast ? "≥" : ""}${t.docCount})`).join(", ")}${omittedSuffix}`,
     );
   }
   if (res.absentTerms && res.absentTerms.length > 0) {
-    diagParts.push(
-      `Absent in visible scope: ${res.absentTerms.map((t) => `\`${t}\``).join(", ")}`,
+    termParts.push(
+      `absent in indexed text: ${res.absentTerms.map((t) => formatMarkdownCodeSpan(t)).join(", ")}`,
     );
   }
-  if (res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) {
-    diagParts.push(
-      `Appended ${res.fallbackHistoricalCount} historical/archived fallback lead(s)`,
+  if (res.termsTruncated) {
+    termParts.push("long CJK query truncated");
+  }
+  if (termParts.length > 0) {
+    headerCallouts.push(`> Terms: ${termParts.join(" · ")}`);
+  }
+  const resolvedAliases = (res.aliasHints ?? []).filter(
+    (h): h is Extract<SearchAliasHint, { ambiguous: false }> => !h.ambiguous,
+  );
+  const ambiguousAliases = (res.aliasHints ?? []).filter(
+    (h): h is Extract<SearchAliasHint, { ambiguous: true }> => h.ambiguous,
+  );
+  if (resolvedAliases.length > 0) {
+    headerCallouts.push(
+      `> Alias: ${resolvedAliases.map((h) => `"${h.alias}" → \`${h.objectRef}\` (${h.realmPath})`).join("; ")}`,
     );
+  }
+  if (ambiguousAliases.length > 0) {
+    headerCallouts.push(
+      `> Alias ambiguous: ${ambiguousAliases
+        .map(
+          (h) =>
+            `"${h.alias}" matches ${h.candidates.map((c) => `\`${c.objectRef}\` (${c.realmPath})`).join(", ")}`,
+        )
+        .join("; ")} (not expanded; use exact name or \`--about\`)`,
+    );
+  }
+  const diagParts: string[] = [];
+  if (res.fallbackHistoricalCount && res.fallbackHistoricalCount > 0) {
+    if (res.items.length === res.fallbackHistoricalCount) {
+      diagParts.push(
+        `No active matches found — showing ${res.fallbackHistoricalCount} historical/archived fallback lead(s)`,
+      );
+    } else {
+      diagParts.push(
+        `Appended ${res.fallbackHistoricalCount} historical/archived fallback lead(s)`,
+      );
+    }
+  }
+  if (
+    res.sort === "recent" &&
+    res.filteredWeakCount &&
+    res.filteredWeakCount > 0
+  ) {
+    if (res.items.length === 0) {
+      diagParts.push(
+        `0 recent matches (${res.filteredWeakCount} partial match(es) filtered out by --sort recent; re-run without --sort recent to inspect)`,
+      );
+    } else {
+      diagParts.push(
+        `${res.filteredWeakCount} partial match(es) excluded by --sort recent`,
+      );
+    }
   }
   if (res.resultsCapped) {
     diagParts.push("Scan cap reached (results may be incomplete)");
   }
   if (diagParts.length > 0) {
-    lines.push(`> **Notice**: ${diagParts.join(" · ")}`, "");
+    headerCallouts.push(`> **Notice**: ${diagParts.join(" · ")}`);
+  }
+  if (headerCallouts.length > 0) {
+    lines.push(...headerCallouts, "");
   }
   if (res.scopeSummary && res.items.length > 0) {
     const summaryParts = res.scopeSummary.objects
@@ -2433,7 +2537,8 @@ export function formatSearchMarkdown(
       lines.push("", formatCappedSearchFooter(res, 0));
     }
   } else {
-    for (const item of res.items) {
+    for (let idx = 0; idx < res.items.length; idx += 1) {
+      const item = res.items[idx]!;
       const cls: BehaviorClass =
         item.behaviorClass ??
         (item.sourceType === "seabed"
@@ -2447,11 +2552,16 @@ export function formatSearchMarkdown(
         : item.currentHeadId !== undefined
           ? ` -> head:\`${item.currentHeadId ?? "none"}\``
           : "";
-      const realmLabel = item.realmPath
-        ? ` in \`${item.realmPath}\`${item.realmArchived ? " [archived]" : ""}`
-        : item.realmArchived
-          ? " [archived]"
-          : "";
+      const sameAsQueryRealm =
+        Boolean(res.in) &&
+        Boolean(item.realmPath) &&
+        item.realmPath === res.in;
+      const realmLabel =
+        item.realmPath && !sameAsQueryRealm
+          ? ` in \`${item.realmPath}\`${item.realmArchived ? " [archived]" : ""}`
+          : item.realmArchived
+            ? " [archived]"
+            : "";
       let objectLabel = "";
       if (item.objectRefs && item.objectRefs.length > 0) {
         const shown = item.objectRefs
@@ -2464,10 +2574,12 @@ export function formatSearchMarkdown(
       } else if (isUnfiledSearchHit(item)) {
         objectLabel = " [unfiled]";
       }
-      const truncBadge = item.truncated
-        ? ` [${item.shownChars}/${item.contentChars} chars]`
-        : "";
-      if (item.truncated) {
+      const includeSnippet = idx < 5;
+      const truncBadge =
+        includeSnippet && item.truncated
+          ? ` [${item.shownChars}/${item.contentChars} chars]`
+          : "";
+      if (includeSnippet && item.truncated) {
         anyTruncated = true;
       }
       const attBadge = formatAttachmentCountBadge(item.attachmentCount);
@@ -2475,12 +2587,13 @@ export function formatSearchMarkdown(
       const isMeth =
         isRuleGuidanceKindMethodology(item.guidanceKind) ||
         isMethodologyRule({ kind: item.kind, extKind: item.extKind ?? null });
-      const snippetPart = item.snippet
-        ? ` — ${item.snippet}`
-        : isMeth
-          ? ` → \`meru-mind show ${item.id}\``
-          : "";
-      const strengthPrefix = item.strength === "weak" ? "[weak] " : "";
+      const snippetPart = includeSnippet
+        ? item.snippet
+          ? ` — ${item.snippet}`
+          : isMeth
+            ? ` → \`meru-mind show ${item.id}\``
+            : ""
+        : "";
       const historicalFallbackPrefix =
         !res.history &&
         (item.status === "archived" ||
@@ -2488,8 +2601,12 @@ export function formatSearchMarkdown(
           item.status === "superseded")
           ? `[${item.status}] `
           : "";
+      const showStatusInMeta = item.status !== "active" || Boolean(headHint);
+      const metaParens = showStatusInMeta
+        ? `${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)}`
+        : `@ ${formatDateLabel(item.occurredAt)}`;
       lines.push(
-        `- ${strengthPrefix}${historicalFallbackPrefix}${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${item.status}${headHint}, @ ${formatDateLabel(item.occurredAt)})${snippetPart}${truncBadge}${attBadge}${inactiveSuffix}`,
+        `${idx + 1}. ${historicalFallbackPrefix}${badge} \`${item.id}\` **${item.title}**${realmLabel}${objectLabel} (${metaParens})${snippetPart}${truncBadge}${attBadge}${inactiveSuffix}`,
       );
       const matchedAttLine = formatMatchedAttachmentsLine(
         item.matchedAttachments,
@@ -2679,6 +2796,58 @@ export function formatGrepMarkdown(
   }
   if (res.literalMetacharNotice) {
     notices.push(`> **Notice**: ${res.literalMetacharNotice}`);
+  }
+  if (res.aliasHints && res.aliasHints.length > 0) {
+    const resolvedGrepAliases = res.aliasHints.filter(
+      (h): h is Extract<SearchAliasHint, { ambiguous: false }> => !h.ambiguous,
+    );
+    const ambiguousGrepAliases = res.aliasHints.filter(
+      (h): h is Extract<SearchAliasHint, { ambiguous: true }> => h.ambiguous,
+    );
+    if (resolvedGrepAliases.length > 0) {
+      const summaryParts: string[] = [];
+      const grepTerms: string[] = [];
+      const seenLower = new Set<string>();
+      const pushTerm = (raw: string) => {
+        const clean = raw.trim();
+        if (!clean) return;
+        const low = clean.toLowerCase();
+        if (seenLower.has(low)) return;
+        seenLower.add(low);
+        grepTerms.push(clean);
+      };
+      for (const h of resolvedGrepAliases) {
+        const aliasDisplay = Array.from(
+          new Set([...h.otherAliases, h.alias].filter(Boolean)),
+        );
+        const aliasParen =
+          aliasDisplay.length > 0
+            ? ` (aliases: ${aliasDisplay.join(", ")})`
+            : "";
+        summaryParts.push(`"${h.alias}" → \`${h.objectRef}\`${aliasParen}`);
+        pushTerm(h.alias);
+        pushTerm(h.canonicalName);
+        for (const other of h.otherAliases) {
+          pushTerm(other);
+        }
+      }
+      const tryPart =
+        grepTerms.length > 0
+          ? ` — try \`meru-mind grep ${formatShellSafeArg(grepTerms.join("|"))}\` or \`meru-mind search\`.`
+          : " — try `meru-mind search`.";
+      notices.push(
+        `> Alias tip: ${summaryParts.join("; ")}; grep scans literals only${tryPart}`,
+      );
+    }
+    if (ambiguousGrepAliases.length > 0) {
+      const ambigParts = ambiguousGrepAliases.map(
+        (h) =>
+          `"${h.alias}" matches ${h.candidates.map((c) => `\`${c.objectRef}\` (${c.realmPath})`).join(", ")}`,
+      );
+      notices.push(
+        `> Alias tip (ambiguous): ${ambigParts.join("; ")}; grep scans literals only.`,
+      );
+    }
   }
   if (!res.scanComplete) {
     if (incompleteReason === "malformed_payload") {
@@ -2918,6 +3087,21 @@ export function formatDoctorMarkdown(report: DoctorReport): string {
         lines.push(
           `- \`${row.realmPath}\`: ${row.totalCount} missing — top referenced: ${topLabel}`,
         );
+      }
+    }
+    if (
+      s.partialSupersedeSuspects &&
+      s.partialSupersedeSuspects.totalCount > 0
+    ) {
+      const ps = s.partialSupersedeSuspects;
+      lines.push("", `## Partial Supersede Suspects (${ps.totalCount})`);
+      for (const item of ps.items.slice(0, 20)) {
+        lines.push(
+          `- \`${item.successorId}\` superseded \`${item.supersededId}\` (${item.realmPath}); unlinked active \`${item.suspectId}\`: ${item.suspectTitle} (Δ${item.deltaMinutes}m)`,
+        );
+      }
+      if (ps.totalCount > ps.items.length) {
+        lines.push(`- ... and ${ps.totalCount - ps.items.length} more`);
       }
     }
     const gaps = s.indexCoverageGaps;

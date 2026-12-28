@@ -449,7 +449,7 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     const searchHelp = await runCli(["search", "--help"]);
     expect(searchHelp.exitCode).toBe(0);
     expect(searchHelp.stdout).toContain(
-      "Search includes attachment filenames and captions",
+      "Includes attachment filenames/captions",
     );
 
     const lsHelp = await runCli(["ls", "--help"]);
@@ -876,7 +876,12 @@ describe("v0.9.1 — Attachment Visibility, Unified attachmentCount & Cold-Start
     const lineForId = (md: string, id: string): string => {
       const found = md
         .split("\n")
-        .find((l) => l.startsWith("- ") && l.includes(`\`${id}\``) && !l.includes(`head:\`${id}\``));
+        .find(
+          (l) =>
+            /^(?:- |\d+\. )/.test(l) &&
+            l.includes(`\`${id}\``) &&
+            !l.includes(`head:\`${id}\``),
+        );
       expect(found, `Expected markdown line for ${id} in:\n${md}`).toBeDefined();
       return found!;
     };

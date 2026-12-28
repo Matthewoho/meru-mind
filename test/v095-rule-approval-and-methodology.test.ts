@@ -2434,8 +2434,19 @@ describe("v0.9.5 Slice 1b — Methodology Subtype, --reclassify & Atomic Proposa
     expect(
       searchThingFinding.applicableGuidance?.binding.map((r) => r.id),
     ).toContain(thingCommit.ruleId);
+    expect(
+      searchThingFinding.applicableGuidance?.binding.find(
+        (r) => r.id === thingCommit.ruleId,
+      )?.fromHitObject,
+    ).toBe(true);
+    // v0.10.2: search digest reflects primary realm `/` scope (invariant across hit lists)
+    const showRootBrief = engine.sea.brief({
+      actor: agentBot,
+      viewerRealmId: rootRealm.id,
+      target: "/",
+    });
     expect(searchThingFinding.applicableGuidance?.digest).toBe(
-      showThingFinding.applicableGuidance?.digest,
+      showRootBrief.applicableGuidance?.digest,
     );
 
     // --- P1-5: verdictBody normalization, preview exposure, reviewSha binding, replay check & Secret Guard ---

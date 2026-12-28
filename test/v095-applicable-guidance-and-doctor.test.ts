@@ -1168,8 +1168,12 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
     expect(searchMd).toContain(
       '若当前任务匹配以下任一触发条件，行动前先执行 `meru-mind show <id>` 或 `mind_show("<id>")` 读取完整步骤并遵循其完成定义',
     );
-    // Note: search header prints the query string itself, so check lines after header line 0
-    const bodyLines = searchMd.split("\n").slice(1).join("\n");
+    // Note: search header & `> Terms:` line echo the caller's query term itself, so check result & footer lines
+    const bodyLines = searchMd
+      .split("\n")
+      .slice(1)
+      .filter((l) => !l.startsWith("> Terms:"))
+      .join("\n");
     expect(bodyLines).not.toContain(METHODOLOGY_CANARY);
 
     // ls /team-a ALSO suppresses methodology snippet and excludes hiddenMeth
@@ -1979,9 +1983,21 @@ describe("v0.9.5 Slice 2a — Six-Entry applicableGuidance, Stable Digest, Docto
     expect(searchThingRec.applicableGuidance?.binding.map((r) => r.id)).toEqual(
       showThingRec.applicableGuidance?.binding.map((r) => r.id),
     );
+    // v0.10.2: search digest reflects primary realm scope (invariant across hit lists),
+    // while hit-derived object/thing rules remain delivered with `fromHitObject: true`.
+    const showAlphaBrief = engine.sea.brief({
+      actor: agent,
+      viewerRealmId: alpha.id,
+      target: "/alpha",
+    });
     expect(searchThingRec.applicableGuidance?.digest).toBe(
-      showThingRec.applicableGuidance?.digest,
+      showAlphaBrief.applicableGuidance?.digest,
     );
+    expect(
+      searchThingRec.applicableGuidance?.binding.find(
+        (r) => r.id === tagOnlyRule.id,
+      )?.fromHitObject,
+    ).toBe(true);
     expect(lsThingRec.applicableGuidance?.binding.map((r) => r.id)).toContain(
       tagOnlyRule.id,
     );

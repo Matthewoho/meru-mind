@@ -716,6 +716,10 @@ export interface DbPort {
   }): boolean;
   listInactiveObjects(orgId: string, realmIds: string[]): MindObject[];
   listObjectAliases(objectIds: string[]): ObjectAlias[];
+  listVisibleExplicitObjectAliases(
+    orgId: string,
+    realmIds: string[],
+  ): ObjectAlias[];
   upsertObjectAlias(alias: ObjectAlias): void;
   deleteObjectAlias(objectId: string, aliasNorm: string): boolean;
   countVisibleAliasOwners(params: {
@@ -752,6 +756,19 @@ export interface DbPort {
     entryIds: string[],
   ): Map<string, string[]>;
   listEntryIdsForObjects(orgId: string, objectIds: string[]): string[];
+  listVisibleLinkedEntryRefsForObject(params: {
+    orgId: string;
+    objectId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    includeSuperseded: boolean;
+    recordKinds?: RecordKind[];
+    seabedKinds?: SeabedKind[];
+    since?: string;
+    until?: string;
+    allowedEntryIds?: string[];
+    limit: number;
+  }): Array<{ itemId: string; sourceType: "record" | "seabed" }>;
   listEntryIdsByObjectRealm(orgId: string, realmId: string): string[];
 
   insertResourceTag(tag: ResourceTag): void;

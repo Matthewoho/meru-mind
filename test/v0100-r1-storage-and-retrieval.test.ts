@@ -1283,7 +1283,7 @@ describe("v0.10.0 Cycle 1 R1 — Storage, Migration, Retrieval, Streaming Attach
       about: "service:legacy-billing",
       query: "BILLING_TIMEOUT_HIST_404",
     });
-    expect(res.evidenceState).toBe("none");
+    expect("evidenceState" in res).toBe(false);
     expect(res.fallbackHistoricalCount).toBe(1);
     expect(res.items.map((i) => i.id)).toEqual([rec.id]);
     expect(res.items[0]!.status).toBe("retired");
@@ -1564,13 +1564,20 @@ describe("v0.10.0 Cycle 1 R1 — Storage, Migration, Retrieval, Streaming Attach
       sort: "recent",
     });
     expect(recentRes.items).toHaveLength(0);
-    expect(recentRes.evidenceState).toBe("none");
-    expect(recentRes.strongCount).toBe(0);
-    expect(recentRes.weakCount).toBe(0);
+    expect("evidenceState" in recentRes).toBe(false);
+    expect("strongCount" in recentRes).toBe(false);
+    expect("weakCount" in recentRes).toBe(false);
     expect(recentRes.filteredWeakCount).toBe(1);
+    expect(recentRes.matchedTerms).toEqual([{ term: "alpha", docCount: 1 }]);
+    expect(recentRes.absentTerms).toEqual([
+      "nonexistentbeta",
+      "nonexistentgamma",
+    ]);
 
     const md = formatSearchMarkdown(recentRes);
-    expect(md).toContain("0 strong recent matches (1 weak match(es) filtered out by --sort recent");
+    expect(md).toContain(
+      "0 recent matches (1 partial match(es) filtered out by --sort recent",
+    );
     expect(md).not.toContain("showing weak leads only");
   });
 

@@ -148,8 +148,102 @@ function isAsciiAlnum(ch: string): boolean {
   return ch.length === 1 && ASCII_ALNUM_RE.test(ch);
 }
 
+function isAsciiNonSpace(ch: string): boolean {
+  if (ch.length !== 1) return false;
+  const code = ch.charCodeAt(0);
+  return code >= 0x21 && code <= 0x7e;
+}
+
 function isLatinConnector(ch: string): boolean {
   return ch.length === 1 && LATIN_CONNECTOR_RE.test(ch);
+}
+
+/**
+ * Shared connector-aware boundary predicate for alias matching across badges,
+ * query alias bridging, and FTS query alias segmentation:
+ * rejects `[A-Za-z0-9]` or `[._:/-][A-Za-z0-9]` adjacent to ASCII non-space edges
+ * (covering both ASCII alnum and symbol-edged aliases like `.net`, `@bob`, `#ops`, `abc++`, `crm-`)
+ * so `api` rejects `api-gateway`, `.net` rejects `example.net`, `@bob` rejects `x@bob`,
+ * while still matching standalone `api`, `升级 .net 运行时`, `问下@bob`, and `老胡昨天`.
+ */
+export function isValidAliasMatchBoundary(
+  nfkcText: string,
+  start: number,
+  end: number,
+  startsAsciiAlnum: boolean,
+  endsAsciiAlnum: boolean,
+): boolean {
+  const firstChar = start < end ? (nfkcText[start] ?? "") : "";
+  const lastChar = end > start ? (nfkcText[end - 1] ?? "") : "";
+
+  if ((startsAsciiAlnum || isAsciiNonSpace(firstChar)) && start > 0) {
+    const prev1 = nfkcText[start - 1]!;
+    const prev2 = start > 1 ? nfkcText[start - 2]! : "";
+    if (
+      isAsciiAlnum(prev1) ||
+      (isLatinConnector(prev1) && isAsciiAlnum(prev2))
+    ) {
+      return false;
+    }
+  }
+
+  if ((endsAsciiAlnum || isAsciiNonSpace(lastChar)) && end < nfkcText.length) {
+    const next1 = nfkcText[end]!;
+    const next2 = end + 1 < nfkcText.length ? nfkcText[end + 1]! : "";
+    if (
+      isAsciiAlnum(next1) ||
+      (isLatinConnector(next1) && isAsciiAlnum(next2))
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Finds all boundary-valid occurrences of `rawAlias` in `nfkcText`:
+ * - Case-insensitive
+ * - Whitespace-flexible (`\s+`) for multi-word aliases
+ * - Substring matching for CJK
+ * - Connector-aware boundary filtering via `isValidAliasMatchBoundary`
+ */
+export function findValidAliasSpansInText(
+  nfkcText: string,
+  rawAlias: string,
+): Array<{ start: number; end: number; matchedText: string }> {
+  const trimmed = rawAlias.trim();
+  if (!trimmed || !nfkcText) return [];
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  const startsAsciiAlnum = isAsciiAlnum(trimmed[0]!);
+  const endsAsciiAlnum = isAsciiAlnum(trimmed[trimmed.length - 1]!);
+  const pattern = tokens.map(escapeRegex).join("\\s+");
+  const re = new RegExp(pattern, "gi");
+  const hits: Array<{ start: number; end: number; matchedText: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(nfkcText)) !== null) {
+    const matchedText = m[0]!;
+    const start = m.index;
+    const end = start + matchedText.length;
+    if (
+      end > start &&
+      isValidAliasMatchBoundary(
+        nfkcText,
+        start,
+        end,
+        startsAsciiAlnum,
+        endsAsciiAlnum,
+      )
+    ) {
+      hits.push({ start, end, matchedText });
+    }
+    if (matchedText.length === 0) {
+      re.lastIndex += 1;
+    }
+  }
+  return hits;
 }
 
 export interface CompiledAliasMatcher {
@@ -166,8 +260,10 @@ export function compileAliasMatcher(aliasNorm: string): CompiledAliasMatcher {
   const lastChar = aliasNorm[aliasNorm.length - 1] ?? "";
   const startsAsciiAlnum = isAsciiAlnum(firstChar);
   const endsAsciiAlnum = isAsciiAlnum(lastChar);
+  const startsAsciiNonSpace = isAsciiNonSpace(firstChar);
+  const endsAsciiNonSpace = isAsciiNonSpace(lastChar);
 
-  if (tokens.length === 1 && !startsAsciiAlnum && !endsAsciiAlnum) {
+  if (tokens.length === 1 && !startsAsciiNonSpace && !endsAsciiNonSpace) {
     return {
       aliasNorm,
       pureCjkSingleToken: true,
@@ -209,25 +305,15 @@ export function matchesCompiledAlias(
     const start = m.index;
     const end = start + m[0]!.length;
 
-    let badLeft = false;
-    if (matcher.startsAsciiAlnum && start > 0) {
-      const prev1 = nfkcText[start - 1]!;
-      const prev2 = start > 1 ? nfkcText[start - 2]! : "";
-      badLeft =
-        isAsciiAlnum(prev1) ||
-        (isLatinConnector(prev1) && isAsciiAlnum(prev2));
-    }
-
-    let badRight = false;
-    if (matcher.endsAsciiAlnum && end < nfkcText.length) {
-      const next1 = nfkcText[end]!;
-      const next2 = end + 1 < nfkcText.length ? nfkcText[end + 1]! : "";
-      badRight =
-        isAsciiAlnum(next1) ||
-        (isLatinConnector(next1) && isAsciiAlnum(next2));
-    }
-
-    if (!badLeft && !badRight) {
+    if (
+      isValidAliasMatchBoundary(
+        nfkcText,
+        start,
+        end,
+        matcher.startsAsciiAlnum,
+        matcher.endsAsciiAlnum,
+      )
+    ) {
       return true;
     }
     if (m[0]!.length === 0) {

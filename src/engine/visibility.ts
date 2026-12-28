@@ -19,18 +19,14 @@ import {
   Sensitivity,
   SupersedeChainResult,
 } from "../types.js";
+import { RECORD_PAYLOAD_REF_KEYS } from "../format/snippet.js";
 import {
   getOriginSessionHmacKey,
   sanitizePublicOriginSession,
 } from "./session-provenance.js";
 
 const DRIVE_SOURCE_REF_RE = /^drive:\/\/([^/]+)\/(.+?)(?:@v\d+)?$/;
-export const RECORD_PAYLOAD_REF_KEYS = [
-  "proposalId",
-  "ruleId",
-  "sourceId",
-  "sourceRef",
-] as const;
+export { RECORD_PAYLOAD_REF_KEYS };
 const DISTILLATION_HARD_FACT_ID_LIST_KEYS = [
   "activeRuleIds",
   "activeDecisionIds",

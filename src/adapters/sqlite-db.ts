@@ -14,7 +14,11 @@ import {
   RECENT_PROPOSAL_WINDOW_DAYS,
 } from "../engine/proposals.js";
 import { isStandardObjectIdRef } from "../engine/refs.js";
-import { buildRecordFtsBody } from "../format/snippet.js";
+import {
+  buildRecordFtsBody,
+  isInternalMeruRef,
+  RECORD_PAYLOAD_REF_KEYS,
+} from "../format/snippet.js";
 import {
   buildDateLiteralFtsExpr,
   buildFtsMatchExpression,
@@ -133,6 +137,8 @@ export interface SqliteDbOptions {
   dbPath: string;
   vectorDimensions?: number;
   enableVector?: boolean;
+  /** Open SQLite strictly read-only (no migrations, writer lease, or FTS/meta writes). */
+  readonly?: boolean;
   /** Optional test hook overriding native `sqlite-vec` extension loading. */
   sqliteVecLoader?: (rawDb: DatabaseSync) => void;
   /** Internal flag set when caller already holds an exclusive lock or shared writer lease. */
@@ -140,6 +146,8 @@ export interface SqliteDbOptions {
 }
 
 export const CURRENT_SCHEMA_VERSION = 19;
+export const CURRENT_FTS_BODY_VERSION = "2";
+export const META_KEY_FTS_BODY_VERSION = "fts_body_version";
 
 const DEFAULT_VECTOR_DIM = 1536;
 const DEFAULT_BUSY_TIMEOUT_MS = 30000;
@@ -2444,6 +2452,7 @@ export function hasMalformedRecordPayload(rec: LedgerRecord): boolean {
 export class SqliteDb implements DbPort {
   private rawDb: DatabaseSync;
   readonly dbPath: string;
+  private readonly isReadonly: boolean;
   private readonly wantVec: boolean;
   private readonly db: {
     prepare: DatabaseSync["prepare"];
@@ -2470,6 +2479,7 @@ export class SqliteDb implements DbPort {
 
   constructor(options: SqliteDbOptions) {
     this.dbPath = options.dbPath;
+    this.isReadonly = Boolean(options.readonly);
     this.vectorDimensions = options.vectorDimensions ?? DEFAULT_VECTOR_DIM;
     if (
       !Number.isInteger(this.vectorDimensions) ||
@@ -2491,13 +2501,16 @@ export class SqliteDb implements DbPort {
       if (existingDbStat) {
         canonicalDbPath = fs.realpathSync(absDbPath);
         canonicalHomeDir = path.dirname(canonicalDbPath);
+      } else if (this.isReadonly) {
+        canonicalDbPath = absDbPath;
+        canonicalHomeDir = rawDir;
       } else {
         fs.mkdirSync(rawDir, { recursive: true });
         canonicalHomeDir = fs.realpathSync(rawDir);
         canonicalDbPath = path.join(canonicalHomeDir, path.basename(absDbPath));
       }
       openTargetDbPath = canonicalDbPath;
-      if (!options.skipWriterLease) {
+      if (!this.isReadonly && !options.skipWriterLease) {
         this.writerLease = acquireStoreWriterLease({
           homeDir: canonicalHomeDir,
           url: "local://sqlite-db",
@@ -2508,7 +2521,7 @@ export class SqliteDb implements DbPort {
     this.wantVec = options.enableVector ?? true;
     this.sqliteVecLoader = options.sqliteVecLoader ?? sqliteVec.load;
     try {
-      this.rawDb = this.openRawDbHandle(openTargetDbPath);
+      this.rawDb = this.openRawDbHandle(openTargetDbPath, this.isReadonly);
     } catch (err) {
       if (this.writerLease) {
         this.writerLease.release();
@@ -2588,7 +2601,13 @@ export class SqliteDb implements DbPort {
       // v19 stores normalized Float32 BLOBs in `vec_embeddings`; portable JS L2 distance works
       // even when native `sqlite-vec` cannot be loaded at runtime.
       this.vecEnabled = this.wantVec;
-      this.initSchema();
+      if (this.isReadonly) {
+        this.assertMinSqliteVersion(3, 43);
+        this.assertSchemaCompatible(CURRENT_SCHEMA_VERSION);
+      } else {
+        this.initSchema();
+        this.ensureFtsBodyVersionCurrent();
+      }
     } catch (err) {
       try {
         this.db.close();
@@ -2603,9 +2622,10 @@ export class SqliteDb implements DbPort {
     }
   }
 
-  private openRawDbHandle(dbPath: string): DatabaseSync {
+  private openRawDbHandle(dbPath: string, readOnly = false): DatabaseSync {
     const rawDb = new DatabaseSync(dbPath, {
       allowExtension: true,
+      ...(readOnly ? { readOnly: true } : {}),
     });
     // Register deterministic Unicode-aware normalizer matching TS `normalizeObjectTagKey`
     // (SQLite's built-in LOWER() is ASCII-only).
@@ -2621,9 +2641,13 @@ export class SqliteDb implements DbPort {
 
   private configureOpenConnection(): void {
     this.db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
-    this.execPragmaWithBusyRetry("PRAGMA journal_mode = WAL;");
+    if (!this.isReadonly) {
+      this.execPragmaWithBusyRetry("PRAGMA journal_mode = WAL;");
+    }
     this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec("PRAGMA secure_delete = ON;");
+    if (!this.isReadonly) {
+      this.db.exec("PRAGMA secure_delete = ON;");
+    }
 
     let loadedVec = false;
     if (this.wantVec) {
@@ -4498,6 +4522,91 @@ export class SqliteDb implements DbPort {
         // Non-fatal if another reader holds a lock during open; cleared rows still reuse freed pages
       }
     }
+  }
+
+  /**
+   * Targeted zero-DDL auto-scrub for pre-v0.10.2 stores (`meta.fts_body_version = "2"`):
+   * re-indexes ONLY active/historical records whose `RECORD_PAYLOAD_REF_KEYS` carry an
+   * internal Meru ref (`drive://`, `rec_`, `sea_`, etc.) so legacy poisoned FTS postings
+   * cannot act as a BM25/score/cap oracle, while leaving `vec_embeddings` and all other
+   * records untouched. Runs strictly on writable opens and exits in O(1) once marked `"2"`.
+   */
+  private ensureFtsBodyVersionCurrent(): void {
+    if (this.isReadonly) return;
+    if (this.getMeta(META_KEY_FTS_BODY_VERSION) === CURRENT_FTS_BODY_VERSION) {
+      return;
+    }
+    this.transaction(() => {
+      if (
+        this.getMeta(META_KEY_FTS_BODY_VERSION) === CURRENT_FTS_BODY_VERSION
+      ) {
+        return;
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT r.id, COALESCE(r.org_id, rl.org_id, '') AS org_id, r.realm_id, r.status, r.kind, r.occurred_at, r.title, r.payload_json
+           FROM records r
+           LEFT JOIN realms rl ON rl.id = r.realm_id
+           WHERE r.redacted_at IS NULL
+             AND r.sensitivity != 'secret'
+             AND r.status != 'retracted'
+             AND (
+               r.payload_json LIKE '%"proposalId"%'
+               OR r.payload_json LIKE '%"ruleId"%'
+               OR r.payload_json LIKE '%"sourceId"%'
+               OR r.payload_json LIKE '%"sourceRef"%'
+             )`,
+        )
+        .all() as Array<{
+        id: string;
+        org_id: string;
+        realm_id: string;
+        status: string;
+        kind: string;
+        occurred_at: string | null;
+        title: string;
+        payload_json: string;
+      }>;
+      for (const row of rows) {
+        let payload: Record<string, unknown> | null = null;
+        try {
+          const parsed = JSON.parse(String(row.payload_json));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          payload = null;
+        }
+        if (!payload) continue;
+        let hasInternalRef = false;
+        for (const key of RECORD_PAYLOAD_REF_KEYS) {
+          const val = payload[key];
+          if (typeof val === "string" && isInternalMeruRef(val)) {
+            hasInternalRef = true;
+            break;
+          }
+        }
+        if (!hasInternalRef) continue;
+        const atts = this.listEntryBlobsByEntryId(String(row.id));
+        const body = appendAttachmentText(buildRecordFtsBody(payload), atts);
+        this.writeFtsItem(
+          {
+            itemId: String(row.id),
+            orgId: String(row.org_id),
+            sourceType: "record",
+            realmId: String(row.realm_id),
+            status: String(row.status),
+            kind: String(row.kind),
+            occurredAt:
+              row.occurred_at != null ? String(row.occurred_at) : null,
+            title: String(row.title),
+            body,
+          },
+          { preserveVectors: true },
+        );
+      }
+      this.setMeta(META_KEY_FTS_BODY_VERSION, CURRENT_FTS_BODY_VERSION);
+    });
   }
 
   close(): void {
@@ -8963,6 +9072,42 @@ export class SqliteDb implements DbPort {
     return results;
   }
 
+  listVisibleExplicitObjectAliases(
+    orgId: string,
+    realmIds: string[],
+  ): ObjectAlias[] {
+    const uniqueRealms = Array.from(new Set(realmIds.filter(Boolean)));
+    if (uniqueRealms.length === 0) return [];
+    const results: ObjectAlias[] = [];
+    const CHUNK = 500;
+    for (let i = 0; i < uniqueRealms.length; i += CHUNK) {
+      const slice = uniqueRealms.slice(i, i + CHUNK);
+      const rows = this.db
+        .prepare(
+          `SELECT oa.org_id, oa.object_id, oa.alias, oa.alias_norm, oa.is_name
+           FROM object_aliases oa
+           JOIN objects o ON o.id = oa.object_id AND o.org_id = oa.org_id
+           WHERE oa.org_id = ?
+             AND oa.is_name IN (0, 2)
+             AND o.realm_id IN (${placeholders(slice.length)})
+           ORDER BY oa.is_name ASC, oa.alias_norm ASC`,
+        )
+        .all(orgId, ...slice) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const flag = Number(r.is_name ?? 0);
+        results.push({
+          orgId: String(r.org_id),
+          objectId: String(r.object_id),
+          alias: String(r.alias),
+          aliasNorm: String(r.alias_norm),
+          isName: flag === 1 || flag === 2,
+          isExplicit: flag === 0 || flag === 2,
+        });
+      }
+    }
+    return results;
+  }
+
   upsertObjectAlias(alias: ObjectAlias): void {
     const flag = alias.isName ? (alias.isExplicit ? 2 : 1) : 0;
     this.db
@@ -9363,6 +9508,183 @@ export class SqliteDb implements DbPort {
       )
       .all(orgId, ...objectIds) as Array<{ entry_id: string }>;
     return rows.map((r) => String(r.entry_id));
+  }
+
+  listVisibleLinkedEntryRefsForObject(params: {
+    orgId: string;
+    objectId: string;
+    ledgerRealmIds: string[];
+    seabedRealmIds: string[];
+    includeSuperseded: boolean;
+    recordKinds?: RecordKind[];
+    seabedKinds?: SeabedKind[];
+    since?: string;
+    until?: string;
+    allowedEntryIds?: string[];
+    limit: number;
+  }): Array<{ itemId: string; sourceType: "record" | "seabed" }> {
+    const limit = Math.max(1, Math.trunc(params.limit));
+    if (
+      params.ledgerRealmIds.length === 0 &&
+      params.seabedRealmIds.length === 0
+    ) {
+      return [];
+    }
+    if (
+      params.allowedEntryIds !== undefined &&
+      params.allowedEntryIds.length === 0
+    ) {
+      return [];
+    }
+    const hasRecKinds = Boolean(
+      params.recordKinds && params.recordKinds.length > 0,
+    );
+    const hasSeaKinds = Boolean(
+      params.seabedKinds && params.seabedKinds.length > 0,
+    );
+
+    const out: Array<{
+      itemId: string;
+      sourceType: "record" | "seabed";
+      sortTime: string;
+      createdAt: string;
+    }> = [];
+    const seen = new Set<string>();
+
+    if (params.ledgerRealmIds.length > 0 && !(hasSeaKinds && !hasRecKinds)) {
+      const where: string[] = [
+        `eo.org_id = ?`,
+        `eo.object_id = ?`,
+        `r.org_id = eo.org_id`,
+        `r.realm_id IN (SELECT value FROM json_each(?))`,
+        `r.redacted_at IS NULL`,
+        `r.sensitivity != 'secret'`,
+        params.includeSuperseded
+          ? `r.status IN ('active', 'superseded', 'retired')`
+          : `r.status = 'active'`,
+      ];
+      const sqlParams: SQLInputValue[] = [
+        params.orgId,
+        params.objectId,
+        JSON.stringify(params.ledgerRealmIds),
+      ];
+      if (hasRecKinds) {
+        where.push(`r.kind IN (SELECT value FROM json_each(?))`);
+        sqlParams.push(JSON.stringify(params.recordKinds!));
+      }
+      appendOccurredAtRangeFilter(
+        where,
+        sqlParams,
+        "r.occurred_at",
+        params.since,
+        params.until,
+      );
+      if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
+        where.push(`r.id IN (SELECT value FROM json_each(?))`);
+        sqlParams.push(JSON.stringify(params.allowedEntryIds));
+      }
+      sqlParams.push(limit);
+      const recRows = this.db
+        .prepare(
+          `SELECT r.id AS item_id, COALESCE(r.occurred_at, r.created_at) AS sort_time, r.created_at AS created_at
+           FROM entry_objects eo
+           JOIN records r ON r.id = eo.entry_id
+           WHERE ${where.join(" AND ")}
+           ORDER BY sort_time DESC, r.created_at DESC, r.id DESC
+           LIMIT ?`,
+        )
+        .all(...sqlParams) as Array<{
+        item_id: string;
+        sort_time: string;
+        created_at: string;
+      }>;
+      for (const r of recRows) {
+        const id = String(r.item_id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          itemId: id,
+          sourceType: "record",
+          sortTime: String(r.sort_time ?? ""),
+          createdAt: String(r.created_at ?? ""),
+        });
+      }
+    }
+
+    if (params.seabedRealmIds.length > 0 && !(hasRecKinds && !hasSeaKinds)) {
+      const where: string[] = [
+        `eo.org_id = ?`,
+        `eo.object_id = ?`,
+        `s.org_id = eo.org_id`,
+        `s.realm_id IN (SELECT value FROM json_each(?))`,
+        `s.redacted_at IS NULL`,
+        `s.sensitivity != 'secret'`,
+      ];
+      if (!params.includeSuperseded) {
+        where.push(`s.archived_at IS NULL`);
+      }
+      const sqlParams: SQLInputValue[] = [
+        params.orgId,
+        params.objectId,
+        JSON.stringify(params.seabedRealmIds),
+      ];
+      if (hasSeaKinds) {
+        where.push(`s.kind IN (SELECT value FROM json_each(?))`);
+        sqlParams.push(JSON.stringify(params.seabedKinds!));
+      }
+      appendOccurredAtRangeFilter(
+        where,
+        sqlParams,
+        "s.occurred_at",
+        params.since,
+        params.until,
+      );
+      if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
+        where.push(`s.id IN (SELECT value FROM json_each(?))`);
+        sqlParams.push(JSON.stringify(params.allowedEntryIds));
+      }
+      sqlParams.push(limit);
+      const seaRows = this.db
+        .prepare(
+          `SELECT s.id AS item_id, COALESCE(s.occurred_at, s.created_at) AS sort_time, s.created_at AS created_at
+           FROM entry_objects eo
+           JOIN seabed_entries s ON s.id = eo.entry_id
+           WHERE ${where.join(" AND ")}
+           ORDER BY sort_time DESC, s.created_at DESC, s.id DESC
+           LIMIT ?`,
+        )
+        .all(...sqlParams) as Array<{
+        item_id: string;
+        sort_time: string;
+        created_at: string;
+      }>;
+      for (const s of seaRows) {
+        const id = String(s.item_id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          itemId: id,
+          sourceType: "seabed",
+          sortTime: String(s.sort_time ?? ""),
+          createdAt: String(s.created_at ?? ""),
+        });
+      }
+    }
+
+    if (out.length > 1) {
+      out.sort(
+        (a, b) =>
+          b.sortTime.localeCompare(a.sortTime) ||
+          b.createdAt.localeCompare(a.createdAt) ||
+          b.itemId.localeCompare(a.itemId),
+      );
+    }
+    if (out.length > limit) {
+      return out
+        .slice(0, limit)
+        .map(({ itemId, sourceType }) => ({ itemId, sourceType }));
+    }
+    return out.map(({ itemId, sourceType }) => ({ itemId, sourceType }));
   }
 
   listEntryIdsByObjectRealm(orgId: string, realmId: string): string[] {
@@ -11851,6 +12173,24 @@ export class SqliteDb implements DbPort {
     title: string;
     body: string;
   }): void {
+    this.writeFtsItem(item, { preserveVectors: false });
+  }
+
+  private writeFtsItem(
+    item: {
+      itemId: string;
+      orgId: string;
+      sourceType: "record" | "seabed" | "distillation";
+      realmId: string;
+      status: string;
+      kind: string;
+      occurredAt: string | null;
+      title: string;
+      body: string;
+    },
+    options?: { preserveVectors?: boolean },
+  ): void {
+    const preserveVectors = options?.preserveVectors === true;
     this.transaction(() => {
       const existing = this.db
         .prepare(`SELECT docid, realm_id, source_type FROM fts_docs WHERE item_id = ?`)
@@ -11869,20 +12209,22 @@ export class SqliteDb implements DbPort {
         } else {
           this.bumpLedgerRev(String(existing.realm_id));
         }
-        // Overwriting an existing indexed entry's title/body invalidates all models' vectors
-        const delVecRes = this.db
-          .prepare(`DELETE FROM vec_embeddings WHERE item_id = ?`)
-          .run(item.itemId);
-        if (Number(delVecRes.changes) > 0) {
-          if (String(existing.source_type) === "seabed") {
-            this.bumpVectorSeabedRev(String(existing.realm_id));
-          } else {
-            this.bumpVectorLedgerRev(String(existing.realm_id));
-          }
-          if (item.sourceType === "seabed") {
-            this.bumpVectorSeabedRev(item.realmId);
-          } else {
-            this.bumpVectorLedgerRev(item.realmId);
+        if (!preserveVectors) {
+          // Overwriting an existing indexed entry's title/body invalidates all models' vectors
+          const delVecRes = this.db
+            .prepare(`DELETE FROM vec_embeddings WHERE item_id = ?`)
+            .run(item.itemId);
+          if (Number(delVecRes.changes) > 0) {
+            if (String(existing.source_type) === "seabed") {
+              this.bumpVectorSeabedRev(String(existing.realm_id));
+            } else {
+              this.bumpVectorLedgerRev(String(existing.realm_id));
+            }
+            if (item.sourceType === "seabed") {
+              this.bumpVectorSeabedRev(item.realmId);
+            } else {
+              this.bumpVectorLedgerRev(item.realmId);
+            }
           }
         }
       }

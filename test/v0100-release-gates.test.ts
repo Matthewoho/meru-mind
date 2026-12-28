@@ -301,9 +301,9 @@ describe("v0.10.0 Historical Release Gates", () => {
     expect(searchHelp.status, searchHelp.stderr).toBe(0);
     for (const token of [
       "optional local vector",
-      "evidenceState",
-      "weak_only",
+      "matchedTerms",
       "absentTerms",
+      "aliasHints",
       "llama-server",
     ]) {
       expect(searchHelp.stdout).toContain(token);
@@ -321,14 +321,13 @@ describe("v0.10.0 Historical Release Gates", () => {
       "--because",
       "--about",
       "--supersedes",
-      "weak_only",
+      "matchedTerms",
       "absentTerms",
-      "[weak]",
       ".md`/`",
       "human-authored decisions/rules",
       "redact",
     ]) {
-      expect(skill, `SKILL.md missing v0.10.0 token: ${token}`).toContain(
+      expect(skill, `SKILL.md missing v0.10.0+ token: ${token}`).toContain(
         token,
       );
     }

@@ -415,9 +415,15 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
     },
     async (args) => {
       try {
-        const includeDescendantSeabed = Boolean(args.include_descendant_seabed);
-        const ctx = resolveCallContext(includeDescendantSeabed);
-        const diveCtx = !includeDescendantSeabed
+        const includeDescendantSeabed = args.include_descendant_seabed;
+        const trimmedRef = args.ref.trim();
+        const isExactSeaOrAtt =
+          trimmedRef.startsWith("sea_") || trimmedRef.startsWith("att_");
+        const ceilingIncludeDescendantSeabed = isExactSeaOrAtt
+          ? (includeDescendantSeabed ?? true)
+          : (includeDescendantSeabed ?? false);
+        const ctx = resolveCallContext(ceilingIncludeDescendantSeabed);
+        const diveCtx = !ceilingIncludeDescendantSeabed
           ? resolveCallContext(true)
           : null;
         return okResult(
@@ -712,6 +718,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
           newRecord: rec,
           about: aboutRes.effectiveAbout,
           retiredIds,
+          writeScope: "self",
         });
         const projectedRec = sanitizePublicOriginSession(rec);
         return okResult({

@@ -2,14 +2,18 @@ import crypto from "node:crypto";
 import { assertSafeIdentifier } from "../adapters/local-drive.js";
 import {
   assertValidObjectRefParts,
+  computeDuplicateObjectKeys,
+  formatCanonicalObjectRef,
   formatCreateObjectHint,
   formatImmutableObjectIdRef,
   formatRealmQualifiedObjectRef,
   formatShellSafeObjectRef,
   isStandardObjectIdRef,
 } from "./refs.js";
+import { normalizePreservingFullwidthDelimiters } from "../query/fts-query.js";
 import {
   compileAliasMatcher,
+  findValidAliasSpansInText,
   isAliasRowMentionEligible,
   isPathAliasInput,
   MAX_EXPLICIT_ALIASES_PER_OBJECT,
@@ -36,6 +40,7 @@ import {
   MindError,
   type AccessScope,
   type Actor,
+  type CreateObjectInput,
   type CreateObjectResult,
   type EntryObjectLink,
   type LinkObjectResult,
@@ -50,6 +55,7 @@ import {
   type Realm,
   type ResourceTag,
   type ResourceTagSummary,
+  type SearchAliasHint,
   type TokenWriteScope,
 } from "../types.js";
 import { normalizeScopeText } from "./scope-text.js";
@@ -59,7 +65,11 @@ import {
   normalizeObjectTagKey,
   UNFILED_RECORD_KINDS_SET,
 } from "./unfiled.js";
-import { createVisibilityHelpers, sanitizeRealmsForScope } from "./visibility.js";
+import {
+  createVisibilityHelpers,
+  sanitizeRealmsForScope,
+  type VisibilityHelpers,
+} from "./visibility.js";
 import { hasActiveRulesOnObjectHierarchy } from "./object-rules.js";
 
 export const OPAQUE_REALM_NOT_FOUND = "Realm not found in visible scope";
@@ -234,6 +244,7 @@ export function validateObjectCreateBaseInputs(params: {
   name: string;
   targetRealmRef?: string;
   ifNotExists?: boolean;
+  aliases?: string[];
 }): { kind: string; name: string; explicitRealmRef: string | undefined } {
   const kind = params.kind.trim().toLowerCase();
   if (!kind) {
@@ -262,6 +273,7 @@ export function validateObjectCreateBaseInputs(params: {
           reason: "empty_realm_ref",
           try: formatCreateObjectHint(kind, name, {
             ifNotExists: params.ifNotExists,
+            aliases: params.aliases,
           }),
         },
       );
@@ -269,6 +281,391 @@ export function validateObjectCreateBaseInputs(params: {
     explicitRealmRef = trimmedRef;
   }
   return { kind, name, explicitRealmRef };
+}
+
+export const MAX_QUERY_ALIAS_EXPANSIONS = 3;
+
+export interface MatchedVisibleAliasResolution {
+  alias: string;
+  matchedSpanText: string;
+  start: number;
+  end: number;
+  objectId: string;
+  objectRef: string;
+  canonicalName: string;
+  canonicalNameUnique: boolean;
+  kind: string;
+  realmPath: string;
+  otherAliases: string[];
+  expandableOtherAliases: string[];
+}
+
+export interface MatchedVisibleAliasAmbiguity {
+  alias: string;
+  matchedSpanText: string;
+  candidates: Array<{ objectRef: string; realmPath: string }>;
+}
+
+export interface VisibleAliasMatchResult {
+  resolved: MatchedVisibleAliasResolution[];
+  ambiguous: MatchedVisibleAliasAmbiguity[];
+  hints: SearchAliasHint[];
+}
+
+interface VisibleAliasIndex {
+  visibleObjectsById: Map<string, MindObject>;
+  objectRefById: Map<string, string>;
+  realmPathByObjId: Map<string, string>;
+  explicitAliasesByObjId: Map<string, string[]>;
+  ownersByNameOrAliasNorm: Map<string, Set<string>>;
+  patterns: Array<{
+    aliasDisplay: string;
+    aliasNorm: string;
+    normalizedDisplay: string;
+  }>;
+}
+
+function buildVisibleAliasIndex(params: {
+  db: DbPort;
+  orgId: string;
+  readableLedgerIds: string[];
+  vis: VisibilityHelpers;
+  preloadedVisibleObjects?: MindObject[];
+}): VisibleAliasIndex | null {
+  if (params.readableLedgerIds.length === 0) return null;
+  const allAliases = params.db.listVisibleExplicitObjectAliases(
+    params.orgId,
+    params.readableLedgerIds,
+  );
+  if (allAliases.length === 0) return null;
+
+  const visibleObjects =
+    params.preloadedVisibleObjects ??
+    params.vis.sanitizeObjects(
+      params.db.listObjects({
+        orgId: params.orgId,
+        realmIds: params.readableLedgerIds,
+      }),
+    );
+  if (visibleObjects.length === 0) return null;
+
+  const visibleObjectsById = new Map<string, MindObject>();
+  const realmPathByObjId = new Map<string, string>();
+  const dupKeys = computeDuplicateObjectKeys(visibleObjects);
+  const objectRefById = new Map<string, string>();
+  for (const obj of visibleObjects) {
+    visibleObjectsById.set(obj.id, obj);
+    const rPath = params.vis.getSanitizedRealmPath(obj.realmId);
+    realmPathByObjId.set(obj.id, rPath);
+    objectRefById.set(obj.id, formatCanonicalObjectRef(obj, rPath, dupKeys));
+  }
+
+  const explicitAliasesByObjId = new Map<string, string[]>();
+  const ownersByNameOrAliasNorm = new Map<string, Set<string>>();
+  const addNameOrAliasOwner = (norm: string, oid: string): void => {
+    if (!norm) return;
+    let set = ownersByNameOrAliasNorm.get(norm);
+    if (!set) {
+      set = new Set<string>();
+      ownersByNameOrAliasNorm.set(norm, set);
+    }
+    set.add(oid);
+  };
+  for (const obj of visibleObjects) {
+    addNameOrAliasOwner(normalizeAlias(obj.name), obj.id);
+  }
+  const surfaceFormsByKey = new Map<
+    string,
+    { aliasDisplay: string; aliasNorm: string }
+  >();
+
+  for (const row of allAliases) {
+    if (!row.isExplicit) continue;
+    if (!visibleObjectsById.has(row.objectId)) continue;
+    const trimmed = row.alias.trim();
+    if (!trimmed || trimmed.startsWith("/") || row.aliasNorm.startsWith("/")) {
+      continue;
+    }
+    if (Array.from(trimmed).length < 2) continue;
+
+    let objList = explicitAliasesByObjId.get(row.objectId);
+    if (!objList) {
+      objList = [];
+      explicitAliasesByObjId.set(row.objectId, objList);
+    }
+    if (!objList.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) {
+      objList.push(trimmed);
+    }
+
+    const normKey = row.aliasNorm || normalizeAlias(trimmed);
+    if (!normKey) continue;
+    addNameOrAliasOwner(normKey, row.objectId);
+
+    const surfaceKey = `${normKey}\0${trimmed.toLowerCase()}`;
+    if (!surfaceFormsByKey.has(surfaceKey)) {
+      surfaceFormsByKey.set(surfaceKey, {
+        aliasDisplay: trimmed,
+        aliasNorm: normKey,
+      });
+    }
+  }
+
+  if (surfaceFormsByKey.size === 0) return null;
+
+  const patterns: VisibleAliasIndex["patterns"] = [];
+  for (const { aliasDisplay, aliasNorm } of surfaceFormsByKey.values()) {
+    const normalizedDisplay = normalizePreservingFullwidthDelimiters(
+      aliasDisplay,
+    ).trim();
+    if (!normalizedDisplay) continue;
+    patterns.push({ aliasDisplay, aliasNorm, normalizedDisplay });
+  }
+  if (patterns.length === 0) return null;
+
+  return {
+    visibleObjectsById,
+    objectRefById,
+    realmPathByObjId,
+    explicitAliasesByObjId,
+    ownersByNameOrAliasNorm,
+    patterns,
+  };
+}
+
+function matchVisibleAliasesAgainstNormalizedText(
+  normalizedText: string,
+  index: VisibleAliasIndex,
+  maxResolved = MAX_QUERY_ALIAS_EXPANSIONS,
+): VisibleAliasMatchResult {
+  interface RawSpan {
+    start: number;
+    end: number;
+    matchedSpanText: string;
+    aliasDisplay: string;
+    aliasNorm: string;
+  }
+
+  const rawHits: RawSpan[] = [];
+  for (const p of index.patterns) {
+    const spans = findValidAliasSpansInText(
+      normalizedText,
+      p.normalizedDisplay,
+    );
+    for (const span of spans) {
+      rawHits.push({
+        start: span.start,
+        end: span.end,
+        matchedSpanText: span.matchedText,
+        aliasDisplay: p.aliasDisplay,
+        aliasNorm: p.aliasNorm,
+      });
+    }
+  }
+  if (rawHits.length === 0) {
+    return { resolved: [], ambiguous: [], hints: [] };
+  }
+
+  // Prefer longest match on overlapping spans, then earliest offset, then aliasNorm.
+  rawHits.sort(
+    (a, b) =>
+      b.end - b.start - (a.end - a.start) ||
+      a.start - b.start ||
+      a.aliasNorm.localeCompare(b.aliasNorm),
+  );
+  const selected: RawSpan[] = [];
+  for (const hit of rawHits) {
+    const overlaps = selected.some(
+      (s) => hit.start < s.end && hit.end > s.start,
+    );
+    if (!overlaps) {
+      selected.push(hit);
+    }
+  }
+  selected.sort((a, b) => a.start - b.start);
+
+  const resolved: MatchedVisibleAliasResolution[] = [];
+  const ambiguous: MatchedVisibleAliasAmbiguity[] = [];
+  const hints: SearchAliasHint[] = [];
+  const seenResolvedObjIds = new Set<string>();
+  const seenAmbiguousNorms = new Set<string>();
+
+  for (const hit of selected) {
+    const ownerIds = Array.from(
+      index.ownersByNameOrAliasNorm.get(hit.aliasNorm) ?? [],
+    );
+    if (ownerIds.length === 0) continue;
+
+    if (ownerIds.length === 1) {
+      const objId = ownerIds[0]!;
+      if (seenResolvedObjIds.has(objId)) continue;
+      if (resolved.length >= maxResolved) continue;
+      const obj = index.visibleObjectsById.get(objId);
+      if (!obj) continue;
+      seenResolvedObjIds.add(objId);
+
+      const objectRef = index.objectRefById.get(objId)!;
+      const realmPath = index.realmPathByObjId.get(objId)!;
+      const otherAliases = (index.explicitAliasesByObjId.get(objId) ?? [])
+        .filter((a) => a.toLowerCase() !== hit.aliasDisplay.toLowerCase())
+        .sort((a, b) => a.localeCompare(b));
+      const canonicalNameNorm = normalizeAlias(obj.name);
+      const canonicalOwners = canonicalNameNorm
+        ? index.ownersByNameOrAliasNorm.get(canonicalNameNorm)
+        : undefined;
+      const canonicalNameUnique =
+        !canonicalOwners ||
+        (canonicalOwners.size === 1 && canonicalOwners.has(objId));
+      const expandableOtherAliases = otherAliases.filter((a) => {
+        const aNorm = normalizeAlias(a);
+        if (!aNorm) return false;
+        const aOwners = index.ownersByNameOrAliasNorm.get(aNorm);
+        return aOwners !== undefined && aOwners.size === 1 && aOwners.has(objId);
+      });
+
+      resolved.push({
+        alias: hit.aliasDisplay,
+        matchedSpanText: hit.matchedSpanText,
+        start: hit.start,
+        end: hit.end,
+        objectId: obj.id,
+        objectRef,
+        canonicalName: obj.name,
+        canonicalNameUnique,
+        kind: obj.kind,
+        realmPath,
+        otherAliases,
+        expandableOtherAliases,
+      });
+      hints.push({
+        alias: hit.aliasDisplay,
+        ambiguous: false,
+        objectId: obj.id,
+        objectRef,
+        canonicalName: obj.name,
+        kind: obj.kind,
+        realmPath,
+        otherAliases,
+      });
+    } else {
+      if (seenAmbiguousNorms.has(hit.aliasNorm)) continue;
+      seenAmbiguousNorms.add(hit.aliasNorm);
+      const candidates = ownerIds
+        .map((oid) => ({
+          objectRef: index.objectRefById.get(oid)!,
+          realmPath: index.realmPathByObjId.get(oid)!,
+        }))
+        .sort(
+          (a, b) =>
+            a.objectRef.localeCompare(b.objectRef) ||
+            a.realmPath.localeCompare(b.realmPath),
+        );
+      ambiguous.push({
+        alias: hit.aliasDisplay,
+        matchedSpanText: hit.matchedSpanText,
+        candidates,
+      });
+      hints.push({
+        alias: hit.aliasDisplay,
+        ambiguous: true,
+        candidates,
+      });
+    }
+  }
+
+  return { resolved, ambiguous, hints };
+}
+
+/**
+ * Shared query-time visible `object_aliases` matcher used by `search` (expansion + hints)
+ * and `grep` (non-expanding hints only).
+ * Strictly operates over caller-visible objects in `readableLedgerIds` (zero sibling/hidden oracle).
+ */
+export function matchVisibleObjectAliasesInText(params: {
+  db: DbPort;
+  orgId: string;
+  readableLedgerIds: string[];
+  vis: VisibilityHelpers;
+  rawText: string;
+  preloadedVisibleObjects?: MindObject[];
+  maxResolved?: number;
+}): VisibleAliasMatchResult {
+  const normalizedText = normalizePreservingFullwidthDelimiters(
+    params.rawText ?? "",
+  );
+  if (!normalizedText.trim()) {
+    return { resolved: [], ambiguous: [], hints: [] };
+  }
+  const index = buildVisibleAliasIndex({
+    db: params.db,
+    orgId: params.orgId,
+    readableLedgerIds: params.readableLedgerIds,
+    vis: params.vis,
+    preloadedVisibleObjects: params.preloadedVisibleObjects,
+  });
+  if (!index) {
+    return { resolved: [], ambiguous: [], hints: [] };
+  }
+  return matchVisibleAliasesAgainstNormalizedText(
+    normalizedText,
+    index,
+    params.maxResolved ?? MAX_QUERY_ALIAS_EXPANSIONS,
+  );
+}
+
+/**
+ * Non-expanding visible alias tip matcher for `grep` literal pattern branches.
+ * Builds the visible alias index once across all branches and deduplicates hints.
+ */
+export function matchVisibleObjectAliasesInPatterns(params: {
+  db: DbPort;
+  orgId: string;
+  readableLedgerIds: string[];
+  vis: VisibilityHelpers;
+  patterns: readonly string[];
+  preloadedVisibleObjects?: MindObject[];
+  maxResolved?: number;
+}): SearchAliasHint[] {
+  if (params.patterns.length === 0) return [];
+  const index = buildVisibleAliasIndex({
+    db: params.db,
+    orgId: params.orgId,
+    readableLedgerIds: params.readableLedgerIds,
+    vis: params.vis,
+    preloadedVisibleObjects: params.preloadedVisibleObjects,
+  });
+  if (!index) return [];
+
+  const maxResolved = params.maxResolved ?? MAX_QUERY_ALIAS_EXPANSIONS;
+  const hints: SearchAliasHint[] = [];
+  const seenResolvedIds = new Set<string>();
+  const seenAmbiguousKeys = new Set<string>();
+  let resolvedCount = 0;
+
+  for (const branch of params.patterns) {
+    const normalized = normalizePreservingFullwidthDelimiters(branch ?? "");
+    if (!normalized.trim()) continue;
+    const match = matchVisibleAliasesAgainstNormalizedText(
+      normalized,
+      index,
+      maxResolved,
+    );
+    for (const hint of match.hints) {
+      if (!hint.ambiguous) {
+        if (seenResolvedIds.has(hint.objectId) || resolvedCount >= maxResolved) {
+          continue;
+        }
+        seenResolvedIds.add(hint.objectId);
+        resolvedCount += 1;
+        hints.push(hint);
+      } else {
+        const key = normalizeAlias(hint.alias);
+        if (seenAmbiguousKeys.has(key)) continue;
+        seenAmbiguousKeys.add(key);
+        hints.push(hint);
+      }
+    }
+  }
+  return hints;
 }
 
 export class ObjectEngine {
@@ -330,26 +727,44 @@ export class ObjectEngine {
     });
   }
 
-  createObjectWithStatus(params: {
-    actor: Actor;
-    viewerRealmId: string;
-    targetRealmRef?: string;
-    parentObjectId?: string | null;
-    kind: string;
-    name: string;
-    id?: string;
-    ifNotExists?: boolean;
-    writeScope?: TokenWriteScope;
-    scopeCeiling?: AccessScope;
-  }): CreateObjectResult {
+  createObjectWithStatus(params: CreateObjectInput): CreateObjectResult {
     const { kind, name, explicitRealmRef } = validateObjectCreateBaseInputs({
       kind: params.kind,
       name: params.name,
       targetRealmRef: params.targetRealmRef,
       ifNotExists: params.ifNotExists,
+      aliases: params.aliases,
     });
     if (!params.actor?.id?.trim()) {
       throw new MindError("INVALID_INPUT", "Actor id cannot be empty");
+    }
+    const dedupedAliases: Array<{ alias: string; aliasNorm: string }> = [];
+    if (params.aliases && params.aliases.length > 0) {
+      const seenAliasNorm = new Set<string>();
+      for (const rawAlias of params.aliases) {
+        const validated = validateExplicitAliasInput(rawAlias);
+        if (validated.isPathAlias) {
+          throw new MindError(
+            "INVALID_INPUT",
+            `Path alias "${validated.alias}" cannot be set on object create; add /-prefixed path aliases with "meru-mind object alias <objRef> --add ${validated.alias} --as-human"`,
+            {
+              try: `meru-mind object alias <objRef> --add ${validated.alias} --as-human`,
+            },
+          );
+        }
+        if (seenAliasNorm.has(validated.aliasNorm)) continue;
+        seenAliasNorm.add(validated.aliasNorm);
+        dedupedAliases.push({
+          alias: validated.alias,
+          aliasNorm: validated.aliasNorm,
+        });
+      }
+      if (dedupedAliases.length > MAX_EXPLICIT_ALIASES_PER_OBJECT) {
+        throw new MindError(
+          "INVALID_INPUT",
+          `Too many aliases on object create (${dedupedAliases.length} > max ${MAX_EXPLICIT_ALIASES_PER_OBJECT})`,
+        );
+      }
     }
     const hasExplicitIn = explicitRealmRef !== undefined;
 
@@ -480,6 +895,23 @@ export class ObjectEngine {
               },
             };
           }
+          if (dedupedAliases.length > 0) {
+            const existingExplicitNorms = new Set<string>();
+            for (const row of this.db.listObjectAliases([sameRealmMatch.id])) {
+              if (!row.isExplicit) continue;
+              const norm = row.aliasNorm || normalizeAlias(row.alias);
+              if (norm) existingExplicitNorms.add(norm);
+            }
+            const missing = dedupedAliases
+              .filter((a) => !existingExplicitNorms.has(a.aliasNorm))
+              .map((a) => a.alias);
+            if (missing.length > 0) {
+              drift = {
+                ...(drift ?? {}),
+                aliases: { missing },
+              };
+            }
+          }
           return {
             object: sanitizedExisting,
             created: false,
@@ -549,6 +981,10 @@ export class ObjectEngine {
               try: formatCreateObjectHint(kind, name, {
                 parentObjectId: parentRefForHint,
                 ifNotExists: params.ifNotExists,
+                aliases:
+                  dedupedAliases.length > 0
+                    ? dedupedAliases.map((a) => a.alias)
+                    : params.aliases,
               }),
             },
           );
@@ -566,6 +1002,19 @@ export class ObjectEngine {
         createdAt: now,
       };
       this.db.insertObject(obj);
+      if (dedupedAliases.length > 0) {
+        const ownNameNorm = normalizeAlias(obj.name);
+        for (const item of dedupedAliases) {
+          this.db.upsertObjectAlias({
+            orgId: obj.orgId,
+            objectId: obj.id,
+            alias: item.alias,
+            aliasNorm: item.aliasNorm,
+            isName: item.aliasNorm === ownNameNorm,
+            isExplicit: true,
+          });
+        }
+      }
       this.db.appendChangeLog({
         orgId: obj.orgId,
         realmId: obj.realmId,
@@ -575,25 +1024,18 @@ export class ObjectEngine {
         actorId: params.actor.id,
         createdAt: now,
       });
+      const sanitizedObj = vis.sanitizeObject(obj);
+      if (dedupedAliases.length > 0) {
+        sanitizedObj.aliases = dedupedAliases.map((a) => a.alias).sort();
+      }
       return {
-        object: vis.sanitizeObject(obj),
+        object: sanitizedObj,
         created: true,
       };
     });
   }
 
-  createObject(params: {
-    actor: Actor;
-    viewerRealmId: string;
-    targetRealmRef?: string;
-    parentObjectId?: string | null;
-    kind: string;
-    name: string;
-    id?: string;
-    ifNotExists?: boolean;
-    writeScope?: TokenWriteScope;
-    scopeCeiling?: AccessScope;
-  }): MindObject {
+  createObject(params: CreateObjectInput): MindObject {
     return this.createObjectWithStatus(params).object;
   }
 

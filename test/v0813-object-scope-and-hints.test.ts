@@ -634,7 +634,9 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       details?: { createObjectHint?: string };
     };
     expect(ops55Err.candidates).toBeUndefined();
-    expect(ops55Err.try).toBe("meru-mind ls /tickets --only objects");
+    expect(ops55Err.try).toBe(
+      'meru-mind ls /tickets --only objects — if an existing object matches, add an alias: meru-mind object alias <existing-object> --add OPS-55 ; otherwise create: meru-mind object create --in <realm> --kind issue --name OPS-55 --alias "<common-name>"',
+    );
     expect(ops55Err.details?.createObjectHint).toBe(
       "meru-mind object create --in <realm> --kind issue --name OPS-55",
     );

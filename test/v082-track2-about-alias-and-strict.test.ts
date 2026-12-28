@@ -1028,7 +1028,9 @@ describe("v0.8.2 Track 2 Commit C7: Optional strict mode (--strict-about / stric
       details?: { createObjectHint?: string };
     };
     expect(cliErrPayload.error).toBe("not_found");
-    expect(cliErrPayload.try).toBe("meru-mind ls <realm> --only objects");
+    expect(cliErrPayload.try).toBe(
+      'meru-mind ls <realm> --only objects — if an existing object matches, add an alias: meru-mind object alias <existing-object> --add does-not-exist ; otherwise create: meru-mind object create --in <realm> --kind service --name does-not-exist --alias "<common-name>"',
+    );
     expect(cliErrPayload.details?.createObjectHint).toBe(
       "meru-mind object create --in <realm> --kind service --name does-not-exist",
     );
@@ -1084,7 +1086,9 @@ describe("v0.8.2 Track 2 Commit C7: Optional strict mode (--strict-about / stric
       details?: { createObjectHint?: string };
     };
     expect(httpErr.error).toBe("not_found");
-    expect(httpErr.try).toBe("meru-mind ls <realm> --only objects");
+    expect(httpErr.try).toBe(
+      'meru-mind ls <realm> --only objects — if an existing object matches, add an alias: meru-mind object alias <existing-object> --add missing-http-svc ; otherwise create: meru-mind object create --in <realm> --kind service --name missing-http-svc --alias "<common-name>"',
+    );
     expect(httpErr.details?.createObjectHint).toBe(
       "meru-mind object create --in <realm> --kind service --name missing-http-svc",
     );

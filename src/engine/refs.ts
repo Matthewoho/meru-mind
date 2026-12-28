@@ -205,7 +205,11 @@ export function isRoundTrippableObjectRef(kind: string, name: string): boolean {
 export function formatCreateObjectHint(
   kind: string,
   name: string,
-  options?: { parentObjectId?: string | null; ifNotExists?: boolean },
+  options?: {
+    parentObjectId?: string | null;
+    ifNotExists?: boolean;
+    aliases?: string[];
+  },
 ): string {
   const formatFlag = (flag: string, value: string): string => {
     const quoted = formatShellSafeArg(value);
@@ -219,10 +223,47 @@ export function formatCreateObjectHint(
         ? " --parent <parentObjRef>"
         : ` ${formatFlag("--parent", parent)}`;
   }
+  if (options?.aliases && options.aliases.length > 0) {
+    for (const alias of options.aliases) {
+      const trimmed = alias.trim();
+      if (!trimmed) continue;
+      cmd += ` ${formatFlag("--alias", trimmed)}`;
+    }
+  }
   if (options?.ifNotExists) {
     cmd += " --if-not-exists";
   }
   return cmd;
+}
+
+/**
+ * Actionable `try:` hint when `--about <raw>` does not resolve to an existing visible object:
+ * guides the caller to check existing objects and add an alias BEFORE creating a new object.
+ * Strictly depends only on caller input + caller's visible scope (zero hidden-object oracle).
+ */
+export function formatUnknownAboutTryHint(params: {
+  realmHintArg?: string;
+  kind?: string;
+  name?: string;
+  rawInput?: string;
+  opaque?: boolean;
+}): string {
+  const realmArg = params.realmHintArg?.trim() || "<realm>";
+  if (params.opaque || !params.kind || !params.name) {
+    return (
+      `meru-mind ls ${realmArg} --only objects — ` +
+      `if an existing object matches, add an alias: meru-mind object alias <existing-object> --add <alias> ; ` +
+      `otherwise create: meru-mind object create --in <realm> --kind <kind> --name <name> --alias "<common-name>"`
+    );
+  }
+  const rawAlias = (params.rawInput?.trim() || params.name.trim()).trim();
+  const aliasArg = formatShellSafeArg(rawAlias);
+  const createCmd = formatCreateObjectHint(params.kind, params.name);
+  return (
+    `meru-mind ls ${realmArg} --only objects — ` +
+    `if an existing object matches, add an alias: meru-mind object alias <existing-object> --add ${aliasArg} ; ` +
+    `otherwise create: ${createCmd} --alias "<common-name>"`
+  );
 }
 
 export function assertValidObjectRefParts(kind: string, name: string): void {
@@ -1054,7 +1095,14 @@ export function resolveUnifiedObjectRead(params: {
       visibleCount = check.total;
     }
     if (visibleCount === 0) {
-      throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND);
+      throw new MindError("NOT_FOUND", OPAQUE_OBJECT_NOT_FOUND, {
+        try: formatUnknownAboutTryHint({
+          realmHintArg: scopedRealm
+            ? formatShellSafeArg(scopedRealm.path)
+            : "<realm>",
+          opaque: true,
+        }),
+      });
     }
   }
 

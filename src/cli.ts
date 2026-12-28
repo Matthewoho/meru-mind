@@ -110,6 +110,7 @@ import {
 import { recordRestoreVerificationOnRawDb } from "./adapters/sqlite-db.js";
 import {
   formatGrepMarkdown,
+  formatObjectCreateMarkdown,
   formatWriteResultMarkdown,
 } from "./format/markdown.js";
 import {
@@ -162,6 +163,7 @@ const BOOLEAN_FLAGS = new Set([
   "full",
   "force",
   "include-descendant-seabed",
+  "no-include-descendant-seabed",
   "no-restore-drive",
   "sync-embeddings",
   "include-secret",
@@ -241,6 +243,8 @@ function parseArgs(
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = Object.create(null);
   const multiFlags: Record<string, string[]> = Object.create(null);
+  let sawIncludeDescendantSeabed = false;
+  let sawNoIncludeDescendantSeabed = false;
 
   const recordFlag = (key: string, value: string | boolean) => {
     flags[key] = value;
@@ -292,7 +296,17 @@ function parseArgs(
     } else if (token.startsWith("--") && token.length > 2) {
       const eq = token.indexOf("=");
       if (eq !== -1) {
-        recordFlag(token.slice(2, eq), token.slice(eq + 1));
+        const key = token.slice(2, eq);
+        if (key === "include-descendant-seabed") {
+          if (sawNoIncludeDescendantSeabed && !tolerant) {
+            throw new MindError(
+              "INVALID_INPUT",
+              "Cannot combine --include-descendant-seabed and --no-include-descendant-seabed",
+            );
+          }
+          sawIncludeDescendantSeabed = true;
+        }
+        recordFlag(key, token.slice(eq + 1));
       } else {
         const key = token.slice(2);
         const isBundleValueContext =
@@ -300,6 +314,26 @@ function parseArgs(
           positionals[0] === "admin" &&
           (positionals[1] === "restore" || positionals[1] === "restore-verify");
         if (BOOLEAN_FLAGS.has(key) && !isBundleValueContext) {
+          if (key === "no-include-descendant-seabed") {
+            if (sawIncludeDescendantSeabed && !tolerant) {
+              throw new MindError(
+                "INVALID_INPUT",
+                "Cannot combine --include-descendant-seabed and --no-include-descendant-seabed",
+              );
+            }
+            sawNoIncludeDescendantSeabed = true;
+            recordFlag("include-descendant-seabed", false);
+            continue;
+          }
+          if (key === "include-descendant-seabed") {
+            if (sawNoIncludeDescendantSeabed && !tolerant) {
+              throw new MindError(
+                "INVALID_INPUT",
+                "Cannot combine --include-descendant-seabed and --no-include-descendant-seabed",
+              );
+            }
+            sawIncludeDescendantSeabed = true;
+          }
           recordFlag(key, true);
           continue;
         }
@@ -661,8 +695,8 @@ Examples:
   meru-mind ls /ops/service:api --history
 `,
   show: `Risk: read
-When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief), rec_/sea_ (entry), att_ (metadata and caption; --out saves bytes), or legacy file:/realm/path.
-Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--out <path> [--force]] [--include-descendant-seabed] [--if-rules-changed <digest>]...
+When to use: Inspect any ref verbatim: /realm (brief), kind:name (object brief; inherited wall rules as 1-line summaries, object/--with rules with full body), rec_/sea_ (entry), att_ (metadata and caption; --out saves bytes), or legacy file:/realm/path. Exact sea_/att_ IDs open authorized descendant seabed by default (--no-include-descendant-seabed opts out); show <realm> and show <object> exclude descendant seabed by default.
+Usage: meru-mind show <ref> [--with <objRef>]... [--around "<words>"] [--cursor <cursor>] [--chars <N>] [--full] [--history] [--context <N>] [--out <path> [--force]] [--include-descendant-seabed|--no-include-descendant-seabed] [--if-rules-changed <digest>]...
 Flags:
   --with <objRef>        Repeatable object ref to merge rules with (max 10; object refs only)
   --chars <N>            Character window size (default: 3500, max: 200000)
@@ -673,8 +707,9 @@ Flags:
   --context <N>          Include ±N timeline replay window (integer >= 0)
   --out <path>           Download att_<id> bytes to a local file (refuses overwrite unless --force)
   --force                Allow --out to overwrite an existing file
-  --include-descendant-seabed  Include descendant raw seabed in context
-  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown on entry reads (methodologies always shown; show <realm|object> ignores it and always shows full rules)
+  --include-descendant-seabed / --no-include-descendant-seabed
+                         Exact sea_/att_ IDs open authorized descendant seabed by default (pass --no-include-descendant-seabed or =false to exclude); realm/object/rec_ exclude descendant seabed by default
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged primary [rule] lines in CLI Markdown on entry reads (hit-object rules & methodologies always shown; show <realm|object> ignores it)
 Examples:
   meru-mind show /ops/cicd
   meru-mind show service:payment-api --with service:auth
@@ -683,8 +718,8 @@ Examples:
   meru-mind show file:/ops/cicd/sop.md
 `,
   search: `Risk: read
-When to use: Ranked full-text (CJK-bigram FTS5) + optional local vector hybrid search (lexical-only unless an embedding endpoint such as local llama-server is configured). Search includes attachment filenames and captions plus indexed .md/.txt bodies, conclusions, receipts, and non-archived authorized descendant seabed. When evidenceState is weak_only/none or absentTerms is non-empty, inspect labeled [weak] / historical fallback leads cautiously and retry with concise keywords, --about, or --sort recent.
-Usage: meru-mind search <query> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]...
+When to use: Ranked full-text (CJK-bigram FTS5) + optional local vector hybrid search (lexical-only unless an embedding endpoint such as local llama-server is configured). Includes attachment filenames/captions plus indexed .md/.txt bodies, conclusions, receipts, and non-archived authorized descendant seabed. Bridges visible object aliases (aliasHints) and reports factual matchedTerms (docCount) + absentTerms. The footer digest reflects primary-scope binding rules (stable across hit lists for --if-rules-changed <digest>).
+Usage: meru-mind search <query> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed|--no-include-descendant-seabed] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]...
 Flags:
   --in <realm>           Narrow search to visible realm subtree (tree: scope(in) ∩ scope(bound))
   --about <objRef>       Restrict to entries linked/tagged to unified object ref
@@ -692,16 +727,16 @@ Flags:
   --since / --until      Filter by declared occurred_at ISO range (excludes undated; date-only YYYY-MM-DD is UTC midnight 00:00:00Z)
   --sort <mode>          relevance (default, FTS5 + optional local vector hybrid) | recent (newest verified lexical matches by occurred_at/created_at)
   --history              Include superseded & retired entries
-  --limit <n>            Page size (default: 10, max: 200)
+  --limit <n>            Page size (default: 10, max: 200; ranks 1–5 include snippets, ranks 6+ show compact 1-line metadata)
   --cursor <c>           Pagination cursor
-  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown (methodologies always shown)
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged primary [rule] lines in CLI Markdown (hit-object rules & methodologies always shown)
 Examples:
   meru-mind search "deployment rollback"
   meru-mind search "latency" --in /ops --about service:api --sort recent --limit 5
 `,
   grep: `Risk: read
-When to use: Exact literal/OR substring grep across visible active records, seabed, and indexed .md/.txt attachment text (no regex engine; case-insensitive by default; pass --history for superseded/retired).
-Usage: meru-mind grep <pattern> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed] [--literal|-F] [--case-sensitive] [--context|-C <0..2>] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]... [--json]
+When to use: Exact literal/OR substring grep across visible active records, seabed, and indexed .md/.txt attachment text (no regex engine; case-insensitive by default; pass --history for superseded/retired). Does not expand aliases automatically, but prints a non-expanding visible object alias tip (aliasHints) when a literal matches an object alias.
+Usage: meru-mind grep <pattern> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed|--no-include-descendant-seabed] [--literal|-F] [--case-sensitive] [--context|-C <0..2>] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]... [--json]
 Pattern syntax:
   A|B                    OR alternation matching lines containing A or B (both | and \\| split OR alternatives; use -F/--literal for a literal |)
   -F, --literal          Treat entire pattern as a single literal substring (disables | alternation)
@@ -715,10 +750,10 @@ Flags:
   --since / --until      Filter by declared occurred_at ISO range
   --sort <mode>          relevance (default) | recent (newest occurred_at/created_at)
   --history              Include superseded & retired entries
-  --include-descendant-seabed  Include/exclude authorized descendant seabed (pass =false to exclude)
+  --include-descendant-seabed  Include/exclude authorized descendant seabed (pass --no-include-descendant-seabed or =false to exclude)
   --limit <n>            Page size (default: 20, max: 200)
   --cursor <c>           Pagination cursor
-  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged [rule] lines in CLI Markdown
+  --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged primary [rule] lines in CLI Markdown (hit-object rules & methodologies always shown)
   --json                 Output JSON
 Examples:
   meru-mind grep "WAL|sqlite-vec" --in /ops -C 1
@@ -799,7 +834,7 @@ Examples:
   object: `Risk: write (object delete & object set --scope are human-only)
 When to use: Create, reparent, delete, link, unlink, set lifecycle state or scope, or manage aliases on structured objects (kind "file" is reserved).
 Usage:
-  meru-mind object create --in <realm> --kind <kind> --name <name> [--parent <objRef>] [--if-not-exists]  (--in optional only on leaf realms)
+  meru-mind object create --in <realm> --kind <kind> --name <name> [--parent <objRef>] [--alias <name>]... [--if-not-exists]  (--in optional only on leaf realms)
   meru-mind object move <objRef> --parent <parentObjRef|none>
   meru-mind object delete <objRef> [--as-human]
   meru-mind object link <entryId> (<objRef> | --to <objRef|none>)
@@ -810,7 +845,7 @@ Usage:
   meru-mind object alias <objRef> [--add <text>]... [--remove <text>]...
   List objects: meru-mind ls <realm> --only objects
 Examples:
-  meru-mind object create --in /ops --kind service --name payment-api --if-not-exists
+  meru-mind object create --in /ops --kind service --name payment-api --alias "Payment API" --if-not-exists
   meru-mind object set service:payment-api --scope "Billing & payment webhook gateway" --as-human
   meru-mind object set service:payment-api --state inactive --label deprecated --since 2026-10-26 --because rec_0123456789abcdef
   meru-mind object alias service:payment-api --add "Payment API"
@@ -1192,6 +1227,39 @@ function buildActor(flags: Record<string, string | boolean>): Actor {
   }
   const family = flagStr(flags, "family");
   return { id, kind, ...(family ? { family } : {}) };
+}
+
+function extractLocalActorRetryFlags(
+  flags: Record<string, string | boolean>,
+): LocalActorRetryFlags | undefined {
+  const rawActorFlag = flagStr(flags, "actor");
+  const rawActorKindFlag = flagStr(flags, "actor-kind");
+  const rawFamilyFlag = flagStr(flags, "family");
+  const rawOrgFlag = flagStr(flags, "org")?.trim();
+  const rawHomeFlag = flagStr(flags, "home");
+  if (
+    !flagBool(flags, "as-human") &&
+    !rawActorFlag &&
+    !rawActorKindFlag &&
+    !rawFamilyFlag &&
+    !rawOrgFlag &&
+    !(rawHomeFlag !== undefined && rawHomeFlag.length > 0)
+  ) {
+    return undefined;
+  }
+  return {
+    ...(flagBool(flags, "as-human") ? { asHuman: true } : {}),
+    ...(rawActorFlag ? { actorId: rawActorFlag } : {}),
+    ...(!flagBool(flags, "as-human") &&
+    (rawActorKindFlag === "agent" || rawActorKindFlag === "system")
+      ? { actorKind: rawActorKindFlag as "agent" | "system" }
+      : {}),
+    ...(rawFamilyFlag ? { actorFamily: rawFamilyFlag } : {}),
+    ...(rawOrgFlag ? { orgId: rawOrgFlag } : {}),
+    ...(rawHomeFlag !== undefined && rawHomeFlag.length > 0
+      ? { home: rawHomeFlag }
+      : {}),
+  };
 }
 
 function resolveSingleObjectIdForManage(params: {
@@ -1995,7 +2063,7 @@ async function main(): Promise<void> {
   if (cmd === "object" && sub === "create") {
     assertAllowedFlags(
       flags,
-      ["in", "kind", "name", "parent", "if-not-exists"],
+      ["in", "kind", "name", "parent", "alias", "if-not-exists"],
       "object create",
     );
     validateObjectCreateBaseInputs({
@@ -2003,6 +2071,7 @@ async function main(): Promise<void> {
       name: requireFlag(flags, "name", "object create"),
       targetRealmRef: flagStr(flags, "in") ?? third,
       ifNotExists: flagBool(flags, "if-not-exists"),
+      aliases: multiFlags["alias"],
     });
   }
 
@@ -2168,15 +2237,10 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "show") {
-      const includeDescendantSeabed = flagBool(
+      const includeDescendantSeabed = flagOptBool(
         flags,
         "include-descendant-seabed",
       );
-      const ctx = resolveSessionContext({
-        engine,
-        flags,
-        includeDescendantSeabed,
-      });
       if (!sub?.trim()) {
         throw new MindError(
           "INVALID_REF",
@@ -2184,15 +2248,28 @@ async function main(): Promise<void> {
           { try: "meru-mind show /" },
         );
       }
+      const trimmedSub = sub.trim();
       const outFlag = flagStr(flags, "out");
       const force = flagBool(flags, "force");
       if (force && outFlag === undefined) {
         throw new MindError("INVALID_INPUT", "Flag --force requires --out <path>", {
-          try: `meru-mind show ${sub.trim()} --out <path> --force`,
+          try: `meru-mind show ${trimmedSub} --out <path> --force`,
         });
       }
+      const isExactSeaOrAtt =
+        outFlag !== undefined ||
+        trimmedSub.startsWith("sea_") ||
+        trimmedSub.startsWith("att_");
+      const ceilingIncludeDescendantSeabed = isExactSeaOrAtt
+        ? (includeDescendantSeabed ?? true)
+        : (includeDescendantSeabed ?? false);
+      const ctx = resolveSessionContext({
+        engine,
+        flags,
+        includeDescendantSeabed: ceilingIncludeDescendantSeabed,
+      });
       if (outFlag !== undefined) {
-        const parsed = parseRefSyntax(sub.trim());
+        const parsed = parseRefSyntax(trimmedSub);
         if (parsed.kind !== "attachment") {
           throw new MindError(
             "INVALID_INPUT",
@@ -2243,7 +2320,7 @@ async function main(): Promise<void> {
         return;
       }
       const rawWith = multiFlags["with"];
-      const diveCtx = !includeDescendantSeabed
+      const diveCtx = !ceilingIncludeDescendantSeabed
         ? resolveSessionContext({
             engine,
             flags,
@@ -2485,32 +2562,7 @@ async function main(): Promise<void> {
         maxBytes: engine.maxAttachmentBytes,
         commandLabel: "write",
       });
-      const rawActorFlag = flagStr(flags, "actor");
-      const rawActorKindFlag = flagStr(flags, "actor-kind");
-      const rawFamilyFlag = flagStr(flags, "family");
-      const rawOrgFlag = flagStr(flags, "org")?.trim();
-      const rawHomeFlag = flagStr(flags, "home");
-      const localActorRetry: LocalActorRetryFlags | undefined =
-        flagBool(flags, "as-human") ||
-        rawActorFlag ||
-        rawActorKindFlag ||
-        rawFamilyFlag ||
-        rawOrgFlag ||
-        (rawHomeFlag !== undefined && rawHomeFlag.length > 0)
-          ? {
-              ...(flagBool(flags, "as-human") ? { asHuman: true } : {}),
-              ...(rawActorFlag ? { actorId: rawActorFlag } : {}),
-              ...(!flagBool(flags, "as-human") &&
-              (rawActorKindFlag === "agent" || rawActorKindFlag === "system")
-                ? { actorKind: rawActorKindFlag as "agent" | "system" }
-                : {}),
-              ...(rawFamilyFlag ? { actorFamily: rawFamilyFlag } : {}),
-              ...(rawOrgFlag ? { orgId: rawOrgFlag } : {}),
-              ...(rawHomeFlag !== undefined && rawHomeFlag.length > 0
-                ? { home: rawHomeFlag }
-                : {}),
-            }
-          : undefined;
+      const localActorRetry = extractLocalActorRetryFlags(flags);
       const writeRetryContext = {
         command: "write" as const,
         kind: writeKind,
@@ -2649,6 +2701,9 @@ async function main(): Promise<void> {
         about: aboutRes.effectiveAbout,
         allowAliasResolution,
         retiredIds,
+        writeScope: "self",
+        strictAbout,
+        localActor: localActorRetry,
       });
       const payloadOut = {
         ...rec,
@@ -3972,18 +4027,20 @@ async function main(): Promise<void> {
       if (sub === "create") {
         assertAllowedFlags(
           flags,
-          ["in", "kind", "name", "parent", "if-not-exists"],
+          ["in", "kind", "name", "parent", "alias", "if-not-exists"],
           "object create",
         );
         const rawIn = flagStr(flags, "in") ?? third;
         const kind = requireFlag(flags, "kind", "object create");
         const name = requireFlag(flags, "name", "object create");
         const ifNotExists = flagBool(flags, "if-not-exists");
+        const rawAliases = multiFlags["alias"];
         validateObjectCreateBaseInputs({
           kind,
           name,
           targetRealmRef: rawIn,
           ifNotExists,
+          aliases: rawAliases && rawAliases.length > 0 ? rawAliases : undefined,
         });
         const ctx = resolveSessionContext({ engine, flags });
         const parentRaw = flagStr(flags, "parent");
@@ -4002,6 +4059,7 @@ async function main(): Promise<void> {
           parentObjectId,
           kind,
           name,
+          aliases: rawAliases && rawAliases.length > 0 ? rawAliases : undefined,
           ifNotExists,
         });
         const outObj = ifNotExists
@@ -4013,9 +4071,10 @@ async function main(): Promise<void> {
           : createdRes.object;
         output(
           outObj,
-          formatGenericMarkdown(
-            createdRes.created ? "Object Created" : "Object Already Exists",
+          formatObjectCreateMarkdown(
+            createdRes,
             outObj,
+            extractLocalActorRetryFlags(flags),
           ),
         );
         return;

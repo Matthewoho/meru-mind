@@ -434,20 +434,19 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       occurredAt: "2026-11-01T00:00:00.000Z",
     });
 
-    // updateFtsStatus excludes v1 from active matches (evidenceState="none", strongCount=0)
-    // and v0.10.0 auto-appends superseded v1 only as a clearly marked weak historical fallback,
-    // while history=true returns v1 as a strong match!
+    // updateFtsStatus excludes v1 from active matches and auto-appends superseded v1
+    // only as a historical fallback lead, while history=true returns v1 directly!
     const defaultHit = await engine.sea.search({
       actor: agentWorker,
       viewerRealmId: rootRealm.id,
       query: "ALPHA_OLD_ROUTE",
     });
-    expect(defaultHit.evidenceState).toBe("none");
-    expect(defaultHit.strongCount).toBe(0);
+    expect("evidenceState" in defaultHit).toBe(false);
+    expect("strongCount" in defaultHit).toBe(false);
     expect(defaultHit.fallbackHistoricalCount).toBe(1);
     expect(defaultHit.items.map((i) => i.id)).toEqual([v1.id]);
     expect(defaultHit.items[0]!.status).toBe("superseded");
-    expect(defaultHit.items[0]!.strength).toBe("weak");
+    expect("strength" in defaultHit.items[0]!).toBe(false);
 
     const historyHit = await engine.sea.search({
       actor: agentWorker,
@@ -455,9 +454,11 @@ describe("V0.2a-Perf & Show-Window: Migration v6, Covering Indexes, CJK Bigrams,
       query: "ALPHA_OLD_ROUTE",
       history: true,
     });
-    expect(historyHit.evidenceState).toBe("strong");
+    expect(historyHit.fallbackHistoricalCount).toBeUndefined();
+    expect(historyHit.matchedTerms).toEqual([
+      { term: "ALPHA_OLD_ROUTE", docCount: 1 },
+    ]);
     expect(historyHit.items.map((i) => i.id)).toEqual([v1.id]);
-    expect(historyHit.items[0]!.strength).toBe("strong");
     expect(historyHit.items[0]!.currentHeadId).toBe(v2.id);
 
     // settle() distillation populates org_id, kind=layer, occurred_at=created_at

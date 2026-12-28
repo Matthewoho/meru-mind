@@ -689,13 +689,18 @@ export class LocalMindSurface implements MindSurface {
   }
 
   async show(params: SurfaceShowParams): Promise<ShowResult> {
-    const includeDescendantSeabed = Boolean(params.includeDescendantSeabed);
-    const ctx = this.resolveScopeContext(includeDescendantSeabed);
+    const trimmedRef = params.ref.trim();
+    const isExactSeaOrAtt =
+      trimmedRef.startsWith("sea_") || trimmedRef.startsWith("att_");
+    const ceilingIncludeDescendantSeabed = isExactSeaOrAtt
+      ? (params.includeDescendantSeabed ?? true)
+      : (params.includeDescendantSeabed ?? false);
+    const ctx = this.resolveScopeContext(ceilingIncludeDescendantSeabed);
     const effectiveScopeCeiling = params.scopeCeiling
       ? intersectAccessScopes(ctx.scope, params.scopeCeiling)
       : ctx.scope;
     let effectiveDiveScopeCeiling: AccessScope | undefined;
-    if (!includeDescendantSeabed) {
+    if (!ceilingIncludeDescendantSeabed) {
       let diveCeiling = this.resolveScopeContext(true).scope;
       if (params.diveScopeCeiling) {
         diveCeiling = intersectAccessScopes(
@@ -718,7 +723,7 @@ export class LocalMindSurface implements MindSurface {
       full: params.full,
       history: params.history,
       context: params.context,
-      includeDescendantSeabed,
+      includeDescendantSeabed: params.includeDescendantSeabed,
       includeStaleNarrative: params.includeStaleNarrative,
       scopeCeiling: effectiveScopeCeiling,
       ...(effectiveDiveScopeCeiling
@@ -1310,6 +1315,9 @@ export class LocalMindSurface implements MindSurface {
       about: aboutRes.effectiveAbout,
       allowAliasResolution,
       retiredIds,
+      writeScope,
+      requireAbout: effectiveRequireAbout,
+      strictAbout: effectiveStrictAbout,
     });
 
     const seqAfter = this.engine.db.getLatestVisibleChangeLogSeq({
@@ -2724,6 +2732,7 @@ export class LocalMindSurface implements MindSurface {
       name: params.name,
       targetRealmRef: params.in,
       ifNotExists: params.ifNotExists,
+      aliases: params.aliases,
     });
     const ctx = this.resolveScopeContext(false);
     const parentObjectId = params.parentRef?.trim()
@@ -2738,6 +2747,7 @@ export class LocalMindSurface implements MindSurface {
       parentObjectId,
       kind: params.kind,
       name: params.name,
+      aliases: params.aliases,
       ifNotExists: params.ifNotExists,
       writeScope: this.effectiveWriteScope(),
       scopeCeiling: ctx.scope,
@@ -3236,13 +3246,14 @@ export class LocalMindSurface implements MindSurface {
     attachmentId: string,
     options?: { includeDescendantSeabed?: boolean; download?: boolean },
   ): Promise<AttachmentDownloadTicket> {
-    const includeDescendantSeabed = Boolean(options?.includeDescendantSeabed);
-    const ctx = this.resolveScopeContext(includeDescendantSeabed);
+    const ceilingIncludeDescendantSeabed =
+      options?.includeDescendantSeabed ?? true;
+    const ctx = this.resolveScopeContext(ceilingIncludeDescendantSeabed);
     const resolved = this.engine.sea.resolveVisibleAttachment({
       actor: this.principal.actor,
       viewerRealmId: this.principal.boundRealmId,
       attachmentId,
-      includeDescendantSeabed,
+      includeDescendantSeabed: options?.includeDescendantSeabed,
       scopeCeiling: ctx.scope,
       sandboxAllowed: this.sandboxAllowed,
       markdownPreviewAllowed: this.markdownPreviewAllowed,

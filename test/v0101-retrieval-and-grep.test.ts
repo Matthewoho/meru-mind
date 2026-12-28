@@ -171,20 +171,22 @@ describe("v0.10.1 Search Bug Fixes: Weak-Tail Preservation, Pagination & Write-E
       query: "WT_ALPHA WT_BETA WT_GAMMA",
       limit: 20,
     });
-    expect(singleShot.evidenceState).toBe("strong");
-    expect(singleShot.strongCount).toBe(5);
-    expect(singleShot.weakCount).toBe(4);
+    expect("evidenceState" in singleShot).toBe(false);
+    expect("strongCount" in singleShot).toBe(false);
+    expect("weakCount" in singleShot).toBe(false);
     expect(singleShot.totalMatched).toBe(9);
     expect(singleShot.items).toHaveLength(9);
-    expect(singleShot.message).toBe(
-      "Found 5 strong matching item(s) (+ 4 weaker lead(s)) (FTS5).",
-    );
+    expect(singleShot.matchedTerms).toEqual([
+      { term: "WT_BETA", docCount: 5 },
+      { term: "WT_GAMMA", docCount: 5 },
+      { term: "WT_ALPHA", docCount: 9 },
+    ]);
+    expect(singleShot.absentTerms).toBeUndefined();
 
-    // First 5 are strong, last 4 are weak
+    // First 5 are full-coverage hits, last 4 are partial tail leads
     const firstFive = singleShot.items.slice(0, 5);
     const lastFour = singleShot.items.slice(5);
-    expect(firstFive.every((i) => i.strength === "strong")).toBe(true);
-    expect(lastFour.every((i) => i.strength === "weak")).toBe(true);
+    expect(singleShot.items.every((i) => !("strength" in i))).toBe(true);
     expect(new Set(firstFive.map((i) => i.id))).toEqual(new Set(strongIds));
     expect(new Set(lastFour.map((i) => i.id))).toEqual(new Set(weakIds));
 
@@ -202,8 +204,7 @@ describe("v0.10.1 Search Bug Fixes: Weak-Tail Preservation, Pagination & Write-E
       });
       pages += 1;
       expect(page.totalMatched).toBe(9);
-      expect(page.strongCount).toBe(5);
-      expect(page.weakCount).toBe(4);
+      expect(page.matchedTerms).toEqual(singleShot.matchedTerms);
       pagedItems.push(...page.items);
       if (!page.nextCursor) {
         expect(page.omittedCount).toBe(0);
@@ -218,9 +219,6 @@ describe("v0.10.1 Search Bug Fixes: Weak-Tail Preservation, Pagination & Write-E
     expect(new Set(pagedItems.map((i) => i.id)).size).toBe(9);
     expect(pagedItems.map((i) => i.id)).toEqual(
       singleShot.items.map((i) => i.id),
-    );
-    expect(pagedItems.map((i) => i.strength)).toEqual(
-      singleShot.items.map((i) => i.strength),
     );
 
     // surface-write relatedActive echo MUST exclude weak tail leads even when strong < limit
@@ -294,8 +292,8 @@ describe("v0.10.1 Search Bug Fixes: Weak-Tail Preservation, Pagination & Write-E
     });
     expect(res.items.map((i) => i.id)).toEqual([strongRec.id]);
     expect(res.items.map((i) => i.id)).not.toContain(weakRec.id);
-    expect(res.strongCount).toBe(1);
-    expect(res.weakCount).toBe(0);
+    expect("strongCount" in res).toBe(false);
+    expect("weakCount" in res).toBe(false);
     expect(res.filteredWeakCount).toBe(1);
   });
 });
@@ -433,7 +431,7 @@ describe("v0.10.1 Snippet-Length Accounting & Markdown Formatting", () => {
       body: "Mentions only HDR_ALPHA.",
     });
 
-    // Strong + weak search -> header displays explicit split, zero [missing: ...]
+    // Full + partial search -> factual `> Terms:` line shows per-term docCount, zero [weak] / [missing: ...]
     const mixedSearch = await engine.sea.search({
       actor: AGENT_ACTOR,
       viewerRealmId: rootRealm.id,
@@ -441,11 +439,15 @@ describe("v0.10.1 Snippet-Length Accounting & Markdown Formatting", () => {
       limit: 10,
     });
     const mixedMd = formatSearchMarkdown(mixedSearch);
-    expect(mixedMd).toContain("1 strong + 1 weak");
+    expect(mixedMd).toContain(
+      "> Terms: matched `HDR_BETA` (1), `HDR_GAMMA` (1), `HDR_ALPHA` (2)",
+    );
+    expect(mixedMd).not.toContain("strong +");
+    expect(mixedMd).not.toContain("[weak]");
     expect(mixedMd).not.toContain("[missing:");
     expect(mixedMd).not.toContain("More matches (title index:");
 
-    // Strong-only search -> preserves exact existing header format without split
+    // Exact-coverage search -> factual `> Terms:` line, zero quality-tier labels
     const strongOnly = await engine.sea.search({
       actor: AGENT_ACTOR,
       viewerRealmId: rootRealm.id,
@@ -453,6 +455,9 @@ describe("v0.10.1 Snippet-Length Accounting & Markdown Formatting", () => {
       limit: 10,
     });
     const strongMd = formatSearchMarkdown(strongOnly);
+    expect(strongMd).toContain(
+      "> Terms: matched `HDR_BETA` (1), `HDR_GAMMA` (1)",
+    );
     expect(strongMd).not.toContain("strong +");
 
     // Honest grep coverage messages across all 4 combinations

@@ -7,6 +7,7 @@ import {
 } from "./cli-flags.js";
 import {
   formatGrepMarkdown,
+  formatObjectCreateMarkdown,
   formatWriteResultMarkdown,
 } from "./format/markdown.js";
 import { resolvePrivateOriginSessionId } from "./harness-session.js";
@@ -377,6 +378,7 @@ export async function runRemoteCliCommand(
       name: reqStr(flags, "name", "object create"),
       targetRealmRef: str(flags, "in") ?? third,
       ifNotExists: bool(flags, "if-not-exists"),
+      aliases: multiFlags["alias"],
     });
   }
   const surface = await RemoteMindSurface.connect({
@@ -442,6 +444,10 @@ export async function runRemoteCliCommand(
       if (!sub?.trim()) {
         throw new MindError("INVALID_REF", "show requires a <ref> argument");
       }
+      const includeDescendantSeabed = flagOptBool(
+        flags,
+        "include-descendant-seabed",
+      );
       const outFlag = str(flags, "out");
       const force = bool(flags, "force");
       if (force && outFlag === undefined) {
@@ -466,7 +472,7 @@ export async function runRemoteCliCommand(
         const ticket = await surface.getAttachmentDownloadTicket(
           parsed.attachmentId,
           {
-            includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
+            includeDescendantSeabed,
           },
         );
         const bytes = await streamUrlGetToOutputFile({
@@ -499,7 +505,7 @@ export async function runRemoteCliCommand(
         full: bool(flags, "full"),
         history: bool(flags, "history"),
         context: showContext,
-        includeDescendantSeabed: bool(flags, "include-descendant-seabed"),
+        includeDescendantSeabed,
       });
       output(res, formatShowMarkdown(res, guidanceOpts));
       return;
@@ -1299,11 +1305,13 @@ export async function runRemoteCliCommand(
 
     if (cmd === "object") {
       if (sub === "create") {
+        const rawAliases = multiFlags["alias"];
         const res = await surface.createObject({
           in: str(flags, "in") ?? third,
           kind: reqStr(flags, "kind", "object create"),
           name: reqStr(flags, "name", "object create"),
           parentRef: str(flags, "parent"),
+          aliases: rawAliases && rawAliases.length > 0 ? rawAliases : undefined,
           ifNotExists: bool(flags, "if-not-exists"),
         });
         const payload = {
@@ -1311,13 +1319,7 @@ export async function runRemoteCliCommand(
           created: res.created,
           ...(res.drift ? { drift: res.drift } : {}),
         };
-        output(
-          payload,
-          formatGenericMarkdown(
-            res.created ? "Object Created" : "Object Already Exists",
-            payload,
-          ),
-        );
+        output(payload, formatObjectCreateMarkdown(res, payload));
         return;
       }
       if (sub === "move") {

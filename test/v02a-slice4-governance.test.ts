@@ -1295,10 +1295,10 @@ describe("V0.2a Slice 4 — Post-Build Regression & T1 Mutation-Killer Suite (N1
     });
     const cutHit = cutRes.items.find((i) => i.id === cutWordDoc.id);
     expect(cutHit).toBeDefined();
-    // Under v0.10.0 visible-scoped IDF, absent term "config" (df=0) carries higher IDF than present "cutZebraOnly" (df=1),
-    // placing the 1-of-2 partial hit in Tier 1 (weak_only) — strictly < 3 (proving "config|uration" did NOT falsely match).
+    // Under visible-scoped IDF, absent term "config" (df=0) carries higher IDF than present "cutZebraOnly" (df=1),
+    // placing the 1-of-2 partial hit in Tier 1 — strictly < 3 (proving "config|uration" did NOT falsely match).
     expect(Math.floor(cutHit!.score / 1000)).toBe(1);
-    expect(cutRes.evidenceState).toBe("weak_only");
+    expect(cutRes.matchedTerms).toEqual([{ term: "cutZebraOnly", docCount: 1 }]);
     expect(cutRes.absentTerms).toContain("config");
 
     const endWordDoc = await eng.ledger.appendRecord({
@@ -1318,9 +1318,11 @@ describe("V0.2a Slice 4 — Post-Build Regression & T1 Mutation-Killer Suite (N1
     });
     const endWordHit = endWordRes.items.find((i) => i.id === endWordDoc.id);
     expect(endWordHit).toBeDefined();
-    // Under v0.10.0 visible-scoped IDF, absent term "x" (df=0) places the 1-of-2 partial hit in Tier 1 (strictly < 3)
+    // Under visible-scoped IDF, absent term "x" (df=0) places the 1-of-2 partial hit in Tier 1 (strictly < 3)
     expect(Math.floor(endWordHit!.score / 1000)).toBe(1);
-    expect(endWordRes.evidenceState).toBe("weak_only");
+    expect(endWordRes.matchedTerms).toEqual([
+      { term: "probeTargetOnly", docCount: 1 },
+    ]);
     expect(endWordRes.absentTerms).toContain("x");
     eng.close();
   });

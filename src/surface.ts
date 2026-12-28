@@ -383,6 +383,7 @@ export interface SurfaceCreateObjectInput {
   kind: string;
   name: string;
   parentRef?: string | null;
+  aliases?: string[];
   ifNotExists?: boolean;
 }
 

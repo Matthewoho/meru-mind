@@ -1,4 +1,5 @@
 import {
+  assertWriteAccess,
   findEffectiveArchivedRealm,
   getAncestorIds,
   isRealmEffectivelyArchived,
@@ -67,8 +68,10 @@ import {
   formatAboutCommandTryHint,
   formatCanonicalObjectRef,
   formatCreateObjectHint,
+  formatLocalRetryFlagParts,
   formatShellSafeArg,
   formatShellSafeObjectRef,
+  formatUnknownAboutTryHint,
   parseRefSyntax,
   resolveAboutRefsForWrite,
   type AboutAliasResolutionItem,
@@ -104,6 +107,7 @@ export interface RelatedActiveEcho {
   realmPath: string;
   title: string;
   occurredAt: string | null;
+  retireCommand?: string;
 }
 
 export interface BoundRuleEcho {
@@ -443,7 +447,11 @@ export function assertStrictAboutResolved(params: {
             }),
             retryContext,
           )
-        : `meru-mind ls ${realmHintArg} --only objects`;
+        : formatUnknownAboutTryHint({
+            realmHintArg,
+            kind: firstMissing.objectKind,
+            name: firstMissing.objectName,
+          });
 
     throw new MindError(
       "NOT_FOUND",
@@ -1098,28 +1106,82 @@ export async function writeEverydayConclusion(
   });
 }
 
+const WRITE_ECHO_OBJECT_SIBLING_KINDS = new Set<RecordKind>([
+  "finding",
+  "decision",
+  "proposal",
+  "verdict",
+]);
+
 /**
- * Neutral write-time echo: after an interactive write without explicit `--supersedes`,
- * runs a fast lexical recall on the new record's title and returns up to 3 potentially
- * related active entries for context (zero LLM, non-blocking, never fires on secrets).
+ * Neutral write-time echo: surfaces up to 3 potentially related active entries for context
+ * (zero LLM, non-blocking, never fires on secrets, rules, or receipts).
+ *
+ * - Runs on BOTH fresh writes and `--supersedes` writes (eliminating the partial-supersede blindspot!).
+ * - For active conclusion writes (`finding` / `decision` / `proposal` / `verdict`):
+ *   - Computes the union of visible object IDs across `newRecord` and all visible records in `supersedesIds`.
+ *   - When that union is non-empty, surfaces same-realm active `finding`/`decision` siblings linked to any
+ *     of those visible objects within 24h of `newRecord.createdAt` or any superseded target's `createdAt`
+ *     (excluding self, `supersedesIds`, `retiresIds`, and `refs`), sorted same session/author first then `createdAt` DESC.
+ *   - When that union is empty (or to fill remaining slots on non-supersede writes so related active proposals still surface),
+ *     runs a fast lexical title recall (`minCoverageTier: 2`) excluding self, `supersedesIds`, `retiresIds`, and `refs`.
  */
 export async function findRelatedActiveForEcho(params: {
   sea: SeaEngine;
   actor: Actor;
   viewerRealmId: string;
   newRecord: LedgerRecord;
+  retiredIds?: readonly string[];
   scopeCeiling?: AccessScope;
   limit?: number;
 }): Promise<RelatedActiveEcho[]> {
   if (
-    params.newRecord.supersedesIds.length > 0 ||
     params.newRecord.sensitivity === "secret" ||
+    isRuleAsset(params.newRecord) ||
+    params.newRecord.kind === "receipt" ||
     !params.newRecord.title.trim()
   ) {
     return [];
   }
   const maxItems = Math.max(1, Math.min(params.limit ?? 3, 5));
+  const excludedIds = new Set<string>([
+    params.newRecord.id,
+    ...params.newRecord.supersedesIds,
+    ...(params.retiredIds ?? []),
+    ...params.newRecord.refs,
+  ]);
   try {
+    const out: RelatedActiveEcho[] = [];
+    const seenIds = new Set<string>();
+    let hasVisibleObjects = false;
+
+    if (WRITE_ECHO_OBJECT_SIBLING_KINDS.has(params.newRecord.kind)) {
+      const siblingRes = params.sea.findObjectSiblingCandidatesForWrite({
+        actor: params.actor,
+        viewerRealmId: params.viewerRealmId,
+        newRecord: params.newRecord,
+        retiredIds: params.retiredIds,
+        scopeCeiling: params.scopeCeiling,
+        limit: maxItems,
+      });
+      hasVisibleObjects = siblingRes.hasVisibleObjects;
+      for (const item of siblingRes.items) {
+        if (excludedIds.has(item.id) || seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        out.push(item);
+        if (out.length >= maxItems) return out;
+      }
+    }
+
+    // Fall back to lexical title recall when no visible objects are attached to this write or its
+    // superseded targets, OR on non-supersede writes when object-sibling slots remain open.
+    const shouldRunLexicalFallback =
+      !hasVisibleObjects ||
+      (params.newRecord.supersedesIds.length === 0 && out.length < maxItems);
+    if (!shouldRunLexicalFallback) {
+      return out;
+    }
+
     const res = await params.sea.recall({
       actor: params.actor,
       viewerRealmId: params.viewerRealmId,
@@ -1127,15 +1189,16 @@ export async function findRelatedActiveForEcho(params: {
       scopeCeiling: params.scopeCeiling,
       includeSuperseded: false,
       retrievalMode: "lexical",
-      limit: maxItems + 3,
+      minCoverageTier: 2,
+      limit: maxItems + excludedIds.size + 6,
     });
-    const out: RelatedActiveEcho[] = [];
     for (const item of res.items) {
-      if (item.strength === "weak") continue;
       if (item.sourceType !== "record") continue;
-      if (item.id === params.newRecord.id) continue;
+      if (excludedIds.has(item.id) || seenIds.has(item.id)) continue;
       if (item.status !== "active") continue;
+      if (item.kind === "receipt") continue;
       if (isRuleAsset(item) && !isRuleAsset(params.newRecord)) continue;
+      seenIds.add(item.id);
       out.push({
         id: item.id,
         kind: item.kind as RecordKind,
@@ -2120,17 +2183,151 @@ export async function buildWriteEcho(params: {
   allowAliasResolution?: boolean;
   resolvedAbout?: ResolveAboutRefsForWriteResult;
   retiredIds?: string[];
+  writeScope?: TokenWriteScope;
+  requireAbout?: boolean;
+  strictAbout?: boolean;
+  localActor?: LocalActorRetryFlags;
 }): Promise<WriteEchoResult> {
   const { db, sea, realms, mounts, actor, viewerRealmId, scope, newRecord } =
     params;
 
-  const relatedActive = await findRelatedActiveForEcho({
+  const effectiveRetiredIds =
+    params.retiredIds !== undefined
+      ? params.retiredIds
+      : db.listRecordIdsRetiredBy(newRecord.orgId, newRecord.id);
+
+  const rawRelatedActive = await findRelatedActiveForEcho({
     sea,
     actor,
     viewerRealmId,
     newRecord,
+    retiredIds: effectiveRetiredIds,
     scopeCeiling: scope,
   });
+
+  let relatedActive: RelatedActiveEcho[] = rawRelatedActive;
+  if (rawRelatedActive.length > 0) {
+    try {
+      const visForRetire = createVisibilityHelpers({
+        db,
+        realms,
+        mounts,
+        actor,
+        viewerRealmId,
+        scope,
+      });
+      const readableLedgerSet = new Set(scope.readableLedgerIds);
+      const candRecordsById = new Map(
+        db
+          .getRecordsByIds(rawRelatedActive.map((r) => r.id))
+          .map((r) => [r.id, r]),
+      );
+      const visibleObjectsForRetire = visForRetire.sanitizeObjects(
+        db.listObjects({
+          orgId: newRecord.orgId,
+          realmIds: scope.readableLedgerIds,
+        }),
+      );
+      const visibleObjectsByIdForRetire = new Map(
+        visibleObjectsForRetire.map((o) => [o.id, o]),
+      );
+      const dupKeysForRetire = computeDuplicateObjectKeys(
+        visibleObjectsForRetire,
+      );
+      const firstVisibleObjectRefForEntry = (
+        entryId: string,
+      ): string | null => {
+        const objIds = db.listObjectIdsForEntry(entryId, newRecord.orgId);
+        for (const oid of objIds) {
+          const obj = visibleObjectsByIdForRetire.get(oid);
+          if (!obj) continue;
+          const canonical = formatCanonicalObjectRef(
+            obj,
+            visForRetire.getSanitizedRealmPath(obj.realmId),
+            dupKeysForRetire,
+          );
+          return formatShellSafeObjectRef(canonical, obj.id);
+        }
+        return null;
+      };
+      const newRecObjectRef = firstVisibleObjectRefForEntry(newRecord.id);
+      const localFlagParts = formatLocalRetryFlagParts(
+        params.localActor,
+        "write",
+      );
+      const localFlagSuffix =
+        localFlagParts.length > 0 ? ` ${localFlagParts.join(" ")}` : "";
+
+      relatedActive = rawRelatedActive.map((item) => {
+        const candRec = candRecordsById.get(item.id);
+        if (!candRec) return item;
+        if (
+          candRec.orgId !== newRecord.orgId ||
+          candRec.sensitivity === "secret" ||
+          isRuleAsset(candRec) ||
+          candRec.redactedAt !== null ||
+          !RECORD_STATUS_META[candRec.status].allowedAsRetireTarget ||
+          candRec.supersededById !== null ||
+          candRec.retiredById != null ||
+          !readableLedgerSet.has(candRec.realmId) ||
+          !visForRetire.canSeeRecord(candRec)
+        ) {
+          return item;
+        }
+        if (
+          candRec.kind === "decision" &&
+          candRec.confirmedByHuman === true &&
+          actor.kind !== "human"
+        ) {
+          return item;
+        }
+        let canWriteCandRealm = false;
+        try {
+          assertWriteAccess({
+            realms,
+            mounts,
+            actor,
+            viewerRealmId,
+            targetRealmId: candRec.realmId,
+            assetKind: "ledger",
+            orgPolicy: scope.policy,
+            writeScope: params.writeScope ?? "self",
+            category: "content",
+            scope,
+          });
+          canWriteCandRealm = true;
+        } catch {
+          canWriteCandRealm = false;
+        }
+        if (!canWriteCandRealm) {
+          return item;
+        }
+        const candRealmPath = visForRetire.getSanitizedRealmPath(
+          candRec.realmId,
+        );
+        if (!candRealmPath || candRealmPath.startsWith("@mounted/")) {
+          return item;
+        }
+        const realmArg = formatShellSafeArg(candRealmPath);
+        const safeObjRef =
+          firstVisibleObjectRefForEntry(candRec.id) ?? newRecObjectRef;
+        let aboutFlagPart = "";
+        if (safeObjRef) {
+          aboutFlagPart = ` --about ${safeObjRef}`;
+        } else if (params.requireAbout === true) {
+          aboutFlagPart = " --about none";
+        }
+        const titleArg = formatShellSafeArg(
+          `Retire ${candRec.id} (replaced by ${newRecord.id})`,
+        );
+        const bodyArg = formatShellSafeArg(`Superseded by ${newRecord.id}.`);
+        const retireCommand = `meru-mind write --in ${realmArg} --kind receipt${aboutFlagPart} --retires ${candRec.id} --because ${newRecord.id} --title ${titleArg} --body ${bodyArg}${localFlagSuffix}`;
+        return { ...item, retireCommand };
+      });
+    } catch {
+      relatedActive = rawRelatedActive;
+    }
+  }
 
   let boundRules: BoundRuleEcho[] = [];
   let applicableGuidance: ApplicableGuidance | undefined;
@@ -2214,7 +2411,7 @@ export async function buildWriteEcho(params: {
     typeof newRecord.payload.body === "string" ? newRecord.payload.body : "";
   const unlinkedBodyMentions = extractUnlinkedBodyMentions(bodyText, {
     refs: newRecord.refs,
-    supersedesIds: newRecord.supersedesIds,
+    supersedesIds: [...newRecord.supersedesIds, ...effectiveRetiredIds],
     supersedesId: newRecord.supersedesId,
     selfId: newRecord.id,
   });
@@ -2222,7 +2419,7 @@ export async function buildWriteEcho(params: {
   const settledIds = new Set<string>([
     newRecord.id,
     ...newRecord.supersedesIds,
-    ...(params.retiredIds ?? []),
+    ...effectiveRetiredIds,
   ]);
   const relatedProposals =
     isAllowedSupersedeKind(newRecord.kind, "proposal")

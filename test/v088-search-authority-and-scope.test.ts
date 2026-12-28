@@ -464,7 +464,8 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     const md = formatSearchMarkdown(broad);
     const lines = md.split("\n");
     expect(lines[0]).toMatch(/^# Search "灰度回滚"/);
-    expect(lines[2]).toBe(
+    expect(lines).toContain("> Terms: matched `灰度回滚` (4)");
+    expect(lines).toContain(
       "Scope: hits span `project:release-ops`×2, `service:billing-center`×1, `service:notify-worker`×1, unfiled×1 — no single hit is universal; narrow with --about <ref>",
     );
     // Rule line has no [unfiled]
@@ -716,13 +717,14 @@ describe("v0.8.8 — Normative Search Authority, CJK Seam Fix, Supplement Pool &
     });
     expect(res.items[0]?.id).toBe(fullFinding.id);
     expect(Math.floor(res.items[0]!.score / 1000)).toBe(3);
-    // v0.10.1: weak Tier 1 rule is preserved after strong Tier 3 hits (never silently dropped)
-    expect(res.evidenceState).toBe("strong");
-    expect(res.strongCount).toBe(1);
-    expect(res.weakCount).toBe(1);
+    // Partial Tier 1 rule is preserved after full-match Tier 3 hits (never silently dropped)
+    expect("evidenceState" in res).toBe(false);
+    expect("strongCount" in res).toBe(false);
+    expect("weakCount" in res).toBe(false);
+    expect(res.absentTerms).toBeUndefined();
     const weakHit = res.items.find((i) => i.id === weakRule.id);
     expect(weakHit).toBeDefined();
-    expect(weakHit?.strength).toBe("weak");
+    expect("strength" in weakHit!).toBe(false);
     expect(res.items.findIndex((i) => i.id === weakRule.id)).toBeGreaterThan(
       res.items.findIndex((i) => i.id === fullFinding.id),
     );

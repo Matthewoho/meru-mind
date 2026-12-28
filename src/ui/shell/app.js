@@ -431,11 +431,12 @@ const VOCAB = {
     attachmentMatchedInCaption: "caption",
     attachmentMatchedInBoth: "filename & caption",
     attachmentMatchedInBody: "body",
-    searchDiagWeakOnly: "No reliable strong matches",
-    searchDiagNone: "No active strong matches in visible scope",
-    searchDiagAbsent: (terms) => "Absent in visible scope: " + terms,
+    searchDiagMatched: (terms) => "Matched: " + terms,
+    searchDiagAbsent: (terms) => "Absent: " + terms,
+    searchDiagAlias: (items) => "Alias: " + items,
+    searchDiagAliasAmbiguous: (items) => "Alias ambiguous: " + items,
+    searchDiagAliasAmbiguousHint: "(not expanded; filter by object)",
     searchDiagFallback: (n) => n + " historical lead" + (n === 1 ? "" : "s"),
-    searchBadgeWeak: "Weak lead",
     searchBadgeHistorical: "Historical",
     attachmentParentEntry: "Parent entry",
     attachmentTicketUnavailable: "Attachment preview requires an updated client runtime.",
@@ -1160,11 +1161,12 @@ const VOCAB = {
     attachmentMatchedInCaption: "说明",
     attachmentMatchedInBoth: "文件名与说明",
     attachmentMatchedInBody: "正文",
-    searchDiagWeakOnly: "未找到可靠强匹配",
-    searchDiagNone: "可见范围内无生效强匹配",
+    searchDiagMatched: (terms) => "命中词项：" + terms,
     searchDiagAbsent: (terms) => "可见范围未出现：" + terms,
+    searchDiagAlias: (items) => "别名桥接：" + items,
+    searchDiagAliasAmbiguous: (items) => "别名歧义：" + items,
+    searchDiagAliasAmbiguousHint: "（未自动展开，请按对象筛选）",
     searchDiagFallback: (n) => "附带 " + n + " 条历史线索",
-    searchBadgeWeak: "弱线索",
     searchBadgeHistorical: "历史",
     attachmentParentEntry: "所属记录",
     attachmentTicketUnavailable: "当前客户端运行时未启用附件换票接口。",
@@ -2932,20 +2934,82 @@ function formatSearchScopeSummary(summary) {
 
 function formatSearchDiagnosticText(searchResults) {
   if (!searchResults || typeof searchResults !== "object") return "";
-  const evState = typeof searchResults.evidenceState === "string" ? searchResults.evidenceState : null;
+  const sep = state.lang === "zh-CN" ? "、" : ", ";
+  const matched = Array.isArray(searchResults.matchedTerms)
+    ? searchResults.matchedTerms
+        .filter((t) => t && typeof t.term === "string" && t.term.trim())
+        .map(
+          (t) =>
+            t.term.trim() +
+            " (" +
+            (t.atLeast ? "≥" : "") +
+            String(t.docCount ?? 0) +
+            ")",
+        )
+    : [];
   const absent = Array.isArray(searchResults.absentTerms)
     ? searchResults.absentTerms.map((t) => String(t || "").trim()).filter(Boolean)
     : [];
+  const aliasHints = Array.isArray(searchResults.aliasHints)
+    ? searchResults.aliasHints.filter((h) => h && typeof h.alias === "string" && h.alias.trim())
+    : [];
+  const resolvedAliases = aliasHints.filter((h) => !h.ambiguous && h.objectRef);
+  const ambiguousAliases = aliasHints.filter((h) => h.ambiguous && Array.isArray(h.candidates) && h.candidates.length > 0);
   const fallbackCount =
     typeof searchResults.fallbackHistoricalCount === "number" && searchResults.fallbackHistoricalCount > 0
       ? searchResults.fallbackHistoricalCount
       : 0;
-  if (evState !== "weak_only" && evState !== "none" && absent.length === 0) return "";
+  if (
+    matched.length === 0 &&
+    absent.length === 0 &&
+    resolvedAliases.length === 0 &&
+    ambiguousAliases.length === 0 &&
+    fallbackCount === 0
+  ) {
+    return "";
+  }
+  const matchedOmitted =
+    typeof searchResults.matchedTermsOmittedCount === "number" &&
+    searchResults.matchedTermsOmittedCount > 0
+      ? searchResults.matchedTermsOmittedCount
+      : 0;
   const parts = [];
-  if (evState === "weak_only") parts.push(st("searchDiagWeakOnly"));
-  else if (evState === "none") parts.push(st("searchDiagNone"));
+  if (matched.length > 0) {
+    const matchedText =
+      matched.join(sep) +
+      (matchedOmitted > 0 ? " (+" + String(matchedOmitted) + " more)" : "");
+    parts.push(st("searchDiagMatched", matchedText));
+  }
   if (absent.length > 0) {
-    parts.push(st("searchDiagAbsent", absent.join(state.lang === "zh-CN" ? "、" : ", ")));
+    parts.push(st("searchDiagAbsent", absent.join(sep)));
+  }
+  if (resolvedAliases.length > 0) {
+    parts.push(
+      st(
+        "searchDiagAlias",
+        resolvedAliases
+          .map((h) => '"' + h.alias.trim() + '" → ' + String(h.objectRef))
+          .join("; "),
+      ),
+    );
+  }
+  if (ambiguousAliases.length > 0) {
+    parts.push(
+      st(
+        "searchDiagAliasAmbiguous",
+        ambiguousAliases
+          .map(
+            (h) =>
+              '"' +
+              h.alias.trim() +
+              '" → ' +
+              h.candidates.map((c) => String(c.objectRef || "")).filter(Boolean).join(", "),
+          )
+          .join("; ") +
+          " " +
+          st("searchDiagAliasAmbiguousHint"),
+      ),
+    );
   }
   if (fallbackCount > 0) {
     parts.push(st("searchDiagFallback", fallbackCount));
@@ -2959,7 +3023,6 @@ function buildSearchDiagnosticNoticeEl(searchResults) {
   const notice = document.createElement("div");
   notice.className = "search-diagnostic-notice";
   notice.dataset.ui = "search-diagnostic-notice";
-  notice.dataset.evidenceState = String(searchResults?.evidenceState || "");
   notice.textContent = diagText;
   return notice;
 }
@@ -2974,38 +3037,11 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
   grpHead.textContent = st("searchEntriesHeading");
   body.appendChild(grpHead);
 
-  if (typeof buildSearchDiagnosticNoticeEl === "function") {
-    const diagEl = buildSearchDiagnosticNoticeEl(searchResults);
-    if (diagEl) body.appendChild(diagEl);
-  } else {
-    const evState = typeof searchResults?.evidenceState === "string" ? searchResults.evidenceState : null;
-    const absent = Array.isArray(searchResults?.absentTerms)
-      ? searchResults.absentTerms.map((t) => String(t || "").trim()).filter(Boolean)
-      : [];
-    const fallbackCount =
-      typeof searchResults?.fallbackHistoricalCount === "number" && searchResults.fallbackHistoricalCount > 0
-        ? searchResults.fallbackHistoricalCount
-        : 0;
-    if (evState === "weak_only" || evState === "none" || absent.length > 0) {
-      const parts = [];
-      if (evState === "weak_only") parts.push(st("searchDiagWeakOnly"));
-      else if (evState === "none") parts.push(st("searchDiagNone"));
-      if (absent.length > 0) {
-        parts.push(st("searchDiagAbsent", absent.join(state.lang === "zh-CN" ? "、" : ", ")));
-      }
-      if (fallbackCount > 0) {
-        parts.push(st("searchDiagFallback", fallbackCount));
-      }
-      if (parts.length > 0) {
-        const diagEl = document.createElement("div");
-        diagEl.className = "search-diagnostic-notice";
-        diagEl.dataset.ui = "search-diagnostic-notice";
-        diagEl.dataset.evidenceState = evState || "";
-        diagEl.textContent = parts.join(" · ");
-        body.appendChild(diagEl);
-      }
-    }
-  }
+  const diagEl =
+    typeof buildSearchDiagnosticNoticeEl === "function"
+      ? buildSearchDiagnosticNoticeEl(searchResults)
+      : null;
+  if (diagEl) body.appendChild(diagEl);
 
   const scopeText = formatSearchScopeSummary(searchResults?.scopeSummary);
   if (scopeText) {
@@ -3045,13 +3081,6 @@ function renderSearchEntryResults(body, searchResults, onSelectEntry, opts) {
     }
     leftTitle.appendChild(tEl);
 
-    if (item.strength === "weak") {
-      const weakTag = document.createElement("span");
-      weakTag.className = "search-lead-tag is-weak";
-      weakTag.dataset.ui = "search-lead-tag";
-      weakTag.textContent = "[" + st("searchBadgeWeak") + "]";
-      leftTitle.appendChild(weakTag);
-    }
     const histBadgeText = (item.realmArchived === true || item.status === "archived")
       ? st("statusArchived")
       : (item.status === "retired"
@@ -3235,10 +3264,10 @@ function createEmptySearchState() {
     items: [],
     highlights: {},
     scopeSummary: null,
-    evidenceState: null,
-    strongCount: 0,
-    weakCount: 0,
+    matchedTerms: [],
+    matchedTermsOmittedCount: 0,
     absentTerms: [],
+    aliasHints: [],
     fallbackHistoricalCount: 0,
     nextCursor: null,
     hasMore: false,
@@ -3266,10 +3295,10 @@ function createInitialScopedSearchState() {
   return {
     items: [],
     highlights: {},
-    evidenceState: null,
-    strongCount: 0,
-    weakCount: 0,
+    matchedTerms: [],
+    matchedTermsOmittedCount: 0,
     absentTerms: [],
+    aliasHints: [],
     fallbackHistoricalCount: 0,
     nextCursor: null,
     hasMore: false,
@@ -5366,10 +5395,10 @@ function clearScopedSearchCache(s) {
   s.items = [];
   s.highlights = {};
   if ("scopeSummary" in s) s.scopeSummary = null;
-  if ("evidenceState" in s) s.evidenceState = null;
-  if ("strongCount" in s) s.strongCount = 0;
-  if ("weakCount" in s) s.weakCount = 0;
+  if ("matchedTerms" in s) s.matchedTerms = [];
+  if ("matchedTermsOmittedCount" in s) s.matchedTermsOmittedCount = 0;
   if ("absentTerms" in s) s.absentTerms = [];
+  if ("aliasHints" in s) s.aliasHints = [];
   if ("fallbackHistoricalCount" in s) s.fallbackHistoricalCount = 0;
   if ("pathAliasMatch" in s) s.pathAliasMatch = null;
   if ("total" in s) s.total = null;
@@ -5605,10 +5634,10 @@ function resetSearchChannel(s, notifyFn, opts = {}) {
   s.items = [];
   s.highlights = {};
   s.scopeSummary = null;
-  s.evidenceState = null;
-  s.strongCount = 0;
-  s.weakCount = 0;
+  s.matchedTerms = [];
+  s.matchedTermsOmittedCount = 0;
   s.absentTerms = [];
+  s.aliasHints = [];
   s.fallbackHistoricalCount = 0;
   s.nextCursor = null;
   s.hasMore = false;
@@ -5702,10 +5731,10 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
         ? { ...searchRes.highlights }
         : {};
       s.scopeSummary = searchRes?.scopeSummary || null;
-      s.evidenceState = typeof searchRes?.evidenceState === "string" ? searchRes.evidenceState : null;
-      s.strongCount = typeof searchRes?.strongCount === "number" ? searchRes.strongCount : 0;
-      s.weakCount = typeof searchRes?.weakCount === "number" ? searchRes.weakCount : 0;
+      s.matchedTerms = Array.isArray(searchRes?.matchedTerms) ? searchRes.matchedTerms.filter(Boolean) : [];
+      s.matchedTermsOmittedCount = typeof searchRes?.matchedTermsOmittedCount === "number" ? searchRes.matchedTermsOmittedCount : 0;
       s.absentTerms = Array.isArray(searchRes?.absentTerms) ? searchRes.absentTerms.filter(Boolean) : [];
+      s.aliasHints = Array.isArray(searchRes?.aliasHints) ? searchRes.aliasHints.filter(Boolean) : [];
       s.fallbackHistoricalCount = typeof searchRes?.fallbackHistoricalCount === "number" ? searchRes.fallbackHistoricalCount : 0;
       s.nextCursor = searchRes?.nextCursor || null;
       s.hasMore = Boolean(s.nextCursor);
@@ -5725,10 +5754,10 @@ function scheduleSearchChannel(s, notifyFn, opts = {}) {
         s.items = [];
         s.highlights = {};
         s.scopeSummary = null;
-        s.evidenceState = null;
-        s.strongCount = 0;
-        s.weakCount = 0;
+        s.matchedTerms = [];
+        s.matchedTermsOmittedCount = 0;
         s.absentTerms = [];
+        s.aliasHints = [];
         s.fallbackHistoricalCount = 0;
         s.nextCursor = null;
         s.hasMore = false;
@@ -5885,10 +5914,10 @@ function promoteSearchToCanvas() {
     state.canvasSearch.items = Array.isArray(state.search.items) ? state.search.items.slice() : [];
     state.canvasSearch.highlights = state.search.highlights ? { ...state.search.highlights } : {};
     state.canvasSearch.scopeSummary = state.search.scopeSummary || null;
-    state.canvasSearch.evidenceState = state.search.evidenceState || null;
-    state.canvasSearch.strongCount = state.search.strongCount || 0;
-    state.canvasSearch.weakCount = state.search.weakCount || 0;
+    state.canvasSearch.matchedTerms = Array.isArray(state.search.matchedTerms) ? state.search.matchedTerms.slice() : [];
+    state.canvasSearch.matchedTermsOmittedCount = state.search.matchedTermsOmittedCount || 0;
     state.canvasSearch.absentTerms = Array.isArray(state.search.absentTerms) ? state.search.absentTerms.slice() : [];
+    state.canvasSearch.aliasHints = Array.isArray(state.search.aliasHints) ? state.search.aliasHints.slice() : [];
     state.canvasSearch.fallbackHistoricalCount = state.search.fallbackHistoricalCount || 0;
     state.canvasSearch.nextCursor = state.search.nextCursor || null;
     state.canvasSearch.hasMore = Boolean(state.search.hasMore);
@@ -5902,10 +5931,10 @@ function promoteSearchToCanvas() {
     state.canvasSearch.items = [];
     state.canvasSearch.highlights = {};
     state.canvasSearch.scopeSummary = null;
-    state.canvasSearch.evidenceState = null;
-    state.canvasSearch.strongCount = 0;
-    state.canvasSearch.weakCount = 0;
+    state.canvasSearch.matchedTerms = [];
+    state.canvasSearch.matchedTermsOmittedCount = 0;
     state.canvasSearch.absentTerms = [];
+    state.canvasSearch.aliasHints = [];
     state.canvasSearch.fallbackHistoricalCount = 0;
     state.canvasSearch.nextCursor = null;
     state.canvasSearch.hasMore = false;
@@ -6237,6 +6266,11 @@ function resetRealmSearch(opts = {}) {
   abortInFlightRealmSearch();
   state.realmSearch.items = [];
   state.realmSearch.highlights = {};
+  state.realmSearch.matchedTerms = [];
+  state.realmSearch.matchedTermsOmittedCount = 0;
+  state.realmSearch.absentTerms = [];
+  state.realmSearch.aliasHints = [];
+  state.realmSearch.fallbackHistoricalCount = 0;
   state.realmSearch.nextCursor = null;
   state.realmSearch.hasMore = false;
   state.realmSearch.status = "idle";
@@ -6316,10 +6350,10 @@ function scheduleRealmSearch(opts = {}) {
       state.realmSearch.highlights = res?.highlights && typeof res.highlights === "object"
         ? { ...res.highlights }
         : {};
-      state.realmSearch.evidenceState = typeof res?.evidenceState === "string" ? res.evidenceState : null;
-      state.realmSearch.strongCount = typeof res?.strongCount === "number" ? res.strongCount : 0;
-      state.realmSearch.weakCount = typeof res?.weakCount === "number" ? res.weakCount : 0;
+      state.realmSearch.matchedTerms = Array.isArray(res?.matchedTerms) ? res.matchedTerms.filter(Boolean) : [];
+      state.realmSearch.matchedTermsOmittedCount = typeof res?.matchedTermsOmittedCount === "number" ? res.matchedTermsOmittedCount : 0;
       state.realmSearch.absentTerms = Array.isArray(res?.absentTerms) ? res.absentTerms.filter(Boolean) : [];
+      state.realmSearch.aliasHints = Array.isArray(res?.aliasHints) ? res.aliasHints.filter(Boolean) : [];
       state.realmSearch.fallbackHistoricalCount = typeof res?.fallbackHistoricalCount === "number" ? res.fallbackHistoricalCount : 0;
       state.realmSearch.nextCursor = res?.nextCursor || null;
       state.realmSearch.hasMore = Boolean(state.realmSearch.nextCursor);
@@ -6343,6 +6377,11 @@ function scheduleRealmSearch(opts = {}) {
       ) {
         state.realmSearch.items = [];
         state.realmSearch.highlights = {};
+        state.realmSearch.matchedTerms = [];
+        state.realmSearch.matchedTermsOmittedCount = 0;
+        state.realmSearch.absentTerms = [];
+        state.realmSearch.aliasHints = [];
+        state.realmSearch.fallbackHistoricalCount = 0;
         state.realmSearch.nextCursor = null;
         state.realmSearch.hasMore = false;
         state.realmSearch.executedSignature = "";
@@ -6500,6 +6539,11 @@ function resetObjectStreamSearch(opts = {}) {
   }
   state.objectStreamSearch.items = [];
   state.objectStreamSearch.highlights = {};
+  state.objectStreamSearch.matchedTerms = [];
+  state.objectStreamSearch.matchedTermsOmittedCount = 0;
+  state.objectStreamSearch.absentTerms = [];
+  state.objectStreamSearch.aliasHints = [];
+  state.objectStreamSearch.fallbackHistoricalCount = 0;
   state.objectStreamSearch.nextCursor = null;
   state.objectStreamSearch.hasMore = false;
   state.objectStreamSearch.status = "idle";
@@ -6580,10 +6624,10 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
       state.objectStreamSearch.highlights = res?.highlights && typeof res.highlights === "object"
         ? { ...res.highlights }
         : {};
-      state.objectStreamSearch.evidenceState = typeof res?.evidenceState === "string" ? res.evidenceState : null;
-      state.objectStreamSearch.strongCount = typeof res?.strongCount === "number" ? res.strongCount : 0;
-      state.objectStreamSearch.weakCount = typeof res?.weakCount === "number" ? res.weakCount : 0;
+      state.objectStreamSearch.matchedTerms = Array.isArray(res?.matchedTerms) ? res.matchedTerms.filter(Boolean) : [];
+      state.objectStreamSearch.matchedTermsOmittedCount = typeof res?.matchedTermsOmittedCount === "number" ? res.matchedTermsOmittedCount : 0;
       state.objectStreamSearch.absentTerms = Array.isArray(res?.absentTerms) ? res.absentTerms.filter(Boolean) : [];
+      state.objectStreamSearch.aliasHints = Array.isArray(res?.aliasHints) ? res.aliasHints.filter(Boolean) : [];
       state.objectStreamSearch.fallbackHistoricalCount = typeof res?.fallbackHistoricalCount === "number" ? res.fallbackHistoricalCount : 0;
       state.objectStreamSearch.nextCursor = res?.nextCursor || null;
       state.objectStreamSearch.hasMore = Boolean(state.objectStreamSearch.nextCursor);
@@ -6607,6 +6651,11 @@ function scheduleObjectStreamSearch(objRef, opts = {}) {
       ) {
         state.objectStreamSearch.items = [];
         state.objectStreamSearch.highlights = {};
+        state.objectStreamSearch.matchedTerms = [];
+        state.objectStreamSearch.matchedTermsOmittedCount = 0;
+        state.objectStreamSearch.absentTerms = [];
+        state.objectStreamSearch.aliasHints = [];
+        state.objectStreamSearch.fallbackHistoricalCount = 0;
         state.objectStreamSearch.nextCursor = null;
         state.objectStreamSearch.hasMore = false;
         state.objectStreamSearch.executedSignature = "";
@@ -11278,10 +11327,10 @@ function closeReaderToList(opts = {}) {
     state.canvasSearch.items = [];
     state.canvasSearch.highlights = {};
     state.canvasSearch.scopeSummary = null;
-    state.canvasSearch.evidenceState = null;
-    state.canvasSearch.strongCount = 0;
-    state.canvasSearch.weakCount = 0;
+    state.canvasSearch.matchedTerms = [];
+    state.canvasSearch.matchedTermsOmittedCount = 0;
     state.canvasSearch.absentTerms = [];
+    state.canvasSearch.aliasHints = [];
     state.canvasSearch.fallbackHistoricalCount = 0;
     state.canvasSearch.nextCursor = null;
     state.canvasSearch.hasMore = false;
@@ -11338,6 +11387,11 @@ function closeReaderToList(opts = {}) {
         abortInFlightObjectStreamSearch();
         state.objectStreamSearch.items = [];
         state.objectStreamSearch.highlights = {};
+        state.objectStreamSearch.matchedTerms = [];
+        state.objectStreamSearch.matchedTermsOmittedCount = 0;
+        state.objectStreamSearch.absentTerms = [];
+        state.objectStreamSearch.aliasHints = [];
+        state.objectStreamSearch.fallbackHistoricalCount = 0;
         state.objectStreamSearch.nextCursor = null;
         state.objectStreamSearch.hasMore = false;
         state.objectStreamSearch.executedSignature = "";
@@ -13893,13 +13947,6 @@ function buildStudioEntryRow(item, opts = {}) {
     statusPill.className = "studio-entry-status status-" + sm.key;
     statusPill.textContent = sm.label;
     headLine.appendChild(statusPill);
-  }
-  if (item.strength === "weak") {
-    const weakPill = document.createElement("span");
-    weakPill.className = "search-lead-tag is-weak";
-    weakPill.dataset.ui = "search-lead-tag";
-    weakPill.textContent = "[" + st("searchBadgeWeak") + "]";
-    headLine.appendChild(weakPill);
   }
   mainCol.appendChild(headLine);
 
@@ -22075,8 +22122,10 @@ function buildCanvasSearchView() {
         items,
         highlights: cs.highlights,
         scopeSummary: cs.scopeSummary,
-        evidenceState: cs.evidenceState || null,
+        matchedTerms: Array.isArray(cs.matchedTerms) ? cs.matchedTerms : [],
+        matchedTermsOmittedCount: cs.matchedTermsOmittedCount || 0,
         absentTerms: Array.isArray(cs.absentTerms) ? cs.absentTerms : [],
+        aliasHints: Array.isArray(cs.aliasHints) ? cs.aliasHints : [],
         fallbackHistoricalCount: cs.fallbackHistoricalCount || 0,
       };
       const didRender = renderSearchEntryResults(
@@ -25286,12 +25335,16 @@ function openSearchModal(opts = {}) {
     state.search.items = isSearchServerStale(cs) ? [] : (Array.isArray(cs.items) ? cs.items.slice() : []);
     state.search.highlights = isSearchServerStale(cs) ? {} : (cs.highlights ? { ...cs.highlights } : {});
     state.search.scopeSummary = isSearchServerStale(cs) ? null : (cs.scopeSummary || null);
-    state.search.evidenceState = isSearchServerStale(cs) ? null : (cs.evidenceState || null);
-    state.search.strongCount = isSearchServerStale(cs) ? 0 : (cs.strongCount || 0);
-    state.search.weakCount = isSearchServerStale(cs) ? 0 : (cs.weakCount || 0);
+    state.search.matchedTerms = isSearchServerStale(cs)
+      ? []
+      : (Array.isArray(cs.matchedTerms) ? cs.matchedTerms.slice() : []);
+    state.search.matchedTermsOmittedCount = isSearchServerStale(cs) ? 0 : (cs.matchedTermsOmittedCount || 0);
     state.search.absentTerms = isSearchServerStale(cs)
       ? []
       : (Array.isArray(cs.absentTerms) ? cs.absentTerms.slice() : []);
+    state.search.aliasHints = isSearchServerStale(cs)
+      ? []
+      : (Array.isArray(cs.aliasHints) ? cs.aliasHints.slice() : []);
     state.search.fallbackHistoricalCount = isSearchServerStale(cs) ? 0 : (cs.fallbackHistoricalCount || 0);
     state.search.nextCursor = isSearchServerStale(cs) ? null : (cs.nextCursor || null);
     state.search.hasMore = isSearchServerStale(cs) ? false : Boolean(cs.hasMore);
@@ -25317,10 +25370,10 @@ function openSearchModal(opts = {}) {
     state.search.items = [];
     state.search.highlights = {};
     state.search.scopeSummary = null;
-    state.search.evidenceState = null;
-    state.search.strongCount = 0;
-    state.search.weakCount = 0;
+    state.search.matchedTerms = [];
+    state.search.matchedTermsOmittedCount = 0;
     state.search.absentTerms = [];
+    state.search.aliasHints = [];
     state.search.fallbackHistoricalCount = 0;
     state.search.nextCursor = null;
     state.search.hasMore = false;
@@ -27291,8 +27344,10 @@ function renderModal() {
           items,
           highlights: state.search.highlights,
           scopeSummary: state.search.scopeSummary,
-          evidenceState: state.search.evidenceState || null,
+          matchedTerms: Array.isArray(state.search.matchedTerms) ? state.search.matchedTerms : [],
+          matchedTermsOmittedCount: state.search.matchedTermsOmittedCount || 0,
           absentTerms: Array.isArray(state.search.absentTerms) ? state.search.absentTerms : [],
+          aliasHints: Array.isArray(state.search.aliasHints) ? state.search.aliasHints : [],
           fallbackHistoricalCount: state.search.fallbackHistoricalCount || 0,
         };
         const openPaletteEntry = (entryId, item = null) => {

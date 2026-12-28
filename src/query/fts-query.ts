@@ -1,4 +1,7 @@
-import { isValidCalendarDate } from "../format/inactive-badges.js";
+import {
+  findValidAliasSpansInText,
+  isValidCalendarDate,
+} from "../format/inactive-badges.js";
 import type { DateWindowSpec } from "../ports.js";
 
 const CJK_CHAR_RE =
@@ -210,7 +213,7 @@ const CJK_BIGRAM_STOPWORDS = new Set([
 ]);
 
 const SEGMENT_RE =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|(?<![A-Za-z0-9:/-])\/[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*|[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*/gu;
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|(?<![A-Za-z0-9:/-])\/[A-Za-z0-9_]+(?:[-/:.][A-Za-z0-9_]+)*|[A-Za-z0-9_]+(?:(?::\/\/|[-/:.])[A-Za-z0-9_]+)*/gu;
 
 export const CJK_COVERAGE_THRESHOLD = 0.75;
 /** Max total inserted CJK characters allowed between ordered >=2-char blocks in an intact CJK run (v0.9.2). */
@@ -221,6 +224,17 @@ export interface ConceptTextEvaluation {
   ratio: number;
   /** Unified coverage verdict (bigram ratio >= threshold OR bounded ordered CJK compound alignment) */
   covered: boolean;
+}
+
+export interface SearchAliasExpansionInput {
+  /** Exact matched alias text (segmented out before CJK/Latin concept building). */
+  matchedAlias: string;
+  /** Alternative surface forms (canonical name, normalized name, other explicit non-path aliases). */
+  alternatives: string[];
+  /** Optional resolved visible object ID for bounded object-linked candidate recall. */
+  objectId?: string;
+  /** Optional canonical object ref (`<kind>:<name>`). */
+  objectRef?: string;
 }
 
 export interface SearchConcept {
@@ -238,6 +252,12 @@ export interface SearchConcept {
   ftsGroupExpr: string;
   isCjk: boolean;
   isIdentifier: boolean;
+  /** Present on alias-bridged concepts: resolved visible object ID. */
+  aliasObjectId?: string;
+  /** Present on alias-bridged concepts: resolved canonical object ref. */
+  aliasObjectRef?: string;
+  /** Present on alias-bridged concepts: expanded lexical surface variants. */
+  aliasVariants?: string[];
   /** Continuous coverage score in [0, 1]; optional pre-lowercased text and per-term IDF*coh weights */
   scoreText(
     text: string,
@@ -980,6 +1000,139 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   const ftsGroupExpr =
     ftsTokens.length === 1 ? ftsTokens[0]! : `(${ftsTokens.join(" OR ")})`;
 
+  // For long CJK concepts (>64 unique terms), index 2-code-unit bigrams (packed 32-bit UTF-16)
+  // and 1-code-unit leftovers in O(docLen) with zero substring allocations, checking only rare
+  // non-BMP surrogate-pair bigrams (e.g. `𠮷`) via `includes` so a single surrogate char or
+  // 1-char leftover NEVER drops the entire query off the fast path.
+  let termIdxByPair: Map<number, number> | null = null;
+  let termIdxBySingle: Map<number, number> | null = null;
+  let extraTermIndices: number[] = [];
+  let seenEpoch: Int32Array | null = null;
+  let curEpoch = 0;
+  let cachedWeightsRef: ReadonlyMap<string, number> | null = null;
+  let cachedWeightsSize = -1;
+  let cachedWeightsArr: Float64Array | null = null;
+  let cachedTotalWeight = 0;
+  if (lowerTerms.length > 64) {
+    const pairMap = new Map<number, number>();
+    const singleMap = new Map<number, number>();
+    const extras: number[] = [];
+    for (let i = 0; i < lowerTerms.length; i += 1) {
+      const t = lowerTerms[i]!;
+      if (t.length === 2) {
+        const key = (t.charCodeAt(0) << 16) | t.charCodeAt(1);
+        if (!pairMap.has(key)) {
+          pairMap.set(key, i);
+        } else {
+          extras.push(i);
+        }
+      } else if (t.length === 1) {
+        const key = t.charCodeAt(0);
+        if (!singleMap.has(key)) {
+          singleMap.set(key, i);
+        } else {
+          extras.push(i);
+        }
+      } else {
+        extras.push(i);
+      }
+    }
+    if (pairMap.size > 0 || singleMap.size > 0) {
+      termIdxByPair = pairMap.size > 0 ? pairMap : null;
+      termIdxBySingle = singleMap.size > 0 ? singleMap : null;
+      extraTermIndices = extras;
+      seenEpoch = new Int32Array(lowerTerms.length);
+    }
+  }
+
+  const evaluateBigramMatchesFast = (
+    lowerText: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): {
+    matchedCount: number;
+    matchedWeight: number;
+    totalWeight: number;
+  } | null => {
+    if ((!termIdxByPair && !termIdxBySingle) || !seenEpoch) return null;
+    const useWeights = Boolean(termWeights && termWeights.size > 0);
+    let weightsArr: Float64Array | null = null;
+    let totalWeight = lowerTerms.length;
+    if (useWeights && termWeights) {
+      if (
+        cachedWeightsRef !== termWeights ||
+        cachedWeightsSize !== termWeights.size ||
+        !cachedWeightsArr
+      ) {
+        const arr = new Float64Array(lowerTerms.length);
+        let tw = 0;
+        for (let i = 0; i < lowerTerms.length; i += 1) {
+          const w =
+            termWeights.get(terms[i]!) ?? termWeights.get(lowerTerms[i]!) ?? 1;
+          arr[i] = w;
+          tw += w;
+        }
+        cachedWeightsRef = termWeights;
+        cachedWeightsSize = termWeights.size;
+        cachedWeightsArr = arr;
+        cachedTotalWeight = tw;
+      }
+      weightsArr = cachedWeightsArr;
+      totalWeight = cachedTotalWeight;
+    }
+
+    curEpoch += 1;
+    if (curEpoch >= 0x7fffffff) {
+      seenEpoch.fill(0);
+      curEpoch = 1;
+    }
+    const epoch = curEpoch;
+    let matchedCount = 0;
+    let matchedWeight = 0;
+    const len = lowerText.length;
+    if (termIdxByPair && !termIdxBySingle) {
+      for (let p = 0; p < len - 1; p += 1) {
+        const key =
+          (lowerText.charCodeAt(p) << 16) | lowerText.charCodeAt(p + 1);
+        const idx = termIdxByPair.get(key);
+        if (idx !== undefined && seenEpoch[idx] !== epoch) {
+          seenEpoch[idx] = epoch;
+          matchedCount += 1;
+          matchedWeight += weightsArr ? weightsArr[idx]! : 1;
+        }
+      }
+    } else {
+      for (let p = 0; p < len; p += 1) {
+        const c0 = lowerText.charCodeAt(p);
+        if (termIdxByPair && p < len - 1) {
+          const key = (c0 << 16) | lowerText.charCodeAt(p + 1);
+          const idx = termIdxByPair.get(key);
+          if (idx !== undefined && seenEpoch[idx] !== epoch) {
+            seenEpoch[idx] = epoch;
+            matchedCount += 1;
+            matchedWeight += weightsArr ? weightsArr[idx]! : 1;
+          }
+        }
+        if (termIdxBySingle) {
+          const sIdx = termIdxBySingle.get(c0);
+          if (sIdx !== undefined && seenEpoch[sIdx] !== epoch) {
+            seenEpoch[sIdx] = epoch;
+            matchedCount += 1;
+            matchedWeight += weightsArr ? weightsArr[sIdx]! : 1;
+          }
+        }
+      }
+    }
+    for (let ei = 0; ei < extraTermIndices.length; ei += 1) {
+      const idx = extraTermIndices[ei]!;
+      if (seenEpoch[idx] !== epoch && lowerText.includes(lowerTerms[idx]!)) {
+        seenEpoch[idx] = epoch;
+        matchedCount += 1;
+        matchedWeight += weightsArr ? weightsArr[idx]! : 1;
+      }
+    }
+    return { matchedCount, matchedWeight, totalWeight };
+  };
+
   const scoreText = (
     text: string,
     preLower?: string,
@@ -991,6 +1144,10 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     }
     if (lowerTerms.length === 1) {
       return lowerText.includes(lowerTerms[0]!) ? 1.0 : 0.0;
+    }
+    const fast = evaluateBigramMatchesFast(lowerText, termWeights);
+    if (fast) {
+      return fast.totalWeight > 0 ? fast.matchedWeight / fast.totalWeight : 0.0;
     }
     if (termWeights && termWeights.size > 0) {
       let matchedWeight = 0;
@@ -1031,15 +1188,22 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     let matchedWeight = 0;
     let totalWeight = 0;
     const useWeights = Boolean(termWeights && termWeights.size > 0);
-    for (let i = 0; i < lowerTerms.length; i += 1) {
-      const bg = lowerTerms[i]!;
-      const w = useWeights
-        ? (termWeights!.get(terms[i]!) ?? termWeights!.get(bg) ?? 1)
-        : 1;
-      totalWeight += w;
-      if (lowerText.includes(bg)) {
-        matchedCount += 1;
-        matchedWeight += w;
+    const fast = evaluateBigramMatchesFast(lowerText, termWeights);
+    if (fast) {
+      matchedCount = fast.matchedCount;
+      matchedWeight = fast.matchedWeight;
+      totalWeight = fast.totalWeight;
+    } else {
+      for (let i = 0; i < lowerTerms.length; i += 1) {
+        const bg = lowerTerms[i]!;
+        const w = useWeights
+          ? (termWeights!.get(terms[i]!) ?? termWeights!.get(bg) ?? 1)
+          : 1;
+        totalWeight += w;
+        if (lowerText.includes(bg)) {
+          matchedCount += 1;
+          matchedWeight += w;
+        }
       }
     }
     const structuralRatio = matchedCount / lowerTerms.length;
@@ -1141,10 +1305,11 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
         .join("");
       looseIdentRe = new RegExp(identPattern, "i");
       // Share delimiter classification with query normalization (`parseSearchQuery`):
-      // - Left boundary blocks `[A-Za-z0-9:/\uFF0F-]` (so both `prefix／api/v1` and leading root `目录：／baz／qux` stay distinct from relative `api/v1` / `baz/qux`, while `/baz/qux` still matches `目录：／baz／qux`).
+      // - Left boundary allows URL scheme separator `://` (so `docs.example.com/path` matches inside `https://docs.example.com/path`)
+      //   and otherwise blocks `[A-Za-z0-9:/\uFF0F-]` (so both `prefix/api/v1`, `prefix／api/v1`, and leading root `目录：／baz／qux` stay distinct from relative `api/v1` / `baz/qux`, while `/baz/qux` still matches `目录：／baz／qux`).
       // - Right boundary blocks `[A-Za-z0-9:/-]` and only treats trailing fullwidth `／` as a path continuation when followed by `[A-Za-z0-9_]` (so `api/v1／health` stays isolated while `发布说明：api/v1／上线记录` matches & highlights).
       boundaryRe = new RegExp(
-        `(?<![${SLASH_IDENTIFIER_LEFT_BOUNDARY_CLASS}])${identPattern}(?![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])(?!\\uFF0F[A-Za-z0-9_])`,
+        `(?:(?<=://)|(?<![${SLASH_IDENTIFIER_LEFT_BOUNDARY_CLASS}]))${identPattern}(?![${IDENTIFIER_STRICT_BOUNDARY_CLASS}])(?!\\uFF0F[A-Za-z0-9_])`,
         "i",
       );
     } else if (hasColon) {
@@ -1219,13 +1384,227 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
   };
 }
 
+const MAX_ALIAS_EXPANSION_VARIANTS = 12;
+
+function segmentAliasExpansionsFromQuery(
+  query: string,
+  expansions: readonly SearchAliasExpansionInput[],
+): {
+  strippedQuery: string;
+  matched: Array<{ index: number; expansion: SearchAliasExpansionInput }>;
+} {
+  interface SpanHit {
+    start: number;
+    end: number;
+    expansion: SearchAliasExpansionInput;
+    key: string;
+  }
+  const allHits: SpanHit[] = [];
+  for (const exp of expansions) {
+    const aliasText = normalizePreservingFullwidthDelimiters(
+      exp.matchedAlias.trim(),
+    );
+    if (!aliasText) continue;
+    const spans = findValidAliasSpansInText(query, aliasText);
+    for (const span of spans) {
+      if (span.end > span.start) {
+        allHits.push({
+          start: span.start,
+          end: span.end,
+          expansion: exp,
+          key: aliasText.toLowerCase(),
+        });
+      }
+    }
+  }
+  if (allHits.length === 0) {
+    return { strippedQuery: query, matched: [] };
+  }
+
+  // Prefer longest match first on overlapping spans, then earliest offset.
+  allHits.sort(
+    (a, b) =>
+      b.end - b.start - (a.end - a.start) ||
+      a.start - b.start ||
+      a.key.localeCompare(b.key),
+  );
+  const chosen: SpanHit[] = [];
+  for (const hit of allHits) {
+    const overlaps = chosen.some(
+      (c) => hit.start < c.end && hit.end > c.start,
+    );
+    if (!overlaps) {
+      chosen.push(hit);
+    }
+  }
+  chosen.sort((a, b) => a.start - b.start);
+
+  // Replace matched spans with spaces so residual CJK/Latin runs stay cleanly separated.
+  const parts: string[] = [];
+  let cursor = 0;
+  const matched: Array<{ index: number; expansion: SearchAliasExpansionInput }> =
+    [];
+  const seenKey = new Set<string>();
+  for (const hit of chosen) {
+    parts.push(query.slice(cursor, hit.start));
+    parts.push(" ");
+    cursor = hit.end;
+    const dedupKey = hit.expansion.objectId ?? hit.key;
+    if (!seenKey.has(dedupKey)) {
+      seenKey.add(dedupKey);
+      matched.push({ index: hit.start, expansion: hit.expansion });
+    }
+  }
+  parts.push(query.slice(cursor));
+
+  return {
+    strippedQuery: parts.join(""),
+    matched,
+  };
+}
+
+function makeAliasConcept(exp: SearchAliasExpansionInput): SearchConcept | null {
+  const raw = exp.matchedAlias.trim();
+  if (!raw) return null;
+
+  const variants: string[] = [];
+  const seenVar = new Set<string>();
+  for (const candidate of [raw, ...exp.alternatives]) {
+    const cleaned = candidate.trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seenVar.has(key)) continue;
+    seenVar.add(key);
+    variants.push(cleaned);
+    if (variants.length >= MAX_ALIAS_EXPANSION_VARIANTS) break;
+  }
+  if (variants.length === 0) return null;
+
+  const variantEvaluators: Array<{
+    subConcepts: SearchConcept[];
+  }> = [];
+  const ftsClauses: string[] = [];
+  const seenFts = new Set<string>();
+  const allTerms: string[] = [];
+  const seenTerms = new Set<string>();
+  const allPrefilterTerms: string[] = [];
+  const seenPrefilter = new Set<string>();
+
+  const pushTerm = (t: string): void => {
+    const trimmed = t.trim();
+    if (!trimmed) return;
+    const k = trimmed.toLowerCase();
+    if (seenTerms.has(k)) return;
+    seenTerms.add(k);
+    allTerms.push(trimmed);
+  };
+  const pushPrefilter = (t: string): void => {
+    const trimmed = t.trim();
+    if (!trimmed) return;
+    const k = trimmed.toLowerCase();
+    if (seenPrefilter.has(k)) return;
+    seenPrefilter.add(k);
+    allPrefilterTerms.push(trimmed);
+  };
+
+  for (const v of variants) {
+    const parsed = parseSearchQuery(v);
+    if (parsed.concepts.length === 0 || !parsed.ftsAndExpression) continue;
+    variantEvaluators.push({ subConcepts: parsed.concepts });
+    const clause =
+      parsed.concepts.length > 1
+        ? `(${parsed.ftsAndExpression})`
+        : parsed.ftsAndExpression;
+    if (!seenFts.has(clause)) {
+      seenFts.add(clause);
+      ftsClauses.push(clause);
+    }
+    pushTerm(v);
+    for (const sc of parsed.concepts) {
+      pushTerm(sc.raw);
+      for (const st of sc.terms) pushTerm(st);
+      for (const pt of sc.prefilterTerms ?? sc.terms) pushPrefilter(pt);
+    }
+  }
+
+  if (variantEvaluators.length === 0 || ftsClauses.length === 0) {
+    return null;
+  }
+
+  const ftsGroupExpr =
+    ftsClauses.length === 1 ? ftsClauses[0]! : `(${ftsClauses.join(" OR ")})`;
+
+  const evaluateText = (
+    text: string,
+    preLower?: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): ConceptTextEvaluation => {
+    const lowerText = preLower ?? text.toLowerCase();
+    let bestRatio = 0;
+    for (const ve of variantEvaluators) {
+      if (ve.subConcepts.length === 1) {
+        const ev = ve.subConcepts[0]!.evaluateText(text, lowerText, termWeights);
+        if (ev.covered) {
+          return { ratio: 1.0, covered: true };
+        }
+        if (ev.ratio > bestRatio) {
+          bestRatio = ev.ratio;
+        }
+      } else {
+        let allCovered = true;
+        for (const sc of ve.subConcepts) {
+          if (!sc.evaluateText(text, lowerText, termWeights).covered) {
+            allCovered = false;
+            break;
+          }
+        }
+        if (allCovered) {
+          return { ratio: 1.0, covered: true };
+        }
+      }
+    }
+    return { ratio: bestRatio, covered: false };
+  };
+
+  const scoreText = (
+    text: string,
+    preLower?: string,
+    termWeights?: ReadonlyMap<string, number>,
+  ): number => evaluateText(text, preLower, termWeights).ratio;
+
+  return {
+    raw,
+    ftsPhrase: raw,
+    terms: allTerms,
+    ...(allPrefilterTerms.length > 0
+      ? { prefilterTerms: allPrefilterTerms }
+      : {}),
+    ftsGroupExpr,
+    isCjk: false,
+    isIdentifier: false,
+    ...(exp.objectId ? { aliasObjectId: exp.objectId } : {}),
+    ...(exp.objectRef ? { aliasObjectRef: exp.objectRef } : {}),
+    aliasVariants: variants,
+    scoreText,
+    evaluateText,
+    matchText: (
+      text: string,
+      preLower?: string,
+      termWeights?: ReadonlyMap<string, number>,
+    ) => evaluateText(text, preLower, termWeights).covered,
+  };
+}
+
 /**
  * Parses a mixed CJK + English + identifier query into concrete search concepts and staged FTS5 expressions.
  * Kept pure (zero Node/SQLite imports) so it works identically in Node 22 and future Cloudflare Workers / DO runtimes.
  */
 export function parseSearchQuery(
   rawQuery: string,
-  options?: { extractDates?: boolean },
+  options?: {
+    extractDates?: boolean;
+    aliasExpansions?: readonly SearchAliasExpansionInput[];
+  },
 ): ParsedSearchQuery {
   // Resolve fullwidth slash/colon provenance on the query side BEFORE segmentation:
   // 1. Interior `\uFF0F` (`foo／bar`, `org／name`) and leading root `\uFF0F` of a multi-segment path
@@ -1253,8 +1632,31 @@ export function parseSearchQuery(
     dateConcepts = extracted.dateConcepts;
   }
 
-  const rawSegments = queryForSegments.match(SEGMENT_RE) ?? [];
-  if (rawSegments.length === 0) {
+  // Segment out uniquely matched visible object aliases BEFORE CJK whole-phrase concept building
+  // so `"老胡昨天说了啥"` splits cleanly into `"老胡"` (alias concept) + `"昨天说了啥"` (residual).
+  const aliasPositioned: Array<{ index: number; concept: SearchConcept }> = [];
+  if (options?.aliasExpansions && options.aliasExpansions.length > 0) {
+    const seg = segmentAliasExpansionsFromQuery(
+      queryForSegments,
+      options.aliasExpansions,
+    );
+    queryForSegments = seg.strippedQuery;
+    for (const m of seg.matched) {
+      const aliasConcept = makeAliasConcept(m.expansion);
+      if (aliasConcept) {
+        aliasPositioned.push({ index: m.index, concept: aliasConcept });
+      }
+    }
+  }
+
+  const rawSegmentsWithPos: Array<{ index: number; seg: string }> = [];
+  const segRe = new RegExp(SEGMENT_RE.source, SEGMENT_RE.flags);
+  let segMatch: RegExpExecArray | null;
+  while ((segMatch = segRe.exec(queryForSegments)) !== null) {
+    rawSegmentsWithPos.push({ index: segMatch.index, seg: segMatch[0]! });
+  }
+
+  if (rawSegmentsWithPos.length === 0 && aliasPositioned.length === 0) {
     return {
       concepts: [],
       ftsAndExpression: null,
@@ -1265,18 +1667,18 @@ export function parseSearchQuery(
     };
   }
 
-  const concreteRaw: string[] = [];
-  const fallbackRaw: string[] = [];
+  const concreteRaw: Array<{ index: number; seg: string }> = [];
+  const fallbackRaw: Array<{ index: number; seg: string }> = [];
 
-  for (const seg of rawSegments) {
-    fallbackRaw.push(seg);
-    if (CJK_CHAR_RE.test(seg)) {
-      if (extractCjkNonFillerTerms(seg).length > 0) {
-        concreteRaw.push(seg);
+  for (const item of rawSegmentsWithPos) {
+    fallbackRaw.push(item);
+    if (CJK_CHAR_RE.test(item.seg)) {
+      if (extractCjkNonFillerTerms(item.seg).length > 0) {
+        concreteRaw.push(item);
       }
     } else {
-      if (!EN_STOPWORDS.has(seg.toLowerCase())) {
-        concreteRaw.push(seg);
+      if (!EN_STOPWORDS.has(item.seg.toLowerCase())) {
+        concreteRaw.push(item);
       }
     }
   }
@@ -1284,12 +1686,16 @@ export function parseSearchQuery(
   const chosen =
     concreteRaw.length > 0
       ? concreteRaw
-      : dateConcepts.length > 0
+      : dateConcepts.length > 0 || aliasPositioned.length > 0
         ? []
         : fallbackRaw;
-  const seen = new Set<string>();
-  const concepts: SearchConcept[] = [];
-  for (const raw of chosen) {
+  const seen = new Set<string>(
+    aliasPositioned.map((a) => a.concept.raw.toLowerCase()),
+  );
+  const positionedConcepts: Array<{ index: number; concept: SearchConcept }> = [
+    ...aliasPositioned,
+  ];
+  for (const { index, seg: raw } of chosen) {
     const key = raw.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1297,9 +1703,11 @@ export function parseSearchQuery(
       ? makeCjkConcept(raw)
       : makeNonCjkConcept(raw);
     if (concept) {
-      concepts.push(concept);
+      positionedConcepts.push({ index, concept });
     }
   }
+  positionedConcepts.sort((a, b) => a.index - b.index);
+  const concepts = positionedConcepts.map((p) => p.concept);
 
   if (concepts.length === 0) {
     return {
@@ -1320,7 +1728,12 @@ export function parseSearchQuery(
   const orClauses: string[] = [];
   const seenOr = new Set<string>();
   for (const c of concepts) {
-    if (c.isCjk) {
+    if (c.aliasVariants && c.aliasVariants.length > 0) {
+      if (!seenOr.has(c.ftsGroupExpr)) {
+        seenOr.add(c.ftsGroupExpr);
+        orClauses.push(c.ftsGroupExpr);
+      }
+    } else if (c.isCjk) {
       for (const t of c.terms) {
         const tokenExpr = formatCjkFtsTerm(t);
         if (!seenOr.has(tokenExpr)) {

@@ -1598,23 +1598,24 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
     const ids = multiConcept.items.map((i) => i.id);
     expect(ids).toContain(payGateway.id);
     expect(ids).toContain(tier2Body.id);
-    // v0.10.1: strong results (Tier 3) rank strictly above weak Tier 1 partial leads,
-    // while weak leads remain walkable and clearly marked `strength: "weak"`.
-    expect(multiConcept.evidenceState).toBe("strong");
-    expect(multiConcept.strongCount).toBe(2);
-    expect(multiConcept.weakCount).toBe(1);
+    // v0.10.2: full-coverage results (Tier 3) rank strictly above partial Tier 1 leads,
+    // while partial leads remain walkable and search reports factual matchedTerms (no strong/weak labels).
+    expect("evidenceState" in multiConcept).toBe(false);
+    expect("strongCount" in multiConcept).toBe(false);
+    expect("weakCount" in multiConcept).toBe(false);
+    expect(multiConcept.matchedTerms).toEqual(
+      expect.arrayContaining([
+        { term: "支付网关", docCount: 3 },
+        { term: "限流", docCount: 2 },
+      ]),
+    );
+    expect(multiConcept.absentTerms).toBeUndefined();
     expect(ids).toContain(tier1Partial.id);
     expect(ids.indexOf(payGateway.id)).toBeLessThan(ids.indexOf(tier2Body.id));
     expect(ids.indexOf(tier2Body.id)).toBeLessThan(ids.indexOf(tier1Partial.id));
-    expect(
-      multiConcept.items.find((i) => i.id === payGateway.id)?.strength,
-    ).toBe("strong");
-    expect(
-      multiConcept.items.find((i) => i.id === tier2Body.id)?.strength,
-    ).toBe("strong");
-    expect(
-      multiConcept.items.find((i) => i.id === tier1Partial.id)?.strength,
-    ).toBe("weak");
+    for (const item of multiConcept.items) {
+      expect("strength" in item).toBe(false);
+    }
 
     // B) JS exact identifier boundary: "agent-worker" MUST NOT match "agent-worker-bridge"
     const exactIdent = await engine.ledger.appendRecord({

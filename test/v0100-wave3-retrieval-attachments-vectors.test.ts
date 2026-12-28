@@ -218,7 +218,11 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
 
     // .md body is searchable and reports matchedIn: "body"
     const mdHit = await surf.search({ query: "MERU_MD_BODY_NEEDLE_771" });
-    expect(mdHit.evidenceState).toBe("strong");
+    expect("evidenceState" in mdHit).toBe(false);
+    expect(mdHit.matchedTerms).toEqual([
+      { term: "MERU_MD_BODY_NEEDLE_771", docCount: 1 },
+    ]);
+    expect(mdHit.absentTerms).toBeUndefined();
     expect(mdHit.items.map((i) => i.id)).toContain(written.record.id);
     const mdHitItem = mdHit.items.find((i) => i.id === written.record.id)!;
     expect(mdHitItem.matchedAttachments).toEqual([
@@ -490,10 +494,13 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
 
     // Default search (NO --include-descendant-seabed): finds activeSubSea, excludes archived, sibling, and ledger-only mount!
     const defaultRes = await alphaSurface.search({ query: "DESC_TOKEN_901" });
-    expect(defaultRes.evidenceState).toBe("strong");
+    expect("evidenceState" in defaultRes).toBe(false);
+    expect(defaultRes.matchedTerms).toEqual([
+      { term: "DESC_TOKEN_901", docCount: 1 },
+    ]);
     expect(defaultRes.items.map((i) => i.id)).toEqual([activeSubSea.id]);
     expect(defaultRes.items[0]!.layer).toBe("material");
-    expect(defaultRes.items[0]!.strength).toBe("strong");
+    expect("strength" in defaultRes.items[0]!).toBe(false);
 
     // --history recovers archived descendant seabed, STILL excluding sibling & ledger-only mount!
     const histRes = await alphaSurface.search({
@@ -610,7 +617,8 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       query: "入侵事件 时间线",
       limit: 10,
     });
-    expect(intrusionBefore.evidenceState).toBe("strong");
+    expect(intrusionBefore.absentTerms).toBeUndefined();
+    expect(intrusionBefore.matchedTerms?.length).toBeGreaterThan(0);
     expect(intrusionBefore.items[0]?.id).toBe(intrusionDoc.id);
 
     const cdnBefore = await engine.sea.search({
@@ -619,7 +627,7 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       query: "streamapp.tv 的 CDN 能不能开海外加速",
       limit: 10,
     });
-    expect(cdnBefore.evidenceState).toBe("strong");
+    expect(cdnBefore.absentTerms).toBeUndefined();
     expect(cdnBefore.items[0]?.id).toBe(cdnDecision.id);
 
     const absentBefore = await engine.sea.search({
@@ -628,8 +636,8 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       query: "月球基地 事件",
       limit: 10,
     });
-    expect(absentBefore.evidenceState).toBe("weak_only");
     expect(absentBefore.absentTerms).toEqual(["月球基地"]);
+    expect(absentBefore.matchedTerms?.map((t) => t.term)).toEqual(["事件"]);
 
     // ZERO-ORACLE SIBLING ISOLATION: add 200 docs in hidden sibling realm containing every query term!
     for (let i = 0; i < 200; i += 1) {
@@ -663,18 +671,18 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       limit: 10,
     });
 
-    // Scores, order, evidenceState, counts, and absentTerms MUST be bit-for-bit identical!
+    // Scores, order, matchedTerms, and absentTerms MUST be bit-for-bit identical!
     expect(
       intrusionAfter.items.map((x) => ({ id: x.id, score: x.score })),
     ).toEqual(intrusionBefore.items.map((x) => ({ id: x.id, score: x.score })));
-    expect(intrusionAfter.evidenceState).toBe(intrusionBefore.evidenceState);
-    expect(intrusionAfter.strongCount).toBe(intrusionBefore.strongCount);
-    expect(intrusionAfter.weakCount).toBe(intrusionBefore.weakCount);
+    expect(intrusionAfter.matchedTerms).toEqual(intrusionBefore.matchedTerms);
+    expect(intrusionAfter.absentTerms).toEqual(intrusionBefore.absentTerms);
 
     expect(cdnAfter.items.map((x) => ({ id: x.id, score: x.score }))).toEqual(
       cdnBefore.items.map((x) => ({ id: x.id, score: x.score })),
     );
-    expect(absentAfter.evidenceState).toBe(absentBefore.evidenceState);
+    expect(cdnAfter.matchedTerms).toEqual(cdnBefore.matchedTerms);
+    expect(absentAfter.matchedTerms).toEqual(absentBefore.matchedTerms);
     expect(absentAfter.absentTerms).toEqual(absentBefore.absentTerms);
     expect(
       absentAfter.items.map((x) => ({ id: x.id, score: x.score })),
@@ -777,19 +785,20 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       ids: [archivedHiddenSea.id],
     });
 
-    // Query 1: "月球基地采购合同" -> weak_only + absentTerms: ["月球基地"] (never "地采"!) + archived fallback from /corp only
+    // Query 1: "月球基地采购合同" -> factual matchedTerms + absentTerms: ["月球基地"] (never "地采"!) + archived fallback from /corp only
     const moonRes = await engine.sea.search({
       actor: agentBot,
       viewerRealmId: corp.id,
       query: "月球基地采购合同",
       limit: 10,
     });
-    expect(moonRes.evidenceState).toBe("weak_only");
-    expect(moonRes.strongCount).toBe(0);
-    expect(moonRes.weakCount).toBeGreaterThan(0);
+    expect("evidenceState" in moonRes).toBe(false);
+    expect("strongCount" in moonRes).toBe(false);
+    expect("weakCount" in moonRes).toBe(false);
     expect(moonRes.absentTerms).toEqual(["月球基地"]);
+    expect(moonRes.matchedTerms?.length).toBeGreaterThan(0);
     expect(moonRes.fallbackHistoricalCount).toBe(1);
-    expect(moonRes.items.every((i) => i.strength === "weak")).toBe(true);
+    expect(moonRes.items.every((i) => !("strength" in i))).toBe(true);
     expect(moonRes.items.some((i) => i.id === archivedCorpSea.id)).toBe(true);
     expect(
       moonRes.items.find((i) => i.id === archivedCorpSea.id)?.status,
@@ -798,25 +807,26 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
     expect(moonRes.items.some((i) => i.id === archivedHiddenSea.id)).toBe(false);
 
     const moonMd = formatSearchMarkdown(moonRes);
+    expect(moonMd).toContain("> Terms:");
+    expect(moonMd).toContain("absent in indexed text: `月球基地`");
     expect(moonMd).toContain("> **Notice**:");
-    expect(moonMd).toContain("Absent in visible scope: `月球基地`");
-    expect(moonMd).toContain("[weak]");
+    expect(moonMd).not.toContain("[weak]");
     expect(moonMd).toContain("[archived]");
     expect(moonMd).not.toContain("⚠");
 
-    // Query 2: "zzqqxx不存在的词" -> weak_only + absentTerms includes "zzqqxx"
+    // Query 2: "zzqqxx不存在的词" -> factual matchedTerms + absentTerms includes "zzqqxx"
     const zzRes = await engine.sea.search({
       actor: agentBot,
       viewerRealmId: corp.id,
       query: "zzqqxx不存在的词",
       limit: 10,
     });
-    expect(zzRes.evidenceState).toBe("weak_only");
-    expect(zzRes.strongCount).toBe(0);
+    expect("evidenceState" in zzRes).toBe(false);
     expect(zzRes.absentTerms).toEqual(["zzqqxx"]);
     const zzMd = formatSearchMarkdown(zzRes);
-    expect(zzMd).toContain("> **Notice**:");
-    expect(zzMd).toContain("`zzqqxx`");
+    expect(zzMd).toContain("> Terms:");
+    expect(zzMd).toContain("absent in indexed text: `zzqqxx`");
+    expect(zzMd).not.toContain("[weak]");
 
     // Layered per-page quotas on default relevance search (limit >= 10) across multi-layer strong results
     const quotaRealm = engine.ledger.createRealm({
@@ -866,10 +876,15 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       query: "QUOTA_LAYER_TOK",
       limit: 10,
     });
-    expect(page1.evidenceState).toBe("strong");
-    expect(page1.strongCount).toBe(14);
+    expect("evidenceState" in page1).toBe(false);
+    expect("strongCount" in page1).toBe(false);
+    expect(page1.totalMatched).toBe(14);
+    expect(page1.matchedTerms).toEqual([
+      { term: "QUOTA_LAYER_TOK", docCount: 14 },
+    ]);
+    expect(page1.absentTerms).toBeUndefined();
     expect(page1.items).toHaveLength(10);
-    expect(page1.items.every((i) => i.strength === "strong")).toBe(true);
+    expect(page1.items.every((i) => !("strength" in i))).toBe(true);
     const layerCounts = {
       conclusion: page1.items.filter((i) => i.layer === "conclusion").length,
       receipt: page1.items.filter((i) => i.layer === "receipt").length,
@@ -1397,7 +1412,11 @@ describe("v0.10.0 Wave 3 — Attachment Body Indexing, Active Descendant Seabed,
       limit: 10,
     });
     expect(invRes.vectorUsed).toBe(true);
-    expect(invRes.evidenceState).toBe("strong");
+    expect("evidenceState" in invRes).toBe(false);
+    expect(invRes.absentTerms).toEqual(["gamma"]);
+    expect(invRes.matchedTerms?.map((t) => t.term)).toEqual(
+      expect.arrayContaining(["alpha", "beta"]),
+    );
     const highItem = invRes.items.find((i) => i.id === docHighLex.id)!;
     const lowItem = invRes.items.find((i) => i.id === docLowLex.id)!;
     expect(highItem).toBeDefined();

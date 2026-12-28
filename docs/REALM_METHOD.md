@@ -25,10 +25,11 @@ Do not treat Meru Mind primitives as generic folders. Decide placement by asking
    - **Deliberate Coupling #1 (Object Ownership -> Tier-3 Auto-Routing)**: When `--in` is omitted on `write`, an object owned by a non-root domain realm (e.g. `service:billing-api` owned by `/engineering/billing`) automatically routes the write to that realm. An org-wide cross-cutting object owned by `/` (e.g. `person:alice`, `vendor:cloudflare`) is **intentionally skipped** by Tier-3 routing so it never hijacks placement back to `/`.
 3. **Kind + Supersedes (`--kind`, `--supersedes`) — What is its force and lifecycle?**
    - **Wall/realm `rule`** (human-only): **Deliberate Coupling #2** — an org-specific binding redline that inherits downward to every descendant realm and is never truncated on `show`. Do **not** put universal tool-usage instructions here.
-   - **Object-scoped `rule`** (human-only): a binding `rule` linked to an object; it applies only within that object's scope instead of every unrelated entry in a realm.
+   - **Object-scoped `rule`** (human-only): a binding `rule` linked to an object; it applies only within that object's scope instead of every unrelated entry in a realm (on `show <object>`, object-scoped rules display in full while inherited wall rules appear as 1-line summaries).
    - **`methodology`** (human-only, `kind = "rule"` with `extKind = "methodology"`): an on-demand procedure surfaced only by trigger title in the `规矩` footer (agents run `show <rec_id>` when a trigger matches).
-   - **`decision`**: a settled choice surfaced in that realm's brief. Keep a settled plan on its `decision`.
-   - **`finding`**: facts, observations, and **execution receipts** (such as releases, upgrades, checks, or load tests) — link execution receipts back to the governing plan via `--because <plan_rec_id>`.
+   - **`decision`**: a settled choice surfaced in that realm's brief (requires `--when`). Keep a settled plan on its `decision`.
+   - **`finding`**: reusable facts and observations.
+   - **`receipt`**: execution outcomes (releases, upgrades, checks, load tests) anchored via `--because` or `--about` — kept out of Brief Active Decisions and Recent Findings.
    - **`proposal`**: an undecided plan (not yet settled or approved).
    - **`verdict`**: a review or audit outcome (for example, closing a rule proposal).
    - Use `--supersedes <rec_id>` **only** when replacing an outdated conclusion; otherwise leave prior records linked via `--because` or standalone.
@@ -102,11 +103,12 @@ Do not pre-create `/inbox` (Meru Mind creates it lazily only when needed). Execu
 
 Keep the realm tree shallow. **Realms are walls** — create a realm only when it passes the Brief Test plus a real audience, rule, visibility (`tree`), or lifecycle boundary. **Topics, services, repositories, and people belong to objects** (`project:*`, `service:*`, `repo:*`, `person:*`), structured via `within` hierarchy rather than proliferating one sub-realm per component.
 
-1. **Human-authored `objects.scope` (single-line positioning)**:
+1. **Human-authored `objects.scope` & repeatable `--alias` (single-line positioning + visible query bridging)**:
    - Give every core object a crisp single-line `scope` (`<= 280` chars) so agents inspecting `show <realm>`, `ls --only objects`, or `show <kind>:<name>` immediately know what belongs on that object (human+admin only; omitted from `tree` to keep 500-object trees compact):
      ```bash
      meru-mind object set service:billing-api --scope "Owns Stripe webhooks, invoice ledger, and retry workers." --as-human
      ```
+   - Register common shortnames or localized names directly at creation time via repeatable `meru-mind object create --alias <name>` (or `object alias --add`): `search` automatically bridges visible `object_aliases` at query time (strictly within caller scope, surfacing visible-only ambiguity hints), while `grep` stays literal and emits an alias tip when an object alias matches.
 2. **Workspace default `--about` (`.meru-mind-about` & `MERU_MIND_DEFAULT_ABOUT`)**:
    - Place a non-symlink `.meru-mind-about` file (`<= 512` bytes, 1–3 lines of `<kind>:<name>` or `/<realm>/<kind>:<name>`, no `obj_`) at a repository root alongside `.meru-mind-realm` so everyday writes attach to the right object automatically.
    - Precedence is strictly **explicit `--about` > `MERU_MIND_DEFAULT_ABOUT` > `.meru-mind-about`** (fallback, never merged), with explicit opt-out via CLI `--about none` or MCP `about: []`.
@@ -133,7 +135,7 @@ Keep the realm tree shallow. **Realms are walls** — create a realm only when i
      meru-mind import md ./vault/ops --in /ops --base-dir ./vault --dry-run
      ```
 2. **Weekly / Monthly Hygiene (`meru-mind admin doctor` + unfiled triage)**:
-   - Run `meru-mind admin doctor` (works both locally and remotely over HTTP; pure read-only check on your visible `tree`).
+   - Run `meru-mind admin doctor` (works both locally and remotely over HTTP; pure read-only check on your visible `tree`), including reviewing advisory `partial_supersede_suspects` (`info`) signals where an active sibling `finding`/`decision` on the same visible object was left open within 24h of a supersede.
    - Clear `/inbox` or any bloated parent realm using deterministic batch moves (previewed and executed on the exact same ID list):
      ```bash
      meru-mind entry move --ids-file ./triage-ops.txt --from /inbox --to /ops --dry-run --as-human
