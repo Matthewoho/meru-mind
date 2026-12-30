@@ -11,6 +11,7 @@ import { resolveMaxAttachmentBytes } from "./engine/attachments.js";
 import { LedgerEngine } from "./engine/ledger.js";
 import { ImporterEngine } from "./engine/importer.js";
 import { ObjectEngine } from "./engine/objects.js";
+import { closeGrepWorker } from "./engine/grep-executor.js";
 import { SeaEngine } from "./engine/sea.js";
 import { SliceExporter } from "./engine/slice.js";
 import {
@@ -104,9 +105,11 @@ export {
   GREP_MAX_SCANNED_ENTRIES,
   GREP_MIN_TERM_CODEPOINTS,
   GREP_YIELD_INTERVAL,
-  LITERAL_METACHAR_NOTICE,
   anyTextMatchesGrep,
   collectSanitizedPayloadStrings,
+  compileGrepPlan,
+  escapeRegexLiteral,
+  extractProvableLiteralsForAliasTip,
   extractSanitizedPayloadLines,
   foldWithOffsetMap,
   formatGrepMessage,
@@ -118,12 +121,27 @@ export {
   sanitizeCompactTitle,
   sanitizeSingleLineControlChars,
   sliceCenteredMatchLine,
+  sliceRegexMatchLine,
+  type CompiledGrepPlan,
   type FoldedOffsetMap,
   type GrepEntryMatchResult,
+  type GrepLineDescriptor,
   type GrepNeedle,
   type GrepTextBlock,
   type ParsedGrepPattern,
 } from "./engine/grep.js";
+export {
+  closeGrepWorker,
+  getDefaultGrepExecutor,
+  GrepRegexExecutor,
+  runGrepRegexBatch,
+  type GrepRegexExecutorOptions,
+  type GrepWorkerBatchItem,
+  type GrepWorkerBlockResult,
+  type GrepWorkerExecutorStats,
+  type GrepWorkerLineHit,
+  type GrepWorkerRunOptions,
+} from "./engine/grep-executor.js";
 export {
   BRIEF_UNFILED_COUNT_CAP,
   MENTIONS_BODY_SCAN_MAX_CHARS,
@@ -940,6 +958,8 @@ function isInsideSourcePackage(targetDir: string): boolean {
   return false;
 }
 
+let activeMindEngineCount = 0;
+
 export async function createMindEngine(
   options: MindEngineOptions = {},
 ): Promise<MindEngine> {
@@ -1015,6 +1035,9 @@ export async function createMindEngine(
     const importer = new ImporterEngine(db, ledger, sea);
     const slice = new SliceExporter(db, drive, ledger, sea, homeDir);
 
+    activeMindEngineCount += 1;
+    let engineClosed = false;
+
     return {
       homeDir,
       db,
@@ -1029,15 +1052,26 @@ export async function createMindEngine(
       importer,
       slice,
       async close() {
+        if (engineClosed) return;
+        engineClosed = true;
+        activeMindEngineCount = Math.max(0, activeMindEngineCount - 1);
         try {
-          await drive.close();
+          if (activeMindEngineCount === 0) {
+            await closeGrepWorker();
+          } else {
+            await sea.close();
+          }
         } finally {
           try {
-            db.close();
+            await drive.close();
           } finally {
-            if (writerLease) {
-              writerLease.release();
-              writerLease = null;
+            try {
+              db.close();
+            } finally {
+              if (writerLease) {
+                writerLease.release();
+                writerLease = null;
+              }
             }
           }
         }

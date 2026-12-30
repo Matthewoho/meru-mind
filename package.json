@@ -1,6 +1,6 @@
 {
   "name": "@meru-mind/core",
-  "version": "0.10.3",
+  "version": "0.10.4",
   "description": "Scoped visibility (MindRealm) and layered memory & ledger engine (MindSea) for multi-agent teams.",
   "license": "MIT",
   "repository": {
@@ -40,6 +40,7 @@
     "docs",
     "deploy",
     "examples/ops/backup.sh",
+    "examples/task-governance",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -67,6 +68,7 @@
     "jose": "^6.2.18",
     "marked": "18.3.0",
     "oauth4webapi": "^3.8.9",
+    "re2js": "2.13.1",
     "sqlite-vec": "^0.1.6",
     "zod": "^3.25.0"
   },

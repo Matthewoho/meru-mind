@@ -20,7 +20,6 @@ import {
   formatGrepMarkdown,
   formatGrepMessage,
   formatSearchMarkdown,
-  LITERAL_METACHAR_NOTICE,
   LocalMindSurface,
   matchBlocksWithGrep,
   MindError,
@@ -486,7 +485,7 @@ describe("v0.10.1 Snippet-Length Accounting & Markdown Formatting", () => {
       scanComplete: true,
       includeHistory: false,
     });
-    expect(zeroActiveMsg).toContain("literal terms only");
+    expect(zeroActiveMsg).toContain("no auto alias expansion");
     expect(zeroActiveMsg).toContain("--history");
     expect(zeroActiveMsg).toContain("meru-mind search");
 
@@ -515,7 +514,7 @@ describe("v0.10.1 Snippet-Length Accounting & Markdown Formatting", () => {
     });
     const grepMissMd = formatGrepMarkdown(grepMiss);
     expect(grepMissMd).toContain("> **Scope**:");
-    expect(grepMissMd).toContain("literal terms only");
+    expect(grepMissMd).toContain("no auto alias expansion");
   });
 
   it("5. Whole-string grep prefilter preserves exact L<n> line numbers across multi-key payloads", async () => {
@@ -568,11 +567,11 @@ describe("v0.10.1 Snippet-Length Accounting & Markdown Formatting", () => {
 
 describe("v0.10.1 Agent-Native Literal/OR grep", () => {
   it("6. Pattern parser & helper unit tests: | and \\| alternation, --literal, rejections, metachar notice, NFKC offset slicing & payload leaf extraction", () => {
-    // Both | and \| act as OR alternation
+    // v0.10.4: `|` splits top-level regex OR branches; `\|` matches a literal pipe
     const p1 = parseGrepPatterns("alpha|beta\\|gamma");
-    expect(p1.patterns).toEqual(["alpha", "beta", "gamma"]);
-    expect(p1.needles.map((n) => n.folded)).toEqual(["alpha", "beta", "gamma"]);
-    expect(p1.literalMetacharNotice).toBeUndefined();
+    expect(p1.dialect).toBe("re2-v1");
+    expect(p1.patterns).toEqual(["alpha", "beta\\|gamma"]);
+    expect(p1.needles.map((n) => n.folded)).toEqual(["alpha", "beta|gamma"]);
 
     // Deduplication preserves first-seen label
     const dedup = parseGrepPatterns("CDN|cdn|ＣＤＮ");
@@ -583,12 +582,12 @@ describe("v0.10.1 Agent-Native Literal/OR grep", () => {
     const cs = parseGrepPatterns("CDN|cdn", { caseSensitive: true });
     expect(cs.patterns).toEqual(["CDN", "cdn"]);
 
-    // Literal mode preserves literal pipe & suppresses metachar notice
+    // Literal mode preserves literal pipe & regex metacharacters under fixed-v1
     const lit = parseGrepPatterns("a|b.*", { literal: true });
+    expect(lit.dialect).toBe("fixed-v1");
     expect(lit.patterns).toEqual(["a|b.*"]);
-    expect(lit.literalMetacharNotice).toBeUndefined();
 
-    // Regex metacharacters trigger literalMetacharNotice (and zero ReDoS on pathological pattern!)
+    // v0.10.4: valid restricted RE2 patterns compile cleanly (zero silent fallback)
     for (const pat of [
       "foo.*bar",
       "foo.+bar",
@@ -596,12 +595,19 @@ describe("v0.10.1 Agent-Native Literal/OR grep", () => {
       "\\d{3}",
       "^start",
       "end$",
-      "[a-z]+",
-      "(group)",
-      "((((a+)+)+)+)+$",
+      "foo.*(group|other)",
     ]) {
       const parsed = parseGrepPatterns(pat);
-      expect(parsed.literalMetacharNotice).toBe(LITERAL_METACHAR_NOTICE);
+      expect(parsed.dialect).toBe("re2-v1");
+      expect(parsed.canUseExactLiteralFastPath).toBe(false);
+    }
+    // Pure literal wrapped in group optimizes cleanly onto the exact literal fast path
+    expect(parseGrepPatterns("(group)").canUseExactLiteralFastPath).toBe(true);
+    // Overly broad / catastrophic patterns are rejected strictly with MindError("INVALID_INPUT")
+    for (const tooBroad of ["[a-z]+", "((((a+)+)+)+)+$"]) {
+      expect(() => parseGrepPatterns(tooBroad), `reject "${tooBroad}"`).toThrow(
+        MindError,
+      );
     }
 
     // Invalid inputs rejected with MindError("INVALID_INPUT")
@@ -613,7 +619,6 @@ describe("v0.10.1 Agent-Native Literal/OR grep", () => {
       "|foo",
       "foo|",
       "foo||bar",
-      "foo\\|",
       "a|valid",
       "x",
       Array.from({ length: 17 }, (_, i) => `t${i}`).join("|"),
@@ -747,11 +752,12 @@ describe("v0.10.1 Agent-Native Literal/OR grep", () => {
     expect(colonRes.items.map((i) => i.id)).toEqual([nfkcRec.id]);
     expect(colonRes.items[0]!.lines[0]!.line).toBe(1);
 
-    // Quotes & backslashes match literally
+    // Quotes & backslashes match literally under -F / literal mode
     const quoteBackslashRes = await engine.sea.grep({
       actor: AGENT_ACTOR,
       viewerRealmId: rootRealm.id,
       pattern: '"C:\\\\srv\\\\edge',
+      literal: true,
     });
     expect(quoteBackslashRes.items.map((i) => i.id)).toEqual([nfkcRec.id]);
 
@@ -924,7 +930,7 @@ describe("v0.10.1 Agent-Native Literal/OR grep", () => {
       limit: 2,
     });
     expect(page1.items.map((i) => i.id)).toEqual([propBoth.id, ruleOne.id]);
-    expect(page1.nextCursor).toMatch(/^g1:2:[0-9a-f]{16}$/);
+    expect(page1.nextCursor).toMatch(/^g2:2:[0-9a-f]{16}$/);
 
     const page2 = await engine.sea.grep({
       actor: AGENT_ACTOR,
@@ -1286,7 +1292,7 @@ describe("v0.10.1 Agent-Native Literal/OR grep", () => {
     expect(p1.totalMatched).toBe(80);
     expect(p1.items.length).toBeGreaterThan(0);
     expect(p1.items.length).toBeLessThan(80);
-    expect(p1.nextCursor).toMatch(/^g1:\d+:[0-9a-f]{16}$/);
+    expect(p1.nextCursor).toMatch(/^g2:\d+:[0-9a-f]{16}$/);
     const p1Bytes = p1.items.reduce(
       (sum, it) => sum + Buffer.byteLength(JSON.stringify(it.lines), "utf8"),
       0,
@@ -1828,7 +1834,7 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
       name: "Beta",
     });
 
-    // P2-4a: Newline inside stored title matches space in prefilter & line matcher
+    // P2-4a: Newline inside stored title matches space in fixed-v1 prefilter & line matcher
     const nlTitleRec = await addRecord(engine, {
       targetRealmId: alphaRealm.id,
       viewerRealmId: alphaRealm.id,
@@ -1840,14 +1846,15 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
       actor: AGENT_ACTOR,
       viewerRealmId: alphaRealm.id,
       pattern: "ALPHA BETA",
+      literal: true,
     });
     expect(nlTitleRes.items.map((i) => i.id)).toContain(nlTitleRec.id);
 
-    // P2-4b: Greek final sigma (`AΣ ` -> `aς`, ` AΣA` -> ` aσa`) centers excerpt on `AΣA`, not `AΣ`
+    // P2-4b: Fixed-string Greek final sigma (`AΣ ` -> `aς`, ` AΣA` -> ` aσa`) centers excerpt on `AΣA`, not `AΣ`
     const greekLine = `AΣ ${"x".repeat(250)} AΣA`;
     const greekRes = matchBlocksWithGrep({
       blocks: [{ source: "body", lines: [greekLine] }],
-      parsed: parseGrepPatterns("aσ"),
+      parsed: parseGrepPatterns("aσ", { literal: true }),
       context: 0,
     });
     expect(greekRes).not.toBeNull();
@@ -1983,9 +1990,10 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
         maxScannedEntries: 1,
       });
       expect(aboutRes.scannedEntries).toBe(1);
-      // Bounded scan batch hydrates at most `maxScannedEntries + 1` (2 rows: 1 scanned + 1 cap sentinel);
+      // Bounded scan batch hydrates at most `maxScannedEntries + 1` (2 rows: 1 scanned + 1 cap sentinel),
+      // followed by Option B final-page secondary hydration of only the 1 final-page item;
       // ZERO full-text hydrations for `--about` eligibility, cited refs, or governance.
-      expect(fullHydrateCalls).toEqual([2]);
+      expect(fullHydrateCalls).toEqual([2, 1]);
     } finally {
       engine.db.getRecordsByIds = origGetRecs;
     }
@@ -2272,7 +2280,8 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
       expect(findByExtRefCalls).toBe(0);
       expect(nonRuleListRecordsCalls).toBe(0);
       expect(singleGetRecordCalls).toBe(0);
-      expect(getRecordsByIdsSizes).toEqual([2]);
+      // v0.10.4 Option B: scan batch reads 2 candidate IDs; final-page secondary hydration re-reads only the 1 final-page item
+      expect(getRecordsByIdsSizes).toEqual([2, 1]);
     } finally {
       engine.db.findRecordsByExternalRef = origFindByExt;
       engine.db.listRecords = origListRecs;
@@ -2565,19 +2574,18 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
         purgedAt: null,
       });
     }
-    let cumulativeHydratedAttBytes = 0;
+    const hydratedAttBytesPerCall: number[] = [];
     const origListBlobsCum = engine.db.listEntryBlobsByEntryIds.bind(engine.db);
     engine.db.listEntryBlobsByEntryIds = (ids, opts) => {
       const m = origListBlobsCum(ids, opts);
       if (opts?.includeBodyText) {
+        let callBytes = 0;
         for (const list of m.values()) {
           for (const b of list) {
-            cumulativeHydratedAttBytes += Buffer.byteLength(
-              b.bodyText ?? "",
-              "utf8",
-            );
+            callBytes += Buffer.byteLength(b.bodyText ?? "", "utf8");
           }
         }
+        hydratedAttBytesPerCall.push(callBytes);
       }
       return m;
     };
@@ -2591,7 +2599,11 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
       });
       expect(cumRes.scannedEntries).toBe(1);
       expect(cumRes.scanComplete).toBe(false);
-      expect(cumulativeHydratedAttBytes).toBeLessThanOrEqual(1000);
+      // v0.10.4 Option B: 1 scan hydration call (700B <= 1000B) + 1 final-page secondary hydration call (700B <= 1000B)
+      expect(hydratedAttBytesPerCall).toHaveLength(2);
+      for (const callBytes of hydratedAttBytesPerCall) {
+        expect(callBytes).toBeLessThanOrEqual(1000);
+      }
     } finally {
       engine.db.listEntryBlobsByEntryIds = origListBlobsCum;
     }
@@ -3026,6 +3038,7 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
       let activeTxId = 0;
       const sizeTxIds: number[] = [];
       const hydrateTxIds: number[] = [];
+      const hydratedBodyBytesByTx = new Map<number, number>();
       let totalHydratedBodyBytes = 0;
 
       const origReadTx = attEng.db.readTransaction.bind(attEng.db);
@@ -3052,13 +3065,17 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
           typeof opts === "boolean" ? true : opts?.includeBodyText !== false;
         if (includeBody) {
           hydrateTxIds.push(activeTxId);
+          let txBytes = hydratedBodyBytesByTx.get(activeTxId) ?? 0;
           for (const list of res.values()) {
             for (const b of list) {
               if (typeof b.bodyText === "string") {
-                totalHydratedBodyBytes += Buffer.byteLength(b.bodyText, "utf8");
+                const bytes = Buffer.byteLength(b.bodyText, "utf8");
+                txBytes += bytes;
+                totalHydratedBodyBytes += bytes;
               }
             }
           }
+          hydratedBodyBytesByTx.set(activeTxId, txBytes);
         }
         return res;
       };
@@ -3073,12 +3090,20 @@ describe("v0.10.1 HTTP / CLI / MCP Surface & Wire Budget", () => {
         });
         expect(out.scanComplete).toBe(false);
         expect(out.scanIncompleteReason).toBe("cap");
-        expect(totalHydratedBodyBytes).toBeLessThanOrEqual(1000);
-        expect(hydrateTxIds.length).toBeGreaterThanOrEqual(1);
-        for (const txId of hydrateTxIds) {
-          expect(txId).toBeGreaterThan(0);
-          expect(sizeTxIds).toContain(txId);
+        // v0.10.4 Option B: scan-phase atomic hydration (tx in sizeTxIds) AND final-page secondary hydration each stay <= maxScannedBytes
+        const scanHydrateTxIds = hydrateTxIds.filter((txId) =>
+          sizeTxIds.includes(txId),
+        );
+        expect(scanHydrateTxIds.length).toBeGreaterThanOrEqual(1);
+        const scanHydratedBytes = scanHydrateTxIds.reduce(
+          (sum, txId) => sum + (hydratedBodyBytesByTx.get(txId) ?? 0),
+          0,
+        );
+        expect(scanHydratedBytes).toBeLessThanOrEqual(1000);
+        for (const [, txBytes] of hydratedBodyBytesByTx) {
+          expect(txBytes).toBeLessThanOrEqual(1000);
         }
+        expect(totalHydratedBodyBytes).toBeGreaterThan(0);
       } finally {
         attEng.db.readTransaction = origReadTx;
         attEng.db.listEntryBlobBodyTextSizesByEntryIds = origSizes;

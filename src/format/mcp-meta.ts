@@ -11,7 +11,7 @@ export const MCP_TOOL_DESCRIPTIONS = {
   mind_show:
     "[read] Inspect any ref: /realm (brief), kind:name (object brief + optional with), rec_/sea_/att_ (bounded window), or file:/realm/path.",
   mind_search:
-    "[read] Search visible memory (FTS5) or exact literal/OR grep (mode=grep, A|B). Optional in (/realm), about (kind:name), sort (relevance|recent), context (0-2 for grep).",
+    "[read] Search visible memory (FTS5) or line regex (mode=grep, foo.*(bar|baz), literal=true for fixed text). Optional in, about, sort (relevance|recent), context (0-2 for grep).",
   mind_changes:
     "[read] Read incremental visible change log after since (integer seq, not ISO; time filters: mind_ls/mind_search since). Optional in (/realm) or about (kind:name) filters in SQL.",
   mind_write:

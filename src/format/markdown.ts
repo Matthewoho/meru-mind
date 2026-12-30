@@ -1,3 +1,4 @@
+import { escapeRegexLiteral } from "../engine/grep-regex.js";
 import {
   formatShortGuidanceDigest,
   shouldRenderApplicableGuidanceFooter,
@@ -2977,7 +2978,9 @@ export function formatGrepMarkdown(
   if (res.in) scopeParts.push(`in=\`${res.in}\``);
   if (res.about) scopeParts.push(`about=\`${res.about}\``);
   if (res.sort === "recent") scopeParts.push("sort=recent");
-  if (res.literal) scopeParts.push("literal");
+  scopeParts.push(
+    res.dialect === "fixed-v1" || res.literal ? "fixed" : "regex",
+  );
   if (res.caseSensitive) scopeParts.push("case-sensitive");
   const scopeSuffix = scopeParts.length > 0 ? ` [${scopeParts.join(", ")}]` : "";
 
@@ -3024,9 +3027,6 @@ export function formatGrepMarkdown(
   if (scopeNoticeParts.length > 0) {
     notices.push(`> **Scope**: ${scopeNoticeParts.join(" ")}`);
   }
-  if (res.literalMetacharNotice) {
-    notices.push(`> **Notice**: ${res.literalMetacharNotice}`);
-  }
   if (res.aliasHints && res.aliasHints.length > 0) {
     const resolvedGrepAliases = res.aliasHints.filter(
       (h): h is Extract<SearchAliasHint, { ambiguous: false }> => !h.ambiguous,
@@ -3044,7 +3044,7 @@ export function formatGrepMarkdown(
         const low = clean.toLowerCase();
         if (seenLower.has(low)) return;
         seenLower.add(low);
-        grepTerms.push(clean);
+        grepTerms.push(escapeRegexLiteral(clean));
       };
       for (const h of resolvedGrepAliases) {
         const aliasDisplay = Array.from(
@@ -3066,7 +3066,7 @@ export function formatGrepMarkdown(
           ? ` — try \`meru-mind grep ${formatShellSafeArg(grepTerms.join("|"))}\` or \`meru-mind search\`.`
           : " — try `meru-mind search`.";
       notices.push(
-        `> Alias tip: ${summaryParts.join("; ")}; grep scans literals only${tryPart}`,
+        `> Alias tip: ${summaryParts.join("; ")}; grep does not auto-expand aliases${tryPart}`,
       );
     }
     if (ambiguousGrepAliases.length > 0) {
@@ -3075,7 +3075,7 @@ export function formatGrepMarkdown(
           `"${h.alias}" matches ${h.candidates.map((c) => `\`${c.objectRef}\` (${c.realmPath})`).join(", ")}`,
       );
       notices.push(
-        `> Alias tip (ambiguous): ${ambigParts.join("; ")}; grep scans literals only.`,
+        `> Alias tip (ambiguous): ${ambigParts.join("; ")}; grep does not auto-expand aliases.`,
       );
     }
   }

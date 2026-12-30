@@ -1252,7 +1252,11 @@ export interface DbPort {
     entryIds: string[],
     includeRedactedOrOptions?:
       | boolean
-      | { includeRedacted?: boolean; includeBodyText?: boolean },
+      | {
+          includeRedacted?: boolean;
+          includeBodyText?: boolean;
+          attachmentIds?: string[];
+        },
   ): Map<string, EntryAttachmentRecord[]>;
   listEntryBlobBodyTextSizesByEntryIds(entryIds: string[]): Map<string, number>;
   countActiveAttachmentsByEntryIds(

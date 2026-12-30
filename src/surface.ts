@@ -126,6 +126,7 @@ export interface SurfaceSearchParams {
   includeDescendantSeabed?: boolean;
   limit?: number;
   cursor?: string;
+  signal?: AbortSignal;
 }
 
 export interface SurfaceGrepParams {
@@ -139,10 +140,12 @@ export interface SurfaceGrepParams {
   history?: boolean;
   includeDescendantSeabed?: boolean;
   caseSensitive?: boolean;
+  caseSensitiveExplicit?: boolean;
   literal?: boolean;
   context?: number;
   limit?: number;
   cursor?: string;
+  signal?: AbortSignal;
 }
 
 export interface SurfaceChangesParams {

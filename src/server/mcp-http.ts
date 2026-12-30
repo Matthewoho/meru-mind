@@ -19,6 +19,33 @@ import { MERU_MIND_VERSION } from "../version.js";
 export interface SurfaceMcpServerOptions {
   /** Optional private origin session identifier extracted strictly from HTTP header `X-Meru-Origin-Session-Id`. */
   originSessionId?: string | null;
+  /** Optional per-request AbortSignal resolver (used by HTTP `/mcp` to bridge cross-POST `notifications/cancelled`). */
+  getRequestSignal?: (
+    requestId: string | number | undefined,
+  ) => AbortSignal | undefined;
+}
+
+function combineAbortSignals(
+  a: AbortSignal | undefined,
+  b: AbortSignal | undefined,
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  if (!a && !b) return { signal: undefined, cleanup: () => {} };
+  if (!a) return { signal: b, cleanup: () => {} };
+  if (!b || a === b) return { signal: a, cleanup: () => {} };
+  if (a.aborted) return { signal: a, cleanup: () => {} };
+  if (b.aborted) return { signal: b, cleanup: () => {} };
+  const ac = new AbortController();
+  const onAbortA = () => ac.abort(a.reason);
+  const onAbortB = () => ac.abort(b.reason);
+  a.addEventListener("abort", onAbortA, { once: true });
+  b.addEventListener("abort", onAbortB, { once: true });
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      a.removeEventListener("abort", onAbortA);
+      b.removeEventListener("abort", onAbortB);
+    },
+  };
 }
 
 function okResult(data: unknown) {
@@ -169,13 +196,40 @@ export function createSurfaceMcpServer(
     "mind_search",
     MCP_TOOL_DESCRIPTIONS.mind_search,
     MIND_SEARCH_INPUT_SHAPE,
-    async (args) => {
+    async (args, extra) => {
       try {
         assertValidMindSearchArgs(args);
-        if (args.mode === "grep") {
+        const externalSignal = options?.getRequestSignal?.(extra?.requestId);
+        const { signal, cleanup } = combineAbortSignals(
+          extra?.signal,
+          externalSignal,
+        );
+        try {
+          if (args.mode === "grep") {
+            return okResult(
+              await surface.grep({
+                pattern: args.query,
+                in: args.in,
+                about: args.about,
+                kind: args.kind,
+                since: args.since,
+                until: args.until,
+                sort: args.sort,
+                history: args.history,
+                includeDescendantSeabed: args.include_descendant_seabed,
+                caseSensitive: args.case_sensitive,
+                caseSensitiveExplicit: args.case_sensitive !== undefined,
+                literal: args.literal,
+                context: args.context,
+                limit: args.limit,
+                cursor: args.cursor,
+                signal,
+              }),
+            );
+          }
           return okResult(
-            await surface.grep({
-              pattern: args.query,
+            await surface.search({
+              query: args.query,
               in: args.in,
               about: args.about,
               kind: args.kind,
@@ -184,29 +238,14 @@ export function createSurfaceMcpServer(
               sort: args.sort,
               history: args.history,
               includeDescendantSeabed: args.include_descendant_seabed,
-              caseSensitive: args.case_sensitive,
-              literal: args.literal,
-              context: args.context,
               limit: args.limit,
               cursor: args.cursor,
+              signal,
             }),
           );
+        } finally {
+          cleanup();
         }
-        return okResult(
-          await surface.search({
-            query: args.query,
-            in: args.in,
-            about: args.about,
-            kind: args.kind,
-            since: args.since,
-            until: args.until,
-            sort: args.sort,
-            history: args.history,
-            includeDescendantSeabed: args.include_descendant_seabed,
-            limit: args.limit,
-            cursor: args.cursor,
-          }),
-        );
       } catch (err) {
         return errResult(err);
       }

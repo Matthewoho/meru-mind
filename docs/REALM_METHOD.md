@@ -82,7 +82,7 @@ No agent works "inside `/decisions`" or "inside `/facts`" — type buckets fail 
 
 ## 4. Starter Skeletons
 
-Do not pre-create `/inbox` (Meru Mind creates it lazily only when needed). Executable starter scripts live under [`examples/realm-skeletons/`](../examples/realm-skeletons/).
+Do not pre-create `/inbox` (Meru Mind creates it lazily only when needed). Executable starter scripts live under [`examples/realm-skeletons/`](../examples/realm-skeletons/), and the official `1 + 1 + N` external task-tracker governance template (`tool:linear`, portable to Jira / GitHub Issues) lives under [`examples/task-governance/`](../examples/task-governance/).
 
 ### Skeleton A — Solo + Multi-Agent (`examples/realm-skeletons/solo.sh`)
 - `/` — Org-wide personal rules, cross-cutting `person:*` / `vendor:*` objects
@@ -108,7 +108,7 @@ Keep the realm tree shallow. **Realms are walls** — create a realm only when i
      ```bash
      meru-mind object set service:billing-api --scope "Owns Stripe webhooks, invoice ledger, and retry workers." --as-human
      ```
-   - Register common shortnames or localized names directly at creation time via repeatable `meru-mind object create --alias <name>` (or `object alias --add`; agents are blocked from creating cross-realm duplicate objects when a visible `(kind, name)` already exists — reuse the existing object across realms): `search` automatically bridges eligible multi-token canonical object names and visible `object_aliases` at query time (strictly within caller scope, surfacing visible-only ambiguity hints), while `grep` stays literal and emits an alias tip when an object alias matches.
+   - Register common shortnames or localized names directly at creation time via repeatable `meru-mind object create --alias <name>` (or `object alias --add`; agents are blocked from creating cross-realm duplicate objects when a visible `(kind, name)` already exists — reuse the existing object across realms): `search` automatically bridges eligible multi-token canonical object names and visible `object_aliases` at query time (strictly within caller scope, surfacing visible-only ambiguity hints), while `grep` runs linear-safe restricted RE2 regex by default (`-F`/`--literal` for fixed text) without auto-expanding aliases (emitting an escaped alias tip only on AST-provable standalone literals).
 2. **Workspace default `--about` (`.meru-mind-about` & `MERU_MIND_DEFAULT_ABOUT`)**:
    - Place a non-symlink `.meru-mind-about` file (`<= 512` bytes, 1–3 lines of `<kind>:<name>` or `/<realm>/<kind>:<name>`, no `obj_`) at a repository root alongside `.meru-mind-realm` so everyday writes attach to the right object automatically.
    - Precedence is strictly **explicit `--about` > `MERU_MIND_DEFAULT_ABOUT` > `.meru-mind-about`** (fallback, never merged), with explicit opt-out via CLI `--about none` or MCP `about: []`.

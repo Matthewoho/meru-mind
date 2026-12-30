@@ -243,34 +243,63 @@ import {
 import {
   anyTextMatchesGrep,
   anyTextMatchesGrepAsync,
-  hasLongCombiningRun,
   assertGrepCursorBinding,
+  branchMaskToPatterns,
+  buildGrepMatchLineFromDescriptor,
+  candidateBranchMaskForTextsAsync,
   collectSanitizedPayloadStrings,
   compareGrepTimeDescIdAsc,
-  compareRankedGrepCandidates,
+  compareLightweightGrepCandidates,
   computeGrepCursorTags,
+  computeGrepLineHash,
   encodeGrepCursor,
+  extractProvableLiteralsForAliasTip,
   formatGrepMessage,
   GREP_DEFAULT_LIMIT,
   GREP_MAX_LIMIT,
   GREP_MAX_PAGE_BYTES,
-  markGrepResultHasSeabedMatch,
   GREP_MAX_SCANNED_BYTES,
   GREP_MAX_SCANNED_ENTRIES,
   grepKindBucketAndPriority,
-  matchBlocksWithGrep,
-  matchBlocksWithGrepAsync,
+  hasLongCombiningRun,
+  markGrepResultHasSeabedMatch,
+  matchBlocksToDescriptor,
+  matchBlocksToDescriptorAsync,
   parseGrepContext,
   parseGrepCursorSyntax,
   parseGrepPatterns,
   parseGrepSort,
+  popcount32,
   sanitizeCompactTitle,
   sanitizeSingleLineControlChars,
   toTimeSortMeta,
   type GrepCursorScopeInput,
+  type GrepLineDescriptor,
   type GrepTextBlock,
-  type RankedGrepCandidate,
+  type LightweightGrepCandidate,
 } from "./grep.js";
+import {
+  candidateBranchMaskForTexts,
+  mapNfkcSpanToOrigAsync,
+  needsSlowNfkcSpanMap,
+} from "./grep-regex.js";
+import {
+  buildGrepWorkerBatchMessage,
+  closeGrepWorker,
+  getDefaultGrepExecutor,
+  GREP_WORKER_BATCH_MAX_BYTES,
+  GREP_WORKER_BATCH_MAX_LINES,
+  GREP_WORKER_BATCH_SOFT_BYTES,
+  GREP_WORKER_DIRECT_LINE_MAX_BYTES,
+  GREP_WORKER_ITEM_FRAMING_BYTES,
+  GREP_WORKER_LINE_FRAMING_BYTES,
+  measureGrepWorkerMessageBytes,
+  measureWorkerLineIpcBytes,
+  runGrepRegexBatch,
+  type GrepWorkerBatchItem,
+  type GrepWorkerBlockResult,
+  type GrepWorkerLineHit,
+} from "./grep-executor.js";
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
@@ -1872,6 +1901,13 @@ export class SeaEngine {
     private readonly embedder: EmbedderPort,
     private readonly attachmentStorage?: AttachmentStoragePort,
   ) {}
+
+  async close(): Promise<void> {
+    const stats = getDefaultGrepExecutor().getStats();
+    if (!stats.inFlight && stats.queuedBatches === 0) {
+      await closeGrepWorker();
+    }
+  }
 
   private async extractAttachmentBodyUpdate(
     blob: EntryAttachmentRecord,
@@ -4122,13 +4158,16 @@ export class SeaEngine {
     const dateConcepts = parsedQuery.dateConcepts ?? [];
     const hasDates = dateConcepts.length > 0;
     const isPureDateQuery = hasDates && concepts.length === 0;
+
     // Fixed offset-independent candidate window so cursor pagination traverses one deterministic
     // ranked snapshot with zero duplicates or skips between pages and single-shot queries.
     const candidateLimit = Math.max(SEARCH_CANDIDATE_POOL_CAP, limit);
 
     // Bounded object-linked candidate recall for uniquely resolved visible alias objects (max 3).
-    // When > 200 matching entries exist, take the newest 200, flag resultsCapped, and mark
-    // the concept as capped (`atLeast: true`) rather than silently dropping recall.
+    // When > 200 matching entries exist, take the newest 200 strictly for additional recall,
+    // flag resultsCapped, and mark the concept as capped (`atLeast: true`).
+    // Scoring object-link credit is decoupled and resolved from real visible links across all
+    // pooled candidates before `evaluateCandidate()`.
     const ALIAS_OBJECT_LINK_RECALL_CAP = 200;
     const aliasLinkedCandidates = new Map<
       string,
@@ -4141,11 +4180,16 @@ export class SeaEngine {
       Array<{ itemId: string; sourceType: "record" | "seabed" }>
     >();
     const aliasLinkedCappedByConceptIdx = new Set<number>();
+    const aliasConceptIdxsByObjectId = new Map<string, number[]>();
     let aliasLinkedCapped = false;
     if (viewerRealm && concepts.length > 0) {
       for (let i = 0; i < concepts.length; i += 1) {
         const c = concepts[i]!;
         if (!c.aliasObjectId) continue;
+        const objConceptList =
+          aliasConceptIdxsByObjectId.get(c.aliasObjectId) ?? [];
+        objConceptList.push(i);
+        aliasConceptIdxsByObjectId.set(c.aliasObjectId, objConceptList);
         const linkedRefs = this.db.listVisibleLinkedEntryRefsForObject({
           orgId: viewerRealm.orgId,
           objectId: c.aliasObjectId,
@@ -4398,6 +4442,8 @@ export class SeaEngine {
     let hydratedDists = new Map<string, Distillation>();
     const hydratedAttachmentsMeta = new Map<string, EntryAttachmentRecord[]>();
     let hydratedAttachmentsIncludeBodies = false;
+    const preloadedEntryObjMap = new Map<string, string[]>();
+    const preloadedEntryObjFetched = new Set<string>();
 
     let recentSqlRows: FtsRecentMatch[] = [];
 
@@ -4890,10 +4936,10 @@ export class SeaEngine {
 
       // Visible-scope candidate pool protection whenever the broadest FTS pass was truncated
       // (covers BOTH multi-concept Pass 2 OR and single-concept contiguous CJK Pass 1):
-      //   A. Dedicated non-CJK / discrete-identifier protection (rare OR <=32 + pass1-empty selective AND/direct)
-      //   B. Mathematically bounded CJK rare-term protection (up to 4 clean bigrams with 0<df<=32, cap=128)
-      //   C. Contiguous CJK title-phrase protection when no bigram in a run was protected in B
-      //   D. Mid-frequency supplement (32 < df <= rareCeiling) when not already covered by A/B/C
+      //   A1/B. Shared-budget (<= 128 global unique IDs) 2-round rare-term protection (0 < df <= 32)
+      //   A2. Selective non-CJK intersection & title rescue when Pass 1 did not fill the cap
+      //   C. Contiguous CJK full-FTS phrase protection when no bigram in a run was protected
+      //   D. Retained mid-frequency supplement (32 < df <= rareCeiling)
       const broadestRes = hasDistinctPass2 ? pass2Res : pass1Res;
       const broadestCapped =
         broadestRes.total > broadestRes.rows.length || pass1Capped;
@@ -4902,7 +4948,15 @@ export class SeaEngine {
         const mergeSupplement = (
           ftsExpression: string,
           perBucketLimit: number,
-        ): void => {
+        ): {
+          total: number;
+          rows: Array<{
+            itemId: string;
+            sourceType: "record" | "seabed" | "distillation";
+            rank: number;
+          }>;
+          fetchedIds: string[];
+        } => {
           const res = this.db.searchFtsUnified({
             ftsExpression,
             ledgerRealmIds,
@@ -4916,7 +4970,9 @@ export class SeaEngine {
             excludedItemIds: excludedDistillationIds,
             perBucketLimit,
           });
+          const fetchedIds: string[] = [];
           for (const m of res.rows) {
+            fetchedIds.push(m.itemId);
             if (!supplementTargetMap.has(m.itemId)) {
               supplementTargetMap.set(m.itemId, {
                 sourceType: m.sourceType,
@@ -4924,6 +4980,7 @@ export class SeaEngine {
               });
             }
           }
+          return { total: res.total, rows: res.rows, fetchedIds };
         };
 
         interface SupplementTerm {
@@ -4931,6 +4988,7 @@ export class SeaEngine {
           ftsExpr: string;
           df: number;
           isSeamNoise: boolean;
+          isCjk: boolean;
         }
 
         const visibleNonCjk: SupplementTerm[] = [];
@@ -4951,6 +5009,7 @@ export class SeaEngine {
                   ftsExpr: c.ftsGroupExpr,
                   df,
                   isSeamNoise: false,
+                  isCjk: false,
                 });
               }
             }
@@ -4965,6 +5024,7 @@ export class SeaEngine {
                   ftsExpr: formatCjkFtsTerm(t),
                   df,
                   isSeamNoise: cjkSeamNoiseByTerm.get(t) === true,
+                  isCjk: true,
                 });
               }
             }
@@ -4979,6 +5039,7 @@ export class SeaEngine {
                   ftsExpr: c.ftsGroupExpr,
                   df,
                   isSeamNoise: false,
+                  isCjk: false,
                 });
               }
             }
@@ -4993,47 +5054,95 @@ export class SeaEngine {
         const RARE_DF_CAP = 32;
         const RARE_ROW_BUDGET = 128;
         const RARE_TERM_CAP = 32;
-        const packRareTerms = (
+        const fullyProtectedKeys = new Set<string>();
+        const protectedCjkKeys = new Set<string>();
+        const markFullyProtected = (t: SupplementTerm): void => {
+          fullyProtectedKeys.add(t.key);
+          if (t.isCjk) {
+            protectedCjkKeys.add(t.key);
+          }
+        };
+
+        // Unified 2-round actual-unique-ID rare-term protection with a strict shared
+        // global unique-ID cap <= 128 across non-CJK (A1) and CJK (B).
+        // Round 1 packs clean rare terms (`df <= 32`, sorted by `df ASC, non-CJK first`);
+        // Round 2 (at most 1 extra SQL) recovers unused unique-ID budget for remaining
+        // unpacked clean rare terms first, then seam-flagged terms if budget still remains.
+        const sortRarePriority = (
+          a: SupplementTerm,
+          b: SupplementTerm,
+        ): number =>
+          a.df - b.df ||
+          (a.isCjk ? 1 : 0) - (b.isCjk ? 1 : 0) ||
+          compareByteOrder(a.key, b.key);
+        const rareCleanAll = [...visibleNonCjk, ...visibleCjk]
+          .filter((t) => t.df > 0 && t.df <= RARE_DF_CAP && !t.isSeamNoise)
+          .sort(sortRarePriority);
+        const rareSeamAll = visibleCjk
+          .filter((t) => t.df > 0 && t.df <= RARE_DF_CAP && t.isSeamNoise)
+          .sort(sortRarePriority);
+        const packRareWithBudget = (
           candidates: SupplementTerm[],
+          rowBudget: number,
+          termCap: number,
+          excludeKeys: ReadonlySet<string>,
         ): SupplementTerm[] => {
+          if (rowBudget <= 0 || termCap <= 0) return [];
           const picked: SupplementTerm[] = [];
           let budgetUsed = 0;
           for (const t of candidates) {
+            if (excludeKeys.has(t.key)) continue;
             if (t.df <= 0 || t.df > RARE_DF_CAP) continue;
-            if (picked.length >= RARE_TERM_CAP) break;
-            if (picked.length > 0 && budgetUsed + t.df > RARE_ROW_BUDGET) {
-              break;
-            }
+            if (picked.length >= termCap) break;
+            if (budgetUsed + t.df > rowBudget) continue;
             picked.push(t);
             budgetUsed += t.df;
-            if (budgetUsed >= RARE_ROW_BUDGET) break;
+            if (budgetUsed >= rowBudget) break;
           }
           return picked;
         };
-        const fullyProtectedKeys = new Set<string>();
 
-        // A1. Dedicated rare non-CJK / discrete-identifier protection (0 < df <= 32, greedy pack sum(df) <= 128, max 32 => zero starvation)
-        const rareNonCjk = packRareTerms(visibleNonCjk);
-        if (rareNonCjk.length > 0) {
-          const expr = rareNonCjk.map((t) => `(${t.ftsExpr})`).join(" OR ");
-          mergeSupplement(expr, RARE_ROW_BUDGET);
-          for (const t of rareNonCjk) fullyProtectedKeys.add(t.key);
+        const packedRareKeys = new Set<string>();
+        const rareGlobalUniqueIds = new Set<string>();
+        const round1Pool =
+          rareCleanAll.length > 0 ? rareCleanAll : rareSeamAll;
+        const round1Picked = packRareWithBudget(
+          round1Pool,
+          RARE_ROW_BUDGET,
+          RARE_TERM_CAP,
+          packedRareKeys,
+        );
+        if (round1Picked.length > 0) {
+          const expr1 = round1Picked.map((t) => `(${t.ftsExpr})`).join(" OR ");
+          const res1 = mergeSupplement(expr1, RARE_ROW_BUDGET);
+          for (const id of res1.fetchedIds) rareGlobalUniqueIds.add(id);
+          for (const t of round1Picked) {
+            packedRareKeys.add(t.key);
+            if (res1.total <= res1.rows.length) {
+              markFullyProtected(t);
+            }
+          }
         }
 
-        // B. Mathematically bounded CJK rare-term protection (0 < df <= 32, greedy pack sum(df) <= 128, max 32 => zero starvation),
-        // skipping cross-boundary seam noise whenever cleaner bigrams exist.
-        const lowDfCjkAll = visibleCjk.filter((t) => t.df <= RARE_DF_CAP);
-        const lowDfCjkClean = lowDfCjkAll.filter((t) => !t.isSeamNoise);
-        const pickedCjkRare = packRareTerms(
-          lowDfCjkClean.length > 0 ? lowDfCjkClean : lowDfCjkAll,
-        );
-        const protectedCjkKeys = new Set<string>();
-        if (pickedCjkRare.length > 0) {
-          const expr = pickedCjkRare.map((t) => `(${t.ftsExpr})`).join(" OR ");
-          mergeSupplement(expr, RARE_ROW_BUDGET);
-          for (const t of pickedCjkRare) {
-            fullyProtectedKeys.add(t.key);
-            protectedCjkKeys.add(t.key);
+        const remainingRareBudget = RARE_ROW_BUDGET - rareGlobalUniqueIds.size;
+        if (remainingRareBudget > 0) {
+          const round2Pool = [...rareCleanAll, ...rareSeamAll];
+          const round2Picked = packRareWithBudget(
+            round2Pool,
+            remainingRareBudget,
+            RARE_TERM_CAP,
+            packedRareKeys,
+          );
+          if (round2Picked.length > 0) {
+            const expr2 = round2Picked.map((t) => `(${t.ftsExpr})`).join(" OR ");
+            const res2 = mergeSupplement(expr2, remainingRareBudget);
+            for (const id of res2.fetchedIds) rareGlobalUniqueIds.add(id);
+            for (const t of round2Picked) {
+              packedRareKeys.add(t.key);
+              if (res2.total <= res2.rows.length) {
+                markFullyProtected(t);
+              }
+            }
           }
         }
 
@@ -5050,15 +5159,19 @@ export class SeaEngine {
               !fullyProtectedKeys.has(t0.key) ||
               !fullyProtectedKeys.has(t1.key)
             ) {
-              mergeSupplement(`(${t0.ftsExpr}) AND (${t1.ftsExpr})`, 128);
+              const pairExpr = `(${t0.ftsExpr}) AND (${t1.ftsExpr})`;
+              mergeSupplement(pairExpr, 128);
             }
           } else {
             const t0 = visibleNonCjk[0]!;
             if (!fullyProtectedKeys.has(t0.key)) {
               if (t0.df <= 200) {
-                mergeSupplement(t0.ftsExpr, 64);
-                if (t0.df <= 64) {
-                  fullyProtectedKeys.add(t0.key);
+                const a2SingleRes = mergeSupplement(t0.ftsExpr, 64);
+                if (
+                  t0.df <= 64 &&
+                  a2SingleRes.total <= a2SingleRes.rows.length
+                ) {
+                  markFullyProtected(t0);
                 }
               }
               if (t0.df > 64 && visibleCjk.length > 0) {
@@ -5152,7 +5265,7 @@ export class SeaEngine {
           mergeSupplement(inner, 32);
         }
 
-        // D. Mid-frequency supplement (32 < df <= rareCeiling) for remaining uncovered terms
+        // D. Mid-frequency supplement (32 < df <= rareCeiling) for remaining uncovered terms.
         const rareCeiling = Math.min(
           Math.floor(broadestRes.total * 0.5),
           Math.max(0, totalVisibleDocs - 1),
@@ -5182,7 +5295,12 @@ export class SeaEngine {
           .slice(0, 4);
         if (midPool.length > 0) {
           const midExpr = midPool.map((t) => `(${t.ftsExpr})`).join(" OR ");
-          mergeSupplement(midExpr, candidateLimit);
+          const midRes = mergeSupplement(midExpr, candidateLimit);
+          if (midRes.total <= midRes.rows.length) {
+            for (const t of midPool) {
+              markFullyProtected(t);
+            }
+          }
         }
       }
     }
@@ -5310,6 +5428,34 @@ export class SeaEngine {
         this.db.getDistillationsByIds(distCandIds).map((d) => [d.id, d]),
       );
       const attachmentCandIds = [...recordCandIds, ...seabedCandIds];
+      if (
+        viewerRealm &&
+        aliasConceptIdxsByObjectId.size > 0 &&
+        attachmentCandIds.length > 0
+      ) {
+        const fetchedObjMap = this.db.listObjectIdsByEntryIds(
+          viewerRealm.orgId,
+          attachmentCandIds,
+        );
+        for (const eid of attachmentCandIds) {
+          preloadedEntryObjFetched.add(eid);
+        }
+        for (const [eid, oids] of fetchedObjMap.entries()) {
+          preloadedEntryObjMap.set(eid, oids);
+          for (const oid of oids) {
+            const conceptIdxs = aliasConceptIdxsByObjectId.get(oid);
+            if (!conceptIdxs) continue;
+            let conceptSet = aliasLinkedConceptIdxsByEntryId.get(eid);
+            if (!conceptSet) {
+              conceptSet = new Set<number>();
+              aliasLinkedConceptIdxsByEntryId.set(eid, conceptSet);
+            }
+            for (const ci of conceptIdxs) {
+              conceptSet.add(ci);
+            }
+          }
+        }
+      }
       if (attachmentCandIds.length > 0) {
         let useSmallFastPath = false;
         if (attachmentCandIds.length <= ATTACHMENT_SMALL_FAST_PATH_MAX_ENTRIES) {
@@ -6606,6 +6752,39 @@ export class SeaEngine {
               )
             : new Map<string, Distillation>();
         const batchAttIds = [...batchRecIds, ...batchSeaIds];
+        if (
+          viewerRealm &&
+          aliasConceptIdxsByObjectId.size > 0 &&
+          batchAttIds.length > 0
+        ) {
+          const missingBatchObjIds = batchAttIds.filter(
+            (eid) => !preloadedEntryObjFetched.has(eid),
+          );
+          if (missingBatchObjIds.length > 0) {
+            const fetchedBatchObjMap = this.db.listObjectIdsByEntryIds(
+              viewerRealm.orgId,
+              missingBatchObjIds,
+            );
+            for (const eid of missingBatchObjIds) {
+              preloadedEntryObjFetched.add(eid);
+            }
+            for (const [eid, oids] of fetchedBatchObjMap.entries()) {
+              preloadedEntryObjMap.set(eid, oids);
+              for (const oid of oids) {
+                const conceptIdxs = aliasConceptIdxsByObjectId.get(oid);
+                if (!conceptIdxs) continue;
+                let conceptSet = aliasLinkedConceptIdxsByEntryId.get(eid);
+                if (!conceptSet) {
+                  conceptSet = new Set<number>();
+                  aliasLinkedConceptIdxsByEntryId.set(eid, conceptSet);
+                }
+                for (const ci of conceptIdxs) {
+                  conceptSet.add(ci);
+                }
+              }
+            }
+          }
+        }
         if (batchAttIds.length > 0) {
           for (const [eid, atts] of this.db
             .listEntryBlobsByEntryIds(batchAttIds, { includeBodyText: false })
@@ -7438,22 +7617,36 @@ export class SeaEngine {
       }
     }
 
-    // Step B: Batch fetch objectIds + visible MindObjects for sibling ranking & page objectRefs (1-2 SQL queries)
+    // Step B: Batch fetch objectIds + visible MindObjects for sibling ranking & page objectRefs
+    // Reuses any object-link rows already preloaded for alias-object scoring before evaluateCandidate().
     const entryCandidateIds = candidates
       .filter((c) => c.sourceType !== "distillation")
       .map((c) => c.id);
     const stepBObjMap = new Map<string, string[]>();
     const stepBVisibleObjById = new Map<string, MindObject>();
     if (entryCandidateIds.length > 0 && viewerRealm) {
-      const objMap = this.db.listObjectIdsByEntryIds(
-        viewerRealm.orgId,
-        entryCandidateIds,
-      );
-      for (const [eid, oids] of objMap.entries()) {
-        stepBObjMap.set(eid, oids);
+      const missingStepBObjIds: string[] = [];
+      for (const eid of entryCandidateIds) {
+        if (preloadedEntryObjFetched.has(eid)) {
+          const cached = preloadedEntryObjMap.get(eid);
+          if (cached && cached.length > 0) {
+            stepBObjMap.set(eid, cached);
+          }
+        } else {
+          missingStepBObjIds.push(eid);
+        }
+      }
+      if (missingStepBObjIds.length > 0) {
+        const objMap = this.db.listObjectIdsByEntryIds(
+          viewerRealm.orgId,
+          missingStepBObjIds,
+        );
+        for (const [eid, oids] of objMap.entries()) {
+          stepBObjMap.set(eid, oids);
+        }
       }
       const allObjIds = Array.from(
-        new Set(Array.from(objMap.values()).flat()),
+        new Set(Array.from(stepBObjMap.values()).flat()),
       );
       if (allObjIds.length > 0) {
         for (const o of this.db.getObjectsByIds(allObjIds)) {
@@ -7466,7 +7659,7 @@ export class SeaEngine {
         }
       }
       for (const c of candidates) {
-        const rawObjs = objMap.get(c.id) ?? [];
+        const rawObjs = stepBObjMap.get(c.id) ?? [];
         c.objectIds = rawObjs.filter((oid) => stepBVisibleObjById.has(oid));
       }
     }
@@ -12520,8 +12713,17 @@ export class SeaEngine {
     includeDescendantSeabed?: boolean;
     limit?: number;
     cursor?: string;
+    signal?: AbortSignal;
     scopeCeiling?: AccessScope;
   }): Promise<SearchResult> {
+    const assertNotAborted = (): void => {
+      if (params.signal?.aborted) {
+        throw new MindError("UNAVAILABLE", "Search cancelled", {
+          reason: "aborted",
+        });
+      }
+    };
+    assertNotAborted();
     const queryText = params.query?.trim() ?? "";
     if (!queryText) {
       throw new MindError(
@@ -12954,9 +13156,11 @@ export class SeaEngine {
 
     // Fast synchronous pre-check before any async embedder network call so invalid
     // scopes/cursors fail immediately and lexical-pinned cursors make zero embedder calls.
+    assertNotAborted();
     const preCheck = this.db.readTransaction(() =>
       resolveSearchSnapshotContext(preEmbeddingProfile, canUseHybridPre),
     );
+    assertNotAborted();
 
     const wantQueryEmbedding =
       canUseHybridPre &&
@@ -12965,11 +13169,44 @@ export class SeaEngine {
 
     // Run async query embedding strictly BEFORE the synchronous SQLite snapshot read block
     // so page 1 and cursor pages never observe a torn snapshot across `await embedder.embed(...)`.
+    // Race against `params.signal` so cancellation aborts promptly with zero listener leaks.
+    const embedQueryWithAbort = async (): Promise<Float32Array | null> => {
+      assertNotAborted();
+      const embedPromise = this.embedder
+        .embed(queryText, { purpose: "query" })
+        .catch(() => null);
+      const signal = params.signal;
+      if (!signal) return embedPromise;
+      return new Promise<Float32Array | null>((resolve, reject) => {
+        const onAbort = () => {
+          reject(
+            new MindError("UNAVAILABLE", "Search cancelled", {
+              reason: "aborted",
+            }),
+          );
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        embedPromise.then(
+          (vec) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(vec);
+          },
+          () => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(null);
+          },
+        );
+      });
+    };
+
     const precomputedQueryEmbedding = wantQueryEmbedding
-      ? await this.embedder
-          .embed(queryText, { purpose: "query" })
-          .catch(() => null)
+      ? await embedQueryWithAbort()
       : null;
+    assertNotAborted();
 
     const finalEmbeddingProfile: RelevanceCursorEmbeddingProfile = {
       model: embedderModel,
@@ -12986,12 +13223,14 @@ export class SeaEngine {
     const runAtomicSearchSnapshot = (): {
       needsRetry: boolean;
       output?: SearchResult;
-    } =>
-      this.db.readTransaction(() => {
+    } => {
+      assertNotAborted();
+      return this.db.readTransaction(() => {
         const ctx = resolveSearchSnapshotContext(
           finalEmbeddingProfile,
           canUseHybridFinal,
         );
+        assertNotAborted();
 
         const {
           result: recallRes,
@@ -13029,6 +13268,7 @@ export class SeaEngine {
             : precomputedQueryEmbedding,
           ctx.aliasMatchResult,
         );
+        assertNotAborted();
 
         const actualRetrievalMode: RecallRetrievalMode = recallRes.vectorUsed
           ? "hybrid"
@@ -13205,11 +13445,14 @@ export class SeaEngine {
           },
         };
       });
+    };
 
     let attempt = runAtomicSearchSnapshot();
     if (attempt.needsRetry) {
+      assertNotAborted();
       attempt = runAtomicSearchSnapshot();
     }
+    assertNotAborted();
     if (!attempt.output) {
       throw new MindError(
         "CONFLICT",
@@ -13240,20 +13483,45 @@ export class SeaEngine {
     history?: boolean;
     includeDescendantSeabed?: boolean;
     caseSensitive?: boolean;
+    caseSensitiveExplicit?: boolean;
     literal?: boolean;
     context?: number;
     limit?: number;
     cursor?: string;
+    signal?: AbortSignal;
     scopeCeiling?: AccessScope;
     /** Optional internal/test cap tightening (clamped <= GREP_MAX_SCANNED_ENTRIES). */
     maxScannedEntries?: number;
     /** Optional internal/test cap tightening (clamped <= GREP_MAX_SCANNED_BYTES). */
     maxScannedBytes?: number;
+    /** Optional internal shared Page-1 retry budget across LocalMindSurface + SeaEngine. */
+    driftRetryState?: { retriesUsed: number; maxRetries?: number };
+    /** Optional internal hook invoked before executing a Page-1 retry so principal & scopeCeiling refresh atomically. */
+    refreshScopeForRetry?: () => AccessScope;
   }): Promise<GrepResult> {
+    const assertNotAborted = (): void => {
+      if (params.signal?.aborted) {
+        throw new MindError("UNAVAILABLE", "Grep cancelled", {
+          reason: "aborted",
+        });
+      }
+    };
+    assertNotAborted();
+
+    let currentScopeCeiling = params.scopeCeiling;
     const parsed = parseGrepPatterns(params.pattern, {
       literal: params.literal,
       caseSensitive: params.caseSensitive,
+      caseSensitiveExplicit:
+        params.caseSensitiveExplicit ?? params.caseSensitive === true,
     });
+    const plan = parsed.plan;
+    const isFixedDialect = plan.dialect === "fixed-v1";
+    const useWorkerRegex =
+      plan.dialect === "re2-v1" && !plan.canUseExactLiteralFastPath;
+    const workerRequestId = useWorkerRegex
+      ? `grep:${crypto.randomUUID()}`
+      : "";
     const sort = parseGrepSort(params.sort);
     const context = parseGrepContext(params.context);
     const isoRange = validateIsoRange(params.since, params.until);
@@ -13368,8 +13636,8 @@ export class SeaEngine {
         orgPolicy,
         includeDescendantSeabed: effectiveIncludeDescendantSeabed,
       });
-      const boundScope = params.scopeCeiling
-        ? intersectAccessScopes(baseScope, params.scopeCeiling)
+      const boundScope = currentScopeCeiling
+        ? intersectAccessScopes(baseScope, currentScopeCeiling)
         : baseScope;
 
       let effectiveScope = boundScope;
@@ -13569,6 +13837,7 @@ export class SeaEngine {
         policy: orgPolicy,
         candidateLedgerIds,
         candidateSeabedIds,
+        dialect: parsed.dialect,
         pattern: parsed.raw,
         literal: parsed.literal,
         caseSensitive: parsed.caseSensitive,
@@ -13644,6 +13913,7 @@ export class SeaEngine {
       needsRetry: boolean;
       output?: GrepResult;
     }> => {
+      assertNotAborted();
       const ctx = this.db.readTransaction(() => resolveGrepSnapshotContext());
       const ledgerSet = new Set(ctx.candidateLedgerIds);
       const seabedSet = new Set(ctx.candidateSeabedIds);
@@ -13663,9 +13933,10 @@ export class SeaEngine {
       let malformedPayloadCount = 0;
       let sinceLastYield = 0;
       let lastYieldAt = performance.now();
-      const matchedCandidates: RankedGrepCandidate[] = [];
+      const matchedCandidates: LightweightGrepCandidate[] = [];
 
       const yieldIfNeeded = async (): Promise<void> => {
+        assertNotAborted();
         if (
           sinceLastYield >= GREP_YIELD_COUNT_FALLBACK ||
           performance.now() - lastYieldAt >= GREP_YIELD_BUDGET_MS
@@ -13673,7 +13944,651 @@ export class SeaEngine {
           sinceLastYield = 0;
           await new Promise<void>((resolve) => setImmediate(resolve));
           lastYieldAt = performance.now();
+          assertNotAborted();
         }
+      };
+
+      const buildRecordBlocks = (
+        clean: LedgerRecord,
+        isMeth: boolean,
+        appliesWhenStr: string | null,
+        payloadStrings: readonly string[],
+        visibleAtts: readonly EntryAttachmentRecord[],
+      ): GrepTextBlock[] => {
+        const blocks: GrepTextBlock[] = [];
+        if (clean.title.length > 0) {
+          blocks.push({
+            source: "title",
+            lines: isFixedDialect
+              ? [sanitizeSingleLineControlChars(clean.title)]
+              : clean.title.split(/\r?\n/),
+          });
+        }
+        if (!isMeth) {
+          if (appliesWhenStr !== null) {
+            blocks.push({
+              source: "applies_when",
+              lines: appliesWhenStr.split(/\r?\n/),
+            });
+          }
+          if (payloadStrings.length > 0) {
+            const payloadLines: string[] = [];
+            for (let pIdx = 0; pIdx < payloadStrings.length; pIdx += 1) {
+              const parts = payloadStrings[pIdx]!.split(/\r?\n/);
+              for (let j = 0; j < parts.length; j += 1) {
+                payloadLines.push(parts[j]!);
+              }
+            }
+            if (payloadLines.length > 0) {
+              blocks.push({ source: "body", lines: payloadLines });
+            }
+          }
+          for (const att of visibleAtts) {
+            const safeFilename = sanitizeSingleLineControlChars(att.filename);
+            if (att.filename.length > 0) {
+              blocks.push({
+                source: "attachment",
+                attachmentId: att.id,
+                filename: safeFilename,
+                attachmentPart: "filename",
+                lines: isFixedDialect
+                  ? [safeFilename]
+                  : att.filename.split(/\r?\n/),
+              });
+            }
+            if (att.companionText.length > 0) {
+              blocks.push({
+                source: "attachment",
+                attachmentId: att.id,
+                filename: safeFilename,
+                attachmentPart: "caption",
+                lines: att.companionText.split(/\r?\n/),
+              });
+            }
+            if (typeof att.bodyText === "string" && att.bodyText.length > 0) {
+              blocks.push({
+                source: "attachment",
+                attachmentId: att.id,
+                filename: safeFilename,
+                attachmentPart: "body",
+                lines: att.bodyText.split(/\r?\n/),
+              });
+            }
+          }
+        }
+        return blocks;
+      };
+
+      const buildSeabedBlocks = (
+        clean: SeabedEntry,
+        visibleAtts: readonly EntryAttachmentRecord[],
+      ): GrepTextBlock[] => {
+        const blocks: GrepTextBlock[] = [];
+        if (clean.text.length > 0) {
+          blocks.push({
+            source: "body",
+            lines: clean.text.split(/\r?\n/),
+          });
+        }
+        for (const att of visibleAtts) {
+          const safeFilename = sanitizeSingleLineControlChars(att.filename);
+          if (att.filename.length > 0) {
+            blocks.push({
+              source: "attachment",
+              attachmentId: att.id,
+              filename: safeFilename,
+              attachmentPart: "filename",
+              lines: isFixedDialect
+                ? [safeFilename]
+                : att.filename.split(/\r?\n/),
+            });
+          }
+          if (att.companionText.length > 0) {
+            blocks.push({
+              source: "attachment",
+              attachmentId: att.id,
+              filename: safeFilename,
+              attachmentPart: "caption",
+              lines: att.companionText.split(/\r?\n/),
+            });
+          }
+          if (typeof att.bodyText === "string" && att.bodyText.length > 0) {
+            blocks.push({
+              source: "attachment",
+              attachmentId: att.id,
+              filename: safeFilename,
+              attachmentPart: "body",
+              lines: att.bodyText.split(/\r?\n/),
+            });
+          }
+        }
+        return blocks;
+      };
+
+      interface PendingWorkerBlock {
+        source: GrepMatchLine["source"];
+        attachmentId?: string;
+        filename?: string;
+        attachmentPart?: GrepMatchLine["attachmentPart"];
+        sanitizedLines: string[];
+        firstNonEmpty: number;
+        lastNonEmpty: number;
+      }
+      interface PendingWorkerEntryMeta {
+        id: string;
+        sourceType: "record" | "seabed";
+        kind: string;
+        isSeabed: boolean;
+        bucket: number;
+        kindPriority: number;
+        occMs: number | null;
+        createdMs: number | null;
+        createdAt: string;
+        thingId: string | null;
+        blocks: PendingWorkerBlock[];
+      }
+
+      const WORKER_PLAN_OVERHEAD_BYTES = measureGrepWorkerMessageBytes(
+        buildGrepWorkerBatchMessage({
+          batchId: Number.MAX_SAFE_INTEGER,
+          plan: plan.workerPlan,
+          items: [],
+          allHits: false,
+          linesAlreadyNfkc: false,
+        }),
+      );
+      const WORKER_BATCH_MAX_BYTES = Math.max(
+        64 * 1024,
+        Math.min(
+          GREP_WORKER_BATCH_SOFT_BYTES,
+          GREP_WORKER_BATCH_MAX_BYTES - WORKER_PLAN_OVERHEAD_BYTES - 16 * 1024,
+        ),
+      );
+      const WORKER_BATCH_MAX_LINES = GREP_WORKER_BATCH_MAX_LINES;
+      const WORKER_OVERSIZED_LINE_CHARS = 65_536;
+      const HAS_GREP_LINE_CTRL_OR_TAB_RE =
+        /[\r\n\t\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+      const estimateWorkerLineBytes = (s: string): number =>
+        measureWorkerLineIpcBytes(s) + GREP_WORKER_LINE_FRAMING_BYTES;
+
+      /**
+       * Single source of truth for bounded Worker IPC dispatch from `SeaEngine.grep()`:
+       * verifies the EXACT `v8.serialize` wire byte length against `GREP_WORKER_BATCH_MAX_BYTES`
+       * and deterministically splits any multi-item or multi-line batch that would exceed the cap.
+       */
+      const sendBoundedWorkerBatch = async (
+        batchItems: readonly GrepWorkerBatchItem[],
+      ): Promise<GrepWorkerBlockResult[]> => {
+        if (batchItems.length === 0) return [];
+        assertNotAborted();
+
+        // Single-item 1-line batch: executor handles direct vs <=256 KiB chunked streaming
+        if (batchItems.length === 1 && batchItems[0]!.lines.length === 1) {
+          const res = await runGrepRegexBatch(plan.workerPlan, batchItems, {
+            requestId: workerRequestId,
+            signal: params.signal,
+          });
+          lastYieldAt = performance.now();
+          sinceLastYield = 0;
+          assertNotAborted();
+          return res;
+        }
+
+        let totalLines = 0;
+        for (let i = 0; i < batchItems.length; i += 1) {
+          totalLines += batchItems[i]!.lines.length;
+        }
+        const serializedBytes = measureGrepWorkerMessageBytes(
+          buildGrepWorkerBatchMessage({
+            batchId: Number.MAX_SAFE_INTEGER,
+            plan: plan.workerPlan,
+            items: batchItems,
+            allHits: false,
+            linesAlreadyNfkc: false,
+          }),
+        );
+        if (
+          totalLines <= GREP_WORKER_BATCH_MAX_LINES &&
+          serializedBytes <= GREP_WORKER_BATCH_MAX_BYTES
+        ) {
+          const res = await runGrepRegexBatch(plan.workerPlan, batchItems, {
+            requestId: workerRequestId,
+            signal: params.signal,
+          });
+          lastYieldAt = performance.now();
+          sinceLastYield = 0;
+          assertNotAborted();
+          return res;
+        }
+
+        // Split oversized multi-item or multi-line batch cleanly before calling runGrepRegexBatch
+        if (batchItems.length > 1) {
+          const mid = Math.floor(batchItems.length / 2);
+          const left = await sendBoundedWorkerBatch(batchItems.slice(0, mid));
+          const right = await sendBoundedWorkerBatch(batchItems.slice(mid));
+          return [...left, ...right];
+        }
+
+        const only = batchItems[0]!;
+        const midLine = Math.floor(only.lines.length / 2);
+        const baseOffset = only.lineOffset ?? 0;
+        const leftItem: GrepWorkerBatchItem = {
+          entryIdx: only.entryIdx,
+          blockIdx: only.blockIdx,
+          ...(only.candidateBranchMask !== undefined
+            ? { candidateBranchMask: only.candidateBranchMask }
+            : {}),
+          ...(baseOffset > 0 ? { lineOffset: baseOffset } : {}),
+          lines: only.lines.slice(0, midLine),
+        };
+        const rightOffset = baseOffset + midLine;
+        const rightItem: GrepWorkerBatchItem = {
+          entryIdx: only.entryIdx,
+          blockIdx: only.blockIdx,
+          ...(only.candidateBranchMask !== undefined
+            ? { candidateBranchMask: only.candidateBranchMask }
+            : {}),
+          ...(rightOffset > 0 ? { lineOffset: rightOffset } : {}),
+          lines: only.lines.slice(midLine),
+        };
+        const left = await sendBoundedWorkerBatch([leftItem]);
+        const right = await sendBoundedWorkerBatch([rightItem]);
+        return [...left, ...right];
+      };
+
+      let pendingWorkerEntries: PendingWorkerEntryMeta[] = [];
+      let pendingWorkerItems: GrepWorkerBatchItem[] = [];
+      let pendingWorkerBytes = 0;
+      let pendingWorkerLines = 0;
+
+      const finalizeWorkerEntryHits = (
+        meta: Omit<PendingWorkerEntryMeta, "blocks">,
+        blocks: readonly PendingWorkerBlock[],
+        results: GrepWorkerBlockResult[],
+      ): void => {
+        if (results.length === 0) return;
+        results.sort(
+          (a, b) =>
+            a.blockIdx - b.blockIdx ||
+            (a.hits[0]?.lineIdx ?? 0) - (b.hits[0]?.lineIdx ?? 0),
+        );
+
+        let matchedBranchMask = 0;
+        let totalMatchLines = 0;
+        let slot1: { blockIdx: number; hit: GrepWorkerLineHit } | null = null;
+        let slot1Mask = 0;
+        let slot2: { blockIdx: number; hit: GrepWorkerLineHit } | null = null;
+        let slot2AddsNewBranch = false;
+
+        for (const br of results) {
+          matchedBranchMask |= br.matchedBranchMask;
+          totalMatchLines += br.totalMatchLines;
+          for (const hit of br.hits) {
+            if (slot1 === null) {
+              slot1 = { blockIdx: br.blockIdx, hit };
+              slot1Mask = hit.branchMask;
+            } else if (slot2 === null) {
+              slot2 = { blockIdx: br.blockIdx, hit };
+              slot2AddsNewBranch = (hit.branchMask & ~slot1Mask) !== 0;
+            } else if (
+              !slot2AddsNewBranch &&
+              plan.branches.length > 1 &&
+              (hit.branchMask & ~slot1Mask) !== 0
+            ) {
+              slot2 = { blockIdx: br.blockIdx, hit };
+              slot2AddsNewBranch = true;
+            }
+          }
+        }
+
+        if (totalMatchLines === 0 || matchedBranchMask === 0) return;
+
+        const chosenSlots: Array<{
+          blockIdx: number;
+          hit: GrepWorkerLineHit;
+        }> = [];
+        if (slot1) chosenSlots.push(slot1);
+        if (slot2) chosenSlots.push(slot2);
+        chosenSlots.sort(
+          (a, b) => a.blockIdx - b.blockIdx || a.hit.lineIdx - b.hit.lineIdx,
+        );
+
+        const top2LineDescriptors: GrepLineDescriptor[] = [];
+        for (const slot of chosenSlots) {
+          const blk = blocks[slot.blockIdx];
+          if (!blk) continue;
+          const cleanLine = blk.sanitizedLines[slot.hit.lineIdx] ?? "";
+          // Store Worker NFKC span directly; mapNfkcSpanToOrig runs ONLY on final-page hydration.
+          top2LineDescriptors.push({
+            source: blk.source,
+            ...(blk.attachmentId ? { attachmentId: blk.attachmentId } : {}),
+            ...(blk.filename ? { filename: blk.filename } : {}),
+            ...(blk.attachmentPart
+              ? { attachmentPart: blk.attachmentPart }
+              : {}),
+            lineIndex: slot.hit.lineIdx,
+            branchMask: slot.hit.branchMask,
+            origStart: slot.hit.start,
+            origEnd: slot.hit.end,
+            spanSpace: "nfkc",
+            lineHash: computeGrepLineHash(cleanLine),
+          });
+        }
+
+        matchedCandidates.push({
+          id: meta.id,
+          sourceType: meta.sourceType,
+          kind: meta.kind,
+          isSeabed: meta.isSeabed,
+          bucket: meta.bucket,
+          kindPriority: meta.kindPriority,
+          matchedBranchMask,
+          matchedBranchCount: popcount32(matchedBranchMask),
+          totalMatchLines,
+          occMs: meta.occMs,
+          createdMs: meta.createdMs,
+          createdAt: meta.createdAt,
+          thingId: meta.thingId,
+          top2LineDescriptors,
+        });
+      };
+
+      const flushWorkerBatch = async (): Promise<void> => {
+        if (pendingWorkerItems.length === 0) {
+          pendingWorkerEntries = [];
+          pendingWorkerBytes = 0;
+          pendingWorkerLines = 0;
+          return;
+        }
+        assertNotAborted();
+        const entries = pendingWorkerEntries;
+        const batchItems = pendingWorkerItems;
+        pendingWorkerEntries = [];
+        pendingWorkerItems = [];
+        pendingWorkerBytes = 0;
+        pendingWorkerLines = 0;
+
+        const blockResults = await sendBoundedWorkerBatch(batchItems);
+
+        if (blockResults.length === 0) return;
+
+        const byEntry = new Map<number, GrepWorkerBlockResult[]>();
+        for (const br of blockResults) {
+          let arr = byEntry.get(br.entryIdx);
+          if (!arr) {
+            arr = [];
+            byEntry.set(br.entryIdx, arr);
+          }
+          arr.push(br);
+        }
+
+        for (const [entryIdx, results] of byEntry) {
+          const meta = entries[entryIdx];
+          if (!meta) continue;
+          finalizeWorkerEntryHits(meta, meta.blocks, results);
+        }
+      };
+
+      const enqueueEntryForWorker = async (
+        meta: Omit<PendingWorkerEntryMeta, "blocks">,
+        rawBlocks: readonly GrepTextBlock[],
+        entryCandidateMask: number,
+      ): Promise<void> => {
+        assertNotAborted();
+        const preparedBlocks: PendingWorkerBlock[] = [];
+        const blockMasks: number[] = [];
+        let entryBytes = 0;
+        let entryLines = 0;
+        let hasOversizedLine = false;
+
+        for (let bIdx = 0; bIdx < rawBlocks.length; bIdx += 1) {
+          const blk = rawBlocks[bIdx]!;
+          if (blk.lines.length === 0) continue;
+          const blkNeedsAsync =
+            blk.lines.length >= WORKER_BATCH_MAX_LINES ||
+            blk.lines.some(
+              (l) => l.length >= 16_384 || hasLongCombiningRun(l),
+            );
+          const blockMask =
+            (blkNeedsAsync
+              ? await candidateBranchMaskForTextsAsync(
+                  plan,
+                  blk.lines,
+                  yieldIfNeeded,
+                )
+              : candidateBranchMaskForTexts(plan, blk.lines)) &
+            entryCandidateMask;
+          if (blockMask === 0) continue;
+
+          const sanitizedLines = new Array<string>(blk.lines.length);
+          let firstNonEmpty = -1;
+          let lastNonEmpty = -1;
+          for (let lIdx = 0; lIdx < blk.lines.length; lIdx += 1) {
+            if (lIdx > 0 && (lIdx & 4095) === 0) {
+              sinceLastYield += 64;
+              await yieldIfNeeded();
+            }
+            const rawLine = blk.lines[lIdx]!;
+            const clean = HAS_GREP_LINE_CTRL_OR_TAB_RE.test(rawLine)
+              ? sanitizeSingleLineControlChars(rawLine)
+              : rawLine;
+            sanitizedLines[lIdx] = clean;
+            if (clean.length > 0) {
+              if (firstNonEmpty === -1) firstNonEmpty = lIdx;
+              lastNonEmpty = lIdx;
+              if (
+                clean.length >= WORKER_OVERSIZED_LINE_CHARS ||
+                measureWorkerLineIpcBytes(clean) >
+                  GREP_WORKER_DIRECT_LINE_MAX_BYTES
+              ) {
+                hasOversizedLine = true;
+              }
+            }
+          }
+          if (firstNonEmpty === -1) continue;
+
+          entryBytes += GREP_WORKER_ITEM_FRAMING_BYTES;
+          for (let lIdx = firstNonEmpty; lIdx <= lastNonEmpty; lIdx += 1) {
+            entryBytes += estimateWorkerLineBytes(sanitizedLines[lIdx]!);
+            entryLines += 1;
+          }
+
+          preparedBlocks.push({
+            source: blk.source,
+            ...(blk.attachmentId ? { attachmentId: blk.attachmentId } : {}),
+            ...(blk.filename ? { filename: blk.filename } : {}),
+            ...(blk.attachmentPart
+              ? { attachmentPart: blk.attachmentPart }
+              : {}),
+            sanitizedLines,
+            firstNonEmpty,
+            lastNonEmpty,
+          });
+          blockMasks.push(blockMask);
+        }
+
+        if (preparedBlocks.length === 0) return;
+
+        // Normal entry fits cleanly within BOTH byte (<= 512 KiB) and line (<= 4,096) batch budgets.
+        if (
+          !hasOversizedLine &&
+          entryBytes <= WORKER_BATCH_MAX_BYTES &&
+          entryLines <= WORKER_BATCH_MAX_LINES
+        ) {
+          if (
+            pendingWorkerItems.length > 0 &&
+            (pendingWorkerBytes + entryBytes > WORKER_BATCH_MAX_BYTES ||
+              pendingWorkerLines + entryLines > WORKER_BATCH_MAX_LINES)
+          ) {
+            await flushWorkerBatch();
+          }
+
+          const entryIdx = pendingWorkerEntries.length;
+          pendingWorkerEntries.push({ ...meta, blocks: preparedBlocks });
+          for (let bIdx = 0; bIdx < preparedBlocks.length; bIdx += 1) {
+            const pb = preparedBlocks[bIdx]!;
+            const slice =
+              pb.firstNonEmpty === 0 &&
+              pb.lastNonEmpty === pb.sanitizedLines.length - 1
+                ? pb.sanitizedLines
+                : pb.sanitizedLines.slice(
+                    pb.firstNonEmpty,
+                    pb.lastNonEmpty + 1,
+                  );
+            pendingWorkerItems.push({
+              entryIdx,
+              blockIdx: bIdx,
+              candidateBranchMask: blockMasks[bIdx]!,
+              ...(pb.firstNonEmpty > 0 ? { lineOffset: pb.firstNonEmpty } : {}),
+              lines: slice,
+            });
+          }
+          pendingWorkerBytes += entryBytes;
+          pendingWorkerLines += entryLines;
+
+          if (
+            pendingWorkerBytes >= WORKER_BATCH_MAX_BYTES ||
+            pendingWorkerLines >= WORKER_BATCH_MAX_LINES
+          ) {
+            await flushWorkerBatch();
+          }
+          return;
+        }
+
+        // Large or oversized-line entry: flush prior normal entries, then stream this entry's
+        // blocks in strictly bounded Worker batches (<= 512 KiB AND <= 4,096 lines; oversized
+        // single lines isolated in 1-line batches) and merge hits into ONE candidate.
+        await flushWorkerBatch();
+
+        const entryResults: GrepWorkerBlockResult[] = [];
+        let subBatchItems: GrepWorkerBatchItem[] = [];
+        let subBatchBytes = 0;
+        let subBatchLines = 0;
+
+        const flushEntrySubBatch = async (): Promise<void> => {
+          if (subBatchItems.length === 0) {
+            subBatchBytes = 0;
+            subBatchLines = 0;
+            return;
+          }
+          assertNotAborted();
+          const itemsToSend = subBatchItems;
+          subBatchItems = [];
+          subBatchBytes = 0;
+          subBatchLines = 0;
+          const res = await sendBoundedWorkerBatch(itemsToSend);
+          for (const r of res) entryResults.push(r);
+        };
+
+        for (let bIdx = 0; bIdx < preparedBlocks.length; bIdx += 1) {
+          const pb = preparedBlocks[bIdx]!;
+          const bMask = blockMasks[bIdx]!;
+          let pos = pb.firstNonEmpty;
+          while (pos <= pb.lastNonEmpty) {
+            // Skip runs of empty lines while keeping exact lineOffset
+            while (
+              pos <= pb.lastNonEmpty &&
+              pb.sanitizedLines[pos]!.length === 0
+            ) {
+              pos += 1;
+            }
+            if (pos > pb.lastNonEmpty) break;
+
+            const curLine = pb.sanitizedLines[pos]!;
+            const curLineIpcBytes = measureWorkerLineIpcBytes(curLine);
+            const curLineBytes =
+              curLineIpcBytes +
+              GREP_WORKER_LINE_FRAMING_BYTES +
+              GREP_WORKER_ITEM_FRAMING_BYTES;
+
+            // Isolate any oversized line (>= 64 KiB chars or > direct IPC byte cap) in its own
+            // 1-line call so lines > GREP_WORKER_DIRECT_LINE_MAX_BYTES stream in <= 256 KiB chunks.
+            if (
+              curLine.length >= WORKER_OVERSIZED_LINE_CHARS ||
+              curLineIpcBytes > GREP_WORKER_DIRECT_LINE_MAX_BYTES ||
+              curLineBytes >= WORKER_BATCH_MAX_BYTES
+            ) {
+              await flushEntrySubBatch();
+              subBatchItems.push({
+                entryIdx: 0,
+                blockIdx: bIdx,
+                candidateBranchMask: bMask,
+                ...(pos > 0 ? { lineOffset: pos } : {}),
+                lines: [curLine],
+              });
+              await flushEntrySubBatch();
+              pos += 1;
+              continue;
+            }
+
+            if (
+              subBatchItems.length > 0 &&
+              (subBatchBytes + curLineBytes > WORKER_BATCH_MAX_BYTES ||
+                subBatchLines + 1 > WORKER_BATCH_MAX_LINES)
+            ) {
+              await flushEntrySubBatch();
+            }
+
+            const chunkStart = pos;
+            const chunkLines: string[] = [];
+            let chunkBytes = GREP_WORKER_ITEM_FRAMING_BYTES;
+            let lastNonEmptyInChunk = -1;
+            while (pos <= pb.lastNonEmpty) {
+              const ln = pb.sanitizedLines[pos]!;
+              if (ln.length >= WORKER_OVERSIZED_LINE_CHARS) break;
+              const lnIpcBytes = measureWorkerLineIpcBytes(ln);
+              if (lnIpcBytes > GREP_WORKER_DIRECT_LINE_MAX_BYTES) break;
+              const lnBytes = lnIpcBytes + GREP_WORKER_LINE_FRAMING_BYTES;
+              if (
+                chunkLines.length > 0 &&
+                (subBatchBytes + chunkBytes + lnBytes >
+                  WORKER_BATCH_MAX_BYTES ||
+                  subBatchLines + chunkLines.length + 1 >
+                    WORKER_BATCH_MAX_LINES)
+              ) {
+                break;
+              }
+              if (ln.length > 0) {
+                lastNonEmptyInChunk = chunkLines.length;
+              }
+              chunkLines.push(ln);
+              chunkBytes += lnBytes;
+              pos += 1;
+              if (
+                subBatchBytes + chunkBytes >= WORKER_BATCH_MAX_BYTES ||
+                subBatchLines + chunkLines.length >= WORKER_BATCH_MAX_LINES
+              ) {
+                break;
+              }
+            }
+
+            if (lastNonEmptyInChunk >= 0) {
+              const trimmed =
+                lastNonEmptyInChunk === chunkLines.length - 1
+                  ? chunkLines
+                  : chunkLines.slice(0, lastNonEmptyInChunk + 1);
+              subBatchItems.push({
+                entryIdx: 0,
+                blockIdx: bIdx,
+                candidateBranchMask: bMask,
+                ...(chunkStart > 0 ? { lineOffset: chunkStart } : {}),
+                lines: trimmed,
+              });
+              subBatchBytes += chunkBytes;
+              subBatchLines += trimmed.length;
+            }
+
+            if (
+              subBatchBytes >= WORKER_BATCH_MAX_BYTES ||
+              subBatchLines >= WORKER_BATCH_MAX_LINES
+            ) {
+              await flushEntrySubBatch();
+            }
+          }
+        }
+
+        await flushEntrySubBatch();
+        finalizeWorkerEntryHits(meta, preparedBlocks, entryResults);
       };
 
       const isVisibleGrepRecord = (
@@ -13811,7 +14726,9 @@ export class SeaEngine {
 
                 if (clean.title.length > 0) {
                   baseCandidateStrings.push(
-                    sanitizeSingleLineControlChars(clean.title),
+                    isFixedDialect
+                      ? sanitizeSingleLineControlChars(clean.title)
+                      : clean.title,
                   );
                   nonAttBodyBytes += Buffer.byteLength(clean.title, "utf8");
                 }
@@ -13846,7 +14763,9 @@ export class SeaEngine {
                   for (const att of metaVisibleAtts) {
                     if (att.filename.length > 0) {
                       baseCandidateStrings.push(
-                        sanitizeSingleLineControlChars(att.filename),
+                        isFixedDialect
+                          ? sanitizeSingleLineControlChars(att.filename)
+                          : att.filename,
                       );
                       nonAttBodyBytes += Buffer.byteLength(att.filename, "utf8");
                     }
@@ -13917,6 +14836,7 @@ export class SeaEngine {
 
           for (const prep of subChunk) {
             if (scannedEntries >= maxScannedEntries) {
+              if (useWorkerRegex) await flushWorkerBatch();
               scanCapReached = true;
               scanComplete = false;
               return false;
@@ -13959,6 +14879,7 @@ export class SeaEngine {
 
             // Prospective byte-cap check BEFORE admitting or matching this entry.
             if (scannedBytes + entryBytes > maxScannedBytes) {
+              if (useWorkerRegex) await flushWorkerBatch();
               scanCapReached = true;
               scanComplete = false;
               return false;
@@ -13976,122 +14897,99 @@ export class SeaEngine {
             const needsAsyncMatch = candidateStrings.some(
               (s) => s.length >= 16_384 || hasLongCombiningRun(s),
             );
-            const preMatched = needsAsyncMatch
-              ? await anyTextMatchesGrepAsync(
-                  candidateStrings,
-                  parsed,
-                  yieldIfNeeded,
-                )
-              : anyTextMatchesGrep(candidateStrings, parsed);
-            if (preMatched) {
-              const blocks: GrepTextBlock[] = [];
-              if (clean.title.length > 0) {
-                blocks.push({ source: "title", lines: [clean.title] });
-              }
-              if (!isMeth) {
-                if (appliesWhenStr !== null) {
-                  blocks.push({
-                    source: "applies_when",
-                    lines: appliesWhenStr.split(/\r?\n/),
-                  });
-                }
-                if (payloadStrings.length > 0) {
-                  const payloadLines: string[] = [];
-                  for (let pIdx = 0; pIdx < payloadStrings.length; pIdx += 1) {
-                    const parts = payloadStrings[pIdx]!.split(/\r?\n/);
-                    for (let j = 0; j < parts.length; j += 1) {
-                      payloadLines.push(parts[j]!);
-                    }
-                  }
-                  if (payloadLines.length > 0) {
-                    blocks.push({ source: "body", lines: payloadLines });
-                  }
-                }
-                for (const att of visibleAtts) {
-                  const safeFilename = sanitizeSingleLineControlChars(
-                    att.filename,
-                  );
-                  if (att.filename.length > 0) {
-                    blocks.push({
-                      source: "attachment",
-                      attachmentId: att.id,
-                      filename: safeFilename,
-                      attachmentPart: "filename",
-                      lines: [att.filename],
-                    });
-                  }
-                  if (att.companionText.length > 0) {
-                    blocks.push({
-                      source: "attachment",
-                      attachmentId: att.id,
-                      filename: safeFilename,
-                      attachmentPart: "caption",
-                      lines: att.companionText.split(/\r?\n/),
-                    });
-                  }
-                  if (
-                    typeof att.bodyText === "string" &&
-                    att.bodyText.length > 0
-                  ) {
-                    blocks.push({
-                      source: "attachment",
-                      attachmentId: att.id,
-                      filename: safeFilename,
-                      attachmentPart: "body",
-                      lines: att.bodyText.split(/\r?\n/),
-                    });
-                  }
-                }
-              }
 
-              const match = needsAsyncMatch
-                ? await matchBlocksWithGrepAsync({
-                    blocks,
-                    parsed,
-                    context,
+            if (useWorkerRegex) {
+              assertNotAborted();
+              const entryCandidateMask = needsAsyncMatch
+                ? await candidateBranchMaskForTextsAsync(
+                    plan,
+                    candidateStrings,
                     yieldIfNeeded,
-                  })
-                : matchBlocksWithGrep({ blocks, parsed, context });
-              if (match) {
-                const guidanceKind = getRuleGuidanceKind(clean);
+                  )
+                : candidateBranchMaskForTexts(plan, candidateStrings);
+              if (entryCandidateMask !== 0) {
+                const blocks = buildRecordBlocks(
+                  clean,
+                  isMeth,
+                  appliesWhenStr,
+                  payloadStrings,
+                  visibleAtts,
+                );
                 const { bucket, kindPriority } = grepKindBucketAndPriority(
                   "record",
                   clean.kind,
                 );
                 const { occMs, createdMs } = toTimeSortMeta(clean);
-                const item: GrepItem = {
-                  id: clean.id,
-                  behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
-                  sourceType: "record",
-                  kind: clean.kind,
-                  ...(clean.extKind ? { extKind: clean.extKind } : {}),
-                  ...(guidanceKind ? { guidanceKind } : {}),
-                  realmId: clean.realmId,
-                  realmPath: ctx.vis.getSanitizedRealmPath(clean.realmId),
-                  ...(ctx.archivedRealmIds.has(clean.realmId)
-                    ? { realmArchived: true }
-                    : {}),
-                  status: clean.status,
-                  title: sanitizeSingleLineControlChars(clean.title).trim(),
-                  authorId: clean.authorId,
-                  createdAt: clean.createdAt,
-                  occurredAt: clean.occurredAt,
-                  matchedPatterns: match.matchedPatterns,
-                  totalMatchLines: match.totalMatchLines,
-                  lines: match.lines,
-                };
-                matchedCandidates.push({
-                  item,
-                  bucket,
-                  kindPriority,
-                  occMs,
-                  createdMs,
-                  thingId: clean.thingId ?? null,
-                });
+                await enqueueEntryForWorker(
+                  {
+                    id: clean.id,
+                    sourceType: "record",
+                    kind: clean.kind,
+                    isSeabed: false,
+                    bucket,
+                    kindPriority,
+                    occMs,
+                    createdMs,
+                    createdAt: clean.createdAt,
+                    thingId: clean.thingId ?? null,
+                  },
+                  blocks,
+                  entryCandidateMask,
+                );
+              }
+            } else {
+              const preMatched = needsAsyncMatch
+                ? await anyTextMatchesGrepAsync(
+                    candidateStrings,
+                    parsed,
+                    yieldIfNeeded,
+                  )
+                : anyTextMatchesGrep(candidateStrings, parsed);
+              if (preMatched) {
+                const blocks = buildRecordBlocks(
+                  clean,
+                  isMeth,
+                  appliesWhenStr,
+                  payloadStrings,
+                  visibleAtts,
+                );
+                const match = needsAsyncMatch
+                  ? await matchBlocksToDescriptorAsync({
+                      blocks,
+                      parsed,
+                      yieldIfNeeded,
+                    })
+                  : matchBlocksToDescriptor({ blocks, parsed });
+                if (match) {
+                  const { bucket, kindPriority } = grepKindBucketAndPriority(
+                    "record",
+                    clean.kind,
+                  );
+                  const { occMs, createdMs } = toTimeSortMeta(clean);
+                  matchedCandidates.push({
+                    id: clean.id,
+                    sourceType: "record",
+                    kind: clean.kind,
+                    isSeabed: false,
+                    bucket,
+                    kindPriority,
+                    matchedBranchMask: match.matchedBranchMask,
+                    matchedBranchCount: match.matchedBranchCount,
+                    totalMatchLines: match.totalMatchLines,
+                    occMs,
+                    createdMs,
+                    createdAt: clean.createdAt,
+                    thingId: clean.thingId ?? null,
+                    top2LineDescriptors: match.top2LineDescriptors,
+                  });
+                }
               }
             }
 
             await yieldIfNeeded();
+          }
+          if (useWorkerRegex) {
+            await flushWorkerBatch();
           }
         }
         return true;
@@ -14206,7 +15104,9 @@ export class SeaEngine {
                 for (const att of metaVisibleAtts) {
                   if (att.filename.length > 0) {
                     baseCandidateStrings.push(
-                      sanitizeSingleLineControlChars(att.filename),
+                      isFixedDialect
+                        ? sanitizeSingleLineControlChars(att.filename)
+                        : att.filename,
                     );
                     nonAttBodyBytes += Buffer.byteLength(att.filename, "utf8");
                   }
@@ -14308,6 +15208,7 @@ export class SeaEngine {
 
             // Prospective byte-cap check BEFORE admitting or matching this entry.
             if (scannedBytes + entryBytes > maxScannedBytes) {
+              if (useWorkerRegex) await flushWorkerBatch();
               scanCapReached = true;
               scanComplete = false;
               return false;
@@ -14320,111 +15221,87 @@ export class SeaEngine {
             const needsAsyncMatch = candidateStrings.some(
               (s) => s.length >= 16_384 || hasLongCombiningRun(s),
             );
-            const preMatched = needsAsyncMatch
-              ? await anyTextMatchesGrepAsync(
-                  candidateStrings,
-                  parsed,
-                  yieldIfNeeded,
-                )
-              : anyTextMatchesGrep(candidateStrings, parsed);
-            if (preMatched) {
-              const blocks: GrepTextBlock[] = [];
-              if (clean.text.length > 0) {
-                blocks.push({
-                  source: "body",
-                  lines: clean.text.split(/\r?\n/),
-                });
-              }
-              for (const att of visibleAtts) {
-                const safeFilename = sanitizeSingleLineControlChars(
-                  att.filename,
-                );
-                if (att.filename.length > 0) {
-                  blocks.push({
-                    source: "attachment",
-                    attachmentId: att.id,
-                    filename: safeFilename,
-                    attachmentPart: "filename",
-                    lines: [att.filename],
-                  });
-                }
-                if (att.companionText.length > 0) {
-                  blocks.push({
-                    source: "attachment",
-                    attachmentId: att.id,
-                    filename: safeFilename,
-                    attachmentPart: "caption",
-                    lines: att.companionText.split(/\r?\n/),
-                  });
-                }
-                if (
-                  typeof att.bodyText === "string" &&
-                  att.bodyText.length > 0
-                ) {
-                  blocks.push({
-                    source: "attachment",
-                    attachmentId: att.id,
-                    filename: safeFilename,
-                    attachmentPart: "body",
-                    lines: att.bodyText.split(/\r?\n/),
-                  });
-                }
-              }
 
-              const match = needsAsyncMatch
-                ? await matchBlocksWithGrepAsync({
-                    blocks,
-                    parsed,
-                    context,
+            if (useWorkerRegex) {
+              assertNotAborted();
+              const entryCandidateMask = needsAsyncMatch
+                ? await candidateBranchMaskForTextsAsync(
+                    plan,
+                    candidateStrings,
                     yieldIfNeeded,
-                  })
-                : matchBlocksWithGrep({ blocks, parsed, context });
-              if (match) {
+                  )
+                : candidateBranchMaskForTexts(plan, candidateStrings);
+              if (entryCandidateMask !== 0) {
+                const blocks = buildSeabedBlocks(clean, visibleAtts);
                 const { bucket, kindPriority } = grepKindBucketAndPriority(
                   "seabed",
                   clean.kind,
                 );
                 const { occMs, createdMs } = toTimeSortMeta(clean);
-                const fallbackTitle = `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`;
-                const title =
-                  sanitizeCompactTitle(clean.text, 64) ||
-                  sanitizeCompactTitle(fallbackTitle, 64) ||
-                  clean.kind;
-                const item: GrepItem = {
-                  id: clean.id,
-                  behaviorClass: "raw",
-                  sourceType: "seabed",
-                  kind: clean.kind,
-                  realmId: clean.realmId,
-                  realmPath: ctx.vis.getSanitizedRealmPath(clean.realmId),
-                  ...(ctx.archivedRealmIds.has(clean.realmId)
-                    ? { realmArchived: true }
-                    : {}),
-                  status: clean.redactedAt
-                    ? "retracted"
-                    : clean.archivedAt
-                      ? "archived"
-                      : "evidence",
-                  title,
-                  authorId: clean.authorId,
-                  createdAt: clean.createdAt,
-                  occurredAt: clean.occurredAt,
-                  matchedPatterns: match.matchedPatterns,
-                  totalMatchLines: match.totalMatchLines,
-                  lines: match.lines,
-                };
-                matchedCandidates.push({
-                  item,
-                  bucket,
-                  kindPriority,
-                  occMs,
-                  createdMs,
-                  thingId: null,
-                });
+                await enqueueEntryForWorker(
+                  {
+                    id: clean.id,
+                    sourceType: "seabed",
+                    kind: clean.kind,
+                    isSeabed: true,
+                    bucket,
+                    kindPriority,
+                    occMs,
+                    createdMs,
+                    createdAt: clean.createdAt,
+                    thingId: null,
+                  },
+                  blocks,
+                  entryCandidateMask,
+                );
+              }
+            } else {
+              const preMatched = needsAsyncMatch
+                ? await anyTextMatchesGrepAsync(
+                    candidateStrings,
+                    parsed,
+                    yieldIfNeeded,
+                  )
+                : anyTextMatchesGrep(candidateStrings, parsed);
+              if (preMatched) {
+                const blocks = buildSeabedBlocks(clean, visibleAtts);
+                const match = needsAsyncMatch
+                  ? await matchBlocksToDescriptorAsync({
+                      blocks,
+                      parsed,
+                      yieldIfNeeded,
+                    })
+                  : matchBlocksToDescriptor({ blocks, parsed });
+                if (match) {
+                  const { bucket, kindPriority } = grepKindBucketAndPriority(
+                    "seabed",
+                    clean.kind,
+                  );
+                  const { occMs, createdMs } = toTimeSortMeta(clean);
+                  matchedCandidates.push({
+                    id: clean.id,
+                    sourceType: "seabed",
+                    kind: clean.kind,
+                    isSeabed: true,
+                    bucket,
+                    kindPriority,
+                    matchedBranchMask: match.matchedBranchMask,
+                    matchedBranchCount: match.matchedBranchCount,
+                    totalMatchLines: match.totalMatchLines,
+                    occMs,
+                    createdMs,
+                    createdAt: clean.createdAt,
+                    thingId: null,
+                    top2LineDescriptors: match.top2LineDescriptors,
+                  });
+                }
               }
             }
 
             await yieldIfNeeded();
+          }
+          if (useWorkerRegex) {
+            await flushWorkerBatch();
           }
         }
         return true;
@@ -14567,11 +15444,65 @@ export class SeaEngine {
         }
       }
 
-      return this.db.readTransaction(() => {
-        // Re-resolve LIVE org policy, access scope (keeping params.scopeCeiling as max grant),
-        // target realm/object filters, visible topology hash, and scoped retrieval fingerprint.
-        // Any in-flight revocation (e.g. open -> tree policy switch, mount removal, archive, or
-        // content mutation) forces a fresh retry on page 1 or rejects stale cursors.
+      if (useWorkerRegex) {
+        await flushWorkerBatch();
+      }
+
+      assertNotAborted();
+
+      // Full-scan sort & aggregates (countsByKind, totalMatched, hasSeabedMatch cover ALL hits, even off-page)
+      matchedCandidates.sort((a, b) =>
+        compareLightweightGrepCandidates(a, b, sort),
+      );
+      const totalMatched = matchedCandidates.length;
+      const hasSeabedMatch = matchedCandidates.some((c) => c.isSeabed);
+
+      let countsByKind: Record<string, number> | undefined;
+      if (totalMatched > 0) {
+        const rawCounts = new Map<string, number>();
+        for (const c of matchedCandidates) {
+          rawCounts.set(c.kind, (rawCounts.get(c.kind) ?? 0) + 1);
+        }
+        countsByKind = {};
+        for (const k of Array.from(rawCounts.keys()).sort(compareByteOrder)) {
+          countsByKind[k] = rawCounts.get(k)!;
+        }
+      }
+
+      // Final-page secondary hydration (Option B): re-read ONLY final-page entries batch-by-batch
+      // (<= 20 per batch, dynamically shrunk near the 48 KiB serialized-lines cap). Whenever a
+      // batch contains descriptors needing slow NFKC offset mapping, exit the read transaction
+      // cleanly, resolve them asynchronously outside SQLite with a per-attempt cache, and continue
+      // without restarting from candidate 0. Re-verify S0 == S1 in every batch tx AND in the final
+      // assembly transaction after all async slow mappings complete.
+      const pageCandidates = matchedCandidates.slice(
+        ctx.offset,
+        ctx.offset + limit,
+      );
+      const allowedRecordKindSet = hasKindFilter
+        ? new Set<RecordKind>(recordKinds)
+        : null;
+
+      const handleHydrationDrift = (): { needsRetry: true } => {
+        if (parsedCursor !== null) {
+          throw new MindError(
+            "CONFLICT",
+            `Cursor "${params.cursor}" is stale because the underlying index or visibility changed`,
+            {
+              reason: "cursor_stale",
+              try: "Restart from page 1 without --cursor",
+            },
+          );
+        }
+        return { needsRetry: true };
+      };
+
+      const verifySnapshotInTx = ():
+        | { needsRetry: true }
+        | {
+            needsRetry: false;
+            after: ReturnType<typeof resolveGrepSnapshotContext>;
+          } => {
         let after: ReturnType<typeof resolveGrepSnapshotContext>;
         try {
           after = resolveGrepSnapshotContext(true);
@@ -14604,43 +15535,469 @@ export class SeaEngine {
             (id, idx) => id !== ctx.candidateSeabedIds[idx],
           );
         if (scopeOrContentChanged) {
-          if (parsedCursor !== null) {
-            throw new MindError(
-              "CONFLICT",
-              `Cursor "${params.cursor}" is stale because the underlying index or visibility changed`,
-              {
-                reason: "cursor_stale",
-                try: "Restart from page 1 without --cursor",
-              },
+          return handleHydrationDrift();
+        }
+        return { needsRetry: false, after };
+      };
+
+      interface SlowDescriptorTask {
+        cacheKey: string;
+        desc: GrepLineDescriptor;
+        cleanLine: string;
+      }
+      interface PreparedBatchCandidate {
+        cand: LightweightGrepCandidate;
+        itemShell: Omit<GrepItem, "lines">;
+        blocks: GrepTextBlock[];
+        readyLines?: GrepMatchLine[];
+        slowTasks: SlowDescriptorTask[];
+      }
+
+      const slowSpanCache = new Map<
+        string,
+        { origStart: number; origEnd: number }
+      >();
+
+      const hydrateBatchInTx = (
+        batchCands: readonly LightweightGrepCandidate[],
+      ):
+        | { needsRetry: true }
+        | { needsRetry: false; prepared: PreparedBatchCandidate[] } =>
+        this.db.readTransaction(() => {
+          const snap = verifySnapshotInTx();
+          if (snap.needsRetry) return { needsRetry: true };
+          const after = snap.after;
+
+          const afterLedgerSet = new Set(after.candidateLedgerIds);
+          const afterSeabedSet = new Set(after.candidateSeabedIds);
+          const afterAllowedSet =
+            after.allowedEntryIds !== undefined
+              ? new Set(after.allowedEntryIds)
+              : null;
+
+          const isStillVisibleRecord = (rec: LedgerRecord): boolean => {
+            if (rec.orgId !== after.viewerRealm.orgId) return false;
+            if (rec.redactedAt !== null) return false;
+            if (rec.sensitivity === "secret") return false;
+            if (!afterLedgerSet.has(rec.realmId)) return false;
+            if (!after.vis.canSeeRecord(rec)) return false;
+            const statusMeta = RECORD_STATUS_META[rec.status];
+            if (!statusMeta.visibleInHistorySearch) return false;
+            if (!includeHistory && !statusMeta.visibleInDefaultSearch) {
+              return false;
+            }
+            if (allowedRecordKindSet && !allowedRecordKindSet.has(rec.kind)) {
+              return false;
+            }
+            if (afterAllowedSet && !afterAllowedSet.has(rec.id)) return false;
+            if (!matchesOccurredAtRange(rec.occurredAt)) return false;
+            return true;
+          };
+
+          const isStillVisibleSeabed = (sea: SeabedEntry): boolean => {
+            if (sea.orgId !== after.viewerRealm.orgId) return false;
+            if (sea.redactedAt !== null) return false;
+            if (sea.sensitivity === "secret") return false;
+            if (!afterSeabedSet.has(sea.realmId)) return false;
+            if (!after.vis.canSeeSeabed(sea)) return false;
+            if (!includeHistory && sea.archivedAt !== null) return false;
+            if (phase3KindSet && !phase3KindSet.has(sea.kind)) return false;
+            if (afterAllowedSet && !afterAllowedSet.has(sea.id)) return false;
+            if (!matchesOccurredAtRange(sea.occurredAt)) return false;
+            return true;
+          };
+
+          const recIds: string[] = [];
+          const seaIds: string[] = [];
+          for (const c of batchCands) {
+            if (c.sourceType === "record") recIds.push(c.id);
+            else seaIds.push(c.id);
+          }
+
+          const recsById = new Map<string, LedgerRecord>();
+          if (recIds.length > 0) {
+            const fetchedRecs = this.db.getRecordsByIds(recIds);
+            const refs = collectRecordRefsForPreload(fetchedRecs);
+            if (refs.length > 0) after.vis.preloadRefVisibilityMeta(refs);
+            for (const r of fetchedRecs) recsById.set(r.id, r);
+          }
+
+          const seasById = new Map<string, SeabedEntry>();
+          if (seaIds.length > 0) {
+            const fetchedSeas = this.db.getSeabedEntriesByIds(seaIds);
+            const refs: string[] = [];
+            for (const s of fetchedSeas) {
+              if (s.sourceRef) refs.push(s.sourceRef);
+              seasById.set(s.id, s);
+            }
+            if (refs.length > 0) after.vis.preloadRefVisibilityMeta(refs);
+          }
+
+          // Hydrate ONLY the exact attachment IDs referenced by `top2LineDescriptors`!
+          const attMetaEntryIds = new Set<string>();
+          const attMetaIds = new Set<string>();
+          const attBodyEntryIds = new Set<string>();
+          const attBodyIds = new Set<string>();
+
+          for (const c of batchCands) {
+            let hasAnyAtt = false;
+            for (const d of c.top2LineDescriptors) {
+              if (d.source === "attachment") {
+                hasAnyAtt = true;
+                break;
+              }
+            }
+            if (!hasAnyAtt) continue;
+            if (c.sourceType === "record") {
+              const rec = recsById.get(c.id);
+              if (
+                !rec ||
+                isMethodologyRule(rec) ||
+                !isRecordEligibleForAttachments(
+                  rec,
+                  after.viewerRealm.orgId,
+                  after.vis.canSeeRecord,
+                )
+              ) {
+                return handleHydrationDrift();
+              }
+            } else {
+              const sea = seasById.get(c.id);
+              if (
+                !sea ||
+                !isSeabedEligibleForAttachments(
+                  sea,
+                  after.viewerRealm.orgId,
+                  after.vis.canSeeSeabed,
+                )
+              ) {
+                return handleHydrationDrift();
+              }
+            }
+            for (const d of c.top2LineDescriptors) {
+              if (d.source !== "attachment" || !d.attachmentId) continue;
+              if (d.attachmentPart === "body") {
+                attBodyEntryIds.add(c.id);
+                attBodyIds.add(d.attachmentId);
+              } else {
+                attMetaEntryIds.add(c.id);
+                attMetaIds.add(d.attachmentId);
+              }
+            }
+          }
+
+          // Avoid redundant meta fetch for attachments already scheduled for body fetch
+          for (const bodyAttId of attBodyIds) {
+            attMetaIds.delete(bodyAttId);
+          }
+
+          const attByEntryId = new Map<
+            string,
+            Map<string, EntryAttachmentRecord>
+          >();
+          const mergeFetchedAtts = (
+            fetched: Map<string, EntryAttachmentRecord[]>,
+          ): void => {
+            for (const [eid, atts] of fetched) {
+              let byAttId = attByEntryId.get(eid);
+              if (!byAttId) {
+                byAttId = new Map<string, EntryAttachmentRecord>();
+                attByEntryId.set(eid, byAttId);
+              }
+              for (const b of atts) {
+                if (
+                  b.orgId === after.viewerRealm.orgId &&
+                  b.redactedAt === null
+                ) {
+                  byAttId.set(b.id, b);
+                }
+              }
+            }
+          };
+
+          if (attMetaEntryIds.size > 0 && attMetaIds.size > 0) {
+            mergeFetchedAtts(
+              this.db.listEntryBlobsByEntryIds(Array.from(attMetaEntryIds), {
+                includeBodyText: false,
+                attachmentIds: Array.from(attMetaIds),
+              }),
             );
           }
+          if (attBodyEntryIds.size > 0 && attBodyIds.size > 0) {
+            mergeFetchedAtts(
+              this.db.listEntryBlobsByEntryIds(Array.from(attBodyEntryIds), {
+                includeBodyText: true,
+                attachmentIds: Array.from(attBodyIds),
+              }),
+            );
+          }
+
+          const prepared: PreparedBatchCandidate[] = [];
+
+          for (const cand of batchCands) {
+            let blocks: GrepTextBlock[];
+            let itemShell: Omit<GrepItem, "lines">;
+
+            if (cand.sourceType === "record") {
+              const rec = recsById.get(cand.id);
+              if (!rec || !isStillVisibleRecord(rec)) {
+                return handleHydrationDrift();
+              }
+              const clean = after.vis.sanitizeRecord(rec);
+              const isMeth = isMethodologyRule(clean);
+              const visibleAtts = !isMeth
+                ? Array.from(attByEntryId.get(rec.id)?.values() ?? [])
+                : [];
+              blocks = buildRecordBlocks(
+                clean,
+                isMeth,
+                !isMeth &&
+                  clean.kind === "decision" &&
+                  typeof clean.appliesWhen === "string" &&
+                  clean.appliesWhen.length > 0
+                  ? clean.appliesWhen
+                  : null,
+                !isMeth ? collectSanitizedPayloadStrings(clean.payload) : [],
+                visibleAtts,
+              );
+              const guidanceKind = getRuleGuidanceKind(clean);
+              itemShell = {
+                id: clean.id,
+                behaviorClass: isRuleAsset(clean) ? "rule" : "conclusion",
+                sourceType: "record",
+                kind: clean.kind,
+                ...(clean.extKind ? { extKind: clean.extKind } : {}),
+                ...(guidanceKind ? { guidanceKind } : {}),
+                realmId: clean.realmId,
+                realmPath: after.vis.getSanitizedRealmPath(clean.realmId),
+                ...(after.archivedRealmIds.has(clean.realmId)
+                  ? { realmArchived: true }
+                  : {}),
+                status: clean.status,
+                title: sanitizeSingleLineControlChars(clean.title).trim(),
+                authorId: clean.authorId,
+                createdAt: clean.createdAt,
+                occurredAt: clean.occurredAt,
+                matchedPatterns: branchMaskToPatterns(
+                  plan,
+                  cand.matchedBranchMask,
+                ),
+                totalMatchLines: cand.totalMatchLines,
+              };
+            } else {
+              const sea = seasById.get(cand.id);
+              if (!sea || !isStillVisibleSeabed(sea)) {
+                return handleHydrationDrift();
+              }
+              const clean = after.vis.sanitizeSeabed(sea);
+              const visibleAtts = Array.from(
+                attByEntryId.get(sea.id)?.values() ?? [],
+              );
+              blocks = buildSeabedBlocks(clean, visibleAtts);
+              const fallbackTitle = `${clean.kind}${clean.topicId ? ` (${clean.topicId})` : ""}`;
+              const title =
+                sanitizeCompactTitle(clean.text, 64) ||
+                sanitizeCompactTitle(fallbackTitle, 64) ||
+                clean.kind;
+              itemShell = {
+                id: clean.id,
+                behaviorClass: "raw",
+                sourceType: "seabed",
+                kind: clean.kind,
+                realmId: clean.realmId,
+                realmPath: after.vis.getSanitizedRealmPath(clean.realmId),
+                ...(after.archivedRealmIds.has(clean.realmId)
+                  ? { realmArchived: true }
+                  : {}),
+                status: clean.redactedAt
+                  ? "retracted"
+                  : clean.archivedAt
+                    ? "archived"
+                    : "evidence",
+                title,
+                authorId: clean.authorId,
+                createdAt: clean.createdAt,
+                occurredAt: clean.occurredAt,
+                matchedPatterns: branchMaskToPatterns(
+                  plan,
+                  cand.matchedBranchMask,
+                ),
+                totalMatchLines: cand.totalMatchLines,
+              };
+            }
+
+            if (cand.top2LineDescriptors.length === 0) {
+              return handleHydrationDrift();
+            }
+
+            const slowTasks: SlowDescriptorTask[] = [];
+            for (const desc of cand.top2LineDescriptors) {
+              const blk = blocks.find(
+                (b) =>
+                  b.source === desc.source &&
+                  b.attachmentId === desc.attachmentId &&
+                  b.attachmentPart === desc.attachmentPart,
+              );
+              if (!blk) return handleHydrationDrift();
+              const rawLine = blk.lines[desc.lineIndex];
+              if (rawLine === undefined) return handleHydrationDrift();
+              const cleanLine = HAS_GREP_LINE_CTRL_OR_TAB_RE.test(rawLine)
+                ? sanitizeSingleLineControlChars(rawLine)
+                : rawLine;
+              if (
+                desc.lineHash !== undefined &&
+                computeGrepLineHash(cleanLine) !== desc.lineHash
+              ) {
+                return handleHydrationDrift();
+              }
+              if (
+                desc.spanSpace === "nfkc" &&
+                needsSlowNfkcSpanMap(cleanLine, desc.origEnd)
+              ) {
+                const cacheKey = `${desc.lineHash ?? computeGrepLineHash(cleanLine)}:${desc.origStart}:${desc.origEnd}`;
+                const cached = slowSpanCache.get(cacheKey);
+                if (cached) {
+                  desc.origStart = cached.origStart;
+                  desc.origEnd = cached.origEnd;
+                  desc.spanSpace = "orig";
+                } else {
+                  slowTasks.push({ cacheKey, desc, cleanLine });
+                }
+              }
+            }
+
+            if (slowTasks.length === 0) {
+              const readyLines: GrepMatchLine[] = [];
+              for (const desc of cand.top2LineDescriptors) {
+                const blk = blocks.find(
+                  (b) =>
+                    b.source === desc.source &&
+                    b.attachmentId === desc.attachmentId &&
+                    b.attachmentPart === desc.attachmentPart,
+                );
+                if (!blk) return handleHydrationDrift();
+                const built = buildGrepMatchLineFromDescriptor({
+                  block: blk,
+                  desc,
+                  plan,
+                  context,
+                });
+                if (!built) return handleHydrationDrift();
+                readyLines.push(built);
+              }
+              if (readyLines.length === 0) return handleHydrationDrift();
+              prepared.push({
+                cand,
+                itemShell,
+                blocks: [],
+                readyLines,
+                slowTasks: [],
+              });
+            } else {
+              prepared.push({
+                cand,
+                itemShell,
+                blocks,
+                slowTasks,
+              });
+            }
+          }
+
+          return { needsRetry: false, prepared };
+        });
+
+      const HYDRATE_PAGE_BATCH_MAX = 20;
+      const pageItems: GrepItem[] = [];
+      const pageSelectedCandidates: Array<{
+        id: string;
+        sourceType: "record" | "seabed";
+        realmId: string;
+        realmPath: string;
+        thingId: string | null;
+      }> = [];
+      let serializedLinesBytes = 0;
+      let pageBudgetReached = false;
+      let startIdx = 0;
+
+      while (startIdx < pageCandidates.length && !pageBudgetReached) {
+        assertNotAborted();
+        let batchSize = HYDRATE_PAGE_BATCH_MAX;
+        if (pageItems.length > 0) {
+          const remainingBytes = Math.max(
+            0,
+            GREP_MAX_PAGE_BYTES - serializedLinesBytes,
+          );
+          const avgBytesPerItem = Math.max(
+            64,
+            Math.ceil(serializedLinesBytes / pageItems.length),
+          );
+          const estimatedFit = Math.max(
+            1,
+            Math.floor(remainingBytes / avgBytesPerItem) + 1,
+          );
+          batchSize = Math.min(HYDRATE_PAGE_BATCH_MAX, estimatedFit);
+        }
+        const batchCands = pageCandidates.slice(startIdx, startIdx + batchSize);
+        startIdx += batchCands.length;
+
+        const batchRes = hydrateBatchInTx(batchCands);
+        if (batchRes.needsRetry) {
           return { needsRetry: true };
         }
 
-        matchedCandidates.sort((a, b) => compareRankedGrepCandidates(a, b, sort));
-        const totalMatched = matchedCandidates.length;
-
-        let countsByKind: Record<string, number> | undefined;
-        if (totalMatched > 0) {
-          const rawCounts = new Map<string, number>();
-          for (const c of matchedCandidates) {
-            rawCounts.set(c.item.kind, (rawCounts.get(c.item.kind) ?? 0) + 1);
+        for (const prep of batchRes.prepared) {
+          assertNotAborted();
+          let lines: GrepMatchLine[];
+          if (prep.readyLines) {
+            lines = prep.readyLines;
+          } else {
+            for (const task of prep.slowTasks) {
+              assertNotAborted();
+              let resolved = slowSpanCache.get(task.cacheKey);
+              if (!resolved) {
+                resolved = await mapNfkcSpanToOrigAsync(
+                  task.cleanLine,
+                  task.desc.origStart,
+                  task.desc.origEnd,
+                  yieldIfNeeded,
+                );
+                slowSpanCache.set(task.cacheKey, resolved);
+              }
+              task.desc.origStart = resolved.origStart;
+              task.desc.origEnd = resolved.origEnd;
+              task.desc.spanSpace = "orig";
+            }
+            lines = [];
+            for (const desc of prep.cand.top2LineDescriptors) {
+              const blk = prep.blocks.find(
+                (b) =>
+                  b.source === desc.source &&
+                  b.attachmentId === desc.attachmentId &&
+                  b.attachmentPart === desc.attachmentPart,
+              );
+              if (!blk) {
+                return handleHydrationDrift();
+              }
+              const built = buildGrepMatchLineFromDescriptor({
+                block: blk,
+                desc,
+                plan,
+                context,
+              });
+              if (!built) {
+                return handleHydrationDrift();
+              }
+              lines.push(built);
+            }
+            if (lines.length === 0) {
+              return handleHydrationDrift();
+            }
           }
-          countsByKind = {};
-          for (const k of Array.from(rawCounts.keys()).sort(compareByteOrder)) {
-            countsByKind[k] = rawCounts.get(k)!;
-          }
-        }
 
-        const pageCandidates = matchedCandidates.slice(
-          ctx.offset,
-          ctx.offset + limit,
-        );
-        const pageItems: GrepItem[] = [];
-        const pageSelectedCandidates: RankedGrepCandidate[] = [];
-        let serializedLinesBytes = 0;
-        for (const cand of pageCandidates) {
-          const item = cand.item;
+          const item: GrepItem = {
+            ...prep.itemShell,
+            lines,
+          };
           const itemLinesBytes = Buffer.byteLength(
             JSON.stringify(item.lines),
             "utf8",
@@ -14649,12 +16006,31 @@ export class SeaEngine {
             pageItems.length > 0 &&
             serializedLinesBytes + itemLinesBytes > GREP_MAX_PAGE_BYTES
           ) {
+            pageBudgetReached = true;
             break;
           }
           pageItems.push(item);
-          pageSelectedCandidates.push(cand);
+          pageSelectedCandidates.push({
+            id: item.id,
+            sourceType: item.sourceType,
+            realmId: item.realmId,
+            realmPath: item.realmPath,
+            thingId: prep.cand.thingId,
+          });
           serializedLinesBytes += itemLinesBytes;
         }
+      }
+
+      assertNotAborted();
+
+      // Final atomic S1 verification + cursor/guidance/aliasHints assembly after all async work
+      return this.db.readTransaction((): {
+        needsRetry: boolean;
+        output?: GrepResult;
+      } => {
+        const snap = verifySnapshotInTx();
+        if (snap.needsRetry) return { needsRetry: true };
+        const after = snap.after;
 
         const omittedCount = Math.max(
           0,
@@ -14666,24 +16042,24 @@ export class SeaEngine {
           ? encodeGrepCursor(
               ctx.offset + pageItems.length,
               computeGrepCursorTags({
-                ...ctx.cursorScopeInput,
+                ...after.cursorScopeInput,
                 offset: ctx.offset + pageItems.length,
-                scopedRev: ctx.scopedRevLex,
-                visibleTopologyHash: ctx.visibleTopologyHash,
-                allowedEntryIdsHash: ctx.allowedEntryIdsHash,
+                scopedRev: after.scopedRevLex,
+                visibleTopologyHash: after.visibleTopologyHash,
+                allowedEntryIdsHash: after.allowedEntryIdsHash,
               }).binding,
             )
           : null;
 
         const primaryGrepRealmId =
-          ctx.aboutRealmId ?? ctx.targetRealm?.id ?? ctx.viewerRealm.id;
+          after.aboutRealmId ?? after.targetRealm?.id ?? after.viewerRealm.id;
         const primaryGrepRealmPath =
-          ctx.vis.getSanitizedRealmPath(primaryGrepRealmId);
+          after.vis.getSanitizedRealmPath(primaryGrepRealmId);
         const grepPrimaryScope: GuidanceTargetScope = {
           realmId: primaryGrepRealmId,
           realmPath: primaryGrepRealmPath,
-          ...(ctx.aboutPrimaryObj
-            ? { primaryObject: ctx.aboutPrimaryObj }
+          ...(after.aboutPrimaryObj
+            ? { primaryObject: after.aboutPrimaryObj }
             : {}),
         };
         const {
@@ -14692,27 +16068,21 @@ export class SeaEngine {
           preloadedTagsByEntry: grepPreloadedTags,
         } = resolveRecordGovernanceScopes({
           db: this.db,
-          orgId: ctx.viewerRealm.orgId,
-          scope: ctx.effectiveScope,
-          vis: ctx.vis,
-          entries: pageSelectedCandidates.map((c) => ({
-            sourceType: c.item.sourceType,
-            id: c.item.id,
-            realmId: c.item.realmId,
-            realmPath: c.item.realmPath,
-            thingId: c.thingId,
-          })),
+          orgId: after.viewerRealm.orgId,
+          scope: after.effectiveScope,
+          vis: after.vis,
+          entries: pageSelectedCandidates,
         });
         const grepScopeLabel =
-          ctx.aboutDisplay && ctx.inDisplay
-            ? `${ctx.inDisplay} · ${ctx.aboutDisplay}`
-            : ctx.aboutDisplay ?? ctx.inDisplay ?? primaryGrepRealmPath;
+          after.aboutDisplay && after.inDisplay
+            ? `${after.inDisplay} · ${after.aboutDisplay}`
+            : after.aboutDisplay ?? after.inDisplay ?? primaryGrepRealmPath;
         const grepApplicableGuidance = collectApplicableGuidance({
           db: this.db,
-          realms: ctx.realms,
-          orgId: ctx.viewerRealm.orgId,
-          scope: ctx.effectiveScope,
-          vis: ctx.vis,
+          realms: after.realms,
+          orgId: after.viewerRealm.orgId,
+          scope: after.effectiveScope,
+          vis: after.vis,
           primaryScope: grepPrimaryScope,
           additionalScopes: grepAdditionalScopes,
           scopeLabel: grepScopeLabel,
@@ -14730,26 +16100,31 @@ export class SeaEngine {
                 ? "malformed_payload"
                 : "cap";
 
-        // Non-expanding visible alias tip matcher over literal grep pattern branches (never alters grep matching).
-        const grepAliasHints = matchVisibleObjectAliasesInPatterns({
-          db: this.db,
-          orgId: ctx.viewerRealm.orgId,
-          readableLedgerIds: ctx.effectiveScope.readableLedgerIds,
-          vis: ctx.vis,
-          patterns: parsed.patterns,
-        });
+        // Non-expanding visible alias tip matcher strictly over AST-provable literal terms.
+        const provableAliasLiterals = extractProvableLiteralsForAliasTip(plan);
+        const grepAliasHints =
+          provableAliasLiterals.length > 0
+            ? matchVisibleObjectAliasesInPatterns({
+                db: this.db,
+                orgId: after.viewerRealm.orgId,
+                readableLedgerIds: after.effectiveScope.readableLedgerIds,
+                vis: after.vis,
+                patterns: provableAliasLiterals,
+              })
+            : [];
 
         const output: GrepResult = {
           mode: "grep",
+          dialect: parsed.dialect,
           pattern: parsed.raw,
           patterns: parsed.patterns,
           literal: parsed.literal,
           caseSensitive: parsed.caseSensitive,
           sort,
-          ...(ctx.inDisplay ? { in: ctx.inDisplay } : {}),
-          ...(ctx.inSelector ? { inSelector: ctx.inSelector } : {}),
-          ...(ctx.aboutDisplay ? { about: ctx.aboutDisplay } : {}),
-          ...(ctx.aboutSelector ? { aboutSelector: ctx.aboutSelector } : {}),
+          ...(after.inDisplay ? { in: after.inDisplay } : {}),
+          ...(after.inSelector ? { inSelector: after.inSelector } : {}),
+          ...(after.aboutDisplay ? { about: after.aboutDisplay } : {}),
+          ...(after.aboutSelector ? { aboutSelector: after.aboutSelector } : {}),
           ...(kindDisplay ? { kind: kindDisplay } : {}),
           ...(includeHistory ? { history: true } : {}),
           ...(explicitIncludeDescendantSeabed !== undefined
@@ -14767,9 +16142,6 @@ export class SeaEngine {
           scanComplete,
           ...(scanIncompleteReason ? { scanIncompleteReason } : {}),
           attachmentCoverage: "extracted-text-only",
-          ...(parsed.literalMetacharNotice
-            ? { literalMetacharNotice: parsed.literalMetacharNotice }
-            : {}),
           ...(grepAliasHints.length > 0 ? { aliasHints: grepAliasHints } : {}),
           nextCursor,
           ...(shouldAttachApplicableGuidance(grepApplicableGuidance)
@@ -14779,13 +16151,14 @@ export class SeaEngine {
             totalMatched,
             scannedEntries,
             scanComplete,
+            dialect: parsed.dialect,
             includeHistory,
             scanCapReached,
             malformedPayloadCount,
           }),
         };
 
-        if (matchedCandidates.some((c) => c.item.sourceType === "seabed")) {
+        if (hasSeabedMatch) {
           markGrepResultHasSeabedMatch(output);
         }
 
@@ -14793,8 +16166,18 @@ export class SeaEngine {
       });
     };
 
+    const retryBudget = params.driftRetryState ?? {
+      retriesUsed: 0,
+      maxRetries: 1,
+    };
+    const maxRetries = retryBudget.maxRetries ?? 1;
     let attempt = await runGrepAttempt();
-    if (attempt.needsRetry) {
+    while (attempt.needsRetry && retryBudget.retriesUsed < maxRetries) {
+      retryBudget.retriesUsed += 1;
+      assertNotAborted();
+      if (params.refreshScopeForRetry) {
+        currentScopeCeiling = params.refreshScopeForRetry();
+      }
       attempt = await runGrepAttempt();
     }
     if (!attempt.output) {

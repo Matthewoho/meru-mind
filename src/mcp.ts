@@ -455,7 +455,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
     "mind_search",
     MCP_TOOL_DESCRIPTIONS.mind_search,
     MIND_SEARCH_INPUT_SHAPE,
-    async (args) => {
+    async (args, extra) => {
       try {
         assertValidMindSearchArgs(args);
         const includeDescendantSeabed = args.include_descendant_seabed;
@@ -475,10 +475,12 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
               history: args.history,
               includeDescendantSeabed,
               caseSensitive: args.case_sensitive,
+              caseSensitiveExplicit: args.case_sensitive !== undefined,
               literal: args.literal,
               context: args.context,
               limit: args.limit,
               cursor: args.cursor,
+              signal: extra?.signal,
               scopeCeiling: ctx.boundScope,
             }),
           );
@@ -498,6 +500,7 @@ export async function createMindMcpServer(options?: MindMcpServerOptions) {
             includeDescendantSeabed,
             limit: args.limit,
             cursor: args.cursor,
+            signal: extra?.signal,
             scopeCeiling: ctx.boundScope,
           }),
         );

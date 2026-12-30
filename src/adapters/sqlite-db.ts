@@ -14846,7 +14846,11 @@ export class SqliteDb implements DbPort {
     entryIds: string[],
     includeRedactedOrOptions:
       | boolean
-      | { includeRedacted?: boolean; includeBodyText?: boolean } = false,
+      | {
+          includeRedacted?: boolean;
+          includeBodyText?: boolean;
+          attachmentIds?: string[];
+        } = false,
   ): Map<string, EntryAttachmentRecord[]> {
     const out = new Map<string, EntryAttachmentRecord[]>();
     if (entryIds.length === 0) return out;
@@ -14858,17 +14862,35 @@ export class SqliteDb implements DbPort {
       typeof includeRedactedOrOptions === "boolean"
         ? true
         : includeRedactedOrOptions?.includeBodyText !== false;
+    const attachmentIds =
+      typeof includeRedactedOrOptions === "boolean"
+        ? undefined
+        : includeRedactedOrOptions?.attachmentIds;
     const selectCols = includeBodyText
       ? `*`
       : `id, org_id, entry_id, ordinal, storage_key, filename, mime, channel, bytes, sha256, companion_text, created_by, created_at, redacted_at, purged_at`;
     const unique = Array.from(new Set(entryIds.filter(Boolean)));
     if (unique.length === 0) return out;
-    const sql = includeRedacted
-      ? `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id ASC, ordinal ASC`
-      : `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) AND redacted_at IS NULL ORDER BY entry_id ASC, ordinal ASC`;
-    const rows = this.db.prepare(sql).all(JSON.stringify(unique)) as Array<
-      Record<string, unknown>
-    >;
+    let rows: Array<Record<string, unknown>>;
+    if (attachmentIds !== undefined) {
+      const uniqueAttIds = Array.from(new Set(attachmentIds.filter(Boolean)));
+      if (uniqueAttIds.length === 0) return out;
+      const sql = includeRedacted
+        ? `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) AND id IN (SELECT value FROM json_each(?)) ORDER BY entry_id ASC, ordinal ASC`
+        : `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) AND id IN (SELECT value FROM json_each(?)) AND redacted_at IS NULL ORDER BY entry_id ASC, ordinal ASC`;
+      rows = this.db
+        .prepare(sql)
+        .all(JSON.stringify(unique), JSON.stringify(uniqueAttIds)) as Array<
+        Record<string, unknown>
+      >;
+    } else {
+      const sql = includeRedacted
+        ? `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) ORDER BY entry_id ASC, ordinal ASC`
+        : `SELECT ${selectCols} FROM entry_blobs WHERE entry_id IN (SELECT value FROM json_each(?)) AND redacted_at IS NULL ORDER BY entry_id ASC, ordinal ASC`;
+      rows = this.db.prepare(sql).all(JSON.stringify(unique)) as Array<
+        Record<string, unknown>
+      >;
+    }
     for (const r of rows) {
       const mapped = this.mapEntryBlob(r);
       let list = out.get(mapped.entryId);
@@ -15050,14 +15072,24 @@ export class SqliteDb implements DbPort {
   }
 
   updateEntryBlobBodyText(attId: string, bodyText: string | null): boolean {
-    const res = this.db
-      .prepare(
-        `UPDATE entry_blobs
-         SET body_text = ?
-         WHERE id = ? AND redacted_at IS NULL AND purged_at IS NULL`,
-      )
-      .run(bodyText, attId);
-    return Number(res.changes) === 1;
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare(
+          `SELECT entry_id FROM entry_blobs WHERE id = ? AND redacted_at IS NULL AND purged_at IS NULL`,
+        )
+        .get(attId) as { entry_id: string } | undefined;
+      if (!existing) return false;
+      const res = this.db
+        .prepare(
+          `UPDATE entry_blobs
+           SET body_text = ?
+           WHERE id = ? AND redacted_at IS NULL AND purged_at IS NULL`,
+        )
+        .run(bodyText, attId);
+      if (Number(res.changes) !== 1) return false;
+      this.bumpEntryLexicalRev(String(existing.entry_id));
+      return true;
+    });
   }
 
   updateEntryBlobBodyTextVerified(params: {
@@ -15068,47 +15100,51 @@ export class SqliteDb implements DbPort {
     bodyText: string;
     requireBodyTextNull?: boolean;
   }): boolean {
-    const requireNull = params.requireBodyTextNull !== false;
-    const row = this.db
-      .prepare(
-        `SELECT bytes, sha256, body_text, redacted_at, purged_at
-         FROM entry_blobs
-         WHERE id = ? AND entry_id = ?`,
-      )
-      .get(params.blobId, params.entryId) as
-      | {
-          bytes: number;
-          sha256: string;
-          body_text: string | null;
-          redacted_at: string | null;
-          purged_at: string | null;
-        }
-      | undefined;
-    if (!row) return false;
-    if (row.redacted_at !== null || row.purged_at !== null) return false;
-    if (Number(row.bytes) !== params.expectedBytes) return false;
-    if (String(row.sha256) !== params.expectedSha256) return false;
-    if (requireNull && row.body_text !== null) return false;
+    return this.transaction(() => {
+      const requireNull = params.requireBodyTextNull !== false;
+      const row = this.db
+        .prepare(
+          `SELECT bytes, sha256, body_text, redacted_at, purged_at
+           FROM entry_blobs
+           WHERE id = ? AND entry_id = ?`,
+        )
+        .get(params.blobId, params.entryId) as
+        | {
+            bytes: number;
+            sha256: string;
+            body_text: string | null;
+            redacted_at: string | null;
+            purged_at: string | null;
+          }
+        | undefined;
+      if (!row) return false;
+      if (row.redacted_at !== null || row.purged_at !== null) return false;
+      if (Number(row.bytes) !== params.expectedBytes) return false;
+      if (String(row.sha256) !== params.expectedSha256) return false;
+      if (requireNull && row.body_text !== null) return false;
 
-    const res = this.db
-      .prepare(
-        `UPDATE entry_blobs
-         SET body_text = ?
-         WHERE id = ?
-           AND entry_id = ?
-           AND bytes = ?
-           AND sha256 = ?
-           AND redacted_at IS NULL
-           AND purged_at IS NULL${requireNull ? " AND body_text IS NULL" : ""}`,
-      )
-      .run(
-        params.bodyText,
-        params.blobId,
-        params.entryId,
-        params.expectedBytes,
-        params.expectedSha256,
-      );
-    return Number(res.changes) === 1;
+      const res = this.db
+        .prepare(
+          `UPDATE entry_blobs
+           SET body_text = ?
+           WHERE id = ?
+             AND entry_id = ?
+             AND bytes = ?
+             AND sha256 = ?
+             AND redacted_at IS NULL
+             AND purged_at IS NULL${requireNull ? " AND body_text IS NULL" : ""}`,
+        )
+        .run(
+          params.bodyText,
+          params.blobId,
+          params.entryId,
+          params.expectedBytes,
+          params.expectedSha256,
+        );
+      if (Number(res.changes) !== 1) return false;
+      this.bumpEntryLexicalRev(params.entryId);
+      return true;
+    });
   }
 
   countActiveEntryBlobs(): number {

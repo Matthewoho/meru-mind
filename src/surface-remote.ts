@@ -592,6 +592,7 @@ export class RemoteMindSurface implements MindSurface {
         limit: params.limit,
         cursor: params.cursor,
       },
+      signal: params.signal,
       validate: (v) => isPlainObject(v) && Array.isArray(v.items),
     });
     if (params.sort === "recent" && res.sort !== "recent") {
@@ -607,6 +608,27 @@ export class RemoteMindSurface implements MindSurface {
   }
 
   async grep(params: SurfaceGrepParams): Promise<GrepResult> {
+    if (params.literal !== undefined && typeof params.literal !== "boolean") {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid literal value "${String(params.literal)}" (expected boolean)`,
+        {
+          try: 'Pass literal: true (-F / --literal) or omit literal for regex grep',
+        },
+      );
+    }
+    if (
+      params.caseSensitive !== undefined &&
+      typeof params.caseSensitive !== "boolean"
+    ) {
+      throw new MindError(
+        "INVALID_INPUT",
+        `Invalid caseSensitive value "${String(params.caseSensitive)}" (expected boolean)`,
+        {
+          try: 'Pass caseSensitive: true (-s / --case-sensitive) or omit it for case-insensitive grep',
+        },
+      );
+    }
     if (
       params.sort !== undefined &&
       params.sort !== "relevance" &&
@@ -618,8 +640,10 @@ export class RemoteMindSurface implements MindSurface {
         { try: 'meru-mind grep "<A|B>" --sort recent' },
       );
     }
+    const isLiteral = params.literal === true;
+    let res: GrepResult;
     try {
-      return await this.request<GrepResult>("GET", "/v1/grep", {
+      res = await this.request<GrepResult>("GET", "/v1/grep", {
         query: {
           pattern: params.pattern,
           in: params.in,
@@ -636,6 +660,7 @@ export class RemoteMindSurface implements MindSurface {
           limit: params.limit,
           cursor: params.cursor,
         },
+        signal: params.signal,
         validate: (v) =>
           isPlainObject(v) && v.mode === "grep" && Array.isArray(v.items),
       });
@@ -649,6 +674,73 @@ export class RemoteMindSurface implements MindSurface {
       }
       throw err;
     }
+
+    // Fail closed on non-boolean literal metadata (e.g. `{ dialect: "re2-v1", literal: "false" }`)
+    if (res.literal !== undefined && typeof res.literal !== "boolean") {
+      throw new MindError(
+        "UNAVAILABLE",
+        `Remote server returned invalid non-boolean grep literal metadata (dialect="${String(res.dialect)}", literal=${JSON.stringify(res.literal)}).`,
+        {
+          reason: "unsupported_grep_dialect",
+          try: "Check the remote meru-mind server version and try again",
+        },
+      );
+    }
+
+    // Fail closed on self-contradictory remote response metadata
+    if (
+      (res.dialect === "fixed-v1" && res.literal === false) ||
+      (res.dialect === "re2-v1" && res.literal === true)
+    ) {
+      throw new MindError(
+        "UNAVAILABLE",
+        `Remote server returned contradictory grep metadata (dialect="${String(res.dialect)}", literal=${String(res.literal)}).`,
+        {
+          reason: "unsupported_grep_dialect",
+          try: "Check the remote meru-mind server version and try again",
+        },
+      );
+    }
+
+    if (!isLiteral) {
+      if (res.dialect !== "re2-v1" || res.literal === true) {
+        throw new MindError(
+          "UNAVAILABLE",
+          `Remote server does not support regex grep (expected dialect "re2-v1", got ${res.dialect ? `"${String(res.dialect)}"` : "none"}, literal=${String(res.literal)}). Upgrade the remote meru-mind server to v0.10.4+ or pass -F / --literal for fixed-string matching.`,
+          {
+            reason: "unsupported_grep_dialect",
+            try: "Pass -F / --literal for fixed-string grep, or upgrade the remote meru-mind server to v0.10.4+",
+          },
+        );
+      }
+      return res;
+    }
+
+    // Strict literal === true request
+    if (res.dialect === undefined) {
+      if (res.literal !== true) {
+        throw new MindError(
+          "UNAVAILABLE",
+          `Remote server omitted grep dialect and did not confirm fixed-string execution (literal=${String(res.literal)}).`,
+          {
+            reason: "unsupported_grep_dialect",
+            try: "Upgrade the remote meru-mind server to v0.10.4+ and try again",
+          },
+        );
+      }
+      return { ...res, dialect: "fixed-v1" };
+    }
+    if (res.dialect !== "fixed-v1" || res.literal !== true) {
+      throw new MindError(
+        "UNAVAILABLE",
+        `Remote server returned unexpected grep metadata for fixed-string grep (dialect="${String(res.dialect)}", literal=${String(res.literal)}; expected dialect "fixed-v1" and literal=true).`,
+        {
+          reason: "unsupported_grep_dialect",
+          try: "Check the remote meru-mind server version and try again",
+        },
+      );
+    }
+    return res;
   }
 
   async changes(params?: SurfaceChangesParams): Promise<ChangesResult> {

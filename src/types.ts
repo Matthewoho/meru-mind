@@ -1837,6 +1837,7 @@ export interface SearchResult extends RecallResult {
 }
 
 export type GrepSort = "relevance" | "recent";
+export type GrepDialect = "fixed-v1" | "re2-v1";
 
 export interface GrepMatchLine {
   source: "title" | "body" | "applies_when" | "attachment";
@@ -1872,6 +1873,7 @@ export interface GrepItem {
 
 export interface GrepResult {
   mode: "grep";
+  dialect: GrepDialect;
   pattern: string;
   patterns: string[];
   literal: boolean;
@@ -1896,8 +1898,7 @@ export interface GrepResult {
   scanComplete: boolean;
   scanIncompleteReason?: "cap" | "malformed_payload" | "cap_and_malformed_payload";
   attachmentCoverage: "extracted-text-only";
-  literalMetacharNotice?: string;
-  /** Non-expanding visible object alias tips matched against literal grep pattern branches. */
+  /** Non-expanding visible object alias tips matched against AST-provable literal pattern branches. */
   aliasHints?: SearchAliasHint[];
   nextCursor: string | null;
   applicableGuidance?: ApplicableGuidance;

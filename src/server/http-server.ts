@@ -18,6 +18,7 @@ import {
   collectDoctorGovernanceContext,
   runRealmDoctor,
 } from "../engine/doctor.js";
+import { validateGrepPatternInput } from "../engine/grep-regex.js";
 import { sweepAttachments } from "../engine/ledger.js";
 import { parseStrictSqlCompatibleIsoMs } from "../engine/proposals.js";
 import { decodeOriginSessionHeaderValue } from "../engine/session-provenance.js";
@@ -434,6 +435,8 @@ export interface MindServerHandle {
     loginUrl: string;
     expiresAt: string;
   };
+  /** Returns the current count of tracked in-flight HTTP `/mcp` JSON-RPC requests (for lifecycle/cancellation diagnostics). */
+  getInFlightMcpRequestCount(): number;
   close(): Promise<void>;
 }
 
@@ -475,7 +478,7 @@ function sendJson(
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawJsonValue(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -491,16 +494,50 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    return JSON.parse(raw);
   } catch {
     throw new MindError("INVALID_INPUT", "Request body must be valid JSON");
   }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const parsed = await readRawJsonValue(req);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new MindError("INVALID_INPUT", "Request JSON body must be an object");
   }
   return parsed as Record<string, unknown>;
+}
+
+async function readMcpJsonBody(
+  req: IncomingMessage,
+): Promise<Record<string, unknown> | unknown[]> {
+  const parsed = await readRawJsonValue(req);
+  if (Array.isArray(parsed)) {
+    return parsed;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new MindError(
+      "INVALID_INPUT",
+      "MCP JSON-RPC body must be a JSON object or batch array",
+    );
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function isValidJsonRpcId(value: unknown): value is string | number {
+  return (
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+/**
+ * Type-tagged injective key for JSON-RPC 2.0 request IDs so numeric `19` (`"n:19"`)
+ * and string `"19"` (`"s:19"`) never collide in cancellation registries.
+ */
+function encodeJsonRpcIdKey(id: string | number): string {
+  return typeof id === "number" ? `n:${String(id)}` : `s:${id}`;
 }
 
 function parseOptionalInt(
@@ -1188,6 +1225,66 @@ export async function startMindServer(
         (process.env.MERU_MIND_MCP_SESSION_HEADER ?? "").trim().toLowerCase(),
       );
     const workspaceHintHmacSecret = crypto.randomBytes(32);
+
+    // Per-server in-flight HTTP `/mcp` JSON-RPC request registry keyed by authenticated
+    // principal/token/session identity + type-tagged JSON-RPC ID (`n:<num>` vs `s:<str>`)
+    // so a subsequent authenticated, transport-validated `POST /mcp` carrying
+    // `notifications/cancelled` aborts ONLY the exact matching in-flight request while
+    // strictly isolating principals, MCP sessions, and numeric vs string IDs.
+    const inFlightMcpRequests = new Map<string, Set<AbortController>>();
+    const buildMcpCancelScopeKey = (
+      principal: Principal,
+      incomingMcpSession: string,
+    ): string =>
+      `${principal.orgId}\0${principal.tokenId ?? ""}\0${principal.actor.id}\0${incomingMcpSession}`;
+    const registerInFlightMcpRequest = (
+      scopeKey: string,
+      requestId: string | number,
+      ac: AbortController,
+    ): (() => void) => {
+      const fullKey = `${scopeKey}\0${encodeJsonRpcIdKey(requestId)}`;
+      let set = inFlightMcpRequests.get(fullKey);
+      if (!set) {
+        set = new Set<AbortController>();
+        inFlightMcpRequests.set(fullKey, set);
+      }
+      set.add(ac);
+      let unregistered = false;
+      return () => {
+        if (unregistered) return;
+        unregistered = true;
+        const current = inFlightMcpRequests.get(fullKey);
+        if (!current) return;
+        current.delete(ac);
+        if (current.size === 0) {
+          inFlightMcpRequests.delete(fullKey);
+        }
+      };
+    };
+    const cancelInFlightMcpRequest = (
+      scopeKey: string,
+      requestId: string | number,
+      reason?: string,
+    ): number => {
+      const fullKey = `${scopeKey}\0${encodeJsonRpcIdKey(requestId)}`;
+      const set = inFlightMcpRequests.get(fullKey);
+      if (!set || set.size === 0) return 0;
+      let count = 0;
+      for (const ac of Array.from(set)) {
+        if (!ac.signal.aborted) {
+          ac.abort(reason ?? "cancelled");
+          count += 1;
+        }
+      }
+      return count;
+    };
+    const getInFlightMcpRequestCount = (): number => {
+      let total = 0;
+      for (const set of inFlightMcpRequests.values()) {
+        total += set.size;
+      }
+      return total;
+    };
 
     const extractPulseMeta = (
       req: IncomingMessage,
@@ -1942,15 +2039,25 @@ export async function startMindServer(
           });
           actorId = principal.actor.id;
           authKind = principal.authKind;
-          const parsedBody = await readJsonBody(req);
+          const parsedBody = await readMcpJsonBody(req);
+          const rpcMessages: Record<string, unknown>[] = Array.isArray(parsedBody)
+            ? parsedBody.filter(
+                (item): item is Record<string, unknown> =>
+                  Boolean(item) && typeof item === "object" && !Array.isArray(item),
+              )
+            : [parsedBody];
           let originSessionId: string | null;
           try {
             originSessionId = extractPrivateOriginSessionId(req);
           } catch (err) {
-            const isNotification =
-              typeof parsedBody.method === "string" &&
-              !Object.prototype.hasOwnProperty.call(parsedBody, "id");
-            if (isNotification) {
+            const firstRequestWithId = rpcMessages.find((m) =>
+              Object.prototype.hasOwnProperty.call(m, "id"),
+            );
+            const isNotificationOnly =
+              rpcMessages.length > 0 &&
+              !firstRequestWithId &&
+              rpcMessages.every((m) => typeof m.method === "string");
+            if (isNotificationOnly) {
               if (!res.writableEnded) {
                 res.writeHead(400, {
                   "Cache-Control": "no-store",
@@ -1960,14 +2067,8 @@ export async function startMindServer(
               }
               return;
             }
-            const rawId = Object.prototype.hasOwnProperty.call(parsedBody, "id")
-              ? parsedBody.id
-              : null;
-            const rpcId =
-              typeof rawId === "string" ||
-              (typeof rawId === "number" && Number.isFinite(rawId))
-                ? rawId
-                : null;
+            const rawId = firstRequestWithId ? firstRequestWithId.id : null;
+            const rpcId = isValidJsonRpcId(rawId) ? rawId : null;
             sendJson(res, 400, {
               jsonrpc: "2.0",
               id: rpcId,
@@ -1986,25 +2087,104 @@ export async function startMindServer(
             typeof req.headers["mcp-session-id"] === "string"
               ? req.headers["mcp-session-id"].trim()
               : "";
-          const isInitializeCall = parsedBody.method === "initialize";
+          const isInitializeCall = rpcMessages.some(
+            (m) => m.jsonrpc === "2.0" && m.method === "initialize",
+          );
           let issuedMcpSessionId: string | null = null;
           if (enableMcpSessionHeader && isInitializeCall && !incomingMcpSession) {
             issuedMcpSessionId = crypto.randomUUID();
             res.setHeader("Mcp-Session-Id", issuedMcpSessionId);
           }
+
+          const cancelScopeKey = buildMcpCancelScopeKey(
+            principal,
+            incomingMcpSession,
+          );
+          const requestControllersById = new Map<string, AbortController>();
+          const unregisterTrackedRequests: Array<() => void> = [];
+          let disconnectListenersAttached = false;
+
+          const onMcpDisconnect = () => {
+            if (!res.writableEnded) {
+              for (const ac of requestControllersById.values()) {
+                if (!ac.signal.aborted) ac.abort("client_disconnected");
+              }
+            }
+          };
+
           const surface = createSurface(principal, req, {
             fallbackSessionId: issuedMcpSessionId,
           });
           const mcpServer = createSurfaceMcpServer(surface, {
             originSessionId,
+            getRequestSignal: (requestId) =>
+              isValidJsonRpcId(requestId)
+                ? requestControllersById.get(encodeJsonRpcIdKey(requestId))
+                    ?.signal
+                : undefined,
           });
           const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: undefined,
           });
+          // Register this pre-connect `onmessage` hook so request tracking and
+          // `notifications/cancelled` dispatch run strictly AFTER StreamableHTTPServerTransport
+          // validates headers, session/protocol version, and JSON-RPC 2.0 schemas (never before).
+          transport.onmessage = (message) => {
+            const msg = message as unknown as Record<string, unknown>;
+            if (msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+              return;
+            }
+            if (
+              Object.prototype.hasOwnProperty.call(msg, "id") &&
+              isValidJsonRpcId(msg.id)
+            ) {
+              const idKey = encodeJsonRpcIdKey(msg.id);
+              if (!requestControllersById.has(idKey)) {
+                const ac = new AbortController();
+                requestControllersById.set(idKey, ac);
+                unregisterTrackedRequests.push(
+                  registerInFlightMcpRequest(cancelScopeKey, msg.id, ac),
+                );
+                if (!disconnectListenersAttached) {
+                  disconnectListenersAttached = true;
+                  res.on("close", onMcpDisconnect);
+                  req.on("aborted", onMcpDisconnect);
+                }
+              }
+              return;
+            }
+            if (
+              msg.method === "notifications/cancelled" &&
+              !Object.prototype.hasOwnProperty.call(msg, "id") &&
+              msg.params &&
+              typeof msg.params === "object" &&
+              !Array.isArray(msg.params)
+            ) {
+              const cancelParams = msg.params as Record<string, unknown>;
+              if (isValidJsonRpcId(cancelParams.requestId)) {
+                const reason =
+                  typeof cancelParams.reason === "string"
+                    ? cancelParams.reason
+                    : undefined;
+                cancelInFlightMcpRequest(
+                  cancelScopeKey,
+                  cancelParams.requestId,
+                  reason,
+                );
+              }
+            }
+          };
           try {
             await mcpServer.connect(transport);
             await transport.handleRequest(req, res, parsedBody);
           } finally {
+            if (disconnectListenersAttached) {
+              res.off("close", onMcpDisconnect);
+              req.off("aborted", onMcpDisconnect);
+            }
+            for (const unregister of unregisterTrackedRequests) {
+              unregister();
+            }
             await transport.close();
             await mcpServer.close();
             await surface.close();
@@ -2245,36 +2425,45 @@ export async function startMindServer(
                 .getAll("kind")
                 .map((v) => v.trim())
                 .filter(Boolean);
-              const out = await surface.search({
-                query,
-                in: sp.get("in") ?? undefined,
-                about: sp.get("about") ?? undefined,
-                kind:
-                  searchKindParams.length > 0
-                    ? searchKindParams.join(",")
-                    : undefined,
-                since: sp.get("since") ?? undefined,
-                until: sp.get("until") ?? undefined,
-                sort,
-                history: parseOptionalBool(sp.get("history")),
-                includeDescendantSeabed: parseOptionalBool(
-                  sp.get("include_descendant_seabed"),
-                ),
-                limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
-                cursor: sp.get("cursor") ?? undefined,
-              });
-              sendJson(res, 200, out);
+              const searchAc = new AbortController();
+              const onSearchAbort = () => {
+                if (!res.writableEnded) searchAc.abort();
+              };
+              res.on("close", onSearchAbort);
+              req.on("aborted", onSearchAbort);
+              try {
+                const out = await surface.search({
+                  query,
+                  in: sp.get("in") ?? undefined,
+                  about: sp.get("about") ?? undefined,
+                  kind:
+                    searchKindParams.length > 0
+                      ? searchKindParams.join(",")
+                      : undefined,
+                  since: sp.get("since") ?? undefined,
+                  until: sp.get("until") ?? undefined,
+                  sort,
+                  history: parseOptionalBool(sp.get("history")),
+                  includeDescendantSeabed: parseOptionalBool(
+                    sp.get("include_descendant_seabed"),
+                  ),
+                  limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
+                  cursor: sp.get("cursor") ?? undefined,
+                  signal: searchAc.signal,
+                });
+                sendJson(res, 200, out);
+              } finally {
+                res.off("close", onSearchAbort);
+                req.off("aborted", onSearchAbort);
+              }
               return;
             }
 
             if (method === "GET" && pathname === "/v1/grep") {
-              const pattern = sp.get("pattern");
-              if (!pattern) {
-                throw new MindError(
-                  "INVALID_INPUT",
-                  'Query parameter "pattern" is required',
-                );
-              }
+              const literal = parseOptionalBool(sp.get("literal"));
+              const pattern = validateGrepPatternInput(sp.get("pattern"), {
+                literal,
+              });
               const sortVals = sp.getAll("sort");
               if (sortVals.length > 1) {
                 throw new MindError(
@@ -2299,34 +2488,50 @@ export async function startMindServer(
                 .getAll("kind")
                 .map((v) => v.trim())
                 .filter(Boolean);
-              const out = await surface.grep({
-                pattern,
-                in: sp.get("in") ?? undefined,
-                about: sp.get("about") ?? undefined,
-                kind:
-                  grepKindParams.length > 0
-                    ? grepKindParams.join(",")
-                    : undefined,
-                since: sp.get("since") ?? undefined,
-                until: sp.get("until") ?? undefined,
-                sort,
-                history: parseOptionalBool(sp.get("history")),
-                includeDescendantSeabed: parseOptionalBool(
-                  sp.get("include_descendant_seabed"),
-                ),
-                caseSensitive: parseOptionalBool(sp.get("case_sensitive")),
-                literal: parseOptionalBool(sp.get("literal")),
-                context: parseOptionalInt(sp.get("context"), "context", {
-                  min: 0,
-                  max: 2,
-                }),
-                limit: parseOptionalInt(sp.get("limit"), "limit", {
-                  min: 1,
-                  max: 200,
-                }),
-                cursor: sp.get("cursor") ?? undefined,
-              });
-              sendJson(res, 200, out);
+              const rawCaseSensitive = parseOptionalBool(
+                sp.get("case_sensitive"),
+              );
+              const ac = new AbortController();
+              const onAbort = () => {
+                if (!res.writableEnded) ac.abort();
+              };
+              res.on("close", onAbort);
+              req.on("aborted", onAbort);
+              try {
+                const out = await surface.grep({
+                  pattern,
+                  in: sp.get("in") ?? undefined,
+                  about: sp.get("about") ?? undefined,
+                  kind:
+                    grepKindParams.length > 0
+                      ? grepKindParams.join(",")
+                      : undefined,
+                  since: sp.get("since") ?? undefined,
+                  until: sp.get("until") ?? undefined,
+                  sort,
+                  history: parseOptionalBool(sp.get("history")),
+                  includeDescendantSeabed: parseOptionalBool(
+                    sp.get("include_descendant_seabed"),
+                  ),
+                  caseSensitive: rawCaseSensitive,
+                  caseSensitiveExplicit: rawCaseSensitive !== undefined,
+                  literal,
+                  context: parseOptionalInt(sp.get("context"), "context", {
+                    min: 0,
+                    max: 2,
+                  }),
+                  limit: parseOptionalInt(sp.get("limit"), "limit", {
+                    min: 1,
+                    max: 200,
+                  }),
+                  cursor: sp.get("cursor") ?? undefined,
+                  signal: ac.signal,
+                });
+                sendJson(res, 200, out);
+              } finally {
+                res.off("close", onAbort);
+                req.off("aborted", onAbort);
+              }
               return;
             }
 
@@ -4646,6 +4851,12 @@ export async function startMindServer(
     const close = async () => {
       if (closed) return;
       closed = true;
+      for (const set of inFlightMcpRequests.values()) {
+        for (const ac of set) {
+          if (!ac.signal.aborted) ac.abort("server_closed");
+        }
+      }
+      inFlightMcpRequests.clear();
       if (detachWs) {
         detachWs();
         detachWs = null;
@@ -4718,6 +4929,7 @@ export async function startMindServer(
           loginUrl: `${browserUrl}/_meru/auth?code=${encodeURIComponent(minted.code)}`,
         };
       },
+      getInFlightMcpRequestCount,
       close,
     };
   } catch (err) {

@@ -3,18 +3,51 @@ import { compareByteOrder, parseStrictInt } from "../query/params.js";
 import { isRuleAsset } from "../rule-semantics.js";
 import {
   MindError,
+  type GrepDialect,
   type GrepItem,
   type GrepMatchLine,
   type GrepResult,
   type GrepSort,
   type OrgPolicy,
 } from "../types.js";
+import {
+  GREP_MAX_ALTERNATIVES,
+  GREP_MAX_LINE_CODEPOINTS,
+  GREP_MAX_PATTERN_CHARS,
+  GREP_MIN_TERM_CODEPOINTS,
+  anyBranchPassesPrefilter,
+  branchMaskForPrefilterText,
+  compileGrepPlan,
+  compileRe2BranchesForPlan,
+  escapeRegexLiteral,
+  extractProvableLiteralsForAliasTip,
+  foldNfkcForExactSafeLiteral,
+  hasLongCombiningRun,
+  isNfkcIdentityCp,
+  isProvablyNonMergingNfkcString,
+  mapNfkcSpanToOrig,
+  mapNfkcSpanToOrigAsync,
+  matchLineWithPlan,
+  sanitizeSingleLineControlChars,
+  sliceRegexMatchLine,
+  type CompiledGrepPlan,
+} from "./grep-regex.js";
 import { parseStrictSqlCompatibleIsoMs } from "./proposals.js";
 
-export const GREP_MAX_PATTERN_CHARS = 256;
-export const GREP_MAX_ALTERNATIVES = 16;
-export const GREP_MIN_TERM_CODEPOINTS = 2;
-export const GREP_MAX_LINE_CODEPOINTS = 160;
+export {
+  GREP_MAX_PATTERN_CHARS,
+  GREP_MAX_ALTERNATIVES,
+  GREP_MIN_TERM_CODEPOINTS,
+  GREP_MAX_LINE_CODEPOINTS,
+  hasLongCombiningRun,
+  sanitizeSingleLineControlChars,
+  compileGrepPlan,
+  escapeRegexLiteral,
+  extractProvableLiteralsForAliasTip,
+  sliceRegexMatchLine,
+  type CompiledGrepPlan,
+  type GrepDialect,
+};
 export const GREP_MAX_LINES_PER_ENTRY = 2;
 export const GREP_MAX_CONTEXT = 2;
 export const GREP_DEFAULT_LIMIT = 20;
@@ -24,57 +57,29 @@ export const GREP_MAX_SCANNED_ENTRIES = 25_000;
 export const GREP_MAX_SCANNED_BYTES = 80 * 1024 * 1024;
 export const GREP_YIELD_INTERVAL = 250;
 
-export const LITERAL_METACHAR_NOTICE =
-  "Matched literally (not regex); | and \\| split OR alternatives. Use --literal for a literal pipe.";
-
-const GREP_CURSOR_RE = /^g1:(\d+):([0-9a-f]{16})$/;
+const GREP_CURSOR_RE = /^g2:(\d+):([0-9a-f]{16})$/;
+const LEGACY_GREP_CURSOR_RE = /^g1:(\d+):([0-9a-f]{16})$/;
 const NON_ASCII_RE = /[^\x00-\x7f]/;
 // Covers all Unicode combining marks (\p{M}) plus halfwidth katakana voice marks (U+FF9E/U+FF9F)
 // whose NFKD starts with a non-starter (proven exhaustive across U+0080..U+10FFFF).
 const COMBINING_NON_STARTER_CANDIDATE_RE = /[\p{M}\uFF9E\uFF9F]/u;
-// Canonical reordering requires >=2 consecutive combining-mark candidates;
-// V8/ICU NFKC quadratic stall only occurs on long consecutive runs (>=16).
-const MULTI_COMBINING_MARK_RE = /[\p{M}\uFF9E\uFF9F]{2,}/u;
 const MAX_UNICODE_CACHE = 4096;
-const LINEAR_NFKC_THRESHOLD_CHARS = 256;
 const ASYNC_UNICODE_YIELD_CHUNK = 4096;
-const LONG_COMBINING_RUN_LEN = 16;
-
-/**
- * Fast O(N) charCode-guarded check for >=16 consecutive combining-mark candidates.
- * Skips ASCII (<0x0300) and CJK Unified Ideographs (0x4E00..0x9FFF) without touching
- * Unicode property RegExp tables, so normal English/Chinese corpus scans stay at native speed.
- */
-export function hasLongCombiningRun(text: string): boolean {
-  if (text.length < LINEAR_NFKC_THRESHOLD_CHARS) return false;
-  let streak = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c < 0x0300 || (c >= 0x4e00 && c <= 0x9fff)) {
-      streak = 0;
-      continue;
-    }
-    let ch: string;
-    if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
-      ch = text.slice(i, i + 2);
-      i += 1;
-    } else {
-      ch = text[i]!;
-    }
-    if (COMBINING_NON_STARTER_CANDIDATE_RE.test(ch)) {
-      streak += 1;
-      if (streak >= LONG_COMBINING_RUN_LEN) return true;
-    } else {
-      streak = 0;
-    }
-  }
-  return false;
-}
-// Bounded linear-time regex-construct detector (zero nested quantifiers / zero ReDoS).
-const REGEX_METACHAR_RE =
-  /(?<!\\)(?:\.[*+]|\\[bdwsBDWS]|\^|\$|\[\^?[^\]\r\n]+\]|\([^)\r\n]+\)|\{\d+(?:,\d*)?\})/;
 const CONTROL_CHAR_STRIP_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const SINGLE_LINE_CTRL_RE = /[\r\n\t\x00-\x1f\x7f]+/g;
+
+/**
+ * Compact 16-hex-char SHA-256 fingerprint of a sanitized grep line, verified during
+ * final-page secondary hydration to guarantee descriptor-to-content integrity even if
+ * underlying text changed out-of-band.
+ */
+export function computeGrepLineHash(cleanLine: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(cleanLine, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
 
 const GREP_RESULTS_WITH_SEABED_MATCH = new WeakSet<GrepResult>();
 
@@ -95,11 +100,55 @@ export interface GrepNeedle {
 
 export interface ParsedGrepPattern {
   raw: string;
+  dialect: GrepDialect;
   literal: boolean;
   caseSensitive: boolean;
   patterns: string[];
   needles: GrepNeedle[];
-  literalMetacharNotice?: string;
+  plan: CompiledGrepPlan;
+  canUseExactLiteralFastPath: boolean;
+}
+
+export interface GrepLineDescriptor {
+  source: GrepMatchLine["source"];
+  attachmentId?: string;
+  filename?: string;
+  attachmentPart?: GrepMatchLine["attachmentPart"];
+  /** 0-based line index inside the source block */
+  lineIndex: number;
+  /** Bitmask of top-level branches matching this line */
+  branchMask: number;
+  /** Half-open UTF-16 span inside `cleanLine` (`spanSpace: "orig"`) or `foldLineForNfkc(cleanLine)` (`spanSpace: "nfkc"`). */
+  origStart: number;
+  origEnd: number;
+  /** Coordinate space of `origStart`/`origEnd` (defaults to `"orig"`; `"nfkc"` defers offset mapping to final-page hydration). */
+  spanSpace?: "orig" | "nfkc";
+  /** 16-hex-char SHA-256 of the matched sanitized line verified during secondary hydration. */
+  lineHash?: string;
+}
+
+export interface GrepEntryMatchDescriptor {
+  matchedBranchMask: number;
+  matchedBranchCount: number;
+  totalMatchLines: number;
+  top2LineDescriptors: GrepLineDescriptor[];
+}
+
+export interface LightweightGrepCandidate {
+  id: string;
+  sourceType: "record" | "seabed";
+  kind: string;
+  isSeabed: boolean;
+  bucket: number;
+  kindPriority: number;
+  matchedBranchMask: number;
+  matchedBranchCount: number;
+  totalMatchLines: number;
+  occMs: number | null;
+  createdMs: number | null;
+  createdAt: string;
+  thingId: string | null;
+  top2LineDescriptors: GrepLineDescriptor[];
 }
 
 export interface FoldedOffsetMap {
@@ -129,6 +178,7 @@ export interface GrepCursorScopeInput {
   policy: OrgPolicy;
   candidateLedgerIds: string[];
   candidateSeabedIds: string[];
+  dialect: GrepDialect;
   pattern: string;
   literal: boolean;
   caseSensitive: boolean;
@@ -276,6 +326,7 @@ function linearTimeNfkcFoldSync(
   text: string,
   caseSensitive: boolean,
   needOffsets: boolean,
+  preserveCapitalIDot = false,
 ): LinearNfkcFoldOutput {
   const units: TaggedNfkcUnit[] = [];
   for (let i = 0; i < text.length; ) {
@@ -343,23 +394,36 @@ function linearTimeNfkcFoldSync(
     }
   }
 
-  const foldedParts: string[] = [];
+  const nfkcParts: string[] = new Array<string>(composed.length);
+  for (let i = 0; i < composed.length; i += 1) {
+    nfkcParts[i] = composed[i]!.cp;
+  }
+  const nfkc = nfkcParts.join("");
+  // Fold the WHOLE normalized string so context-sensitive Unicode case mappings
+  // (e.g. Greek word-final Σ -> ς in `AΣ!`) stay identical to `text.normalize("NFKC").toLowerCase()`.
+  const folded = caseSensitive
+    ? nfkc
+    : preserveCapitalIDot
+      ? foldNfkcForExactSafeLiteral(nfkc, false)
+      : nfkc.toLowerCase();
+
   const partStarts: number[] = [];
   const partEnds: number[] = [];
-  for (let i = 0; i < composed.length; i += 1) {
-    const u = composed[i]!;
-    const foldedCh = caseSensitive ? u.cp : u.cp.toLowerCase();
-    if (foldedCh.length > 0) {
-      foldedParts.push(foldedCh);
-      if (needOffsets) {
-        for (let k = 0; k < foldedCh.length; k += 1) {
-          partStarts.push(u.origStart);
-          partEnds.push(u.origEnd);
-        }
+  if (needOffsets) {
+    for (let i = 0; i < composed.length; i += 1) {
+      const u = composed[i]!;
+      const foldedLen = caseSensitive
+        ? u.cp.length
+        : preserveCapitalIDot && u.cp === "\u0130"
+          ? 1
+          : u.cp.toLowerCase().length;
+      for (let k = 0; k < foldedLen; k += 1) {
+        partStarts.push(u.origStart);
+        partEnds.push(u.origEnd);
       }
     }
   }
-  return { folded: foldedParts.join(""), partStarts, partEnds };
+  return { folded, partStarts, partEnds };
 }
 
 /**
@@ -371,6 +435,7 @@ async function linearTimeNfkcFoldAsync(
   caseSensitive: boolean,
   needOffsets: boolean,
   yieldIfNeeded: () => Promise<void>,
+  preserveCapitalIDot = false,
 ): Promise<LinearNfkcFoldOutput> {
   const units: TaggedNfkcUnit[] = [];
   let ops = 0;
@@ -464,38 +529,61 @@ async function linearTimeNfkcFoldAsync(
     }
   }
 
-  const foldedParts: string[] = [];
+  const nfkcParts: string[] = new Array<string>(composed.length);
+  for (let i = 0; i < composed.length; i += 1) {
+    nfkcParts[i] = composed[i]!.cp;
+  }
+  const nfkc = nfkcParts.join("");
+  const folded = caseSensitive
+    ? nfkc
+    : preserveCapitalIDot
+      ? foldNfkcForExactSafeLiteral(nfkc, false)
+      : nfkc.toLowerCase();
+
   const partStarts: number[] = [];
   const partEnds: number[] = [];
-  for (let i = 0; i < composed.length; i += 1) {
-    const u = composed[i]!;
-    const foldedCh = caseSensitive ? u.cp : u.cp.toLowerCase();
-    if (foldedCh.length > 0) {
-      foldedParts.push(foldedCh);
-      if (needOffsets) {
-        for (let k = 0; k < foldedCh.length; k += 1) {
-          partStarts.push(u.origStart);
-          partEnds.push(u.origEnd);
-        }
+  if (needOffsets) {
+    for (let i = 0; i < composed.length; i += 1) {
+      const u = composed[i]!;
+      const foldedLen = caseSensitive
+        ? u.cp.length
+        : preserveCapitalIDot && u.cp === "\u0130"
+          ? 1
+          : u.cp.toLowerCase().length;
+      for (let k = 0; k < foldedLen; k += 1) {
+        partStarts.push(u.origStart);
+        partEnds.push(u.origEnd);
+      }
+      ops += 1;
+      if (ops >= ASYNC_UNICODE_YIELD_CHUNK) {
+        ops = 0;
+        await yieldIfNeeded();
       }
     }
-    ops += 1;
-    if (ops >= ASYNC_UNICODE_YIELD_CHUNK) {
-      ops = 0;
-      await yieldIfNeeded();
-    }
   }
-  return { folded: foldedParts.join(""), partStarts, partEnds };
+  return { folded, partStarts, partEnds };
 }
 
-function fastFoldText(text: string, caseSensitive: boolean): string {
+function fastFoldText(
+  text: string,
+  caseSensitive: boolean,
+  preserveCapitalIDot = false,
+): string {
   if (!NON_ASCII_RE.test(text)) {
     return caseSensitive ? text : text.toLowerCase();
   }
   if (hasLongCombiningRun(text)) {
-    return linearTimeNfkcFoldSync(text, caseSensitive, false).folded;
+    return linearTimeNfkcFoldSync(
+      text,
+      caseSensitive,
+      false,
+      preserveCapitalIDot,
+    ).folded;
   }
   const nfkc = text.normalize("NFKC");
+  if (preserveCapitalIDot) {
+    return foldNfkcForExactSafeLiteral(nfkc, caseSensitive);
+  }
   return caseSensitive ? nfkc : nfkc.toLowerCase();
 }
 
@@ -503,6 +591,7 @@ async function fastFoldTextAsync(
   text: string,
   caseSensitive: boolean,
   yieldIfNeeded: () => Promise<void>,
+  preserveCapitalIDot = false,
 ): Promise<string> {
   if (!NON_ASCII_RE.test(text)) {
     if (text.length >= ASYNC_UNICODE_YIELD_CHUNK * 8) {
@@ -516,6 +605,7 @@ async function fastFoldTextAsync(
       caseSensitive,
       false,
       yieldIfNeeded,
+      preserveCapitalIDot,
     );
     return res.folded;
   }
@@ -523,6 +613,9 @@ async function fastFoldTextAsync(
     await yieldIfNeeded();
   }
   const nfkc = text.normalize("NFKC");
+  if (preserveCapitalIDot) {
+    return foldNfkcForExactSafeLiteral(nfkc, caseSensitive);
+  }
   return caseSensitive ? nfkc : nfkc.toLowerCase();
 }
 
@@ -570,140 +663,44 @@ export function parseGrepContext(raw: number | undefined): number {
 }
 
 /**
- * Parses a literal or `|`/`\|`-alternated grep pattern BEFORE NFKC normalization.
- * - Rejects empty/whitespace-only patterns, multi-line patterns, >256 chars,
- *   empty OR alternatives, >16 alternatives, or <2 Unicode code-point terms.
- * - Normalizes each alternative via standard NFKC (so `：` matches `:`, `ＣＤＮ` matches `cdn`).
- * - Emits a helpful `literalMetacharNotice` when regex-like syntax appears outside `--literal`.
+ * Parses and compiles a grep pattern via the unified v0.10.4 planner (`compileGrepPlan`):
+ * - Default (`literal: false`): restricted linear-time RE2 regex (`dialect: "re2-v1"`).
+ *   `\|` matches a literal pipe; leading `(?i)` / `(?-i)` normalizes effective `caseSensitive`
+ *   and conflicts with explicit `-s` / `--case-sensitive`; invalid or too-broad regexes throw
+ *   `MindError("INVALID_INPUT")` with a `-F` recovery hint (never silent fallback).
+ * - Fixed string (`literal: true`): single exact substring (`dialect: "fixed-v1"`).
+ * - Pure safe literal regexes (`canUseExactLiteralFastPath: true`) stay on the Unicode-sound
+ *   exact literal fast path without spawning the regex Worker.
  */
 export function parseGrepPatterns(
   rawPattern: string,
-  opts?: { literal?: boolean; caseSensitive?: boolean },
+  opts?: {
+    literal?: boolean;
+    caseSensitive?: boolean;
+    caseSensitiveExplicit?: boolean;
+  },
 ): ParsedGrepPattern {
-  if (typeof rawPattern !== "string" || rawPattern.trim().length === 0) {
-    throw new MindError(
-      "INVALID_INPUT",
-      "grep requires a non-empty <pattern> string",
-      { try: 'meru-mind grep "keyword"' },
-    );
-  }
-  if (/[\r\n]/.test(rawPattern)) {
-    throw new MindError(
-      "INVALID_INPUT",
-      "grep pattern must be a single line (newlines are not supported)",
-      { try: 'meru-mind grep "term1|term2"' },
-    );
-  }
-  if (rawPattern.length > GREP_MAX_PATTERN_CHARS) {
-    throw new MindError(
-      "INVALID_INPUT",
-      `grep pattern exceeds maximum length of ${GREP_MAX_PATTERN_CHARS} characters (got ${rawPattern.length})`,
-      { try: "Shorten the pattern or split into separate grep calls" },
-    );
-  }
-
-  const literal = Boolean(opts?.literal);
-  const caseSensitive = Boolean(opts?.caseSensitive);
-
-  let rawAlternatives: string[];
-  if (literal) {
-    rawAlternatives = [rawPattern];
-  } else {
-    rawAlternatives = [];
-    let cur = "";
-    for (let i = 0; i < rawPattern.length; ) {
-      const ch = rawPattern[i]!;
-      if (
-        ch === "\\" &&
-        i + 1 < rawPattern.length &&
-        rawPattern[i + 1] === "|"
-      ) {
-        rawAlternatives.push(cur);
-        cur = "";
-        i += 2;
-        continue;
-      }
-      if (ch === "|") {
-        rawAlternatives.push(cur);
-        cur = "";
-        i += 1;
-        continue;
-      }
-      cur += ch;
-      i += 1;
-    }
-    rawAlternatives.push(cur);
-  }
-
-  for (const alt of rawAlternatives) {
-    if (alt.length === 0 || alt.trim().length === 0) {
-      throw new MindError(
-        "INVALID_INPUT",
-        'grep pattern contains an empty OR alternative (e.g. "|foo", "foo|", or "foo||bar")',
-        {
-          try: 'meru-mind grep "term1|term2" (or pass --literal to match a literal pipe)',
-        },
-      );
-    }
-  }
-
-  if (rawAlternatives.length > GREP_MAX_ALTERNATIVES) {
-    throw new MindError(
-      "INVALID_INPUT",
-      `grep pattern exceeds maximum of ${GREP_MAX_ALTERNATIVES} OR alternatives (got ${rawAlternatives.length})`,
-      { try: "Reduce OR alternatives to at most 16 or split into separate grep calls" },
-    );
-  }
-
-  const needles: GrepNeedle[] = [];
-  const patterns: string[] = [];
-  const seenFolded = new Set<string>();
-
-  for (const alt of rawAlternatives) {
-    // Normalize literal tabs identically to `sanitizeSingleLineControlChars` / `anyTextMatchesGrep`
-    // so searching a pattern containing `\t` matches source text containing `\t`.
-    const normalizedAlt = alt.replace(/\t/g, " ");
-    const nfkc = normalizedAlt.normalize("NFKC");
-    const folded = caseSensitive ? nfkc : nfkc.toLowerCase();
-    const cpLen = Array.from(folded).length;
-    if (cpLen < GREP_MIN_TERM_CODEPOINTS) {
-      throw new MindError(
-        "INVALID_INPUT",
-        `grep pattern alternative "${alt}" must be at least ${GREP_MIN_TERM_CODEPOINTS} characters long`,
-        {
-          try: 'Use a more specific pattern of at least 2 characters, e.g. meru-mind grep "keyword"',
-        },
-      );
-    }
-    if (!seenFolded.has(folded)) {
-      seenFolded.add(folded);
-      patterns.push(normalizedAlt);
-      needles.push({ label: normalizedAlt, folded });
-    }
-  }
-
-  const hasRegexMeta =
-    !literal && rawAlternatives.some((alt) => REGEX_METACHAR_RE.test(alt));
-
+  const plan = compileGrepPlan(rawPattern, {
+    literal: opts?.literal,
+    caseSensitive: opts?.caseSensitive,
+    caseSensitiveExplicit: opts?.caseSensitiveExplicit,
+  });
+  const needles: GrepNeedle[] = plan.canUseExactLiteralFastPath
+    ? plan.branches.map((b) => ({
+        label: b.label,
+        folded: b.pureLiteralFolded!,
+      }))
+    : [];
   return {
-    raw: rawPattern,
-    literal,
-    caseSensitive,
-    patterns,
+    raw: plan.raw,
+    dialect: plan.dialect,
+    literal: plan.dialect === "fixed-v1",
+    caseSensitive: plan.caseSensitive,
+    patterns: plan.patterns,
     needles,
-    ...(hasRegexMeta ? { literalMetacharNotice: LITERAL_METACHAR_NOTICE } : {}),
+    plan,
+    canUseExactLiteralFastPath: plan.canUseExactLiteralFastPath,
   };
-}
-
-/**
- * Strips raw `\r`, `\n`, and ASCII control characters from a single rendered grep line,
- * replacing tabs with spaces while preserving visible spacing inside code/prose lines.
- */
-export function sanitizeSingleLineControlChars(text: string): string {
-  return text
-    .replace(/\r\n|\r|\n/g, " ")
-    .replace(/\t/g, " ")
-    .replace(CONTROL_CHAR_STRIP_RE, "");
 }
 
 /**
@@ -757,7 +754,16 @@ export function foldWithOffsetMap(
     return { folded, startMap, endMap };
   }
 
-  const parts: string[] = [];
+  if (!isProvablyNonMergingNfkcString(line)) {
+    const out = linearTimeNfkcFoldSync(line, caseSensitive, true, false);
+    return {
+      folded: out.folded,
+      startMap: out.partStarts,
+      endMap: out.partEnds,
+    };
+  }
+
+  const nfkcParts: string[] = [];
   const startMap: number[] = [];
   const endMap: number[] = [];
 
@@ -766,29 +772,30 @@ export function foldWithOffsetMap(
     const cp = line.codePointAt(i)!;
     i += cp > 0xffff ? 2 : 1;
 
-    while (i < line.length) {
-      const nextCp = line.codePointAt(i)!;
-      const nextStep = nextCp > 0xffff ? 2 : 1;
-      const nextCh = line.slice(i, i + nextStep);
-      if (!COMBINING_NON_STARTER_CANDIDATE_RE.test(nextCh)) break;
-      i += nextStep;
-    }
-
     const clusterEnd = i;
     const cluster = line.slice(clusterStart, clusterEnd);
-    const foldedCluster = fastFoldText(cluster, caseSensitive);
+    const nfkcCluster = isNfkcIdentityCp(cp)
+      ? cluster
+      : cluster.normalize("NFKC");
 
-    if (foldedCluster.length > 0) {
-      parts.push(foldedCluster);
-      for (let k = 0; k < foldedCluster.length; k += 1) {
+    if (nfkcCluster.length > 0) {
+      nfkcParts.push(nfkcCluster);
+      const foldedLen = caseSensitive
+        ? nfkcCluster.length
+        : nfkcCluster.toLowerCase().length;
+      for (let k = 0; k < foldedLen; k += 1) {
         startMap.push(clusterStart);
         endMap.push(clusterEnd);
       }
     }
   }
 
+  const nfkc = nfkcParts.join("");
+  // Lowercase the whole normalized string so context-sensitive mappings (e.g. Greek final Σ -> ς
+  // in `AΣ!`) match `line.normalize("NFKC").toLowerCase()` while preserving exact UTF-16 lengths.
+  const folded = caseSensitive ? nfkc : nfkc.toLowerCase();
   return {
-    folded: parts.join(""),
+    folded,
     startMap,
     endMap,
   };
@@ -983,70 +990,94 @@ const HAS_LINE_CTRL_OR_TAB_RE = /[\r\n\t\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const HAS_TAB_OR_CTRL_RE = /[\r\t\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 /**
- * Maps a folded-string span `[foldStart, foldStart + foldLen)` back to UTF-16 offsets
- * in `cleanLine` when whole-line NFKC differs from cluster-by-cluster NFKC (e.g., Hangul Jamo
- * after ligature expansions). Uses binary search on prefix NFKC lengths in O(log L) time.
+ * Maps a folded-string span `[foldStart, foldStart + foldLen)` back to exact UTF-16 offsets
+ * in `cleanLine` via the O(1)-heap boundary-streaming NFKC mapper (never stopping mid-grapheme,
+ * mid-Hangul-Jamo, or allocating whole-line object tables on multi-megabyte mixed lines).
  */
-function mapWholeLineFoldSpanToOrig(
+function mapExactFoldSpanToOrigSync(
   cleanLine: string,
   foldStart: number,
   foldLen: number,
   caseSensitive: boolean,
+  preserveCapitalIDot: boolean,
 ): { origStart: number; origEnd: number } {
-  const targetEnd = foldStart + Math.max(1, foldLen);
-  const findOrigIndexForFoldPos = (targetFoldPos: number): number => {
-    let lo = 0;
-    let hi = cleanLine.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      const prefixFoldLen = fastFoldText(
-        cleanLine.slice(0, mid),
-        caseSensitive,
-      ).length;
-      if (prefixFoldLen < targetFoldPos) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
+  const expandCapitalIDot = !caseSensitive && !preserveCapitalIDot;
+  return mapNfkcSpanToOrig(
+    cleanLine,
+    foldStart,
+    foldStart + Math.max(1, foldLen),
+    { expandCapitalIDot },
+  );
+}
+
+async function mapExactFoldSpanToOrigAsync(
+  cleanLine: string,
+  foldStart: number,
+  foldLen: number,
+  caseSensitive: boolean,
+  preserveCapitalIDot: boolean,
+  precomputedOffsetOut: LinearNfkcFoldOutput | null,
+  yieldIfNeeded: () => Promise<void>,
+): Promise<{ origStart: number; origEnd: number }> {
+  if (precomputedOffsetOut) {
+    return extractFoldSpanFromOffsetTable(
+      precomputedOffsetOut,
+      foldStart,
+      foldLen,
+      { origStart: 0, origEnd: Math.min(cleanLine.length, 1) },
+    );
+  }
+  const expandCapitalIDot = !caseSensitive && !preserveCapitalIDot;
+  return mapNfkcSpanToOrigAsync(
+    cleanLine,
+    foldStart,
+    foldStart + Math.max(1, foldLen),
+    yieldIfNeeded,
+    { expandCapitalIDot },
+  );
+}
+
+export function popcount32(mask: number): number {
+  let v = mask >>> 0;
+  let c = 0;
+  while (v !== 0) {
+    v &= v - 1;
+    c += 1;
+  }
+  return c;
+}
+
+export function branchMaskToPatterns(
+  plan: CompiledGrepPlan,
+  mask: number,
+): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < plan.branches.length; i += 1) {
+    if (((mask >>> i) & 1) !== 0) {
+      out.push(plan.branches[i]!.label);
     }
-    return lo;
-  };
-  let origStart = findOrigIndexForFoldPos(foldStart);
-  let origEnd = findOrigIndexForFoldPos(targetEnd);
-  // Adjust backwards if mid landed inside a multi-codeunit cluster whose prefix folded >= foldStart
-  while (
-    origStart > 0 &&
-    fastFoldText(cleanLine.slice(0, origStart), caseSensitive).length > foldStart
-  ) {
-    origStart -= 1;
   }
-  // Advance origEnd past any trailing combining/Jamo code units that fuse into the same folded length
-  while (
-    origEnd < cleanLine.length &&
-    fastFoldText(cleanLine.slice(0, origEnd + 1), caseSensitive).length <=
-      targetEnd
-  ) {
-    origEnd += 1;
-  }
-  if (origEnd <= origStart) {
-    origEnd = Math.min(cleanLine.length, origStart + 1);
-  }
-  return {
-    origStart: Math.max(0, Math.min(cleanLine.length, origStart)),
-    origEnd: Math.max(1, Math.min(cleanLine.length, origEnd)),
-  };
+  return out;
 }
 
 /**
  * Fast whole-string prefilter using the exact same tab/control sanitization and NFKC/case
  * folding as per-line matching, without splitting text into lines.
+ * - For fixed-v1 and safe pure-literal re2-v1 plans, runs exact literal substring checks
+ *   (with `foldNfkcForExactSafeLiteral` on `re2-v1` so U+0130 matches RE2JS identically).
+ * - For general regex plans, runs sound provable-literal prefiltering (0 false negatives).
  */
 export function anyTextMatchesGrep(
   texts: readonly string[],
   parsed: ParsedGrepPattern,
 ): boolean {
+  if (texts.length === 0 || parsed.plan.branches.length === 0) return false;
+  if (!parsed.canUseExactLiteralFastPath) {
+    return anyBranchPassesPrefilter(parsed.plan, texts);
+  }
   const needles = parsed.needles;
-  if (needles.length === 0 || texts.length === 0) return false;
+  if (needles.length === 0) return false;
+  const preserveCapitalIDot = parsed.dialect === "re2-v1";
   for (let i = 0; i < texts.length; i += 1) {
     const raw = texts[i]!;
     if (raw.length === 0) continue;
@@ -1057,7 +1088,11 @@ export function anyTextMatchesGrep(
           .replace(/\t/g, " ")
           .replace(CONTROL_CHAR_STRIP_RE, "")
       : raw;
-    const folded = fastFoldText(preSanitized, parsed.caseSensitive);
+    const folded = fastFoldText(
+      preSanitized,
+      parsed.caseSensitive,
+      preserveCapitalIDot,
+    );
     for (let nIdx = 0; nIdx < needles.length; nIdx += 1) {
       if (folded.includes(needles[nIdx]!.folded)) {
         return true;
@@ -1076,8 +1111,10 @@ export async function anyTextMatchesGrepAsync(
   parsed: ParsedGrepPattern,
   yieldIfNeeded: () => Promise<void>,
 ): Promise<boolean> {
+  if (texts.length === 0 || parsed.plan.branches.length === 0) return false;
+  const preserveCapitalIDot =
+    parsed.canUseExactLiteralFastPath && parsed.dialect === "re2-v1";
   const needles = parsed.needles;
-  if (needles.length === 0 || texts.length === 0) return false;
   for (let i = 0; i < texts.length; i += 1) {
     const raw = texts[i]!;
     if (raw.length === 0) continue;
@@ -1095,8 +1132,19 @@ export async function anyTextMatchesGrepAsync(
             preSanitized,
             parsed.caseSensitive,
             yieldIfNeeded,
+            preserveCapitalIDot,
           )
-        : fastFoldText(preSanitized, parsed.caseSensitive);
+        : fastFoldText(
+            preSanitized,
+            parsed.caseSensitive,
+            preserveCapitalIDot,
+          );
+    if (!parsed.canUseExactLiteralFastPath) {
+      if (branchMaskForPrefilterText(parsed.plan, folded) !== 0) {
+        return true;
+      }
+      continue;
+    }
     for (let nIdx = 0; nIdx < needles.length; nIdx += 1) {
       if (folded.includes(needles[nIdx]!.folded)) {
         return true;
@@ -1106,287 +1154,507 @@ export async function anyTextMatchesGrepAsync(
   return false;
 }
 
-interface CandidateMatchLine {
-  blockIdx: number;
-  lineIdx: number;
-  matchLine: GrepMatchLine;
+/**
+ * Interruptible async variant of `candidateBranchMaskForTexts` for regex prefiltering
+ * on long or combining-mark-heavy inputs so main-thread event-loop jitter stays bounded.
+ */
+export async function candidateBranchMaskForTextsAsync(
+  plan: CompiledGrepPlan,
+  texts: readonly string[],
+  yieldIfNeeded: () => Promise<void>,
+): Promise<number> {
+  if (plan.branches.length === 0 || texts.length === 0) return 0;
+  const fullMask = (1 << plan.branches.length) - 1;
+  let mask = 0;
+  for (let i = 0; i < texts.length; i += 1) {
+    const raw = texts[i]!;
+    if (raw.length === 0) continue;
+    const preSanitized = HAS_TAB_OR_CTRL_RE.test(raw)
+      ? raw
+          .replace(/\r\n/g, "\n")
+          .replace(/\r/g, " ")
+          .replace(/\t/g, " ")
+          .replace(CONTROL_CHAR_STRIP_RE, "")
+      : raw;
+    const folded =
+      preSanitized.length >= ASYNC_UNICODE_YIELD_CHUNK * 4 ||
+      hasLongCombiningRun(preSanitized)
+        ? await fastFoldTextAsync(
+            preSanitized,
+            plan.caseSensitive,
+            yieldIfNeeded,
+            false,
+          )
+        : fastFoldText(preSanitized, plan.caseSensitive, false);
+    mask |= branchMaskForPrefilterText(plan, folded);
+    if (mask === fullMask) return mask;
+  }
+  return mask;
 }
 
 /**
- * Matches all visible text blocks of one entry against `parsed.needles`.
- * Collects the full union of `matchedPatterns` and exact `totalMatchLines`,
- * while capping emitted `lines` at `GREP_MAX_LINES_PER_ENTRY` (2) and preferring
- * distinct OR-alternative coverage in slot 2 when multiple alternatives match.
+ * Reconstructs one `GrepMatchLine` (with two-window long-span slicing & 0..2 context lines)
+ * from a lightweight `GrepLineDescriptor` and the freshly hydrated `GrepTextBlock`.
+ * Returns `null` if the line, `lineHash`, or UTF-16 span drifted (triggers snapshot retry/stale).
  */
-export function matchBlocksWithGrep(params: {
-  blocks: readonly GrepTextBlock[];
-  parsed: ParsedGrepPattern;
+export function buildGrepMatchLineFromDescriptor(params: {
+  block: GrepTextBlock;
+  desc: GrepLineDescriptor;
+  plan: CompiledGrepPlan;
   context: number;
-}): GrepEntryMatchResult | null {
-  const { blocks, parsed, context } = params;
-  const needles = parsed.needles;
-  if (needles.length === 0) return null;
-
-  const entryMatchedSet = new Set<string>();
-  let totalMatchLines = 0;
-  let slot1: CandidateMatchLine | null = null;
-  let slot1Set: Set<string> | null = null;
-  let slot2: CandidateMatchLine | null = null;
-  let slot2AddsNewPattern = false;
-
-  const buildMatchLine = (
-    block: GrepTextBlock,
-    lineIdx: number,
-    cleanLine: string,
-    lineMatched: string[],
-    spanStart: number,
-    spanEnd: number,
-  ): GrepMatchLine => {
-    const text = sliceCenteredMatchLine(
-      cleanLine,
-      spanStart,
-      spanEnd,
-      GREP_MAX_LINE_CODEPOINTS,
-    );
-    let contextBefore: string[] | undefined;
-    let contextAfter: string[] | undefined;
-    if (context > 0 && block.lines.length > 1) {
-      const beforeStart = Math.max(0, lineIdx - context);
-      if (beforeStart < lineIdx) {
-        contextBefore = [];
-        for (let i = beforeStart; i < lineIdx; i += 1) {
-          contextBefore.push(
-            truncateLineCodePoints(
-              sanitizeSingleLineControlChars(block.lines[i]!),
-              GREP_MAX_LINE_CODEPOINTS,
-            ),
-          );
-        }
-      }
-      const afterEnd = Math.min(block.lines.length, lineIdx + 1 + context);
-      if (lineIdx + 1 < afterEnd) {
-        contextAfter = [];
-        for (let i = lineIdx + 1; i < afterEnd; i += 1) {
-          contextAfter.push(
-            truncateLineCodePoints(
-              sanitizeSingleLineControlChars(block.lines[i]!),
-              GREP_MAX_LINE_CODEPOINTS,
-            ),
-          );
-        }
-      }
-    }
-    return {
-      source: block.source,
-      ...(block.attachmentId ? { attachmentId: block.attachmentId } : {}),
-      ...(block.filename ? { filename: block.filename } : {}),
-      ...(block.attachmentPart ? { attachmentPart: block.attachmentPart } : {}),
-      line: lineIdx + 1,
-      text,
-      ...(contextBefore && contextBefore.length > 0 ? { contextBefore } : {}),
-      ...(contextAfter && contextAfter.length > 0 ? { contextAfter } : {}),
-      matchedPatterns: lineMatched,
-    };
-  };
-
-  const resolveEarliestMatchSpan = (
-    cleanLine: string,
-    cleanFold: string,
-    matchedNeedles: readonly GrepNeedle[],
-  ): { origStart: number; origEnd: number } => {
-    const isAsciiLine = !NON_ASCII_RE.test(cleanLine);
-    let earliestFoldStart = Number.POSITIVE_INFINITY;
-    let earliestNeedle: GrepNeedle | null = null;
-
-    for (let i = 0; i < matchedNeedles.length; i += 1) {
-      const needle = matchedNeedles[i]!;
-      const fbIdx = cleanFold.indexOf(needle.folded);
-      if (fbIdx === -1 || fbIdx >= earliestFoldStart) continue;
-      earliestFoldStart = fbIdx;
-      earliestNeedle = needle;
-    }
-
-    if (!Number.isFinite(earliestFoldStart) || !earliestNeedle) {
-      return { origStart: 0, origEnd: Math.min(cleanLine.length, 1) };
-    }
-    if (isAsciiLine) {
-      return {
-        origStart: earliestFoldStart,
-        origEnd: Math.min(
-          cleanLine.length,
-          earliestFoldStart + earliestNeedle.folded.length,
-        ),
-      };
-    }
-    // Consecutive combining-mark lines (>=2 marks, where canonical reordering can occur)
-    // go straight to O(N) exact NFKC offset mapping carrying `earliestFoldStart` so
-    // canonical reordering never selects a later occurrence.
-    if (MULTI_COMBINING_MARK_RE.test(cleanLine)) {
-      const out = linearTimeNfkcFoldSync(
-        cleanLine,
-        parsed.caseSensitive,
-        true,
-      );
-      return extractFoldSpanFromOffsetTable(
-        out,
-        earliestFoldStart,
-        earliestNeedle.folded.length,
-        { origStart: 0, origEnd: Math.min(cleanLine.length, 1) },
-      );
-    }
-    // Non-combining non-ASCII (CJK, ligatures, Hangul Jamo): map via binary search and
-    // fall back to exact linear offset mapping if a ligature/Jamo split prevented containment.
-    const mapped = mapWholeLineFoldSpanToOrig(
-      cleanLine,
-      earliestFoldStart,
-      earliestNeedle.folded.length,
-      parsed.caseSensitive,
-    );
-    const slice = cleanLine.slice(mapped.origStart, mapped.origEnd);
-    if (fastFoldText(slice, parsed.caseSensitive).includes(earliestNeedle.folded)) {
-      return mapped;
-    }
-    const out = linearTimeNfkcFoldSync(cleanLine, parsed.caseSensitive, true);
-    return extractFoldSpanFromOffsetTable(
-      out,
-      earliestFoldStart,
-      earliestNeedle.folded.length,
-      mapped,
-    );
-  };
-
-  for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
-    const block = blocks[bIdx]!;
-    if (block.lines.length === 0) continue;
-
-    for (let lIdx = 0; lIdx < block.lines.length; lIdx += 1) {
-      const rawLine = block.lines[lIdx]!;
-      if (rawLine.length === 0) continue;
-
-      // Single unified sanitized + folded match detection across every slot (1, 2, 3+).
-      // Offset maps are constructed ONLY for lines actually emitted into slot1 or slot2.
-      const cleanLine = HAS_LINE_CTRL_OR_TAB_RE.test(rawLine)
-        ? sanitizeSingleLineControlChars(rawLine)
-        : rawLine;
-      const cleanFold = fastFoldText(cleanLine, parsed.caseSensitive);
-
-      const lineMatched: string[] = [];
-      const matchedNeedles: GrepNeedle[] = [];
-      for (let nIdx = 0; nIdx < needles.length; nIdx += 1) {
-        const needle = needles[nIdx]!;
-        if (cleanFold.includes(needle.folded)) {
-          lineMatched.push(needle.label);
-          matchedNeedles.push(needle);
-        }
-      }
-
-      if (lineMatched.length === 0) continue;
-      totalMatchLines += 1;
-      for (let i = 0; i < lineMatched.length; i += 1) {
-        entryMatchedSet.add(lineMatched[i]!);
-      }
-
-      if (slot1 === null) {
-        slot1Set = new Set(lineMatched);
-        const span = resolveEarliestMatchSpan(
-          cleanLine,
-          cleanFold,
-          matchedNeedles,
-        );
-        slot1 = {
-          blockIdx: bIdx,
-          lineIdx: lIdx,
-          matchLine: buildMatchLine(
-            block,
-            lIdx,
-            cleanLine,
-            lineMatched,
-            span.origStart,
-            span.origEnd,
-          ),
-        };
-      } else if (slot2 === null) {
-        slot2AddsNewPattern = lineMatched.some((p) => !slot1Set!.has(p));
-        const span = resolveEarliestMatchSpan(
-          cleanLine,
-          cleanFold,
-          matchedNeedles,
-        );
-        slot2 = {
-          blockIdx: bIdx,
-          lineIdx: lIdx,
-          matchLine: buildMatchLine(
-            block,
-            lIdx,
-            cleanLine,
-            lineMatched,
-            span.origStart,
-            span.origEnd,
-          ),
-        };
-      } else if (
-        !slot2AddsNewPattern &&
-        needles.length > 1 &&
-        lineMatched.some((p) => !slot1Set!.has(p))
-      ) {
-        slot2AddsNewPattern = true;
-        const span = resolveEarliestMatchSpan(
-          cleanLine,
-          cleanFold,
-          matchedNeedles,
-        );
-        slot2 = {
-          blockIdx: bIdx,
-          lineIdx: lIdx,
-          matchLine: buildMatchLine(
-            block,
-            lIdx,
-            cleanLine,
-            lineMatched,
-            span.origStart,
-            span.origEnd,
-          ),
-        };
-      }
-    }
+}): GrepMatchLine | null {
+  const { block, desc, plan, context } = params;
+  if (desc.lineIndex < 0 || desc.lineIndex >= block.lines.length) {
+    return null;
   }
-
-  if (totalMatchLines === 0 || entryMatchedSet.size === 0) {
+  const rawLine = block.lines[desc.lineIndex]!;
+  const cleanLine = HAS_LINE_CTRL_OR_TAB_RE.test(rawLine)
+    ? sanitizeSingleLineControlChars(rawLine)
+    : rawLine;
+  if (
+    desc.lineHash !== undefined &&
+    computeGrepLineHash(cleanLine) !== desc.lineHash
+  ) {
     return null;
   }
 
-  // Preserve declared pattern order in `matchedPatterns`
-  const matchedPatterns = parsed.patterns.filter((p) => entryMatchedSet.has(p));
-  const chosen: CandidateMatchLine[] = [];
-  if (slot1) chosen.push(slot1);
-  if (slot2) chosen.push(slot2);
-  chosen.sort(
-    (a, b) => a.blockIdx - b.blockIdx || a.lineIdx - b.lineIdx,
+  let origStart = desc.origStart;
+  let origEnd = desc.origEnd;
+  if (desc.spanSpace === "nfkc") {
+    if (origStart < 0 || origEnd < origStart) {
+      return null;
+    }
+    const mapped = mapNfkcSpanToOrig(cleanLine, origStart, origEnd);
+    origStart = mapped.origStart;
+    origEnd = mapped.origEnd;
+  }
+  if (
+    origStart < 0 ||
+    origEnd < origStart ||
+    origEnd > cleanLine.length
+  ) {
+    return null;
+  }
+
+  const text = sliceRegexMatchLine(
+    cleanLine,
+    origStart,
+    origEnd,
+    GREP_MAX_LINE_CODEPOINTS,
   );
 
+  let contextBefore: string[] | undefined;
+  let contextAfter: string[] | undefined;
+  if (context > 0 && block.lines.length > 1) {
+    const beforeStart = Math.max(0, desc.lineIndex - context);
+    if (beforeStart < desc.lineIndex) {
+      contextBefore = [];
+      for (let i = beforeStart; i < desc.lineIndex; i += 1) {
+        contextBefore.push(
+          truncateLineCodePoints(
+            sanitizeSingleLineControlChars(block.lines[i]!),
+            GREP_MAX_LINE_CODEPOINTS,
+          ),
+        );
+      }
+    }
+    const afterEnd = Math.min(block.lines.length, desc.lineIndex + 1 + context);
+    if (desc.lineIndex + 1 < afterEnd) {
+      contextAfter = [];
+      for (let i = desc.lineIndex + 1; i < afterEnd; i += 1) {
+        contextAfter.push(
+          truncateLineCodePoints(
+            sanitizeSingleLineControlChars(block.lines[i]!),
+            GREP_MAX_LINE_CODEPOINTS,
+          ),
+        );
+      }
+    }
+  }
+
+  const matchedPatterns = branchMaskToPatterns(plan, desc.branchMask);
+  const filename = block.filename ?? desc.filename;
   return {
+    source: block.source,
+    ...(block.attachmentId ? { attachmentId: block.attachmentId } : {}),
+    ...(filename ? { filename } : {}),
+    ...(block.attachmentPart ? { attachmentPart: block.attachmentPart } : {}),
+    line: desc.lineIndex + 1,
+    text,
+    ...(contextBefore && contextBefore.length > 0 ? { contextBefore } : {}),
+    ...(contextAfter && contextAfter.length > 0 ? { contextAfter } : {}),
     matchedPatterns,
-    totalMatchLines,
-    lines: chosen.slice(0, GREP_MAX_LINES_PER_ENTRY).map((c) => c.matchLine),
+  };
+}
+
+interface CandidateLineDescriptorSlot {
+  blockIdx: number;
+  lineIdx: number;
+  desc: GrepLineDescriptor;
+}
+
+function makeLineDescriptor(
+  block: GrepTextBlock,
+  lineIdx: number,
+  branchMask: number,
+  origStart: number,
+  origEnd: number,
+  cleanLine: string,
+): GrepLineDescriptor {
+  return {
+    source: block.source,
+    ...(block.attachmentId ? { attachmentId: block.attachmentId } : {}),
+    ...(block.filename ? { filename: detachBoundedString(block.filename) } : {}),
+    ...(block.attachmentPart ? { attachmentPart: block.attachmentPart } : {}),
+    lineIndex: lineIdx,
+    branchMask,
+    origStart,
+    origEnd,
+    spanSpace: "orig",
+    lineHash: computeGrepLineHash(cleanLine),
   };
 }
 
 /**
- * Interruptible async variant of `matchBlocksWithGrep` used by `SeaEngine.grep`.
- * Avoids blocking the serving event loop on single long lines or large combining-mark runs.
+ * Matches all visible text blocks of one entry and returns ONLY lightweight descriptors
+ * (`matchedBranchMask`, `totalMatchLines`, at most 2 `GrepLineDescriptor`s — zero excerpts).
+ * Used on the exact literal fast path (`fixed-v1` and safe pure-literal `re2-v1`) as well
+ * as direct in-process unit tests for general regex plans.
  */
-export async function matchBlocksWithGrepAsync(params: {
+export function matchBlocksToDescriptor(params: {
   blocks: readonly GrepTextBlock[];
   parsed: ParsedGrepPattern;
-  context: number;
+}): GrepEntryMatchDescriptor | null {
+  const { blocks, parsed } = params;
+  const plan = parsed.plan;
+  if (plan.branches.length === 0) return null;
+
+  let matchedBranchMask = 0;
+  let totalMatchLines = 0;
+  let slot1: CandidateLineDescriptorSlot | null = null;
+  let slot1Mask = 0;
+  let slot2: CandidateLineDescriptorSlot | null = null;
+  let slot2AddsNewBranch = false;
+
+  if (!parsed.canUseExactLiteralFastPath) {
+    const compiledBranches = compileRe2BranchesForPlan(plan);
+    for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
+      const block = blocks[bIdx]!;
+      for (let lIdx = 0; lIdx < block.lines.length; lIdx += 1) {
+        const rawLine = block.lines[lIdx]!;
+        if (rawLine.length === 0) continue;
+        const m = matchLineWithPlan(plan, rawLine, compiledBranches);
+        if (!m) continue;
+        const cleanLine = HAS_LINE_CTRL_OR_TAB_RE.test(rawLine)
+          ? sanitizeSingleLineControlChars(rawLine)
+          : rawLine;
+
+        totalMatchLines += 1;
+        matchedBranchMask |= m.branchMask;
+        if (slot1 === null) {
+          slot1Mask = m.branchMask;
+          slot1 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              m.branchMask,
+              m.origStart,
+              m.origEnd,
+              cleanLine,
+            ),
+          };
+        } else if (slot2 === null) {
+          slot2AddsNewBranch = (m.branchMask & ~slot1Mask) !== 0;
+          slot2 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              m.branchMask,
+              m.origStart,
+              m.origEnd,
+              cleanLine,
+            ),
+          };
+        } else if (
+          !slot2AddsNewBranch &&
+          plan.branches.length > 1 &&
+          (m.branchMask & ~slot1Mask) !== 0
+        ) {
+          slot2AddsNewBranch = true;
+          slot2 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              m.branchMask,
+              m.origStart,
+              m.origEnd,
+              cleanLine,
+            ),
+          };
+        }
+      }
+    }
+  } else {
+    const needles = parsed.needles;
+    if (needles.length === 0) return null;
+    const preserveCapitalIDot = parsed.dialect === "re2-v1";
+
+    const resolveEarliestMatchSpan = (
+      cleanLine: string,
+      cleanFold: string,
+      matchedMask: number,
+    ): { origStart: number; origEnd: number } => {
+      let earliestFoldStart = Number.POSITIVE_INFINITY;
+      let earliestNeedle: GrepNeedle | null = null;
+
+      for (let i = 0; i < needles.length; i += 1) {
+        if (((matchedMask >>> i) & 1) === 0) continue;
+        const needle = needles[i]!;
+        const fbIdx = cleanFold.indexOf(needle.folded);
+        if (fbIdx === -1 || fbIdx >= earliestFoldStart) continue;
+        earliestFoldStart = fbIdx;
+        earliestNeedle = needle;
+      }
+
+      if (!Number.isFinite(earliestFoldStart) || !earliestNeedle) {
+        return { origStart: 0, origEnd: Math.min(cleanLine.length, 1) };
+      }
+      return mapExactFoldSpanToOrigSync(
+        cleanLine,
+        earliestFoldStart,
+        earliestNeedle.folded.length,
+        parsed.caseSensitive,
+        preserveCapitalIDot,
+      );
+    };
+
+    for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
+      const block = blocks[bIdx]!;
+      if (block.lines.length === 0) continue;
+
+      for (let lIdx = 0; lIdx < block.lines.length; lIdx += 1) {
+        const rawLine = block.lines[lIdx]!;
+        if (rawLine.length === 0) continue;
+
+        const cleanLine = HAS_LINE_CTRL_OR_TAB_RE.test(rawLine)
+          ? sanitizeSingleLineControlChars(rawLine)
+          : rawLine;
+        const cleanFold = fastFoldText(
+          cleanLine,
+          parsed.caseSensitive,
+          preserveCapitalIDot,
+        );
+
+        let lineBranchMask = 0;
+        for (let nIdx = 0; nIdx < needles.length; nIdx += 1) {
+          if (cleanFold.includes(needles[nIdx]!.folded)) {
+            lineBranchMask |= 1 << nIdx;
+          }
+        }
+        if (lineBranchMask === 0) continue;
+
+        totalMatchLines += 1;
+        matchedBranchMask |= lineBranchMask;
+
+        if (slot1 === null) {
+          slot1Mask = lineBranchMask;
+          const span = resolveEarliestMatchSpan(
+            cleanLine,
+            cleanFold,
+            lineBranchMask,
+          );
+          slot1 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              lineBranchMask,
+              span.origStart,
+              span.origEnd,
+              cleanLine,
+            ),
+          };
+        } else if (slot2 === null) {
+          slot2AddsNewBranch = (lineBranchMask & ~slot1Mask) !== 0;
+          const span = resolveEarliestMatchSpan(
+            cleanLine,
+            cleanFold,
+            lineBranchMask,
+          );
+          slot2 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              lineBranchMask,
+              span.origStart,
+              span.origEnd,
+              cleanLine,
+            ),
+          };
+        } else if (
+          !slot2AddsNewBranch &&
+          needles.length > 1 &&
+          (lineBranchMask & ~slot1Mask) !== 0
+        ) {
+          slot2AddsNewBranch = true;
+          const span = resolveEarliestMatchSpan(
+            cleanLine,
+            cleanFold,
+            lineBranchMask,
+          );
+          slot2 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              lineBranchMask,
+              span.origStart,
+              span.origEnd,
+              cleanLine,
+            ),
+          };
+        }
+      }
+    }
+  }
+
+  if (totalMatchLines === 0 || matchedBranchMask === 0) {
+    return null;
+  }
+
+  const chosen: CandidateLineDescriptorSlot[] = [];
+  if (slot1) chosen.push(slot1);
+  if (slot2) chosen.push(slot2);
+  chosen.sort((a, b) => a.blockIdx - b.blockIdx || a.lineIdx - b.lineIdx);
+
+  return {
+    matchedBranchMask,
+    matchedBranchCount: popcount32(matchedBranchMask),
+    totalMatchLines,
+    top2LineDescriptors: chosen
+      .slice(0, GREP_MAX_LINES_PER_ENTRY)
+      .map((c) => c.desc),
+  };
+}
+
+/**
+ * Interruptible async variant of `matchBlocksToDescriptor` used by `SeaEngine.grep`
+ * on the exact literal fast path (`fixed-v1` and safe pure-literal `re2-v1`).
+ */
+export async function matchBlocksToDescriptorAsync(params: {
+  blocks: readonly GrepTextBlock[];
+  parsed: ParsedGrepPattern;
   yieldIfNeeded: () => Promise<void>;
-}): Promise<GrepEntryMatchResult | null> {
-  const { blocks, parsed, context, yieldIfNeeded } = params;
+}): Promise<GrepEntryMatchDescriptor | null> {
+  const { blocks, parsed, yieldIfNeeded } = params;
+  const plan = parsed.plan;
+  if (plan.branches.length === 0) return null;
+
+  if (!parsed.canUseExactLiteralFastPath) {
+    const compiledBranches = compileRe2BranchesForPlan(plan);
+    let matchedBranchMask = 0;
+    let totalMatchLines = 0;
+    let slot1: CandidateLineDescriptorSlot | null = null;
+    let slot1Mask = 0;
+    let slot2: CandidateLineDescriptorSlot | null = null;
+    let slot2AddsNewBranch = false;
+    let linesProcessed = 0;
+
+    for (let bIdx = 0; bIdx < blocks.length; bIdx += 1) {
+      const block = blocks[bIdx]!;
+      for (let lIdx = 0; lIdx < block.lines.length; lIdx += 1) {
+        const rawLine = block.lines[lIdx]!;
+        if (rawLine.length === 0) continue;
+        linesProcessed += 1;
+        if (linesProcessed >= 64) {
+          linesProcessed = 0;
+          await yieldIfNeeded();
+        }
+        const m = matchLineWithPlan(plan, rawLine, compiledBranches);
+        if (!m) continue;
+        const cleanLine = HAS_LINE_CTRL_OR_TAB_RE.test(rawLine)
+          ? sanitizeSingleLineControlChars(rawLine)
+          : rawLine;
+        totalMatchLines += 1;
+        matchedBranchMask |= m.branchMask;
+        if (slot1 === null) {
+          slot1Mask = m.branchMask;
+          slot1 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              m.branchMask,
+              m.origStart,
+              m.origEnd,
+              cleanLine,
+            ),
+          };
+        } else if (slot2 === null) {
+          slot2AddsNewBranch = (m.branchMask & ~slot1Mask) !== 0;
+          slot2 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              m.branchMask,
+              m.origStart,
+              m.origEnd,
+              cleanLine,
+            ),
+          };
+        } else if (
+          !slot2AddsNewBranch &&
+          plan.branches.length > 1 &&
+          (m.branchMask & ~slot1Mask) !== 0
+        ) {
+          slot2AddsNewBranch = true;
+          slot2 = {
+            blockIdx: bIdx,
+            lineIdx: lIdx,
+            desc: makeLineDescriptor(
+              block,
+              lIdx,
+              m.branchMask,
+              m.origStart,
+              m.origEnd,
+              cleanLine,
+            ),
+          };
+        }
+      }
+    }
+    if (totalMatchLines === 0 || matchedBranchMask === 0) return null;
+    const chosen: CandidateLineDescriptorSlot[] = [];
+    if (slot1) chosen.push(slot1);
+    if (slot2) chosen.push(slot2);
+    chosen.sort((a, b) => a.blockIdx - b.blockIdx || a.lineIdx - b.lineIdx);
+    return {
+      matchedBranchMask,
+      matchedBranchCount: popcount32(matchedBranchMask),
+      totalMatchLines,
+      top2LineDescriptors: chosen
+        .slice(0, GREP_MAX_LINES_PER_ENTRY)
+        .map((c) => c.desc),
+    };
+  }
+
   const needles = parsed.needles;
   if (needles.length === 0) return null;
+  const preserveCapitalIDot = parsed.dialect === "re2-v1";
 
-  // Fast path: if no line requires interruptible folding and block line count is small,
-  // reuse synchronous matcher with zero await overhead on normal entries.
   let needsAsyncPath = false;
   let totalLineCount = 0;
   for (let bIdx = 0; bIdx < blocks.length && !needsAsyncPath; bIdx += 1) {
@@ -1404,83 +1672,28 @@ export async function matchBlocksWithGrepAsync(params: {
     }
   }
   if (!needsAsyncPath && totalLineCount < 256) {
-    return matchBlocksWithGrep({ blocks, parsed, context });
+    return matchBlocksToDescriptor({ blocks, parsed });
   }
 
-  const entryMatchedSet = new Set<string>();
+  let matchedBranchMask = 0;
   let totalMatchLines = 0;
-  let slot1: CandidateMatchLine | null = null;
-  let slot1Set: Set<string> | null = null;
-  let slot2: CandidateMatchLine | null = null;
-  let slot2AddsNewPattern = false;
-
-  const buildMatchLine = (
-    block: GrepTextBlock,
-    lineIdx: number,
-    cleanLine: string,
-    lineMatched: string[],
-    spanStart: number,
-    spanEnd: number,
-  ): GrepMatchLine => {
-    const text = sliceCenteredMatchLine(
-      cleanLine,
-      spanStart,
-      spanEnd,
-      GREP_MAX_LINE_CODEPOINTS,
-    );
-    let contextBefore: string[] | undefined;
-    let contextAfter: string[] | undefined;
-    if (context > 0 && block.lines.length > 1) {
-      const beforeStart = Math.max(0, lineIdx - context);
-      if (beforeStart < lineIdx) {
-        contextBefore = [];
-        for (let i = beforeStart; i < lineIdx; i += 1) {
-          contextBefore.push(
-            truncateLineCodePoints(
-              sanitizeSingleLineControlChars(block.lines[i]!),
-              GREP_MAX_LINE_CODEPOINTS,
-            ),
-          );
-        }
-      }
-      const afterEnd = Math.min(block.lines.length, lineIdx + 1 + context);
-      if (lineIdx + 1 < afterEnd) {
-        contextAfter = [];
-        for (let i = lineIdx + 1; i < afterEnd; i += 1) {
-          contextAfter.push(
-            truncateLineCodePoints(
-              sanitizeSingleLineControlChars(block.lines[i]!),
-              GREP_MAX_LINE_CODEPOINTS,
-            ),
-          );
-        }
-      }
-    }
-    return {
-      source: block.source,
-      ...(block.attachmentId ? { attachmentId: block.attachmentId } : {}),
-      ...(block.filename ? { filename: block.filename } : {}),
-      ...(block.attachmentPart ? { attachmentPart: block.attachmentPart } : {}),
-      line: lineIdx + 1,
-      text,
-      ...(contextBefore && contextBefore.length > 0 ? { contextBefore } : {}),
-      ...(contextAfter && contextAfter.length > 0 ? { contextAfter } : {}),
-      matchedPatterns: lineMatched,
-    };
-  };
+  let slot1: CandidateLineDescriptorSlot | null = null;
+  let slot1Mask = 0;
+  let slot2: CandidateLineDescriptorSlot | null = null;
+  let slot2AddsNewBranch = false;
 
   const resolveEarliestMatchSpanAsync = async (
     cleanLine: string,
     cleanFold: string,
-    matchedNeedles: readonly GrepNeedle[],
+    matchedMask: number,
     precomputedOffsetOut: LinearNfkcFoldOutput | null,
   ): Promise<{ origStart: number; origEnd: number }> => {
-    const isAsciiLine = !NON_ASCII_RE.test(cleanLine);
     let earliestFoldStart = Number.POSITIVE_INFINITY;
     let earliestNeedle: GrepNeedle | null = null;
 
-    for (let i = 0; i < matchedNeedles.length; i += 1) {
-      const needle = matchedNeedles[i]!;
+    for (let i = 0; i < needles.length; i += 1) {
+      if (((matchedMask >>> i) & 1) === 0) continue;
+      const needle = needles[i]!;
       const fbIdx = cleanFold.indexOf(needle.folded);
       if (fbIdx === -1 || fbIdx >= earliestFoldStart) continue;
       earliestFoldStart = fbIdx;
@@ -1490,58 +1703,14 @@ export async function matchBlocksWithGrepAsync(params: {
     if (!Number.isFinite(earliestFoldStart) || !earliestNeedle) {
       return { origStart: 0, origEnd: Math.min(cleanLine.length, 1) };
     }
-    if (isAsciiLine) {
-      return {
-        origStart: earliestFoldStart,
-        origEnd: Math.min(
-          cleanLine.length,
-          earliestFoldStart + earliestNeedle.folded.length,
-        ),
-      };
-    }
-    if (precomputedOffsetOut) {
-      return extractFoldSpanFromOffsetTable(
-        precomputedOffsetOut,
-        earliestFoldStart,
-        earliestNeedle.folded.length,
-        { origStart: 0, origEnd: Math.min(cleanLine.length, 1) },
-      );
-    }
-    if (MULTI_COMBINING_MARK_RE.test(cleanLine)) {
-      const out = await linearTimeNfkcFoldAsync(
-        cleanLine,
-        parsed.caseSensitive,
-        true,
-        yieldIfNeeded,
-      );
-      return extractFoldSpanFromOffsetTable(
-        out,
-        earliestFoldStart,
-        earliestNeedle.folded.length,
-        { origStart: 0, origEnd: Math.min(cleanLine.length, 1) },
-      );
-    }
-    const mapped = mapWholeLineFoldSpanToOrig(
+    return mapExactFoldSpanToOrigAsync(
       cleanLine,
       earliestFoldStart,
       earliestNeedle.folded.length,
       parsed.caseSensitive,
-    );
-    const slice = cleanLine.slice(mapped.origStart, mapped.origEnd);
-    if (fastFoldText(slice, parsed.caseSensitive).includes(earliestNeedle.folded)) {
-      return mapped;
-    }
-    const out = await linearTimeNfkcFoldAsync(
-      cleanLine,
-      parsed.caseSensitive,
-      true,
+      preserveCapitalIDot,
+      precomputedOffsetOut,
       yieldIfNeeded,
-    );
-    return extractFoldSpanFromOffsetTable(
-      out,
-      earliestFoldStart,
-      earliestNeedle.folded.length,
-      mapped,
     );
   };
 
@@ -1563,22 +1732,21 @@ export async function matchBlocksWithGrepAsync(params: {
       const cleanLine = HAS_LINE_CTRL_OR_TAB_RE.test(rawLine)
         ? sanitizeSingleLineControlChars(rawLine)
         : rawLine;
-
       const isLongCombining = hasLongCombiningRun(cleanLine);
 
       let cleanFold: string;
       let precomputedOffsetOut: LinearNfkcFoldOutput | null = null;
       if (isLongCombining) {
-        // Compute folded text + offsets in ONE interruptible pass if a slot is still open!
         const needOffsets =
           slot1 === null ||
           slot2 === null ||
-          (!slot2AddsNewPattern && needles.length > 1);
+          (!slot2AddsNewBranch && needles.length > 1);
         const out = await linearTimeNfkcFoldAsync(
           cleanLine,
           parsed.caseSensitive,
           needOffsets,
           yieldIfNeeded,
+          preserveCapitalIDot,
         );
         cleanFold = out.folded;
         if (needOffsets) precomputedOffsetOut = out;
@@ -1589,109 +1757,189 @@ export async function matchBlocksWithGrepAsync(params: {
                 cleanLine,
                 parsed.caseSensitive,
                 yieldIfNeeded,
+                preserveCapitalIDot,
               )
-            : fastFoldText(cleanLine, parsed.caseSensitive);
+            : fastFoldText(
+                cleanLine,
+                parsed.caseSensitive,
+                preserveCapitalIDot,
+              );
       }
 
-      const lineMatched: string[] = [];
-      const matchedNeedles: GrepNeedle[] = [];
+      let lineBranchMask = 0;
       for (let nIdx = 0; nIdx < needles.length; nIdx += 1) {
-        const needle = needles[nIdx]!;
-        if (cleanFold.includes(needle.folded)) {
-          lineMatched.push(needle.label);
-          matchedNeedles.push(needle);
+        if (cleanFold.includes(needles[nIdx]!.folded)) {
+          lineBranchMask |= 1 << nIdx;
         }
       }
+      if (lineBranchMask === 0) continue;
 
-      if (lineMatched.length === 0) continue;
       totalMatchLines += 1;
-      for (let i = 0; i < lineMatched.length; i += 1) {
-        entryMatchedSet.add(lineMatched[i]!);
-      }
+      matchedBranchMask |= lineBranchMask;
 
       if (slot1 === null) {
-        slot1Set = new Set(lineMatched);
+        slot1Mask = lineBranchMask;
         const span = await resolveEarliestMatchSpanAsync(
           cleanLine,
           cleanFold,
-          matchedNeedles,
+          lineBranchMask,
           precomputedOffsetOut,
         );
         slot1 = {
           blockIdx: bIdx,
           lineIdx: lIdx,
-          matchLine: buildMatchLine(
+          desc: makeLineDescriptor(
             block,
             lIdx,
-            cleanLine,
-            lineMatched,
+            lineBranchMask,
             span.origStart,
             span.origEnd,
+            cleanLine,
           ),
         };
       } else if (slot2 === null) {
-        slot2AddsNewPattern = lineMatched.some((p) => !slot1Set!.has(p));
+        slot2AddsNewBranch = (lineBranchMask & ~slot1Mask) !== 0;
         const span = await resolveEarliestMatchSpanAsync(
           cleanLine,
           cleanFold,
-          matchedNeedles,
+          lineBranchMask,
           precomputedOffsetOut,
         );
         slot2 = {
           blockIdx: bIdx,
           lineIdx: lIdx,
-          matchLine: buildMatchLine(
+          desc: makeLineDescriptor(
             block,
             lIdx,
-            cleanLine,
-            lineMatched,
+            lineBranchMask,
             span.origStart,
             span.origEnd,
+            cleanLine,
           ),
         };
       } else if (
-        !slot2AddsNewPattern &&
+        !slot2AddsNewBranch &&
         needles.length > 1 &&
-        lineMatched.some((p) => !slot1Set!.has(p))
+        (lineBranchMask & ~slot1Mask) !== 0
       ) {
-        slot2AddsNewPattern = true;
+        slot2AddsNewBranch = true;
         const span = await resolveEarliestMatchSpanAsync(
           cleanLine,
           cleanFold,
-          matchedNeedles,
+          lineBranchMask,
           precomputedOffsetOut,
         );
         slot2 = {
           blockIdx: bIdx,
           lineIdx: lIdx,
-          matchLine: buildMatchLine(
+          desc: makeLineDescriptor(
             block,
             lIdx,
-            cleanLine,
-            lineMatched,
+            lineBranchMask,
             span.origStart,
             span.origEnd,
+            cleanLine,
           ),
         };
       }
     }
   }
 
-  if (totalMatchLines === 0 || entryMatchedSet.size === 0) {
+  if (totalMatchLines === 0 || matchedBranchMask === 0) {
     return null;
   }
 
-  const matchedPatterns = parsed.patterns.filter((p) => entryMatchedSet.has(p));
-  const chosen: CandidateMatchLine[] = [];
+  const chosen: CandidateLineDescriptorSlot[] = [];
   if (slot1) chosen.push(slot1);
   if (slot2) chosen.push(slot2);
   chosen.sort((a, b) => a.blockIdx - b.blockIdx || a.lineIdx - b.lineIdx);
 
   return {
-    matchedPatterns,
+    matchedBranchMask,
+    matchedBranchCount: popcount32(matchedBranchMask),
     totalMatchLines,
-    lines: chosen.slice(0, GREP_MAX_LINES_PER_ENTRY).map((c) => c.matchLine),
+    top2LineDescriptors: chosen
+      .slice(0, GREP_MAX_LINES_PER_ENTRY)
+      .map((c) => c.desc),
   };
+}
+
+function hydrateDescriptorWithBlocks(
+  blocks: readonly GrepTextBlock[],
+  descriptor: GrepEntryMatchDescriptor,
+  plan: CompiledGrepPlan,
+  context: number,
+): GrepEntryMatchResult {
+  const lines: GrepMatchLine[] = [];
+  for (const desc of descriptor.top2LineDescriptors) {
+    const block = blocks.find(
+      (b) =>
+        b.source === desc.source &&
+        b.attachmentId === desc.attachmentId &&
+        b.attachmentPart === desc.attachmentPart,
+    );
+    if (!block) continue;
+    const built = buildGrepMatchLineFromDescriptor({
+      block,
+      desc,
+      plan,
+      context,
+    });
+    if (built) lines.push(built);
+  }
+  return {
+    matchedPatterns: branchMaskToPatterns(plan, descriptor.matchedBranchMask),
+    totalMatchLines: descriptor.totalMatchLines,
+    lines,
+  };
+}
+
+/**
+ * Matches all visible text blocks of one entry against `parsed` (fixed string or RE2 regex).
+ * Collects the full union of `matchedPatterns` and exact `totalMatchLines`,
+ * while capping emitted `lines` at `GREP_MAX_LINES_PER_ENTRY` (2) and preferring
+ * distinct top-level branch coverage in slot 2 when multiple branches match.
+ */
+export function matchBlocksWithGrep(params: {
+  blocks: readonly GrepTextBlock[];
+  parsed: ParsedGrepPattern;
+  context: number;
+}): GrepEntryMatchResult | null {
+  const desc = matchBlocksToDescriptor({
+    blocks: params.blocks,
+    parsed: params.parsed,
+  });
+  if (!desc) return null;
+  return hydrateDescriptorWithBlocks(
+    params.blocks,
+    desc,
+    params.parsed.plan,
+    params.context,
+  );
+}
+
+/**
+ * Interruptible async variant of `matchBlocksWithGrep`.
+ * Avoids blocking the serving event loop on single long lines or large combining-mark runs.
+ */
+export async function matchBlocksWithGrepAsync(params: {
+  blocks: readonly GrepTextBlock[];
+  parsed: ParsedGrepPattern;
+  context: number;
+  yieldIfNeeded: () => Promise<void>;
+}): Promise<GrepEntryMatchResult | null> {
+  const desc = await matchBlocksToDescriptorAsync({
+    blocks: params.blocks,
+    parsed: params.parsed,
+    yieldIfNeeded: params.yieldIfNeeded,
+  });
+  if (!desc) return null;
+  return hydrateDescriptorWithBlocks(
+    params.blocks,
+    desc,
+    params.parsed.plan,
+    params.context,
+  );
 }
 
 /**
@@ -1766,6 +2014,33 @@ export function compareGrepTimeDescIdAsc(
   return compareUtf8ByteOrder(a.id, b.id);
 }
 
+export function compareLightweightGrepCandidates(
+  a: LightweightGrepCandidate,
+  b: LightweightGrepCandidate,
+  sort: GrepSort,
+): number {
+  if (sort === "relevance") {
+    if (b.bucket !== a.bucket) return b.bucket - a.bucket;
+    const patDiff = b.matchedBranchCount - a.matchedBranchCount;
+    if (patDiff !== 0) return patDiff;
+    if (b.kindPriority !== a.kindPriority) return b.kindPriority - a.kindPriority;
+  }
+  return compareGrepTimeDescIdAsc(
+    {
+      occMs: a.occMs,
+      createdMs: a.createdMs,
+      createdAt: a.createdAt,
+      id: a.id,
+    },
+    {
+      occMs: b.occMs,
+      createdMs: b.createdMs,
+      createdAt: b.createdAt,
+      id: b.id,
+    },
+  );
+}
+
 export function compareRankedGrepCandidates(
   a: RankedGrepCandidate,
   b: RankedGrepCandidate,
@@ -1813,9 +2088,10 @@ export function computeGrepCursorTags(
   },
 ): { scopeTag: string; revTag: string; binding: string } {
   const scopeCanonical = JSON.stringify({
-    v: 1,
+    v: 2,
     part: "scope",
     mode: "grep",
+    dialect: input.dialect,
     offset: input.offset,
     viewerRealmId: input.viewerRealmId,
     policy: input.policy,
@@ -1841,7 +2117,7 @@ export function computeGrepCursorTags(
     .digest("hex")
     .slice(0, 8);
   const revCanonical = JSON.stringify({
-    v: 1,
+    v: 2,
     part: "rev",
     scopedRev: input.scopedRev,
     visibleTopologyHash: input.visibleTopologyHash,
@@ -1857,7 +2133,7 @@ export function computeGrepCursorTags(
 }
 
 export function encodeGrepCursor(offset: number, binding: string): string {
-  return `g1:${offset}:${binding}`;
+  return `g2:${offset}:${binding}`;
 }
 
 export function parseGrepCursorSyntax(
@@ -1867,11 +2143,21 @@ export function parseGrepCursorSyntax(
     return null;
   }
   const trimmed = cursor.trim();
+  if (LEGACY_GREP_CURSOR_RE.test(trimmed)) {
+    throw new MindError(
+      "INVALID_INPUT",
+      `Legacy g1 grep cursor "${cursor}" is stale and incompatible with grep v2 cursors`,
+      {
+        reason: "cursor_stale",
+        try: "Restart from page 1 without --cursor",
+      },
+    );
+  }
   const match = GREP_CURSOR_RE.exec(trimmed);
   if (!match) {
     throw new MindError(
       "INVALID_INPUT",
-      `Invalid cursor "${cursor}": expected g1:<offset>:<binding> cursor issued by grep`,
+      `Invalid cursor "${cursor}": expected g2:<offset>:<binding> cursor issued by grep`,
       { try: "Restart from page 1 without --cursor" },
     );
   }
@@ -1923,6 +2209,7 @@ export function formatGrepMessage(params: {
   totalMatched: number;
   scannedEntries: number;
   scanComplete: boolean;
+  dialect?: GrepDialect;
   includeHistory?: boolean;
   scanCapReached?: boolean;
   malformedPayloadCount?: number;
@@ -1932,18 +2219,23 @@ export function formatGrepMessage(params: {
   const malformedPayloadCount = params.malformedPayloadCount ?? 0;
   const scanCapReached =
     params.scanCapReached ?? (!scanComplete && malformedPayloadCount === 0);
+  const isFixed = params.dialect === "fixed-v1";
+  const matchNoun = isFixed ? "fixed-string" : "regex";
 
   if (totalMatched === 0) {
     if (scanComplete) {
-      return `No literal matches across ${scannedEntries} ${includeHistory ? "active+historical" : "active"} visible entries + indexed text (complete for ${includeHistory ? "visible text; unindexed attachments not scanned" : "active visible text; history & unindexed attachments not scanned"} — literal terms only; try synonyms${includeHistory ? "" : ", --history"}, or meru-mind search).`;
+      const modeTail = isFixed
+        ? `exact fixed string; no auto alias expansion; try regex, synonyms${includeHistory ? "" : ", --history"}, or meru-mind search`
+        : `no auto alias expansion; try synonyms${includeHistory ? "" : ", --history"}, or meru-mind search`;
+      return `No ${matchNoun} matches across ${scannedEntries} ${includeHistory ? "active+historical" : "active"} visible entries + indexed text (complete for ${includeHistory ? "visible text; unindexed attachments not scanned" : "active visible text; history & unindexed attachments not scanned"} — ${modeTail}).`;
     }
     if (malformedPayloadCount > 0 && !scanCapReached) {
-      return `No literal matches across ${scannedEntries} visible entries (scan incomplete: ${malformedPayloadCount} record(s) had malformed stored payload JSON and could not be scanned cleanly).`;
+      return `No ${matchNoun} matches across ${scannedEntries} visible entries (scan incomplete: ${malformedPayloadCount} record(s) had malformed stored payload JSON and could not be scanned cleanly).`;
     }
     if (malformedPayloadCount > 0 && scanCapReached) {
-      return `No literal matches within scan cap (${scannedEntries} visible entries scanned; scan incomplete: scan cap reached and ${malformedPayloadCount} record(s) had malformed stored payload JSON — narrow with --in, --about, or --kind).`;
+      return `No ${matchNoun} matches within scan cap (${scannedEntries} visible entries scanned; scan incomplete: scan cap reached and ${malformedPayloadCount} record(s) had malformed stored payload JSON — narrow with --in, --about, or --kind).`;
     }
-    return `No literal matches within scan cap (${scannedEntries} visible entries scanned; scan incomplete — narrow with --in, --about, or --kind, or try meru-mind search).`;
+    return `No ${matchNoun} matches within scan cap (${scannedEntries} visible entries scanned; scan incomplete — narrow with --in, --about, or --kind, or try meru-mind search).`;
   }
   if (scanComplete) {
     return `Matched ${totalMatched} entries (${scannedEntries} ${includeHistory ? "active+historical" : "active"} visible entries + indexed text scanned, complete; ${includeHistory ? "unindexed attachments not scanned" : "history & unindexed attachments not scanned"}).`;

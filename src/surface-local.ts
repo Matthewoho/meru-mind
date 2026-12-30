@@ -893,6 +893,11 @@ export class LocalMindSurface implements MindSurface {
     const effectiveIncludeDescendantSeabed =
       params.includeDescendantSeabed ?? true;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (params.signal?.aborted) {
+        throw new MindError("UNAVAILABLE", "Search cancelled", {
+          reason: "aborted",
+        });
+      }
       const ctx = this.resolveScopeContext(effectiveIncludeDescendantSeabed);
       const res = await this.engine.sea.search({
         actor: this.principal.actor,
@@ -908,8 +913,14 @@ export class LocalMindSurface implements MindSurface {
         includeDescendantSeabed: params.includeDescendantSeabed,
         limit: params.limit,
         cursor: params.cursor,
+        signal: params.signal,
         scopeCeiling: ctx.scope,
       });
+      if (params.signal?.aborted) {
+        throw new MindError("UNAVAILABLE", "Search cancelled", {
+          reason: "aborted",
+        });
+      }
       // Revalidate principal & live read scope after async embedding/search work
       // (prevents returning data projected under a revoked token or narrowed scope).
       this.assertActivePrincipal();
@@ -941,8 +952,18 @@ export class LocalMindSurface implements MindSurface {
   async grep(params: SurfaceGrepParams): Promise<GrepResult> {
     const effectiveIncludeDescendantSeabed =
       params.includeDescendantSeabed ?? true;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const ctx = this.resolveScopeContext(effectiveIncludeDescendantSeabed);
+    // Share a single Page-1 retry budget (max 1 retry = 2 total scans) across
+    // LocalMindSurface and SeaEngine while always re-verifying principal & scope before returning.
+    const driftRetryState = { retriesUsed: 0, maxRetries: 1 };
+    while (true) {
+      if (params.signal?.aborted) {
+        throw new MindError("UNAVAILABLE", "Grep cancelled", {
+          reason: "aborted",
+        });
+      }
+      let activeScope = this.resolveScopeContext(
+        effectiveIncludeDescendantSeabed,
+      ).scope;
       const res = await this.engine.sea.grep({
         actor: this.principal.actor,
         viewerRealmId: this.principal.boundRealmId,
@@ -956,11 +977,21 @@ export class LocalMindSurface implements MindSurface {
         history: params.history,
         includeDescendantSeabed: params.includeDescendantSeabed,
         caseSensitive: params.caseSensitive,
+        caseSensitiveExplicit: params.caseSensitiveExplicit,
         literal: params.literal,
         context: params.context,
         limit: params.limit,
         cursor: params.cursor,
-        scopeCeiling: ctx.scope,
+        signal: params.signal,
+        scopeCeiling: activeScope,
+        driftRetryState,
+        refreshScopeForRetry: () => {
+          this.assertActivePrincipal();
+          activeScope = this.resolveScopeContext(
+            effectiveIncludeDescendantSeabed,
+          ).scope;
+          return activeScope;
+        },
       });
       // Revalidate principal & live read scope after async yields (prevents returning data
       // projected under a revoked token or narrowed scope).
@@ -968,7 +999,7 @@ export class LocalMindSurface implements MindSurface {
       const afterCtx = this.resolveScopeContext(
         effectiveIncludeDescendantSeabed,
       );
-      if (this.isSameAccessScope(ctx.scope, afterCtx.scope)) {
+      if (this.isSameAccessScope(activeScope, afterCtx.scope)) {
         this.updateLastReadSeq(afterCtx.scope);
         return res;
       }
@@ -982,6 +1013,10 @@ export class LocalMindSurface implements MindSurface {
           },
         );
       }
+      if (driftRetryState.retriesUsed >= driftRetryState.maxRetries) {
+        break;
+      }
+      driftRetryState.retriesUsed += 1;
     }
     throw new MindError(
       "CONFLICT",

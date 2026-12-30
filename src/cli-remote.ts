@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import readline from "node:readline/promises";
+import { validateGrepPatternInput } from "./engine/grep-regex.js";
 import { parseOccurredAtFlag } from "./engine/surface-write.js";
 import {
   assertAllowedEverydayFlags,
@@ -543,14 +544,10 @@ export async function runRemoteCliCommand(
     }
 
     if (cmd === "grep") {
-      const pattern = positionals.slice(1).join(" ");
-      if (!pattern.trim()) {
-        throw new MindError(
-          "INVALID_INPUT",
-          'grep requires a <pattern> argument (e.g. meru-mind grep "foo|bar")',
-          { try: 'meru-mind grep "foo|bar"' },
-        );
-      }
+      const literal = flagOptBool(flags, "literal");
+      const pattern = validateGrepPatternInput(positionals.slice(1).join(" "), {
+        literal,
+      });
       const includeDescendantSeabed = flagOptBool(
         flags,
         "include-descendant-seabed",
@@ -559,6 +556,7 @@ export async function runRemoteCliCommand(
         multiFlags["kind"] && multiFlags["kind"].length > 0
           ? multiFlags["kind"].join(",")
           : str(flags, "kind");
+      const caseSensitive = flagOptBool(flags, "case-sensitive");
       const res = await surface.grep({
         pattern,
         in: str(flags, "in"),
@@ -569,8 +567,9 @@ export async function runRemoteCliCommand(
         sort: grepSort,
         history: bool(flags, "history"),
         includeDescendantSeabed,
-        caseSensitive: flagOptBool(flags, "case-sensitive"),
-        literal: flagOptBool(flags, "literal"),
+        caseSensitive,
+        caseSensitiveExplicit: caseSensitive !== undefined,
+        literal,
         context: grepContext,
         limit: grepLimit,
         cursor: str(flags, "cursor"),

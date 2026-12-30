@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { DatabaseSync } from "node:sqlite";
+import { validateGrepPatternInput } from "./engine/grep-regex.js";
 import {
   assertStrictAboutResolved,
   assertValidIdempotencyKeyChars,
@@ -289,6 +290,8 @@ function parseArgs(
       recordFlag("context", token.slice(2));
     } else if (token === "-F") {
       recordFlag("literal", true);
+    } else if (token === "-s") {
+      recordFlag("case-sensitive", true);
     } else if (token === "-h") {
       recordFlag("help", true);
     } else if (token === "-v") {
@@ -633,7 +636,7 @@ REFS (any ref printed in output can be pasted back as input):
   att_...                              Immutable entry attachment
 
 READ [read]:
-  whoami | tree [ref] | ls [ref] | show <ref> | search <query> | grep <A|B> | changes
+  whoami | tree [ref] | ls [ref] | show <ref> | search <query> | grep <regex> | changes
 
 RECORD [write]:
   write [--in <realm>] --title T --body B [--kind finding|receipt|decision|proposal|claim|verdict]
@@ -735,14 +738,16 @@ Examples:
   meru-mind search "latency" --in /ops --about service:api --sort recent --limit 5
 `,
   grep: `Risk: read
-When to use: Exact literal/OR substring grep across visible active records, seabed, and indexed .md/.txt attachment text (no regex engine; case-insensitive by default; pass --history for superseded/retired). Does not expand aliases automatically, but prints a non-expanding visible object alias tip (aliasHints) when a literal matches an object alias.
-Usage: meru-mind grep <pattern> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed|--no-include-descendant-seabed] [--literal|-F] [--case-sensitive] [--context|-C <0..2>] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]... [--json]
+When to use: Linear-time restricted RE2 regex grep (default) or fixed-string grep (-F/--literal) across visible active records, seabed, and indexed .md/.txt attachment text (case-insensitive by default; pass --history for superseded/retired). Does not expand aliases automatically, but prints a non-expanding visible object alias tip (aliasHints) when a provable literal matches an object alias.
+Usage: meru-mind grep <pattern> [--in <realm>] [--about <obj>] [--kind <k1,k2>] [--since <iso>] [--until <iso>] [--sort relevance|recent] [--history] [--include-descendant-seabed|--no-include-descendant-seabed] [--literal|-F] [--case-sensitive|-s] [--context|-C <0..2>] [--limit <n>] [--cursor <c>] [--if-rules-changed <digest>]... [--json]
 Pattern syntax:
-  A|B                    OR alternation matching lines containing A or B (both | and \\| split OR alternatives; use -F/--literal for a literal |)
-  -F, --literal          Treat entire pattern as a single literal substring (disables | alternation)
+  foo.*(bar|baz)         Default restricted RE2 regex (linear-time; invalid/too-broad regex returns INVALID_INPUT; \\| matches a literal pipe)
+  (?i) / (?-i)           Optional leading inline case flag only (conflicts with explicit -s/--case-sensitive)
+  \\b and \\B use ASCII word boundaries. For Chinese text, search without \\b.
+  -F, --literal          Treat entire pattern as a single fixed string (disables regex & | alternation)
 Flags:
-  -F, --literal          Match pattern literally without | alternation
-  --case-sensitive       Case-sensitive matching (default: case-insensitive)
+  -F, --literal          Match pattern as fixed text (no regex)
+  -s, --case-sensitive   Case-sensitive matching (default: case-insensitive)
   -C, --context <0..2>   Context lines before/after each matching line (0..2, default: 0)
   --in <realm>           Narrow grep to visible realm subtree
   --about <objRef>       Restrict to entries linked/tagged to unified object ref
@@ -752,12 +757,12 @@ Flags:
   --history              Include superseded & retired entries
   --include-descendant-seabed  Include/exclude authorized descendant seabed (pass --no-include-descendant-seabed or =false to exclude)
   --limit <n>            Page size (default: 20, max: 200)
-  --cursor <c>           Pagination cursor
+  --cursor <c>           Pagination cursor (g2:...)
   --if-rules-changed <d> Repeatable digest (g1:<12|64-hex>, max 8); folds unchanged primary [rule] lines in CLI Markdown (hit-object rules & methodologies always shown)
   --json                 Output JSON
 Examples:
-  meru-mind grep "WAL|sqlite-vec" --in /ops -C 1
-  meru-mind grep "a|b" -F --case-sensitive --sort recent --limit 10
+  meru-mind grep "foo.*(bar|baz)" --in /ops -C 1
+  meru-mind grep "a|b" -F -s --sort recent --limit 10
 `,
   changes: `Risk: read
 When to use: Poll incremental visible change log entries after a monotonic change-log integer sequence number. For ISO timestamp filtering over occurred_at, use 'ls --since <iso>' or 'search "<query>" --since <iso>'.
@@ -2399,18 +2404,15 @@ async function main(): Promise<void> {
         flags,
         includeDescendantSeabed: includeDescendantSeabed ?? true,
       });
-      const pattern = positionals.slice(1).join(" ");
-      if (!pattern.trim()) {
-        throw new MindError(
-          "INVALID_INPUT",
-          'grep requires a <pattern> argument (e.g. meru-mind grep "foo|bar")',
-          { try: 'meru-mind grep "foo|bar"' },
-        );
-      }
+      const literal = flagOptBool(flags, "literal");
+      const pattern = validateGrepPatternInput(positionals.slice(1).join(" "), {
+        literal,
+      });
       const grepKind =
         multiFlags["kind"] && multiFlags["kind"].length > 0
           ? multiFlags["kind"].join(",")
           : flagStr(flags, "kind");
+      const caseSensitive = flagOptBool(flags, "case-sensitive");
       const res = await engine.sea.grep({
         actor,
         viewerRealmId: ctx.boundViewerRealmId,
@@ -2423,8 +2425,9 @@ async function main(): Promise<void> {
         sort: grepSort,
         history: flagBool(flags, "history"),
         includeDescendantSeabed,
-        caseSensitive: flagOptBool(flags, "case-sensitive"),
-        literal: flagOptBool(flags, "literal"),
+        caseSensitive,
+        caseSensitiveExplicit: caseSensitive !== undefined,
+        literal,
         context: grepContext,
         limit: grepLimit,
         cursor: flagStr(flags, "cursor"),

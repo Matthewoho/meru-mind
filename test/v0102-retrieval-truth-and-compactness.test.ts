@@ -1447,7 +1447,7 @@ describe("v0.10.2 Wave A — Retrieval Truth, Compactness, Exact-ID Seabed, Prim
     ]);
     const grepMd = formatGrepMarkdown(grepLiteral);
     expect(grepMd).toContain('> Alias tip: "老胡" → `person:andy-hu`');
-    expect(grepMd).toContain("grep scans literals only");
+    expect(grepMd).toContain("grep does not auto-expand aliases");
 
     // grep on hidden sibling alias emits ZERO aliasHints!
     const grepHidden = await engSurface.grep({ pattern: "密探别名" });
@@ -3488,6 +3488,7 @@ describe("v0.10.2 Blind QA Opus 5.6 Round 2 Regression Suite (All 6 Findings: R2
         actor: AGENT_USER,
         viewerRealmId: rootRealm.id,
         pattern: q,
+        literal: true,
       });
       expect(gRes.aliasHints ?? [], `grep reject "${q}"`).toEqual([]);
     }
@@ -3519,6 +3520,7 @@ describe("v0.10.2 Blind QA Opus 5.6 Round 2 Regression Suite (All 6 Findings: R2
         actor: AGENT_USER,
         viewerRealmId: rootRealm.id,
         pattern: q,
+        literal: true,
       });
       expect(
         (gRes.aliasHints ?? []).some(
