@@ -15,6 +15,10 @@ import {
 } from "../engine/proposals.js";
 import { isStandardObjectIdRef } from "../engine/refs.js";
 import {
+  collectDistillationSourceIds,
+  normalizeRefValue,
+} from "../engine/visibility.js";
+import {
   buildRecordFtsBody,
   isInternalMeruRef,
   RECORD_PAYLOAD_REF_KEYS,
@@ -68,6 +72,8 @@ import {
   type WorkBindingRecord,
 } from "../work/provider.js";
 import {
+  EVERYDAY_WRITABLE_RECORD_KINDS,
+  EVERYDAY_WRITABLE_RECORD_KINDS_SET,
   isRuleAsset,
   MindError,
   REVERSE_REF_ACTIVE_RECORD_STATUSES,
@@ -5028,7 +5034,7 @@ export class SqliteDb implements DbPort {
     if (!info || info.sensitivity === "secret") return false;
     if (info.sourceType === "seabed") {
       this.bumpSeabedRev(info.realmId);
-    } else {
+    } else if (info.sourceType === "record") {
       this.bumpLedgerRev(info.realmId);
     }
     return true;
@@ -5095,13 +5101,13 @@ export class SqliteDb implements DbPort {
     if (realmId) {
       if (sourceType === "seabed") {
         this.bumpSeabedRev(realmId);
-      } else {
+      } else if (sourceType !== "distillation") {
         this.bumpLedgerRev(realmId);
       }
     } else if (info) {
       if (info.sourceType === "seabed") {
         this.bumpSeabedRev(info.realmId);
-      } else {
+      } else if (info.sourceType === "record") {
         this.bumpLedgerRev(info.realmId);
       }
     } else {
@@ -5115,6 +5121,8 @@ export class SqliteDb implements DbPort {
     ledgerRealmIds: readonly string[];
     seabedRealmIds: readonly string[];
     includeVectors: boolean;
+    includeDistillations?: boolean;
+    excludedDistillationIds?: readonly string[];
   }): string {
     const sortedLedger = Array.from(new Set(params.ledgerRealmIds.filter(Boolean))).sort();
     const sortedSeabed = Array.from(new Set(params.seabedRealmIds.filter(Boolean))).sort();
@@ -5154,6 +5162,115 @@ export class SqliteDb implements DbPort {
       hash.update(vals.get(k) ?? "1");
       hash.update("\0");
     }
+
+    // Bind strictly caller-VISIBLE searchable distillations (excluding `excludedDistillationIds`)
+    // so inserting/mutating a hidden distillation NEVER alters a narrow reader's search cursor,
+    // while visible distillation writes/supersedes/retractions/visibility changes still invalidate properly.
+    if (params.includeDistillations !== false && sortedLedger.length > 0) {
+      const excludedSet = new Set(params.excludedDistillationIds ?? []);
+      const visibleDistRows: Array<{
+        itemId: string;
+        docid: number;
+        realmId: string;
+        status: string;
+        kind: string;
+        occurredAt: string;
+        createdAt: string;
+      }> = [];
+      for (let i = 0; i < sortedLedger.length; i += CHUNK) {
+        const slice = sortedLedger.slice(i, i + CHUNK);
+        const rows = this.db
+          .prepare(
+            `SELECT f.item_id, f.docid, f.realm_id, f.status, f.kind, f.occurred_at, d.created_at
+             FROM fts_docs f
+             INNER JOIN distillations d ON d.id = f.item_id
+             WHERE f.source_type = 'distillation'
+               AND f.realm_id IN (${placeholders(slice.length)})`,
+          )
+          .all(...slice) as Array<{
+          item_id: string;
+          docid: number;
+          realm_id: string;
+          status: string;
+          kind: string;
+          occurred_at: string | null;
+          created_at: string;
+        }>;
+        for (const r of rows) {
+          const itemId = String(r.item_id);
+          if (excludedSet.has(itemId)) continue;
+          visibleDistRows.push({
+            itemId,
+            docid: Number(r.docid),
+            realmId: String(r.realm_id),
+            status: String(r.status),
+            kind: String(r.kind),
+            occurredAt: r.occurred_at == null ? "" : String(r.occurred_at),
+            createdAt: String(r.created_at),
+          });
+        }
+      }
+      visibleDistRows.sort((a, b) =>
+        a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0,
+      );
+      hash.update("dists:\0");
+      for (const d of visibleDistRows) {
+        hash.update(
+          `${d.itemId}|${d.docid}|${d.realmId}|${d.status}|${d.kind}|${d.occurredAt}|${d.createdAt}\0`,
+        );
+      }
+      if (params.includeVectors && visibleDistRows.length > 0) {
+        const visibleDistIds = visibleDistRows.map((d) => d.itemId);
+        const vecRows: Array<{
+          itemId: string;
+          model: string;
+          chunkNo: number;
+          dims: number;
+          contentSha256: string;
+          indexedAt: string;
+        }> = [];
+        for (let i = 0; i < visibleDistIds.length; i += CHUNK) {
+          const slice = visibleDistIds.slice(i, i + CHUNK);
+          const rows = this.db
+            .prepare(
+              `SELECT item_id, model, chunk_no, dims, content_sha256, indexed_at
+               FROM vec_embeddings
+               WHERE item_id IN (${placeholders(slice.length)})`,
+            )
+            .all(...slice) as Array<{
+            item_id: string;
+            model: string;
+            chunk_no: number;
+            dims: number;
+            content_sha256: string;
+            indexed_at: string;
+          }>;
+          for (const r of rows) {
+            vecRows.push({
+              itemId: String(r.item_id),
+              model: String(r.model),
+              chunkNo: Number(r.chunk_no),
+              dims: Number(r.dims),
+              contentSha256: String(r.content_sha256),
+              indexedAt: String(r.indexed_at),
+            });
+          }
+        }
+        vecRows.sort(
+          (a, b) =>
+            (a.itemId < b.itemId ? -1 : a.itemId > b.itemId ? 1 : 0) ||
+            (a.model < b.model ? -1 : a.model > b.model ? 1 : 0) ||
+            a.chunkNo - b.chunkNo,
+        );
+        hash.update("vdists:\0");
+        for (const v of vecRows) {
+          hash.update(
+            `${v.itemId}|${v.model}|${v.chunkNo}|${v.dims}|${v.contentSha256}|${v.indexedAt}\0`,
+          );
+        }
+      }
+    }
+
     return hash.digest("hex");
   }
 
@@ -8460,6 +8577,88 @@ export class SqliteDb implements DbPort {
     return rows.map((r) => String(r.id));
   }
 
+  listRecentRelatedMentionCandidateIds(params: {
+    orgId: string;
+    visibleRealmIds: string[];
+    createdSinceIso: string;
+    excludeObjectIds: string[];
+    excludeTagKey: string;
+    kinds?: RecordKind[];
+    excludeSensitivities?: Sensitivity[];
+    limit: number;
+  }): string[] {
+    if (params.visibleRealmIds.length === 0 || params.limit <= 0) {
+      return [];
+    }
+    const allowedKinds =
+      params.kinds && params.kinds.length > 0
+        ? params.kinds.filter((k) => EVERYDAY_WRITABLE_RECORD_KINDS_SET.has(k))
+        : [...EVERYDAY_WRITABLE_RECORD_KINDS];
+    if (allowedKinds.length === 0) {
+      return [];
+    }
+    const visJson = JSON.stringify(params.visibleRealmIds);
+    const excludeSens = Array.from(
+      new Set<Sensitivity>(["secret", ...(params.excludeSensitivities ?? [])]),
+    );
+    const where: string[] = [
+      `+r.org_id = ?`,
+      `r.realm_id IN (SELECT value FROM json_each(?))`,
+      `r.status = 'active'`,
+      `r.redacted_at IS NULL`,
+      `r.sensitivity NOT IN (${placeholders(excludeSens.length)})`,
+      `r.kind IN (${placeholders(allowedKinds.length)})`,
+      `r.thing_id IS NULL`,
+      `r.about_explicit_none = 0`,
+      `r.created_at >= ?`,
+    ];
+    const sqlParams: SQLInputValue[] = [
+      params.orgId,
+      visJson,
+      ...excludeSens,
+      ...allowedKinds,
+      params.createdSinceIso,
+    ];
+    const excludeObjIds = Array.from(
+      new Set(params.excludeObjectIds.filter(Boolean)),
+    );
+    if (excludeObjIds.length > 0) {
+      where.push(
+        `NOT EXISTS (
+          SELECT 1
+          FROM entry_objects eo
+          WHERE eo.entry_id = r.id
+            AND +eo.org_id = r.org_id
+            AND +eo.object_id IN (SELECT value FROM json_each(?))
+        )`,
+      );
+      sqlParams.push(JSON.stringify(excludeObjIds));
+    }
+    if (params.excludeTagKey) {
+      where.push(
+        `NOT EXISTS (
+          SELECT 1
+          FROM resource_tags rt
+          WHERE rt.entry_id = r.id
+            AND +rt.org_id = r.org_id
+            AND unicode_lower(rt.tag) = ?
+        )`,
+      );
+      sqlParams.push(params.excludeTagKey);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT r.id
+         FROM records r
+         WHERE ${where.join(" AND ")}
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT ?`,
+      )
+      .all(...sqlParams, params.limit) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
   // ---- Redaction & Blocklist ----
 
   redactRecordRow(params: {
@@ -8556,17 +8755,64 @@ export class SqliteDb implements DbPort {
   }
 
   findDistillationsBySourceId(sourceId: string): Distillation[] {
-    const rows = this.db
+    const normTarget = normalizeRefValue(sourceId);
+    if (!normTarget) return [];
+    // Evaluate directly through `collectDistillationSourceIds` (identical to read-time closure)
+    // so legacy unnormalized rows containing trailing `\n`/`\r`/`\t` or NFD Unicode can never
+    // be silently skipped by SQLite's ASCII-space-only `TRIM()` or bytewise `=`.
+    const candidateRows = this.db
       .prepare(
-        `SELECT * FROM distillations
-         WHERE EXISTS (
-           SELECT 1 FROM json_each(distillations.source_ids_json)
-           WHERE json_each.value = ?
-         )
+        `SELECT id, source_ids_json, hard_facts_json
+         FROM distillations
          ORDER BY created_at ASC, rowid ASC`,
       )
-      .all(sourceId) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapDistillation(r));
+      .all() as Array<{
+      id: unknown;
+      source_ids_json: unknown;
+      hard_facts_json: unknown;
+    }>;
+    const matchedIds: string[] = [];
+    for (const row of candidateRows) {
+      let sourceIds: string[] = [];
+      let hardFacts: Record<string, unknown> = {};
+      try {
+        const parsedSources: unknown = JSON.parse(String(row.source_ids_json));
+        if (Array.isArray(parsedSources)) {
+          sourceIds = parsedSources as string[];
+        }
+      } catch {
+        sourceIds = [];
+      }
+      try {
+        const parsedHf: unknown = JSON.parse(String(row.hard_facts_json));
+        if (
+          parsedHf !== null &&
+          typeof parsedHf === "object" &&
+          !Array.isArray(parsedHf)
+        ) {
+          hardFacts = parsedHf as Record<string, unknown>;
+        }
+      } catch {
+        hardFacts = {};
+      }
+      if (
+        collectDistillationSourceIds({ sourceIds, hardFacts }).includes(
+          normTarget,
+        )
+      ) {
+        matchedIds.push(String(row.id));
+      }
+    }
+    if (matchedIds.length === 0) return [];
+    const byId = new Map(
+      this.getDistillationsByIds(matchedIds).map((d) => [d.id, d]),
+    );
+    const ordered: Distillation[] = [];
+    for (const id of matchedIds) {
+      const dist = byId.get(id);
+      if (dist) ordered.push(dist);
+    }
+    return ordered;
   }
 
   findRecordsReferencingEntry(input: {
@@ -8627,9 +8873,6 @@ export class SqliteDb implements DbPort {
     id: string;
     hardFacts: Record<string, unknown>;
   }): boolean {
-    const existing = this.db
-      .prepare(`SELECT realm_id FROM distillations WHERE id = ?`)
-      .get(params.id) as { realm_id: string } | undefined;
     const res = this.db
       .prepare(
         `UPDATE distillations
@@ -8639,11 +8882,7 @@ export class SqliteDb implements DbPort {
          WHERE id = ?`,
       )
       .run(JSON.stringify(params.hardFacts), params.id);
-    const changed = Number(res.changes) > 0;
-    if (changed && existing) {
-      this.bumpLedgerRev(String(existing.realm_id));
-    }
-    return changed;
+    return Number(res.changes) > 0;
   }
 
   countBlobReferences(sha256: string): {
@@ -8663,6 +8902,7 @@ export class SqliteDb implements DbPort {
   }
 
   insertRedactedBlocklist(entry: RedactedBlocklistEntry): void {
+    const normSourceRef = normalizeRefValue(entry.sourceRef);
     this.db
       .prepare(
         `INSERT OR REPLACE INTO redacted_blocklist
@@ -8671,7 +8911,7 @@ export class SqliteDb implements DbPort {
       )
       .run(
         entry.orgId,
-        entry.sourceRef,
+        normSourceRef,
         entry.contentSha256,
         entry.reason,
         entry.redactedAt,
@@ -8683,14 +8923,47 @@ export class SqliteDb implements DbPort {
     sourceRef: string,
     contentSha256: string,
   ): boolean {
+    const norm = normalizeRefValue(sourceRef);
     const row = this.db
       .prepare(
         `SELECT 1 AS ok FROM redacted_blocklist
          WHERE org_id = ? AND source_ref = ? AND content_sha256 = ?
          LIMIT 1`,
       )
-      .get(orgId, sourceRef, contentSha256) as { ok: number } | undefined;
-    return Boolean(row);
+      .get(orgId, norm, contentSha256) as { ok: number } | undefined;
+    if (row) return true;
+    const shaRows = this.db
+      .prepare(
+        `SELECT source_ref FROM redacted_blocklist
+         WHERE org_id = ? AND content_sha256 = ?`,
+      )
+      .all(orgId, contentSha256) as Array<{ source_ref: unknown }>;
+    return shaRows.some((r) => normalizeRefValue(String(r.source_ref)) === norm);
+  }
+
+  isSourceRefRedacted(orgId: string, sourceRef: string): boolean {
+    const norm = normalizeRefValue(sourceRef);
+    if (!norm) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM redacted_blocklist
+         WHERE org_id = ? AND source_ref = ?
+         LIMIT 1`,
+      )
+      .get(orgId, norm) as { ok: number } | undefined;
+    if (row) return true;
+    const nfd = norm.normalize("NFD");
+    if (nfd !== norm) {
+      const nfdRow = this.db
+        .prepare(
+          `SELECT 1 AS ok FROM redacted_blocklist
+           WHERE org_id = ? AND source_ref = ?
+           LIMIT 1`,
+        )
+        .get(orgId, nfd) as { ok: number } | undefined;
+      if (nfdRow) return true;
+    }
+    return false;
   }
 
   isContentShaBlocked(orgId: string, contentSha256: string): boolean {
@@ -8915,12 +9188,14 @@ export class SqliteDb implements DbPort {
     realmIds?: string[],
   ): MindObject[] {
     if (realmIds && realmIds.length === 0) return [];
-    const where: string[] = [
-      `org_id = ?`,
-      `LOWER(kind) = LOWER(?)`,
-      `LOWER(name) = LOWER(?)`,
-    ];
-    const params: SQLInputValue[] = [orgId, kind, name];
+    const targetKind = kind.normalize("NFC").toLowerCase();
+    const targetName = name.normalize("NFC").toLowerCase();
+    const where: string[] = [`org_id = ?`];
+    const params: SQLInputValue[] = [orgId];
+    if (/^[\x00-\x7f]*$/.test(kind)) {
+      where.push(`LOWER(kind) = LOWER(?)`);
+      params.push(kind);
+    }
     if (realmIds && realmIds.length > 0) {
       where.push(`realm_id IN (${placeholders(realmIds.length)})`);
       params.push(...realmIds);
@@ -8930,7 +9205,17 @@ export class SqliteDb implements DbPort {
         `SELECT * FROM objects WHERE ${where.join(" AND ")} ORDER BY created_at ASC, id ASC`,
       )
       .all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapObject(r));
+    const matched: MindObject[] = [];
+    for (const r of rows) {
+      const obj = this.mapObject(r);
+      if (
+        obj.kind.normalize("NFC").toLowerCase() === targetKind &&
+        obj.name.normalize("NFC").toLowerCase() === targetName
+      ) {
+        matched.push(obj);
+      }
+    }
+    return matched;
   }
 
   listObjects(filter: {
@@ -9089,6 +9374,41 @@ export class SqliteDb implements DbPort {
            JOIN objects o ON o.id = oa.object_id AND o.org_id = oa.org_id
            WHERE oa.org_id = ?
              AND oa.is_name IN (0, 2)
+             AND o.realm_id IN (${placeholders(slice.length)})
+           ORDER BY oa.is_name ASC, oa.alias_norm ASC`,
+        )
+        .all(orgId, ...slice) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const flag = Number(r.is_name ?? 0);
+        results.push({
+          orgId: String(r.org_id),
+          objectId: String(r.object_id),
+          alias: String(r.alias),
+          aliasNorm: String(r.alias_norm),
+          isName: flag === 1 || flag === 2,
+          isExplicit: flag === 0 || flag === 2,
+        });
+      }
+    }
+    return results;
+  }
+
+  listVisibleObjectAliases(
+    orgId: string,
+    realmIds: string[],
+  ): ObjectAlias[] {
+    const uniqueRealms = Array.from(new Set(realmIds.filter(Boolean)));
+    if (uniqueRealms.length === 0) return [];
+    const results: ObjectAlias[] = [];
+    const CHUNK = 500;
+    for (let i = 0; i < uniqueRealms.length; i += CHUNK) {
+      const slice = uniqueRealms.slice(i, i + CHUNK);
+      const rows = this.db
+        .prepare(
+          `SELECT oa.org_id, oa.object_id, oa.alias, oa.alias_norm, oa.is_name
+           FROM object_aliases oa
+           JOIN objects o ON o.id = oa.object_id AND o.org_id = oa.org_id
+           WHERE oa.org_id = ?
              AND o.realm_id IN (${placeholders(slice.length)})
            ORDER BY oa.is_name ASC, oa.alias_norm ASC`,
         )
@@ -9874,7 +10194,6 @@ export class SqliteDb implements DbPort {
         JSON.stringify(distillation.sourceIds),
         distillation.createdAt,
       );
-    this.bumpLedgerRev(distillation.realmId);
   }
 
   supersedeActiveDistillations(
@@ -10027,6 +10346,21 @@ export class SqliteDb implements DbPort {
     };
   }
 
+  listSearchableDistillationsByRealms(realmIds: string[]): Distillation[] {
+    const unique = Array.from(new Set(realmIds.filter(Boolean)));
+    if (unique.length === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM distillations
+         WHERE realm_id IN (${placeholders(unique.length)})
+           AND status != 'retracted'
+           AND layer != 'card_object'
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(...unique) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDistillation(r));
+  }
+
   listAllDistillations(): Distillation[] {
     const rows = this.db
       .prepare(`SELECT * FROM distillations ORDER BY created_at ASC, rowid ASC`)
@@ -10087,33 +10421,79 @@ export class SqliteDb implements DbPort {
   // ---- Drive File Meta ----
 
   upsertDriveFileMeta(meta: DriveFileMeta): void {
-    this.db
-      .prepare(
-        `INSERT INTO drive_files (realm_id, rel_path, sha256, version, updated_by, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(realm_id, rel_path) DO UPDATE SET
-           sha256 = excluded.sha256,
-           version = excluded.version,
-           updated_by = excluded.updated_by,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        meta.realmId,
-        meta.relPath,
-        meta.sha256,
-        meta.version,
-        meta.updatedBy,
-        meta.updatedAt,
-      );
+    const canonicalRelPath = meta.relPath.normalize("NFC");
+    this.transaction(() => {
+      // Remove any superseded pre-existing non-NFC duplicate row for the same logical file path.
+      if (/[^\x00-\x7f]/.test(canonicalRelPath)) {
+        const existingRows = this.db
+          .prepare(
+            `SELECT rel_path FROM drive_files WHERE realm_id = ? AND rel_path != ?`,
+          )
+          .all(meta.realmId, canonicalRelPath) as Array<{ rel_path: unknown }>;
+        for (const row of existingRows) {
+          const oldPath = String(row.rel_path);
+          if (oldPath.normalize("NFC") === canonicalRelPath) {
+            this.db
+              .prepare(
+                `DELETE FROM drive_files WHERE realm_id = ? AND rel_path = ?`,
+              )
+              .run(meta.realmId, oldPath);
+          }
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO drive_files (realm_id, rel_path, sha256, version, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(realm_id, rel_path) DO UPDATE SET
+             sha256 = excluded.sha256,
+             version = excluded.version,
+             updated_by = excluded.updated_by,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          meta.realmId,
+          canonicalRelPath,
+          meta.sha256,
+          meta.version,
+          meta.updatedBy,
+          meta.updatedAt,
+        );
+    });
   }
 
   getDriveFileMeta(realmId: string, relPath: string): DriveFileMeta | null {
-    const row = this.db
+    // 1. Fast indexed O(1) exact lookup first
+    const exact = this.db
       .prepare(
         `SELECT * FROM drive_files WHERE realm_id = ? AND rel_path = ?`,
       )
       .get(realmId, relPath) as Record<string, unknown> | undefined;
-    return row ? this.mapDriveMeta(row) : null;
+    if (exact) return this.mapDriveMeta(exact);
+
+    // 2. Fast indexed O(1) NFC canonical lookup
+    const nfc = relPath.normalize("NFC");
+    if (nfc !== relPath) {
+      const nfcRow = this.db
+        .prepare(
+          `SELECT * FROM drive_files WHERE realm_id = ? AND rel_path = ?`,
+        )
+        .get(realmId, nfc) as Record<string, unknown> | undefined;
+      if (nfcRow) return this.mapDriveMeta(nfcRow);
+    }
+
+    // 3. Backwards-compatible NFC/NFD fallback for pre-existing NFD-stored rows (e.g. macOS)
+    const realmRows = this.db
+      .prepare(
+        `SELECT * FROM drive_files WHERE realm_id = ? ORDER BY rel_path ASC`,
+      )
+      .all(realmId) as Array<Record<string, unknown>>;
+    for (const row of realmRows) {
+      if (String(row.rel_path).normalize("NFC") === nfc) {
+        return this.mapDriveMeta(row);
+      }
+    }
+    return null;
   }
 
   listDriveFilesMeta(realmIds: string[]): DriveFileMeta[] {
@@ -12206,7 +12586,7 @@ export class SqliteDb implements DbPort {
           .run(existing.docid);
         if (String(existing.source_type) === "seabed") {
           this.bumpSeabedRev(String(existing.realm_id));
-        } else {
+        } else if (String(existing.source_type) === "record") {
           this.bumpLedgerRev(String(existing.realm_id));
         }
         if (!preserveVectors) {
@@ -12217,12 +12597,12 @@ export class SqliteDb implements DbPort {
           if (Number(delVecRes.changes) > 0) {
             if (String(existing.source_type) === "seabed") {
               this.bumpVectorSeabedRev(String(existing.realm_id));
-            } else {
+            } else if (String(existing.source_type) === "record") {
               this.bumpVectorLedgerRev(String(existing.realm_id));
             }
             if (item.sourceType === "seabed") {
               this.bumpVectorSeabedRev(item.realmId);
-            } else {
+            } else if (item.sourceType === "record") {
               this.bumpVectorLedgerRev(item.realmId);
             }
           }
@@ -12254,7 +12634,7 @@ export class SqliteDb implements DbPort {
         );
       if (item.sourceType === "seabed") {
         this.bumpSeabedRev(item.realmId);
-      } else {
+      } else if (item.sourceType === "record") {
         this.bumpLedgerRev(item.realmId);
       }
       this.bumpRetrievalRev();
@@ -12272,7 +12652,7 @@ export class SqliteDb implements DbPort {
       if (existing) {
         if (String(existing.source_type) === "seabed") {
           this.bumpSeabedRev(String(existing.realm_id));
-        } else {
+        } else if (String(existing.source_type) === "record") {
           this.bumpLedgerRev(String(existing.realm_id));
         }
       }
@@ -12296,7 +12676,7 @@ export class SqliteDb implements DbPort {
         .run(existing.docid);
       if (String(existing.source_type) === "seabed") {
         this.bumpSeabedRev(String(existing.realm_id));
-      } else {
+      } else if (String(existing.source_type) === "record") {
         this.bumpLedgerRev(String(existing.realm_id));
       }
       this.bumpRetrievalRev();
@@ -12615,6 +12995,10 @@ export class SqliteDb implements DbPort {
       where.push(`d.item_id IN (SELECT value FROM json_each(?))`);
       sqlParams.push(JSON.stringify(params.allowedEntryIds));
     }
+    if (params.excludedItemIds && params.excludedItemIds.length > 0) {
+      where.push(`d.item_id NOT IN (SELECT value FROM json_each(?))`);
+      sqlParams.push(JSON.stringify(params.excludedItemIds));
+    }
 
     const sql = `
       WITH m AS MATERIALIZED (
@@ -12771,6 +13155,10 @@ export class SqliteDb implements DbPort {
       where.push(`d.item_id IN (SELECT value FROM json_each(?))`);
       baseParams.push(JSON.stringify(params.allowedEntryIds));
     }
+    if (params.excludedItemIds && params.excludedItemIds.length > 0) {
+      where.push(`d.item_id NOT IN (SELECT value FROM json_each(?))`);
+      baseParams.push(JSON.stringify(params.excludedItemIds));
+    }
 
     const whereSql = where.join(" AND ");
     const uniqueTerms: Array<{ key: string; ftsExpr: string }> = [];
@@ -12819,6 +13207,10 @@ export class SqliteDb implements DbPort {
       if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
         bWhere.push(`d.item_id IN (SELECT value FROM json_each(?))`);
         bParams.push(JSON.stringify(params.allowedEntryIds));
+      }
+      if (params.excludedItemIds && params.excludedItemIds.length > 0) {
+        bWhere.push(`d.item_id NOT IN (SELECT value FROM json_each(?))`);
+        bParams.push(JSON.stringify(params.excludedItemIds));
       }
       totalBranches.push(
         `(SELECT COUNT(*) FROM fts_docs d WHERE ${bWhere.join(" AND ")})`,
@@ -13042,6 +13434,10 @@ export class SqliteDb implements DbPort {
     if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
       where.push(`d.item_id IN (SELECT value FROM json_each(?))`);
       sqlParams.push(JSON.stringify(params.allowedEntryIds));
+    }
+    if (params.excludedItemIds && params.excludedItemIds.length > 0) {
+      where.push(`d.item_id NOT IN (SELECT value FROM json_each(?))`);
+      sqlParams.push(JSON.stringify(params.excludedItemIds));
     }
 
     const recGuards: string[] = [
@@ -13302,6 +13698,10 @@ export class SqliteDb implements DbPort {
       where.push(`d.item_id IN (SELECT value FROM json_each(?))`);
       sqlParams.push(JSON.stringify(params.allowedEntryIds));
     }
+    if (params.excludedItemIds && params.excludedItemIds.length > 0) {
+      where.push(`d.item_id NOT IN (SELECT value FROM json_each(?))`);
+      sqlParams.push(JSON.stringify(params.excludedItemIds));
+    }
 
     const sql = `
       WITH m AS MATERIALIZED (
@@ -13362,7 +13762,7 @@ export class SqliteDb implements DbPort {
       for (const row of affected) {
         if (String(row.source_type) === "seabed") {
           this.bumpSeabedRev(String(row.realm_id));
-        } else {
+        } else if (String(row.source_type) === "record") {
           this.bumpLedgerRev(String(row.realm_id));
         }
       }
@@ -13463,7 +13863,7 @@ export class SqliteDb implements DbPort {
       }
       if (item.sourceType === "seabed") {
         this.bumpVectorSeabedRev(item.realmId);
-      } else {
+      } else if (item.sourceType === "record") {
         this.bumpVectorLedgerRev(item.realmId);
       }
       this.bumpRetrievalRev();
@@ -13537,7 +13937,7 @@ export class SqliteDb implements DbPort {
         .run(item.itemId, item.expectedPendingRowid);
       if (item.sourceType === "seabed") {
         this.bumpVectorSeabedRev(item.realmId);
-      } else {
+      } else if (item.sourceType === "record") {
         this.bumpVectorLedgerRev(item.realmId);
       }
       this.bumpRetrievalRev();
@@ -13582,7 +13982,7 @@ export class SqliteDb implements DbPort {
         .run(item.itemId);
       if (item.sourceType === "seabed") {
         this.bumpVectorSeabedRev(item.realmId);
-      } else {
+      } else if (item.sourceType === "record") {
         this.bumpVectorLedgerRev(item.realmId);
       }
       if (Number(delRes.changes) > 0) {
@@ -13950,7 +14350,7 @@ export class SqliteDb implements DbPort {
         if (info) {
           if (info.sourceType === "seabed") {
             this.bumpVectorSeabedRev(info.realmId);
-          } else {
+          } else if (info.sourceType === "record") {
             this.bumpVectorLedgerRev(info.realmId);
           }
         }
@@ -13994,6 +14394,7 @@ export class SqliteDb implements DbPort {
     recordKinds?: RecordKind[];
     seabedKinds?: SeabedKind[];
     allowedEntryIds?: string[];
+    excludedItemIds?: string[];
     since?: string;
     until?: string;
     model?: string;
@@ -14069,6 +14470,10 @@ export class SqliteDb implements DbPort {
     if (params.allowedEntryIds && params.allowedEntryIds.length > 0) {
       where.push(`f.item_id IN (SELECT value FROM json_each(?))`);
       whereParams.push(JSON.stringify(params.allowedEntryIds));
+    }
+    if (params.excludedItemIds && params.excludedItemIds.length > 0) {
+      where.push(`f.item_id NOT IN (SELECT value FROM json_each(?))`);
+      whereParams.push(JSON.stringify(params.excludedItemIds));
     }
 
     if (this.sqliteVecLoaded) {
@@ -14240,12 +14645,11 @@ export class SqliteDb implements DbPort {
       for (const row of affected) {
         if (String(row.source_type) === "seabed") {
           vsRealms.add(String(row.realm_id));
-        } else {
+        } else if (String(row.source_type) === "record") {
           vlRealms.add(String(row.realm_id));
         }
       }
       for (const r of affectedRecs) vlRealms.add(String(r.realm_id));
-      for (const d of affectedDists) vlRealms.add(String(d.realm_id));
       for (const s of affectedSeas) vsRealms.add(String(s.realm_id));
       for (const rid of vlRealms) this.bumpVectorLedgerRev(rid);
       for (const rid of vsRealms) this.bumpVectorSeabedRev(rid);

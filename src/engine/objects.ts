@@ -333,7 +333,7 @@ function buildVisibleAliasIndex(params: {
   preloadedVisibleObjects?: MindObject[];
 }): VisibleAliasIndex | null {
   if (params.readableLedgerIds.length === 0) return null;
-  const allAliases = params.db.listVisibleExplicitObjectAliases(
+  const allAliases = params.db.listVisibleObjectAliases(
     params.orgId,
     params.readableLedgerIds,
   );
@@ -380,33 +380,54 @@ function buildVisibleAliasIndex(params: {
   >();
 
   for (const row of allAliases) {
-    if (!row.isExplicit) continue;
     if (!visibleObjectsById.has(row.objectId)) continue;
     const trimmed = row.alias.trim();
     if (!trimmed || trimmed.startsWith("/") || row.aliasNorm.startsWith("/")) {
       continue;
     }
-    if (Array.from(trimmed).length < 2) continue;
 
-    let objList = explicitAliasesByObjId.get(row.objectId);
-    if (!objList) {
-      objList = [];
-      explicitAliasesByObjId.set(row.objectId, objList);
-    }
-    if (!objList.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) {
-      objList.push(trimmed);
-    }
+    if (row.isExplicit) {
+      if (Array.from(trimmed).length < 2) continue;
 
-    const normKey = row.aliasNorm || normalizeAlias(trimmed);
-    if (!normKey) continue;
-    addNameOrAliasOwner(normKey, row.objectId);
+      let objList = explicitAliasesByObjId.get(row.objectId);
+      if (!objList) {
+        objList = [];
+        explicitAliasesByObjId.set(row.objectId, objList);
+      }
+      if (
+        !objList.some(
+          (existing) => existing.toLowerCase() === trimmed.toLowerCase(),
+        )
+      ) {
+        objList.push(trimmed);
+      }
 
-    const surfaceKey = `${normKey}\0${trimmed.toLowerCase()}`;
-    if (!surfaceFormsByKey.has(surfaceKey)) {
-      surfaceFormsByKey.set(surfaceKey, {
-        aliasDisplay: trimmed,
-        aliasNorm: normKey,
-      });
+      const normKey = row.aliasNorm || normalizeAlias(trimmed);
+      if (!normKey) continue;
+      addNameOrAliasOwner(normKey, row.objectId);
+
+      const surfaceKey = `${normKey}\0${trimmed.toLowerCase()}`;
+      if (!surfaceFormsByKey.has(surfaceKey)) {
+        surfaceFormsByKey.set(surfaceKey, {
+          aliasDisplay: trimmed,
+          aliasNorm: normKey,
+        });
+      }
+    } else if (row.isName && isAliasRowMentionEligible(row)) {
+      // Eligible multi-token / hyphenated canonical names (`is_name = 1`, e.g. `billing-center`,
+      // `user-and-organization`, `model-manager-server`) participate in unique-owner bridging
+      // while generic single-word canonical names (`console`, `tv`, `Max`) stay excluded.
+      const normKey = row.aliasNorm || normalizeAlias(trimmed);
+      if (!normKey) continue;
+      addNameOrAliasOwner(normKey, row.objectId);
+
+      const surfaceKey = `${normKey}\0${trimmed.toLowerCase()}`;
+      if (!surfaceFormsByKey.has(surfaceKey)) {
+        surfaceFormsByKey.set(surfaceKey, {
+          aliasDisplay: trimmed,
+          aliasNorm: normKey,
+        });
+      }
     }
   }
 
@@ -929,16 +950,22 @@ export class ObjectEngine {
         );
       }
 
-      if (otherVisibleMatches.length > 0 && (params.ifNotExists || !hasExplicitIn)) {
+      const isHuman = params.actor.kind === "human";
+      if (
+        otherVisibleMatches.length > 0 &&
+        (!isHuman || params.ifNotExists || !hasExplicitIn)
+      ) {
         const firstOther = otherVisibleMatches[0]!;
         const candidates = otherVisibleMatches.map((m) => m.ref);
         const firstSafe = formatShellSafeObjectRef(
           firstOther.ref,
           firstOther.obj.id,
         );
-        const message = params.ifNotExists
-          ? `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}".`
-          : `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}". Pass --in <realm> explicitly if you intend to create a separate realm-local object.`;
+        const message = !isHuman
+          ? `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}" (${firstOther.ref}). Reuse the existing object instead of creating a cross-realm duplicate.`
+          : params.ifNotExists
+            ? `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}".`
+            : `Object "${kind}:${name}" already exists in visible realm "${firstOther.realmPath}". Pass --in <realm> explicitly if you intend to create a separate realm-local object.`;
         throw new MindError("CONFLICT", message, {
           reason: "object_exists_in_other_realm",
           existingObjectId: firstOther.obj.id,

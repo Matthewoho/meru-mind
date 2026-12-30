@@ -1452,6 +1452,13 @@ function resolveSingleExistingVisibleObjectForDefaultAbout(params: {
     return { status: "unresolved" };
   }
   if (matches.length >= 2) {
+    const distinctRealms = new Set(matches.map((m) => m.realmId));
+    if (distinctRealms.size === 1) {
+      const exact = matches.find((m) => m.name === parsed.objectName);
+      if (exact) {
+        return { status: "ok", object: exact };
+      }
+    }
     return { status: "ambiguous" };
   }
   return { status: "ok", object: matches[0]! };

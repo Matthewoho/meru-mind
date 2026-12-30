@@ -319,7 +319,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
       objectIds: [rootApiObj.id],
     });
     const b1L9Obj = engine.objects.createObject({
-      actor: agentB1,
+      actor: humanB1,
       viewerRealmId: b1.id,
       targetRealmRef: b1.path,
       kind: "service",
@@ -360,7 +360,7 @@ describe("v0.7.0 Audit Round-1 Security & Invariant Regressions (P1-1..P1-4, P2)
       objectIds: [rootMixedObj.id],
     });
     const b1LowerObj = engine.objects.createObject({
-      actor: agentB1,
+      actor: humanB1,
       viewerRealmId: b1.id,
       targetRealmRef: b1.path,
       kind: "service",

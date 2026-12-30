@@ -4411,6 +4411,7 @@ async function main(): Promise<void> {
           orgId: ctx.org.id,
           ref: third,
           scope: ctx.boundScope,
+          db: engine.db,
         });
         const localFile = flagStr(flags, "file");
         const content = localFile

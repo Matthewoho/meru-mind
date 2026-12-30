@@ -733,7 +733,9 @@ describe("v0.8.6 — Kernel Hardening (Snippet ReDoS/Code, Shell Args, Monotonic
       occurredAt: oldDate,
     });
 
-    const recentDate = "2026-11-28T08:00:00.000Z";
+    const recentDate = new Date(
+      Date.now() - 2 * 24 * 60 * 60 * 1000,
+    ).toISOString();
     const recentProp = await engine.ledger.appendRecord({
       actor: agentBot,
       viewerRealmId: activeRealm.id,

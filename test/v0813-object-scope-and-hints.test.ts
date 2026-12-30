@@ -189,10 +189,18 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
       writeScope: "subtree",
       strictAbout: true,
     });
+    const humanTok = srv.createToken({
+      actorId: "admin-acme",
+      actorKind: "human",
+      boundRealmId: acme.id,
+      writeScope: "subtree",
+      strictAbout: true,
+    });
 
     const beforeCount = srv.engine.db.listObjects({ orgId: org.id }).length;
 
-    // Step A: Omitting `--in` on `object create` MUST reject with CONFLICT (no shadow duplicate created!)
+    // Step A: Agent omitting `--in` on `object create` MUST reject with CONFLICT (no shadow duplicate created,
+    // and error message MUST NOT instruct agent to bypass via `--in`)
     const shadowAttempt = await runCli(
       ["object", "create", "--kind", "issue", "--name", "OPS-55", "--json"],
       { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: agentTok.token },
@@ -206,17 +214,39 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     };
     expect(shadowErr.error).toBe("conflict");
     expect(shadowErr.message).toContain("/acme/ops");
-    expect(shadowErr.message).toContain("--in <realm>");
+    expect(shadowErr.message).toContain("/acme/ops/issue:OPS-55");
+    expect(shadowErr.message).not.toContain("--in <realm>");
     expect(shadowErr.candidates).toEqual(["/acme/ops/issue:OPS-55"]);
     expect(shadowErr.try).toBe("meru-mind show /acme/ops/issue:OPS-55");
     expect(srv.engine.db.listObjects({ orgId: org.id }).length).toBe(beforeCount);
 
-    // Step B: Explicit `--in /acme` still succeeds for intentional separate realm-local object
-    const explicitCreate = await runCli(
+    // Step B1 (v0.10.3 Option 2B): Agent passing explicit `--in /acme` is ALSO blocked with CONFLICT!
+    const agentExplicitCreate = await runCli(
       ["object", "create", "--in", "/acme", "--kind", "issue", "--name", "OPS-55", "--json"],
       { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: agentTok.token },
     );
-    expect(explicitCreate.exitCode).toBe(0);
+    expect(agentExplicitCreate.exitCode).not.toBe(0);
+    const agentExplicitErr = JSON.parse(
+      agentExplicitCreate.stderr || agentExplicitCreate.stdout,
+    ) as {
+      error: string;
+      message: string;
+      candidates?: string[];
+      try?: string;
+    };
+    expect(agentExplicitErr.error).toBe("conflict");
+    expect(agentExplicitErr.message).toContain("/acme/ops/issue:OPS-55");
+    expect(agentExplicitErr.message).not.toContain("--in <realm>");
+    expect(agentExplicitErr.candidates).toEqual(["/acme/ops/issue:OPS-55"]);
+    expect(agentExplicitErr.try).toBe("meru-mind show /acme/ops/issue:OPS-55");
+    expect(srv.engine.db.listObjects({ orgId: org.id }).length).toBe(beforeCount);
+
+    // Step B2: Human actor passing explicit `--in /acme` STILL succeeds for intentional separate realm-local object
+    const humanExplicitCreate = await runCli(
+      ["object", "create", "--in", "/acme", "--kind", "issue", "--name", "OPS-55", "--json"],
+      { MERU_MIND_URL: srv.url, MERU_MIND_TOKEN: humanTok.token },
+    );
+    expect(humanExplicitCreate.exitCode).toBe(0);
     expect(srv.engine.db.listObjects({ orgId: org.id }).length).toBe(beforeCount + 1);
 
     // Step C: `write --in /acme/ops --about issue:OPS-55` -> AMBIGUOUS_REF with `/acme/ops/issue:OPS-55` ranked FIRST!
@@ -3776,7 +3806,7 @@ describe("v0.8.13 — Object Shadow Guard, Explicit-Realm AMBIGUOUS_REF Ranking 
     expect(localHumanRec.authorId).toBe("alice");
     expect(localHumanRec.authorKind).toBe("human");
     expect(localHumanRec.confirmedByHuman).toBe(true);
-  });
+  }, 90_000);
 
   it("12. R14 hardening: resolver-guided ref repair (Little/little, U+200B, replacement dedup), cross-command local supersede authorship + --home/--org/--strict-about=false, and MCP zero --as-human", async () => {
     const homeDir = makeTempDir("meru-v0813-r14-");

@@ -1075,12 +1075,20 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       text: "Artifact pointing to B drive FIELD_LEAK_CHECK",
       sourceRef: `drive://${sibB.id}/confidential.md@v1`,
     });
+    const subA = engine.ledger.createRealm({
+      actor: humanAlice,
+      orgId: org.id,
+      parentId: sibA.id,
+      slug: "sub-a",
+      name: "Sub A",
+    });
+
     const aDist = await engine.sea.settle({
       actor: humanAlice,
       viewerRealmId: sibA.id,
       layer: "card_realm",
       periodKey: "2026-11-21",
-      narrativeMd: "Card citing B FIELD_LEAK_CHECK",
+      narrativeMd: "Card citing B DIST_PROSE_SECRET_991 FIELD_LEAK_CHECK",
       sourceIds: [aVisibleRef.id, bRec.id],
     });
 
@@ -1091,7 +1099,8 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
       targetRealmId: sibB.id,
     });
 
-    // Check recall: bRec.id and drive://<sibB>/... MUST be stripped from ALL items
+    // Check recall: bRec.id and drive://<sibB>/... MUST be stripped from records/seabed,
+    // and distillation aDist citing hidden bRec MUST be completely invisible (full source closure)!
     const recalled = await engine.sea.recall({
       actor: agentWorker,
       viewerRealmId: sibA.id,
@@ -1104,17 +1113,66 @@ describe("Access policy (open|tree), process-bound MCP/CLI, field filtering, sen
     const seaItem = recalled.items.find((i) => i.id === aSeaWithBDrive.id)!;
     expect(seaItem.sourceRefs).toEqual([]);
 
-    const distItem = recalled.items.find((i) => i.id === aDist.id)!;
-    expect(distItem.sourceRefs).toEqual([aVisibleRef.id]);
-    expect(distItem.sourceRefs).not.toContain(bRec.id);
+    expect(recalled.items.some((i) => i.id === aDist.id)).toBe(false);
+    expect(JSON.stringify(recalled)).not.toContain("DIST_PROSE_SECRET_991");
 
-    // Check brief: realmCard.sourceIds and recentMessages.sourceRef are also stripped
+    // Check search by unique distillation token -> 0 hits & absent from counts
+    const distSearch = await engine.sea.search({
+      actor: agentWorker,
+      viewerRealmId: sibA.id,
+      query: "DIST_PROSE_SECRET_991",
+    });
+    expect(distSearch.items).toHaveLength(0);
+    expect(distSearch.totalMatched).toBe(0);
+
+    // Check direct show & recall(id) -> completely hidden (NOT_FOUND / 0 items)
+    await expect(
+      engine.sea.show({
+        actor: agentWorker,
+        viewerRealmId: sibA.id,
+        ref: aDist.id,
+      }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    const distById = await engine.sea.recall({
+      actor: agentWorker,
+      viewerRealmId: sibA.id,
+      id: aDist.id,
+    });
+    expect(distById.items).toHaveLength(0);
+
+    // Check brief: realmCard is hidden (null) and recentMessages.sourceRef is stripped
     const briefA = engine.sea.brief({ actor: agentWorker, viewerRealmId: sibA.id });
-    expect(briefA.middleMind.realmCard?.sourceIds).toEqual([aVisibleRef.id]);
+    expect(briefA.middleMind.realmCard).toBeNull();
+    expect(JSON.stringify(briefA)).not.toContain("DIST_PROSE_SECRET_991");
     const briefSea = briefA.surface.recentMessages.items.find(
       (m) => m.id === aSeaWithBDrive.id,
     );
     expect(briefSea?.sourceRef).toBeNull();
+
+    // Check ancestor summary in child subA -> MUST NOT leak hidden sibA card prose!
+    const briefSubA = engine.sea.brief({
+      actor: agentWorker,
+      viewerRealmId: subA.id,
+    });
+    const ancSummaryA = briefSubA.middleMind.ancestorSummaries.find(
+      (a) => a.realmId === sibA.id,
+    );
+    expect(ancSummaryA).toBeDefined();
+    expect(ancSummaryA!.summary).not.toContain("DIST_PROSE_SECRET_991");
+    expect(JSON.stringify(briefSubA)).not.toContain("DIST_PROSE_SECRET_991");
+
+    // Check exportSlice -> zero leak of hidden distillation prose or ID
+    const exportDir = makeTempDir("meru-mind-1b-filter-export-");
+    await engine.slice.exportSlice({
+      actor: agentWorker,
+      viewerRealmId: sibA.id,
+      outDir: exportDir,
+    });
+    const exportedText = collectFilesRecursive(exportDir)
+      .map((p) => fs.readFileSync(p, "utf8"))
+      .join("\n");
+    expect(exportedText).not.toContain("DIST_PROSE_SECRET_991");
+    expect(exportedText).not.toContain(aDist.id);
 
     // Check supersedesId / supersededById filtering when linked record is secret (invisible in lists)
     const secretBase = await engine.ledger.appendRecord({

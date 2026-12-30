@@ -43,6 +43,7 @@ import {
   type ImportConsistencyResult,
   type ImportDryRunResult,
   type ImportJsonlResult,
+  type ObjectCard,
   type ImportMdResult,
   type LedgerRecord,
   type LsEntry,
@@ -1938,6 +1939,224 @@ function formatActivePeersBlock(activePeers?: ShowResult extends never ? never :
   ];
 }
 
+const CROSS_REALM_EVIDENCE_MD_BUDGET = 400;
+const RELATED_MENTIONS_MD_BUDGET = 500;
+
+function truncateInlineMarkdownLabel(text: string, maxCodePoints: number): string {
+  const cleaned = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const cps = Array.from(cleaned);
+  if (cps.length <= maxCodePoints) return cleaned;
+  return `${cps.slice(0, Math.max(1, maxCodePoints - 1)).join("")}…`;
+}
+
+function truncateInlineMarkdownByLength(text: string, maxLen: number): string {
+  const cleaned = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  if (maxLen <= 0) return "";
+  if (maxLen === 1) return "…";
+  let out = "";
+  for (const cp of cleaned) {
+    if (out.length + cp.length + 1 > maxLen) break;
+    out += cp;
+  }
+  return `${out}…`;
+}
+
+function buildBoundedCrossRealmLine(
+  ev: NonNullable<ObjectCard["crossRealmEvidence"]>[number],
+  maxLineLen: number,
+  maxRealmLen?: number,
+): string {
+  const prefix = "- `";
+  const middle = `\` (${ev.boundCount}): [${ev.latest.kind}] \`${ev.latest.id}\` `;
+  const overhead = prefix.length + middle.length;
+  const avail = maxLineLen - overhead;
+  if (avail >= 8) {
+    const cleanRealm = ev.realmPath.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+    const cleanTitle = ev.latest.title.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+    const preferredTitleCap = Math.min(14, cleanTitle.length);
+    const titleCap = Math.max(
+      4,
+      Math.min(
+        preferredTitleCap,
+        Math.max(4, avail - Math.min(cleanRealm.length, maxRealmLen ?? cleanRealm.length, Math.max(8, avail - preferredTitleCap))),
+      ),
+    );
+    const title = truncateInlineMarkdownByLength(cleanTitle, titleCap);
+    const realmCap = Math.min(maxRealmLen ?? avail, Math.max(4, avail - title.length));
+    const realm = truncateInlineMarkdownByLength(cleanRealm, realmCap);
+    const candidate = `${prefix}${realm}${middle}${title}`;
+    if (candidate.length <= maxLineLen) {
+      return candidate;
+    }
+  }
+  const compact = `- \`${ev.realmPath}\` (${ev.boundCount}): [${ev.latest.kind}] \`${ev.latest.id}\` ${ev.latest.title}`;
+  return truncateInlineMarkdownByLength(compact, maxLineLen);
+}
+
+function formatCrossRealmEvidenceLines(
+  evidence: NonNullable<ObjectCard["crossRealmEvidence"]>,
+): string[] {
+  if (evidence.length === 0) return [];
+  const header = `## 跨识界证据 (${evidence.length})`;
+  for (const titleCap of [32, 22, 14]) {
+    const candidateLines = [header];
+    for (const ev of evidence) {
+      const title = truncateInlineMarkdownLabel(ev.latest.title, titleCap);
+      candidateLines.push(
+        `- \`${ev.realmPath}\` (${ev.boundCount}): [${ev.latest.kind}] \`${ev.latest.id}\` ${title} (${formatDateLabel(ev.latest.occurredAt)})`,
+      );
+    }
+    if (candidateLines.join("\n").length <= CROSS_REALM_EVIDENCE_MD_BUDGET) {
+      return candidateLines;
+    }
+  }
+  const lines = [header];
+  let usedLen = header.length;
+  let rendered = 0;
+  for (let i = 0; i < evidence.length; i++) {
+    const ev = evidence[i]!;
+    const remaining = evidence.length - (i + 1);
+    const moreLine = remaining > 0 ? `\n... (+${remaining} realms)` : "";
+    const available =
+      CROSS_REALM_EVIDENCE_MD_BUDGET - usedLen - 1 - moreLine.length;
+    if (rendered === 0) {
+      const line = buildBoundedCrossRealmLine(ev, Math.max(1, available));
+      lines.push(line);
+      usedLen += 1 + line.length;
+      rendered += 1;
+      continue;
+    }
+    if (available < 12) {
+      lines.push(`... (+${evidence.length - rendered} realms)`);
+      break;
+    }
+    const preferred = buildBoundedCrossRealmLine(ev, available, 64);
+    const fullCompact = `- \`${ev.realmPath}\` (${ev.boundCount}): [${ev.latest.kind}] \`${ev.latest.id}\` ${truncateInlineMarkdownLabel(ev.latest.title, 14)}`;
+    const line =
+      fullCompact.length <= available ? fullCompact : preferred;
+    if (usedLen + 1 + line.length + moreLine.length > CROSS_REALM_EVIDENCE_MD_BUDGET) {
+      lines.push(`... (+${evidence.length - rendered} realms)`);
+      break;
+    }
+    lines.push(line);
+    usedLen += 1 + line.length;
+    rendered += 1;
+  }
+  return lines;
+}
+
+function buildBoundedMentionLine(
+  item: NonNullable<ObjectCard["relatedMentions"]>["items"][number],
+  maxLineLen: number,
+  maxRealmLen?: number,
+): string {
+  const hit = truncateInlineMarkdownByLength(item.matchedForm, 28);
+  const prefix = `- [${item.kind}] \`${item.id}\` `;
+  const middle = " (";
+  const suffix = `, hit:\`${hit}\`)`;
+  const overhead = prefix.length + middle.length + suffix.length;
+  const avail = maxLineLen - overhead;
+  if (avail >= 8) {
+    const cleanTitle = item.title.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+    const cleanRealm = item.realmPath.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+    const preferredTitleCap = Math.min(10, cleanTitle.length);
+    const titleCap = Math.max(
+      4,
+      Math.min(
+        preferredTitleCap,
+        Math.max(4, avail - Math.min(cleanRealm.length, maxRealmLen ?? cleanRealm.length, Math.max(8, avail - preferredTitleCap))),
+      ),
+    );
+    const title = truncateInlineMarkdownByLength(cleanTitle, titleCap);
+    const realmCap = Math.min(maxRealmLen ?? avail, Math.max(4, avail - title.length));
+    const realm = truncateInlineMarkdownByLength(cleanRealm, realmCap);
+    const candidate = `${prefix}${title}${middle}${realm}${suffix}`;
+    if (candidate.length <= maxLineLen) {
+      return candidate;
+    }
+  }
+  const compact = `- [${item.kind}] \`${item.id}\` ${item.title} (${item.realmPath}, hit:\`${hit}\`)`;
+  return truncateInlineMarkdownByLength(compact, maxLineLen);
+}
+
+function formatRelatedMentionsLines(
+  sec: NonNullable<ObjectCard["relatedMentions"]>,
+): string[] {
+  if (sec.items.length === 0) return [];
+  const totalLabel =
+    sec.approximate && sec.totalCount <= sec.items.length
+      ? `${sec.totalCount}+`
+      : String(sec.totalCount);
+  const header = `## 相关提及 (${sec.items.length}/${totalLabel}，非绑定)`;
+  const formatItemLine = (
+    item: (typeof sec.items)[number],
+    titleCap: number,
+    includeBound: boolean,
+  ): string => {
+    const title = truncateInlineMarkdownLabel(item.title, titleCap);
+    const hit = truncateInlineMarkdownLabel(item.matchedForm, 28);
+    let boundPart = "";
+    if (includeBound && item.boundObjectRefs.length > 0) {
+      const first = truncateInlineMarkdownLabel(item.boundObjectRefs[0]!, 28);
+      const extra =
+        item.boundObjectRefs.length > 1
+          ? `+${item.boundObjectRefs.length - 1}`
+          : "";
+      boundPart = ` · ${first}${extra}`;
+    }
+    return `- [${item.kind}] \`${item.id}\` ${title} (${item.realmPath}, hit:\`${hit}\`${boundPart})`;
+  };
+  for (const [titleCap, includeBound] of [
+    [28, true],
+    [18, true],
+    [18, false],
+    [10, false],
+  ] as const) {
+    const candidateLines = [header];
+    for (const item of sec.items) {
+      candidateLines.push(formatItemLine(item, titleCap, includeBound));
+    }
+    if (candidateLines.join("\n").length <= RELATED_MENTIONS_MD_BUDGET) {
+      return candidateLines;
+    }
+  }
+  const lines = [header];
+  let usedLen = header.length;
+  let rendered = 0;
+  for (let i = 0; i < sec.items.length; i++) {
+    const item = sec.items[i]!;
+    const remaining = sec.items.length - (i + 1);
+    const moreLine = remaining > 0 ? `\n... (+${remaining})` : "";
+    const available =
+      RELATED_MENTIONS_MD_BUDGET - usedLen - 1 - moreLine.length;
+    if (rendered === 0) {
+      const line = buildBoundedMentionLine(item, Math.max(1, available));
+      lines.push(line);
+      usedLen += 1 + line.length;
+      rendered += 1;
+      continue;
+    }
+    if (available < 12) {
+      lines.push(`... (+${sec.items.length - rendered})`);
+      break;
+    }
+    const fullCompact = formatItemLine(item, 10, false);
+    const line =
+      fullCompact.length <= available
+        ? fullCompact
+        : buildBoundedMentionLine(item, available, 64);
+    if (usedLen + 1 + line.length + moreLine.length > RELATED_MENTIONS_MD_BUDGET) {
+      lines.push(`... (+${sec.items.length - rendered})`);
+      break;
+    }
+    lines.push(line);
+    usedLen += 1 + line.length;
+    rendered += 1;
+  }
+  return lines;
+}
+
 export function formatShowMarkdown(
   res: ShowResult,
   opts?: GuidanceFormatOptions,
@@ -2095,6 +2314,16 @@ export function formatShowMarkdown(
       }
     }
 
+    // Section 5c: Cross-Realm Live Formal Evidence (omit if 0)
+    if (c.crossRealmEvidence && c.crossRealmEvidence.length > 0) {
+      lines.push("", ...formatCrossRealmEvidenceLines(c.crossRealmEvidence));
+    }
+
+    // Section 5d: Read-Time Derived Related Mentions (non-binding; omit if 0)
+    if (c.relatedMentions && c.relatedMentions.items.length > 0) {
+      lines.push("", ...formatRelatedMentionsLines(c.relatedMentions));
+    }
+
     // Section 6: Children · Co-occurring (omit if both 0 — V5)
     if (c.children.length > 0 || c.coOccurring.length > 0) {
       lines.push(
@@ -2124,11 +2353,12 @@ export function formatShowMarkdown(
           `- **状态**: \`hard_stale\` — ${nc.freshness.summaryLine ?? "已过时（需重新 settle）"} (\`${nc.id}\`)`,
         );
       } else {
+        const realmTag = c.realmPath ? ` · realm \`${c.realmPath}\`` : "";
         const staleTag = nc.freshness.summaryLine
           ? ` · ${nc.freshness.summaryLine}`
           : "";
         lines.push(
-          `_Agent 叙事简介（非规矩，不可作为约束依据）_（\`${nc.id}\`${staleTag}）`,
+          `_Agent 叙事简介（非规矩，不可作为约束依据）_（\`${nc.id}\`${realmTag}${staleTag}）`,
           "",
           nc.safeNarrativeMd ?? "> _(empty)_",
         );

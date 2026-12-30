@@ -927,6 +927,32 @@ export function sanitizeNarrativeForAgent(md: string): string {
 }
 
 /**
+ * Computes a deterministic per-realm SHA-256 fingerprint of sorted active finding IDs.
+ * Persisted internally inside `card_object.hardFacts.activeFindingDigestByRealm` (and stripped
+ * by `sanitizeDistillation`) so full-50 capped cards detect any finding-set mutation — even
+ * a same-millisecond retire + backdated-write swap that leaves count and top-50 unchanged.
+ */
+export function computeActiveFindingDigestByRealm(
+  findings: ReadonlyArray<Pick<LedgerRecord, "id" | "realmId">>,
+): Record<string, string> {
+  const byRealm = new Map<string, Set<string>>();
+  for (const f of findings) {
+    let set = byRealm.get(f.realmId);
+    if (!set) {
+      set = new Set<string>();
+      byRealm.set(f.realmId, set);
+    }
+    set.add(f.id);
+  }
+  const out: Record<string, string> = {};
+  for (const [realmId, idSet] of byRealm.entries()) {
+    const sorted = Array.from(idSet).sort();
+    out[realmId] = sha256Bytes(Buffer.from(sorted.join("\n"), "utf8"));
+  }
+  return out;
+}
+
+/**
  * Deterministic per-reader V3 freshness evaluation for `card_object` distillations.
  *
  * - Computed strictly on-the-fly per reader; NEVER persisted, cached, or emitted in live-pulse/ETag.
@@ -969,6 +995,8 @@ export function evaluateCardObjectFreshness(params: {
       removedDecisionIds: [],
       addedRuleIds: [],
       removedRuleIds: [],
+      addedFindingIds: [],
+      removedFindingIds: [],
     };
   }
 
@@ -984,6 +1012,8 @@ export function evaluateCardObjectFreshness(params: {
     sanitizedVisibleObjects,
     allowedRealmIds: effectiveRealms,
   });
+  const cardEntryRecords =
+    cardEntryIds.length > 0 ? db.getRecordsByIds(cardEntryIds) : [];
   const currentDecisions = collectActiveDecisionHeads({
     db,
     orgId,
@@ -1005,6 +1035,19 @@ export function evaluateCardObjectFreshness(params: {
     scopeSource: "object",
     allowedRealmIds: effectiveRealms,
   });
+  const currentFindings = cardEntryRecords
+    .filter(
+      (r) =>
+        r.orgId === orgId &&
+        r.kind === "finding" &&
+        r.status === "active" &&
+        r.supersededById === null &&
+        r.redactedAt === null &&
+        r.sensitivity !== "secret" &&
+        effectiveRealms.has(r.realmId) &&
+        vis.canSeeRecord(r),
+    )
+    .sort(compareEntriesDesc);
 
   const baseDecisionIds = Array.isArray(dist.hardFacts?.activeDecisionIds)
     ? dist.hardFacts.activeDecisionIds.filter(
@@ -1016,11 +1059,41 @@ export function evaluateCardObjectFreshness(params: {
         (x): x is string => typeof x === "string",
       )
     : [];
+  const CARD_OBJECT_FINDING_SNAPSHOT_CAP = 50;
+  let baseFindingIds: string[];
+  if (Array.isArray(dist.hardFacts?.recentFindingIds)) {
+    baseFindingIds = dist.hardFacts.recentFindingIds.filter(
+      (x): x is string => typeof x === "string",
+    );
+  } else {
+    // Legacy pre-v0.10.3 card_object snapshots did not store `hardFacts.recentFindingIds`;
+    // reconstruct the cited finding set directly from `dist.sourceIds` inside `effectiveRealms`.
+    const uniqueSourceIds = Array.from(new Set(dist.sourceIds));
+    const sourceRecs =
+      uniqueSourceIds.length > 0 ? db.getRecordsByIds(uniqueSourceIds) : [];
+    const sourceRecById = new Map(sourceRecs.map((r) => [r.id, r]));
+    baseFindingIds = [];
+    for (const sid of uniqueSourceIds) {
+      const rec = sourceRecById.get(sid);
+      if (
+        rec &&
+        rec.orgId === orgId &&
+        rec.kind === "finding" &&
+        rec.sensitivity !== "secret" &&
+        effectiveRealms.has(rec.realmId) &&
+        vis.canSeeRecord(rec)
+      ) {
+        baseFindingIds.push(rec.id);
+      }
+    }
+  }
 
   const curDecisionIds = currentDecisions.map((d) => d.id);
   const curRuleIds = currentRules.map((r) => r.id);
+  const curFindingIds = currentFindings.map((f) => f.id);
   const curDecisionSet = new Set(curDecisionIds);
   const curRuleSet = new Set(curRuleIds);
+  const curFindingSet = new Set(curFindingIds);
 
   // Legacy pre-v0.9.5 card_object snapshots could store methodology IDs in activeRuleIds.
   // Exclude known visible methodologies from the expected-binding snapshot set so upgrades
@@ -1043,6 +1116,7 @@ export function evaluateCardObjectFreshness(params: {
 
   const baseDecisionSet = new Set(baseDecisionIds);
   const baseRuleSet = new Set(baseRuleIds);
+  const baseFindingSet = new Set(baseFindingIds);
 
   const removedDecisionIds = baseDecisionIds.filter(
     (id) => !curDecisionSet.has(id),
@@ -1052,6 +1126,112 @@ export function evaluateCardObjectFreshness(params: {
   );
   const removedRuleIds = baseRuleIds.filter((id) => !curRuleSet.has(id));
   const addedRuleIds = curRuleIds.filter((id) => !baseRuleSet.has(id));
+  const removedFindingIds = baseFindingIds.filter(
+    (id) => !curFindingSet.has(id),
+  );
+
+  // Finding additions: when snapshot had < 50 findings, every active finding at settle time
+  // was captured so exact delta is provable. When snapshot hit the 50-item cap, detect new
+  // findings honestly without fabricating a `+N` count from two 50-item windows.
+  const snapshotWasCapped =
+    baseFindingIds.length >= CARD_OBJECT_FINDING_SNAPSHOT_CAP;
+  const snapshotCreatedAt =
+    typeof dist.hardFacts?.computedAt === "string"
+      ? dist.hardFacts.computedAt
+      : dist.createdAt;
+  let addedFindingIds: string[];
+  let hasNewFindings = false;
+  let hasUncitedFindingsRemoved = false;
+  let hasExactFindingDelta = false;
+  if (!snapshotWasCapped) {
+    addedFindingIds = curFindingIds.filter((id) => !baseFindingSet.has(id));
+    hasNewFindings = addedFindingIds.length > 0;
+    hasExactFindingDelta = true;
+  } else {
+    const top50NewIds =
+      removedFindingIds.length === 0
+        ? currentFindings
+            .slice(0, CARD_OBJECT_FINDING_SNAPSHOT_CAP)
+            .filter((f) => !baseFindingSet.has(f.id))
+            .map((f) => f.id)
+        : [];
+    const createdAfterIds = currentFindings
+      .filter((f) => !baseFindingSet.has(f.id) && f.createdAt > snapshotCreatedAt)
+      .map((f) => f.id);
+    const curCountByRealm = new Map<string, number>();
+    for (const f of currentFindings) {
+      curCountByRealm.set(f.realmId, (curCountByRealm.get(f.realmId) ?? 0) + 1);
+    }
+    const rawCountByRealm = dist.hardFacts?.activeFindingCountByRealm;
+    const hasCountByRealm =
+      rawCountByRealm !== null &&
+      typeof rawCountByRealm === "object" &&
+      !Array.isArray(rawCountByRealm);
+    const baseCountByRealm = (
+      hasCountByRealm ? rawCountByRealm : null
+    ) as Record<string, unknown> | null;
+
+    let countIncreased = false;
+    let sameOrMoreDigestChanged = false;
+    let removedOnlyDigestChanged = false;
+    if (baseCountByRealm) {
+      let baseTotal = 0;
+      for (const rid of effectiveRealms) {
+        const v = baseCountByRealm[rid];
+        const baseCnt =
+          typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+        baseTotal += baseCnt;
+        const curCnt = curCountByRealm.get(rid) ?? 0;
+        if (curCnt > baseCnt) {
+          countIncreased = true;
+        }
+      }
+      if (currentFindings.length > baseTotal) {
+        countIncreased = true;
+      }
+    }
+    const rawDigestByRealm = dist.hardFacts?.activeFindingDigestByRealm;
+    if (
+      rawDigestByRealm &&
+      typeof rawDigestByRealm === "object" &&
+      !Array.isArray(rawDigestByRealm)
+    ) {
+      const currentDigestByRealm =
+        computeActiveFindingDigestByRealm(currentFindings);
+      for (const rid of effectiveRealms) {
+        const rawBase = (rawDigestByRealm as Record<string, unknown>)[rid];
+        const baseDigest = typeof rawBase === "string" ? rawBase : null;
+        const curDigest = currentDigestByRealm[rid] ?? null;
+        if (baseDigest !== curDigest) {
+          if (baseCountByRealm) {
+            const rawCnt = baseCountByRealm[rid];
+            const baseCnt =
+              typeof rawCnt === "number" &&
+              Number.isFinite(rawCnt) &&
+              rawCnt >= 0
+                ? rawCnt
+                : 0;
+            const curCnt = curCountByRealm.get(rid) ?? 0;
+            // Pigeonhole: changed digest with curCnt >= baseCnt proves at least one finding
+            // was newly added (e.g. same-millisecond swap 51 -> 51); curCnt < baseCnt with no
+            // top-50 / post-settle additions indicates historical uncited removal/retirement.
+            if (curCnt >= baseCnt) {
+              sameOrMoreDigestChanged = true;
+            } else {
+              removedOnlyDigestChanged = true;
+            }
+          } else {
+            sameOrMoreDigestChanged = true;
+          }
+        }
+      }
+    }
+    addedFindingIds = Array.from(new Set([...top50NewIds, ...createdAfterIds]));
+    hasNewFindings =
+      addedFindingIds.length > 0 || countIncreased || sameOrMoreDigestChanged;
+    hasUncitedFindingsRemoved = !hasNewFindings && removedOnlyDigestChanged;
+    hasExactFindingDelta = false;
+  }
 
   const reasons: CardStaleReason[] = [];
   const hardReasonMsgs: string[] = [];
@@ -1122,6 +1302,46 @@ export function evaluateCardObjectFreshness(params: {
     hardReasonMsgs.push(message);
   }
 
+  for (const id of removedFindingIds) {
+    const rec = db.getRecord(id);
+    const headId =
+      rec && vis.canSeeRecord(rec) ? vis.resolveCurrentHeadId(rec) : null;
+    if (headId) {
+      const message = `发现 ${id} 已被 ${headId} 取代`;
+      reasons.push({
+        kind: "finding_superseded",
+        entryId: id,
+        replacedById: headId,
+        message,
+      });
+      hardReasonMsgs.push(message);
+    } else if (rec && vis.canSeeRecord(rec) && rec.status === "retired") {
+      const visibleRetiredBy =
+        rec.retiredById && vis.isRefVisible(rec.retiredById)
+          ? rec.retiredById
+          : null;
+      const message = visibleRetiredBy
+        ? `发现 ${id} 已被 ${visibleRetiredBy} 退役`
+        : `发现 ${id} 已退役`;
+      reasons.push({
+        kind: "finding_retired",
+        entryId: id,
+        replacedById: visibleRetiredBy,
+        message,
+      });
+      hardReasonMsgs.push(message);
+    } else {
+      const message = `发现 ${id} 已失效`;
+      reasons.push({
+        kind: "finding_removed",
+        entryId: id,
+        replacedById: null,
+        message,
+      });
+      hardReasonMsgs.push(message);
+    }
+  }
+
   if (addedDecisionIds.length > 0) {
     reasons.push({
       kind: "decision_added",
@@ -1130,10 +1350,26 @@ export function evaluateCardObjectFreshness(params: {
     });
   }
 
+  if (hasNewFindings) {
+    reasons.push({
+      kind: "finding_added",
+      ...(hasExactFindingDelta ? { count: addedFindingIds.length } : {}),
+      message: hasExactFindingDelta
+        ? `其后新增：发现 +${addedFindingIds.length}`
+        : "其后新增：有新发现",
+    });
+  } else if (hasUncitedFindingsRemoved) {
+    reasons.push({
+      kind: "finding_removed",
+      message: "其后变动：有历史发现移除/退役",
+    });
+  }
+
   if (
     removedDecisionIds.length > 0 ||
     removedRuleIds.length > 0 ||
-    addedRuleIds.length > 0
+    addedRuleIds.length > 0 ||
+    removedFindingIds.length > 0
   ) {
     const preview = hardReasonMsgs.slice(0, 2).join("；");
     const extra =
@@ -1148,18 +1384,37 @@ export function evaluateCardObjectFreshness(params: {
       removedDecisionIds,
       addedRuleIds,
       removedRuleIds,
+      addedFindingIds,
+      removedFindingIds,
     };
   }
 
-  if (addedDecisionIds.length > 0) {
+  if (
+    addedDecisionIds.length > 0 ||
+    hasNewFindings ||
+    hasUncitedFindingsRemoved
+  ) {
+    const softParts: string[] = [];
+    if (addedDecisionIds.length > 0) {
+      softParts.push(`决定 +${addedDecisionIds.length}`);
+    }
+    if (hasNewFindings) {
+      softParts.push(
+        hasExactFindingDelta ? `发现 +${addedFindingIds.length}` : "有新发现",
+      );
+    } else if (hasUncitedFindingsRemoved) {
+      softParts.push("有历史发现移除/退役");
+    }
     return {
       status: "soft_stale",
       reasons,
-      summaryLine: `其后新增：决定 +${addedDecisionIds.length}`,
+      summaryLine: `${hasUncitedFindingsRemoved ? "其后变动：" : "其后新增："}${softParts.join("、")}`,
       addedDecisionIds,
       removedDecisionIds,
       addedRuleIds,
       removedRuleIds,
+      addedFindingIds,
+      removedFindingIds,
     };
   }
 
@@ -1171,6 +1426,8 @@ export function evaluateCardObjectFreshness(params: {
     removedDecisionIds: [],
     addedRuleIds: [],
     removedRuleIds: [],
+    addedFindingIds: [],
+    removedFindingIds: [],
   };
 }
 
@@ -1222,6 +1479,8 @@ export function evaluateRetractedCardObjectRuleFreshness(params: {
   const seaById = new Map(seas.map((s) => [s.id, s]));
 
   const redactedBindingRuleIds: string[] = [];
+  const redactedDecisionIds: string[] = [];
+  const redactedFindingIds: string[] = [];
   for (const sid of uniqueSources) {
     const rec = recById.get(sid);
     if (rec) {
@@ -1233,11 +1492,16 @@ export function evaluateRetractedCardObjectRuleFreshness(params: {
         return undefined;
       }
       if (
-        isBindingRule(rec) &&
         (rec.redactedAt !== null || rec.status === "retracted") &&
         effectiveRealms.has(rec.realmId)
       ) {
-        redactedBindingRuleIds.push(rec.id);
+        if (isBindingRule(rec)) {
+          redactedBindingRuleIds.push(rec.id);
+        } else if (rec.kind === "decision") {
+          redactedDecisionIds.push(rec.id);
+        } else if (rec.kind === "finding") {
+          redactedFindingIds.push(rec.id);
+        }
       }
       continue;
     }
@@ -1256,16 +1520,40 @@ export function evaluateRetractedCardObjectRuleFreshness(params: {
     return undefined;
   }
 
-  if (redactedBindingRuleIds.length === 0) {
+  if (
+    redactedBindingRuleIds.length === 0 &&
+    redactedDecisionIds.length === 0 &&
+    redactedFindingIds.length === 0
+  ) {
     return undefined;
   }
 
-  const reasons: CardStaleReason[] = redactedBindingRuleIds.map((id) => ({
-    kind: "rule_removed",
-    entryId: id,
-    replacedById: null,
-    message: `规矩 ${id} 已失效`,
-  }));
+  const reasons: CardStaleReason[] = [
+    ...redactedBindingRuleIds.map(
+      (id): CardStaleReason => ({
+        kind: "rule_removed",
+        entryId: id,
+        replacedById: null,
+        message: `规矩 ${id} 已失效`,
+      }),
+    ),
+    ...redactedDecisionIds.map(
+      (id): CardStaleReason => ({
+        kind: "decision_removed",
+        entryId: id,
+        replacedById: null,
+        message: `决定 ${id} 已失效`,
+      }),
+    ),
+    ...redactedFindingIds.map(
+      (id): CardStaleReason => ({
+        kind: "finding_removed",
+        entryId: id,
+        replacedById: null,
+        message: `发现 ${id} 已失效`,
+      }),
+    ),
+  ];
   const preview = reasons
     .slice(0, 2)
     .map((r) => r.message)
@@ -1276,9 +1564,11 @@ export function evaluateRetractedCardObjectRuleFreshness(params: {
     reasons,
     summaryLine: `已过时：${preview}${extra}（需重新 settle）`,
     addedDecisionIds: [],
-    removedDecisionIds: [],
+    removedDecisionIds: redactedDecisionIds,
     addedRuleIds: [],
     removedRuleIds: redactedBindingRuleIds,
+    addedFindingIds: [],
+    removedFindingIds: redactedFindingIds,
   };
 }
 

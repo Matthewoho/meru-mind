@@ -3565,7 +3565,7 @@ describe("v0.10.2 Blind QA Opus 5.6 Round 2 Regression Suite (All 6 Findings: R2
     const rootObjId = (JSON.parse(rootObjRes.stdout) as { id: string }).id;
 
     const opsObjRes = await runShellCleanEnv(
-      `meru-mind object create --in /ops --kind service --name pay-hub --alias PayOne --home '${customHome}' --json`,
+      `meru-mind object create --in /ops --kind service --name pay-hub --alias PayOne --as-human --home '${customHome}' --json`,
       { MERU_MIND_ENABLE_VECTOR: "0" },
     );
     expect(opsObjRes.exitCode, opsObjRes.stderr).toBe(0);

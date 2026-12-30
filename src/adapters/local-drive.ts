@@ -96,19 +96,59 @@ export class LocalFsDriveAdapter implements DrivePort {
     return JSON.parse(fs.readFileSync(mp, "utf8")) as StoredDriveMeta;
   }
 
+  /**
+   * Resolves a stored on-disk relative path tolerating NFC/NFD differences
+   * (e.g., pre-existing macOS NFD filenames read on Linux or vice versa).
+   */
+  private resolveExistingRelPath(realmId: string, safe: string): string | null {
+    assertSafeRealmId(realmId);
+    if (fs.existsSync(this.filePath(realmId, safe))) {
+      return safe;
+    }
+    const nfc = safe.normalize("NFC");
+    if (nfc !== safe && fs.existsSync(this.filePath(realmId, nfc))) {
+      return nfc;
+    }
+    const realmRoot = path.join(this.filesDir, realmId);
+    if (!fs.existsSync(realmRoot)) return null;
+    let curDir = realmRoot;
+    const matchedSegments: string[] = [];
+    for (const seg of safe.split("/")) {
+      const direct = path.join(curDir, seg);
+      if (fs.existsSync(direct)) {
+        matchedSegments.push(seg);
+        curDir = direct;
+        continue;
+      }
+      const targetNfc = seg.normalize("NFC");
+      let entries: string[];
+      try {
+        entries = fs.readdirSync(curDir);
+      } catch {
+        return null;
+      }
+      const found = entries.find((e) => e.normalize("NFC") === targetNfc);
+      if (!found) return null;
+      matchedSegments.push(found);
+      curDir = path.join(curDir, found);
+    }
+    return matchedSegments.join("/");
+  }
+
   async readFile(
     realmId: string,
     relPath: string,
   ): Promise<DriveFileContent | null> {
     const safe = normalizeSafeRelPath(relPath);
-    const fp = this.filePath(realmId, safe);
-    if (!fs.existsSync(fp)) return null;
+    const resolvedRel = this.resolveExistingRelPath(realmId, safe);
+    if (!resolvedRel) return null;
+    const fp = this.filePath(realmId, resolvedRel);
     const content = fs.readFileSync(fp, "utf8");
-    const stored = this.readStoredMeta(realmId, safe);
+    const stored = this.readStoredMeta(realmId, resolvedRel);
     const sha256 = crypto.createHash("sha256").update(content, "utf8").digest("hex");
     return {
       realmId,
-      relPath: safe,
+      relPath: resolvedRel,
       content,
       sha256: stored?.sha256 ?? sha256,
       version: stored?.version ?? 1,
@@ -220,14 +260,22 @@ export class LocalFsDriveAdapter implements DrivePort {
     expectedVersion?: number;
     message?: string;
   }): Promise<DriveWriteResult> {
-    const safe = normalizeSafeRelPath(params.relPath);
+    const safe = normalizeSafeRelPath(params.relPath).normalize("NFC");
     assertSafeRealmId(params.realmId);
 
     return this.withFileLock(params.realmId, safe, () => {
       const fp = this.filePath(params.realmId, safe);
       const mp = this.metaPath(params.realmId, safe);
 
-      const existing = this.readStoredMeta(params.realmId, safe);
+      let existing = this.readStoredMeta(params.realmId, safe);
+      let legacyRel: string | null = null;
+      if (!existing) {
+        const foundRel = this.resolveExistingRelPath(params.realmId, safe);
+        if (foundRel && foundRel !== safe) {
+          legacyRel = foundRel;
+          existing = this.readStoredMeta(params.realmId, foundRel);
+        }
+      }
       const currentVersion = existing?.version ?? 0;
 
       if (
@@ -270,6 +318,26 @@ export class LocalFsDriveAdapter implements DrivePort {
       const tmpMeta = `${mp}.tmp.${process.pid}.${nonce}`;
       fs.writeFileSync(tmpMeta, JSON.stringify(stored, null, 2), "utf8");
       fs.renameSync(tmpMeta, mp);
+
+      // On byte-exact filesystems (Linux), clean up any superseded legacy NFD duplicate inode
+      // without touching the newly written file when macOS APFS shares the same inode.
+      if (legacyRel && legacyRel !== safe) {
+        const cleanupIfDistinct = (oldPath: string, newPath: string) => {
+          try {
+            if (fs.existsSync(oldPath) && fs.existsSync(newPath)) {
+              const oldStat = fs.statSync(oldPath);
+              const newStat = fs.statSync(newPath);
+              if (oldStat.ino !== newStat.ino || oldStat.dev !== newStat.dev) {
+                fs.unlinkSync(oldPath);
+              }
+            }
+          } catch {
+            // ignore best-effort legacy duplicate cleanup
+          }
+        };
+        cleanupIfDistinct(this.filePath(params.realmId, legacyRel), fp);
+        cleanupIfDistinct(this.metaPath(params.realmId, legacyRel), mp);
+      }
 
       return {
         meta: {

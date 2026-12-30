@@ -18,9 +18,9 @@ When multiple local coding-agent hosts (Claude Code, Codex, Antigravity, Cursor,
 ```text
 <install-root>/              # e.g. $HOME/.local/share/meru-mind
 ├── releases/
-│   ├── v0.10.1/             # previous pre-built release (instant binary rollback)
-│   └── v0.10.2/             # current pre-built release (pnpm install --frozen-lockfile && pnpm build)
-├── current -> releases/v0.10.2
+│   ├── v0.10.2/             # previous pre-built release (instant binary rollback)
+│   └── v0.10.3/             # current pre-built release (pnpm install --frozen-lockfile && pnpm build)
+├── current -> releases/v0.10.3
 └── logs/
 <data-root>/                 # MERU_MIND_HOME, e.g. $HOME/.meru-mind-data (always outside repo)
 <backup-root>/               # e.g. $HOME/.meru-mind-backups (mode 0700)
@@ -120,7 +120,7 @@ pre-build new release -> verified backup -> stop old daemon -> atomic switch cur
 Switch `current` atomically by creating a sibling symlink and renaming it over `current` (`ln -s "$INSTALL_ROOT/releases/$TARGET" "$INSTALL_ROOT/current.next"`, then `mv -hf` on macOS/BSD or `mv -Tf` on GNU/Linux) after stopping the old daemon (`launchctl bootout` on macOS or `systemctl --user stop meru-mind.service` on Linux). After starting the new daemon, poll `/v1/health` with a timeout and parse `version === "<target>"` (do **not** rely on `sleep 2` or HTTP `200` alone):
 
 ```bash
-TARGET_VERSION="0.10.2"
+TARGET_VERSION="0.10.3"
 HEALTH_URL="http://127.0.0.1:3800/v1/health"
 TIMEOUT_MS=30000
 
@@ -162,6 +162,7 @@ MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru
   node "$HOME/.local/share/meru-mind/current/dist/cli.js" whoami
 MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru-mind/secrets/agent-smoke.token")" \
   node "$HOME/.local/share/meru-mind/current/dist/cli.js" show /
+# Smoke-check literal/OR grep (since v0.10.1)
 MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru-mind/secrets/agent-smoke.token")" \
   node "$HOME/.local/share/meru-mind/current/dist/cli.js" grep "smoke|health" --limit 3
 ```
@@ -190,25 +191,25 @@ MERU_MIND_URL="http://127.0.0.1:3800" MERU_MIND_TOKEN="$(cat "$HOME/.config/meru
    - Flip `current` to `v0.10.0`, start the `meru-mind serve` daemon, and run the `/v1/health` poll plus read-only `whoami` / `show /` smoke checks above.
 
 **Rollback**: stop the new daemon first. **Do NOT automatically overwrite `mind.sqlite` on a failed health check** — the daemon may simply be slow to start or already have accepted valid writes. Schema migrations are **forward-only**:
-- **Same-schema rollback** (for example `v0.9.11 -> v0.9.10`, both Schema `v18`): flip `current` back to the previous release, start the daemon, and re-run the health-poll and read-only smoke check.
+- **Same-schema rollback** (for example `v0.10.3 -> v0.10.2 -> v0.10.1`, all Schema `v19`; or `v0.9.11 -> v0.9.10`, both Schema `v18`): flip `current` back to the previous release, start the daemon, and re-run the health-poll and read-only smoke check.
 - **Cross-migration rollback (`v0.10.0` Schema `v19` -> `v0.9.11` Schema `v18`)**: **NEVER start the old `v0.9.11` binary against a `v19` store.** While the `v0.10.0` daemon is stopped, move the `v19` `$MERU_MIND_HOME` directory aside intact for forensics, restore the **full verified `v18` store snapshot** (`mind.sqlite` + `attachments/` + `blobs/` + `drive/`, with no leftover `mind.sqlite-wal` or `mind.sqlite-shm` files — do **not** restore `mind.sqlite` alone if post-migration `redact` calls may have purged referenced blob files), re-verify `PRAGMA integrity_check` (`ok`) and `MAX(version) = 18` on the restored `$MERU_MIND_HOME/mind.sqlite`, and **only then** flip `current` back to `v0.9.11`, start the `v0.9.11` daemon, and run the health-poll and read-only smoke check. (For subsequent `v0.10.0+` releases that both support `bundle-v1`, take a pre-upgrade `meru-mind admin backup --bundle` verified with `meru-mind admin restore-verify` and restore into a clean directory with `meru-mind admin restore`.)
 
 ### Track 1 (Open-Source Self-Hosted Primary): Prebuilt GHCR Docker Compose + Caddy / Fly.io
 
 A 1 vCPU / 1 GB RAM instance handles a small-to-medium human-AI team comfortably with zero heavy middleware (no Kafka, no Elasticsearch, no Neo4j, no CockroachDB).
 
-All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.10.2}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
+All Compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.oidc-pocketid.yml`, `deploy/docker-compose.oidc-dex.yml`) pull the multi-arch (`linux/amd64`, `linux/arm64`) prebuilt image `ghcr.io/matthewoho/meru-mind:${MERU_MIND_TAG:-v0.10.3}` automatically published on release tags by `.github/workflows/docker-publish.yml`. For local source builds during development, layer `deploy/docker-compose.build.yml`:
 
 ```bash
 docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
 
 Bind address & port environment variables (`v0.8.11`):
-- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.10.2 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
+- `meru-mind serve` reads `MERU_MIND_HOST` (default `127.0.0.1`) and `MERU_MIND_PORT` (default `3800`, strict integer `0..65535`) whenever `--host` / `--port` are omitted (`deploy/Dockerfile` sets `MERU_MIND_HOST=0.0.0.0` and `MERU_MIND_PORT=3800`, so `docker run --rm -p 127.0.0.1:3800:3800 ghcr.io/matthewoho/meru-mind:v0.10.3 serve --demo` binds `0.0.0.0:3800` and prints browser-ready `http://localhost:3800` URLs automatically).
 - When mapping a non-`3800` host port (e.g. `-p 127.0.0.1:8080:3800`), pass `-e MERU_MIND_PUBLIC_URL=http://localhost:8080` so printed UI, REST, WS, MCP, Mermaid CSP, and 60-second login URLs match the external host port:
   ```bash
   docker run --rm -p 127.0.0.1:8080:3800 -e MERU_MIND_PUBLIC_URL=http://localhost:8080 \
-    ghcr.io/matthewoho/meru-mind:v0.10.2 serve --demo
+    ghcr.io/matthewoho/meru-mind:v0.10.3 serve --demo
   ```
 
 Upgrading CLI & Server (`v0.6.2`):

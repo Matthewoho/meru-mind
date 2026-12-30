@@ -5,6 +5,7 @@ import type {
   SeabedVisibilityMeta,
 } from "../ports.js";
 import {
+  type DriveFileMeta,
   isRuleAsset,
   type AccessScope,
   Actor,
@@ -25,16 +26,105 @@ import {
   sanitizePublicOriginSession,
 } from "./session-provenance.js";
 
-const DRIVE_SOURCE_REF_RE = /^drive:\/\/([^/]+)\/(.+?)(?:@v\d+)?$/;
+const DRIVE_SOURCE_PREFIX_RE = /^drive:\/\/([^/]+)\/(.+)$/;
+const DRIVE_SOURCE_VERSION_SUFFIX_RE = /^(.+)@v([^/]*)$/;
+const POSITIVE_CANONICAL_VERSION_RE = /^[1-9]\d*$/;
 export { RECORD_PAYLOAD_REF_KEYS };
-const DISTILLATION_HARD_FACT_ID_LIST_KEYS = [
+export const DISTILLATION_HARD_FACT_ID_LIST_KEYS = [
   "activeRuleIds",
   "activeDecisionIds",
   "activeThingIds",
+  "recentFindingIds",
 ] as const;
+
+export interface ParsedDriveSourceRef {
+  realmId: string;
+  relPath: string;
+  /** Original unstripped relative path after `drive://<realmId>/` (preserves literal filenames containing `@v`, e.g. `runbook@variant.md`). */
+  rawRelPath: string;
+  version?: number;
+  invalidVersion?: boolean;
+}
 
 export function normalizeRefValue(raw: string): string {
   return raw.trim().normalize("NFC");
+}
+
+/**
+ * Single-source distillation reference collector (`sourceIds` ∪ `hardFacts` ID lists).
+ * Used by both visibility preloading and transitive redaction cascade so read-time
+ * closure and write-time retraction never diverge.
+ */
+export function collectDistillationSourceIds(
+  dist: Pick<Distillation, "sourceIds" | "hardFacts">,
+  out: string[] = [],
+): string[] {
+  if (Array.isArray(dist.sourceIds)) {
+    for (const sid of dist.sourceIds) {
+      if (typeof sid !== "string") continue;
+      const norm = normalizeRefValue(sid);
+      if (norm) out.push(norm);
+    }
+  }
+  if (dist.hardFacts && typeof dist.hardFacts === "object") {
+    for (const key of DISTILLATION_HARD_FACT_ID_LIST_KEYS) {
+      const list = dist.hardFacts[key];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item !== "string") continue;
+        const norm = normalizeRefValue(item);
+        if (norm) out.push(norm);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Strict fail-closed variant of `collectDistillationSourceIds` for `canSeeDistillation`:
+ * rejects any malformed (non-array, non-string, or blank) source entry.
+ */
+export function extractStrictDistillationSourceIds(
+  dist: Pick<Distillation, "sourceIds" | "hardFacts">,
+): { valid: boolean; refs: string[] } {
+  if (!Array.isArray(dist.sourceIds)) {
+    return { valid: false, refs: [] };
+  }
+  const refs: string[] = [];
+  for (const rawSid of dist.sourceIds) {
+    if (typeof rawSid !== "string") {
+      return { valid: false, refs: [] };
+    }
+    const norm = normalizeRefValue(rawSid);
+    if (!norm) {
+      return { valid: false, refs: [] };
+    }
+    refs.push(norm);
+  }
+  const hf =
+    dist.hardFacts && typeof dist.hardFacts === "object"
+      ? dist.hardFacts
+      : null;
+  if (hf) {
+    for (const key of DISTILLATION_HARD_FACT_ID_LIST_KEYS) {
+      if (!(key in hf) || hf[key] === undefined) continue;
+      const list = hf[key];
+      if (!Array.isArray(list)) {
+        return { valid: false, refs: [] };
+      }
+      for (const item of list) {
+        if (typeof item !== "string") {
+          return { valid: false, refs: [] };
+        }
+        const norm = normalizeRefValue(item);
+        if (!norm) {
+          return { valid: false, refs: [] };
+        }
+        refs.push(norm);
+      }
+    }
+  }
+  return { valid: true, refs };
 }
 
 export function collectDistillationRefsForPreload(
@@ -42,23 +132,7 @@ export function collectDistillationRefsForPreload(
   out: string[] = [],
 ): string[] {
   for (const d of dists) {
-    for (const sid of d.sourceIds) {
-      const norm = normalizeRefValue(sid);
-      if (norm) out.push(norm);
-    }
-    if (d.hardFacts && typeof d.hardFacts === "object") {
-      for (const key of DISTILLATION_HARD_FACT_ID_LIST_KEYS) {
-        const list = d.hardFacts[key];
-        if (Array.isArray(list)) {
-          for (const item of list) {
-            if (typeof item === "string") {
-              const norm = normalizeRefValue(item);
-              if (norm) out.push(norm);
-            }
-          }
-        }
-      }
-    }
+    collectDistillationSourceIds(d, out);
   }
   return out;
 }
@@ -96,10 +170,122 @@ export function collectRecordRefsForPreload(
 
 export function parseDriveSourceRef(
   sourceRef: string,
-): { realmId: string; relPath: string } | null {
-  const m = DRIVE_SOURCE_REF_RE.exec(normalizeRefValue(sourceRef));
+): ParsedDriveSourceRef | null {
+  const m = DRIVE_SOURCE_PREFIX_RE.exec(normalizeRefValue(sourceRef));
   if (!m) return null;
-  return { realmId: m[1]!, relPath: m[2]! };
+  const realmId = m[1]!;
+  const tail = m[2]!;
+  const vm = DRIVE_SOURCE_VERSION_SUFFIX_RE.exec(tail);
+  if (!vm) {
+    return { realmId, relPath: tail, rawRelPath: tail };
+  }
+  const relPath = vm[1]!;
+  const rawVer = vm[2]!;
+  if (!relPath || relPath.endsWith("/")) {
+    return { realmId, relPath, rawRelPath: tail, invalidVersion: true };
+  }
+  if (!POSITIVE_CANONICAL_VERSION_RE.test(rawVer)) {
+    return { realmId, relPath, rawRelPath: tail, invalidVersion: true };
+  }
+  const version = Number(rawVer);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    return { realmId, relPath, rawRelPath: tail, invalidVersion: true };
+  }
+  return { realmId, relPath, rawRelPath: tail, version };
+}
+
+/**
+ * Resolves a parsed `drive://` reference against canonical SQLite `drive_files` and
+ * `redacted_blocklist` truth:
+ * 1. Exact literal path match (`rawRelPath`) wins first so legitimate filenames containing
+ *    literal `@v` (e.g. `runbook@variant.md`) resolve cleanly without false version rejection.
+ * 2. Otherwise, trailing `@v...` is strictly validated as a positive canonical integer
+ *    `1 <= N <= meta.version`.
+ * 3. Rejects any redacted Drive revision (or unpinned ref whose current revision was redacted)
+ *    against `redacted_blocklist`.
+ */
+export function resolveDriveSourceRef(
+  db: Pick<DbPort, "getDriveFileMeta"> &
+    Partial<Pick<DbPort, "isSourceRefRedacted" | "getRealm">>,
+  driveRef: ParsedDriveSourceRef,
+  orgId?: string,
+): {
+  relPath: string;
+  meta: DriveFileMeta;
+  version?: number;
+} | null {
+  const resolvedOrgId = orgId ?? db.getRealm?.(driveRef.realmId)?.orgId;
+  const isRefRedacted = (candidateRef: string): boolean =>
+    Boolean(
+      resolvedOrgId &&
+        db.isSourceRefRedacted &&
+        db.isSourceRefRedacted(resolvedOrgId, candidateRef),
+    );
+
+  // 1. Exact literal filename check first (e.g. `runbook@variant.md`)
+  const literalMeta = db.getDriveFileMeta(driveRef.realmId, driveRef.rawRelPath);
+  if (
+    literalMeta &&
+    Number.isSafeInteger(literalMeta.version) &&
+    literalMeta.version >= 1
+  ) {
+    const baseUri = `drive://${driveRef.realmId}/${driveRef.rawRelPath}`;
+    if (
+      isRefRedacted(`${baseUri}@v${literalMeta.version}`) ||
+      isRefRedacted(baseUri)
+    ) {
+      return null;
+    }
+    return { relPath: literalMeta.relPath, meta: literalMeta };
+  }
+
+  // 2. Otherwise require valid trailing `@v<N>` pin against an existing base file
+  if (driveRef.invalidVersion) return null;
+  if (driveRef.rawRelPath === driveRef.relPath) return null;
+
+  const meta = db.getDriveFileMeta(driveRef.realmId, driveRef.relPath);
+  if (!meta || !Number.isSafeInteger(meta.version) || meta.version < 1) {
+    return null;
+  }
+  if (driveRef.version !== undefined) {
+    if (
+      !Number.isSafeInteger(driveRef.version) ||
+      driveRef.version < 1 ||
+      driveRef.version > meta.version
+    ) {
+      return null;
+    }
+    const baseUri = `drive://${driveRef.realmId}/${driveRef.relPath}`;
+    if (
+      isRefRedacted(`${baseUri}@v${driveRef.version}`) ||
+      isRefRedacted(baseUri)
+    ) {
+      return null;
+    }
+    return { relPath: meta.relPath, meta, version: driveRef.version };
+  }
+
+  const baseUri = `drive://${driveRef.realmId}/${driveRef.relPath}`;
+  if (
+    isRefRedacted(`${baseUri}@v${meta.version}`) ||
+    isRefRedacted(baseUri)
+  ) {
+    return null;
+  }
+  return { relPath: meta.relPath, meta };
+}
+
+/**
+ * Verifies that a parsed `drive://` source reference points to an existing, non-redacted Drive
+ * file (or exact `@v<N>` revision) against canonical SQLite `drive_files` + `redacted_blocklist`.
+ */
+export function isDriveSourceRefExisting(
+  db: Pick<DbPort, "getDriveFileMeta"> &
+    Partial<Pick<DbPort, "isSourceRefRedacted" | "getRealm">>,
+  driveRef: ParsedDriveSourceRef,
+  orgId?: string,
+): boolean {
+  return resolveDriveSourceRef(db, driveRef, orgId) !== null;
 }
 
 /**
@@ -267,10 +453,18 @@ export function createVisibilityHelpers(params: {
 
   const ledgerSet = new Set(ledgerRealmIds);
   const seabedSet = new Set(seabedRealmIds);
+  const fullReadableLedgerSet = new Set(scope.readableLedgerIds);
+  const fullReadableSeabedSet = new Set(scope.readableSeabedIds);
   const driveSet = new Set(scope.readableDriveIds);
+  const ancestorSet = new Set(scope.ancestorIds);
+  const descendantSet = new Set(scope.descendantIds);
+  const realmsById = new Map(realms.map((r) => [r.id, r]));
+  const orgRealmsById = new Map(
+    realms.filter((r) => r.orgId === scope.orgId).map((r) => [r.id, r]),
+  );
   const realmIdSet = new Set(realms.map((r) => r.id));
   const viewerOrgId =
-    realms.find((r) => r.id === viewerRealmId)?.orgId ??
+    realmsById.get(viewerRealmId)?.orgId ??
     realms[0]?.orgId ??
     scope.orgId;
 
@@ -295,6 +489,7 @@ export function createVisibilityHelpers(params: {
   const recordVisCache = new Map<string, RecordVisibilityMeta | null>();
   const seabedVisCache = new Map<string, SeabedVisibilityMeta | null>();
   const distCache = new Map<string, Distillation | null>();
+  const distSourceClosureCache = new Map<string, boolean>();
 
   const getCachedRecord = (rawId: string): LedgerRecord | null => {
     const id = normalizeRefValue(rawId);
@@ -530,90 +725,6 @@ export function createVisibilityHelpers(params: {
     return access !== "none";
   };
 
-  /**
-   * Fail-closed source visibility check strictly for `card_object` L5 source closure.
-   * NEVER falls back to `true` for missing/dangling/unknown IDs (unlike `isRefVisible`).
-   */
-  const isStrictCardSourceVisible = (rawSid: string): boolean => {
-    const sid = normalizeRefValue(rawSid);
-    if (!sid) return false;
-    const rec = getCachedRecordVisMeta(sid);
-    if (rec) {
-      if (
-        rec.orgId !== scope.orgId ||
-        refExcludedSet.has(rec.sensitivity) ||
-        rec.redactedAt !== null ||
-        rec.status === "retracted"
-      ) {
-        return false;
-      }
-      return canSeeRecord(rec);
-    }
-    const sea = getCachedSeabedVisMeta(sid);
-    if (sea) {
-      if (
-        sea.orgId !== scope.orgId ||
-        refExcludedSet.has(sea.sensitivity) ||
-        sea.redactedAt !== null
-      ) {
-        return false;
-      }
-      return canSeeSeabed(sea);
-    }
-    return false;
-  };
-
-  const canSeeDistillation = (dist: Distillation): boolean => {
-    if (!ledgerSet.has(dist.realmId)) return false;
-    const access = resolveAccess({
-      realms,
-      mounts,
-      actor,
-      viewerRealmId,
-      targetRealmId: dist.realmId,
-      assetKind: "ledger",
-      orgPolicy: scope.policy,
-    });
-    if (access === "none") return false;
-
-    if (dist.layer === "card_object") {
-      // Precedence: retracted > L5 source closure > V3 freshness
-      if ((dist.status as string) === "retracted") return false;
-      const targetObj = db.getObject(dist.periodKey);
-      if (
-        !targetObj ||
-        targetObj.orgId !== scope.orgId ||
-        !ledgerSet.has(targetObj.realmId)
-      ) {
-        return false;
-      }
-      if (dist.sourceIds.length > 0) {
-        preloadRefVisibilityMeta(dist.sourceIds);
-        for (const sid of dist.sourceIds) {
-          if (!isStrictCardSourceVisible(sid)) {
-            return false;
-          }
-        }
-      }
-    } else if (explicitExcludedSet && explicitExcludedSet.size > 0) {
-      const distRefs = collectDistillationRefsForPreload([dist]);
-      if (distRefs.length > 0) {
-        preloadRefVisibilityMeta(distRefs);
-        for (const sid of distRefs) {
-          const rec = getCachedRecordVisMeta(sid);
-          if (rec && explicitExcludedSet.has(rec.sensitivity)) {
-            return false;
-          }
-          const sea = rec ? null : getCachedSeabedVisMeta(sid);
-          if (sea && explicitExcludedSet.has(sea.sensitivity)) {
-            return false;
-          }
-        }
-      }
-    }
-    return true;
-  };
-
   const canSeeDriveRealm = (realmId: string): boolean => {
     if (!driveSet.has(realmId)) return false;
     return (
@@ -627,6 +738,295 @@ export function createVisibilityHelpers(params: {
         orgPolicy: scope.policy,
       }) !== "none"
     );
+  };
+
+  const canSeeSourceRecord = (
+    rec: Pick<LedgerRecord, "realmId" | "sensitivity" | "kind">,
+  ): boolean => {
+    if (refExcludedSet.has(rec.sensitivity)) return false;
+    if (!fullReadableLedgerSet.has(rec.realmId)) return false;
+    const access = resolveAccess({
+      realms,
+      mounts,
+      actor,
+      viewerRealmId,
+      targetRealmId: rec.realmId,
+      assetKind: isRuleAsset(rec) ? "rule" : "ledger",
+      orgPolicy: scope.policy,
+    });
+    return access !== "none";
+  };
+
+  const canSeeSourceSeabed = (
+    sea: Pick<SeabedEntry, "realmId" | "sensitivity">,
+  ): boolean => {
+    if (refExcludedSet.has(sea.sensitivity)) return false;
+    if (!fullReadableSeabedSet.has(sea.realmId)) return false;
+    const access = resolveAccess({
+      realms,
+      mounts,
+      actor,
+      viewerRealmId,
+      targetRealmId: sea.realmId,
+      assetKind: "seabed",
+      explicitDescendantDive: includeDescendantSeabed,
+      orgPolicy: scope.policy,
+    });
+    return access !== "none";
+  };
+
+  /**
+   * Unified fail-closed source visibility check across ALL distillation layers
+   * (`card_object`, `card_realm`, period/slice summaries, nested distillations).
+   * Supports records, seabed entries, visible existing `drive://` files, and
+   * recursive nested distillations; NEVER falls back to `true` on missing/unknown IDs.
+   */
+  const isStrictCardSourceVisible = (
+    rawSid: string,
+    visiting: Set<string>,
+  ): boolean => {
+    const sid = normalizeRefValue(rawSid);
+    if (!sid) return false;
+    const driveRef = parseDriveSourceRef(sid);
+    if (driveRef) {
+      if (!canSeeDriveRealm(driveRef.realmId)) {
+        return false;
+      }
+      const driveRealm = realmsById.get(driveRef.realmId);
+      if (!driveRealm || driveRealm.orgId !== scope.orgId) {
+        return false;
+      }
+      return isDriveSourceRefExisting(db, driveRef, scope.orgId);
+    }
+    const rec = getCachedRecordVisMeta(sid);
+    if (rec) {
+      if (
+        rec.orgId !== scope.orgId ||
+        refExcludedSet.has(rec.sensitivity) ||
+        rec.redactedAt !== null ||
+        rec.status === "retracted"
+      ) {
+        return false;
+      }
+      return canSeeSourceRecord(rec);
+    }
+    const sea = getCachedSeabedVisMeta(sid);
+    if (sea) {
+      if (
+        sea.orgId !== scope.orgId ||
+        refExcludedSet.has(sea.sensitivity) ||
+        sea.redactedAt !== null
+      ) {
+        return false;
+      }
+      return canSeeSourceSeabed(sea);
+    }
+    const nestedDist = getCachedDistillation(sid);
+    if (nestedDist) {
+      return canSeeDistillationInternal(nestedDist, {
+        requireInFilteredLedger: false,
+        visiting,
+      });
+    }
+    return false;
+  };
+
+  const canSeeDistillationInternal = (
+    dist: Distillation,
+    opts: { requireInFilteredLedger: boolean; visiting: Set<string> },
+  ): boolean => {
+    if ((dist.status as string) === "retracted") return false;
+    const distRealm = realmsById.get(dist.realmId);
+    if (!distRealm || distRealm.orgId !== scope.orgId) return false;
+
+    const allowedRealmSet = opts.requireInFilteredLedger
+      ? ledgerSet
+      : fullReadableLedgerSet;
+    if (!allowedRealmSet.has(dist.realmId)) return false;
+
+    const access = resolveAccess({
+      realms,
+      mounts,
+      actor,
+      viewerRealmId,
+      targetRealmId: dist.realmId,
+      assetKind: "ledger",
+      orgPolicy: scope.policy,
+    });
+    if (access === "none") return false;
+
+    if (dist.layer === "card_object") {
+      const targetObj = db.getObject(dist.periodKey);
+      if (
+        !targetObj ||
+        targetObj.orgId !== scope.orgId ||
+        !allowedRealmSet.has(targetObj.realmId)
+      ) {
+        return false;
+      }
+      const hfObjId =
+        dist.hardFacts && typeof dist.hardFacts === "object"
+          ? dist.hardFacts.objectId
+          : undefined;
+      if (typeof hfObjId === "string" && hfObjId !== dist.periodKey) {
+        const hfObj = db.getObject(hfObjId);
+        if (
+          !hfObj ||
+          hfObj.orgId !== scope.orgId ||
+          !fullReadableLedgerSet.has(hfObj.realmId)
+        ) {
+          return false;
+        }
+      }
+    }
+
+    if (distSourceClosureCache.has(dist.id)) {
+      return distSourceClosureCache.get(dist.id)!;
+    }
+    if (opts.visiting.has(dist.id)) {
+      return false;
+    }
+
+    opts.visiting.add(dist.id);
+    try {
+      const extracted = extractStrictDistillationSourceIds(dist);
+      if (!extracted.valid) {
+        distSourceClosureCache.set(dist.id, false);
+        return false;
+      }
+      const allRefs = extracted.refs;
+      const hf =
+        dist.hardFacts && typeof dist.hardFacts === "object"
+          ? dist.hardFacts
+          : null;
+
+      if (allRefs.length === 0) {
+        if (
+          hf &&
+          ((typeof hf.activeRecordCount === "number" &&
+            hf.activeRecordCount > 0) ||
+            (typeof hf.seabedEntryCount === "number" &&
+              hf.seabedEntryCount > 0))
+        ) {
+          distSourceClosureCache.set(dist.id, false);
+          return false;
+        }
+        if (hf && "basisRealmIds" in hf && hf.basisRealmIds !== undefined) {
+          if (
+            !Array.isArray(hf.basisRealmIds) ||
+            !hf.basisRealmIds.every(
+              (rid) => typeof rid === "string" && fullReadableLedgerSet.has(rid),
+            )
+          ) {
+            distSourceClosureCache.set(dist.id, false);
+            return false;
+          }
+        }
+        // Mounted / hidden-ancestor readers cannot verify empty-source prose settled under
+        // a realm whose ancestors or sibling subtree are outside this reader's visibility.
+        const distAncestors = getAncestorIds(orgRealmsById, dist.realmId);
+        const hasHiddenAncestor =
+          distAncestors.some((aid) => !fullReadableLedgerSet.has(aid)) ||
+          (distRealm.parentId !== null &&
+            !fullReadableLedgerSet.has(distRealm.parentId));
+        const isMountedOnlyRealm =
+          scope.policy === "tree" &&
+          dist.realmId !== viewerRealmId &&
+          !ancestorSet.has(dist.realmId) &&
+          !descendantSet.has(dist.realmId);
+        if (hasHiddenAncestor || isMountedOnlyRealm) {
+          distSourceClosureCache.set(dist.id, false);
+          return false;
+        }
+        if (dist.layer !== "card_object") {
+          if (
+            !fullReadableSeabedSet.has(dist.realmId) ||
+            !canSeeDriveRealm(dist.realmId)
+          ) {
+            distSourceClosureCache.set(dist.id, false);
+            return false;
+          }
+          if (explicitExcludedSet && explicitExcludedSet.size > 0) {
+            if (
+              !hf ||
+              hf.activeRecordCount !== 0 ||
+              hf.seabedEntryCount !== 0
+            ) {
+              distSourceClosureCache.set(dist.id, false);
+              return false;
+            }
+          }
+        }
+        distSourceClosureCache.set(dist.id, true);
+        return true;
+      }
+
+      const uniqueRefs = Array.from(new Set(allRefs));
+      preloadRefVisibilityMeta(uniqueRefs);
+      for (const sid of uniqueRefs) {
+        if (!isStrictCardSourceVisible(sid, opts.visiting)) {
+          distSourceClosureCache.set(dist.id, false);
+          return false;
+        }
+      }
+
+      // Defense-in-depth for sensitivity-restricted exports (e.g. exportSlice / Pulse excluding
+      // `confidential`): non-card_object distillations carry realm-wide aggregate metadata
+      // (`participants`, `activeRecordCount`, `seabedEntryCount`, `countsByKind`). Only allow
+      // legacy cards without `hardFactsExcludedSensitivities` covering every non-secret excluded
+      // sensitivity when they carry zero aggregate counts/participants.
+      if (
+        dist.layer !== "card_object" &&
+        explicitExcludedSet &&
+        explicitExcludedSet.size > 0 &&
+        hf
+      ) {
+        const nonSecretExcluded = Array.from(explicitExcludedSet).filter(
+          (s) => s !== "secret",
+        );
+        if (nonSecretExcluded.length > 0) {
+          const excludedList = Array.isArray(hf.hardFactsExcludedSensitivities)
+            ? new Set(
+                hf.hardFactsExcludedSensitivities.filter(
+                  (s): s is string => typeof s === "string",
+                ),
+              )
+            : null;
+          const covered =
+            excludedList !== null &&
+            nonSecretExcluded.every((s) => excludedList.has(s));
+          if (!covered) {
+            const hasAggregateMeta =
+              (typeof hf.activeRecordCount === "number" &&
+                hf.activeRecordCount > 0) ||
+              (typeof hf.seabedEntryCount === "number" &&
+                hf.seabedEntryCount > 0) ||
+              (Array.isArray(hf.participants) && hf.participants.length > 0) ||
+              (hf.countsByKind !== null &&
+                typeof hf.countsByKind === "object" &&
+                Object.values(hf.countsByKind as Record<string, unknown>).some(
+                  (v) => typeof v === "number" && v > 0,
+                ));
+            if (hasAggregateMeta) {
+              distSourceClosureCache.set(dist.id, false);
+              return false;
+            }
+          }
+        }
+      }
+
+      distSourceClosureCache.set(dist.id, true);
+      return true;
+    } finally {
+      opts.visiting.delete(dist.id);
+    }
+  };
+
+  const canSeeDistillation = (dist: Distillation): boolean => {
+    return canSeeDistillationInternal(dist, {
+      requireInFilteredLedger: true,
+      visiting: new Set<string>(),
+    });
   };
 
   const isRefVisible = (rawRef: string): boolean => {
@@ -821,6 +1221,9 @@ export function createVisibilityHelpers(params: {
   const sanitizeDistillation = (dist: Distillation): Distillation => {
     const cleanHardFacts = { ...dist.hardFacts };
     delete cleanHardFacts.basisRealmIds;
+    delete cleanHardFacts.activeFindingCountByRealm;
+    delete cleanHardFacts.activeFindingDigestByRealm;
+    delete cleanHardFacts.hardFactsExcludedSensitivities;
     delete cleanHardFacts.objectRef;
     for (const key of DISTILLATION_HARD_FACT_ID_LIST_KEYS) {
       const list = cleanHardFacts[key];

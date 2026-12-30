@@ -11,7 +11,6 @@ import {
   createAuthToken,
   createMindEngine,
   CURRENT_SCHEMA_VERSION,
-  MERU_MIND_VERSION,
   PULSE_SNAPSHOT_VERSION,
   startMindServer,
   VALID_PULSE_ACTION_OPS,
@@ -59,44 +58,16 @@ afterEach(async () => {
   }
 });
 
-describe("v0.10.2 Canonical Release Gates", () => {
-  it("1. Version parity (0.10.2) across package.json, src/version.ts, Compose, CHANGELOG, READMEs, deployment/architecture/threat docs & CLI", () => {
-    const pkg = JSON.parse(
-      fs.readFileSync(path.resolve("package.json"), "utf8"),
-    ) as { version: string };
-    expect(pkg.version).toBe(RELEASE_VERSION);
-    expect(MERU_MIND_VERSION).toBe(RELEASE_VERSION);
-
-    const versionTs = fs.readFileSync(path.resolve("src/version.ts"), "utf8");
-    expect(versionTs).toContain(`return "${RELEASE_VERSION}"`);
-
-    const expectedComposeImage = `ghcr.io/matthewoho/meru-mind:\${MERU_MIND_TAG:-v${RELEASE_VERSION}}`;
-    for (const rel of [
-      "deploy/docker-compose.yml",
-      "deploy/docker-compose.oidc-pocketid.yml",
-      "deploy/docker-compose.oidc-dex.yml",
-    ]) {
-      const content = fs.readFileSync(path.resolve(rel), "utf8");
-      expect(content, `${rel} must pin ${expectedComposeImage}`).toContain(
-        expectedComposeImage,
-      );
-    }
-
+describe("v0.10.2 Historical Release Gates", () => {
+  it("1. Historical v0.10.2 release records remain intact across CHANGELOG, READMEs, deployment/architecture/threat docs", () => {
+    // Live version parity (0.10.3) lives in test/v0103-release-gates.test.ts.
     const changelog = fs.readFileSync(path.resolve("CHANGELOG.md"), "utf8");
     expect(changelog).toContain(`## [${RELEASE_VERSION}]`);
 
     const readme = fs.readFileSync(path.resolve("README.md"), "utf8");
-    expect(readme).toContain(`Known Limitations (\`v${RELEASE_VERSION}\`)`);
-    expect(readme).toContain(
-      `Shipped Capabilities (\`v0.2.0\` → \`v${RELEASE_VERSION}\`)`,
-    );
     expect(readme).toContain(`- **\`v${RELEASE_VERSION}\`**:`);
 
     const readmeZh = fs.readFileSync(path.resolve("README.zh-CN.md"), "utf8");
-    expect(readmeZh).toContain(`已知局限（\`v${RELEASE_VERSION}\`）`);
-    expect(readmeZh).toContain(
-      `已交付能力演进（\`v0.2.0\` → \`v${RELEASE_VERSION}\`）`,
-    );
     expect(readmeZh).toContain(`- **\`v${RELEASE_VERSION}\`**：`);
 
     for (const rel of [
@@ -106,17 +77,9 @@ describe("v0.10.2 Canonical Release Gates", () => {
     ]) {
       expect(
         fs.readFileSync(path.resolve(rel), "utf8"),
-        `${rel} must mention ${RELEASE_VERSION}`,
+        `${rel} must retain historical ${RELEASE_VERSION} reference`,
       ).toContain(RELEASE_VERSION);
     }
-
-    const cliVer = spawnSync(
-      process.execPath,
-      [path.resolve("dist/cli.js"), "--version"],
-      { encoding: "utf8" },
-    );
-    expect(cliVer.status, cliVer.stderr).toBe(0);
-    expect(cliVer.stdout.trim()).toBe(RELEASE_VERSION);
   });
 
   it("2. Zero-migration Schema v19 invariants (34 core tables, 39 core indexes, 0 sqlite_stat%, 11 WireErrorCodes, Pulse 5/20)", async () => {

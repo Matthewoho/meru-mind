@@ -197,7 +197,6 @@ const CJK_BIGRAM_STOPWORDS = new Set([
   "请问",
   "看看",
   "有没",
-  "没有",
   "怎么",
   "如何",
   "哪些",
@@ -224,6 +223,10 @@ export interface ConceptTextEvaluation {
   ratio: number;
   /** Unified coverage verdict (bigram ratio >= threshold OR bounded ordered CJK compound alignment) */
   covered: boolean;
+  /** Active structural units matched (non-seam CJK bigrams, or 0/1 for non-CJK/alias). */
+  matchedUnits?: number;
+  /** Total active structural units (non-seam CJK bigrams, or 1 for non-CJK/alias). */
+  totalUnits?: number;
 }
 
 export interface SearchAliasExpansionInput {
@@ -544,7 +547,7 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function quoteFtsPhrase(phrase: string): string {
+export function quoteFtsPhrase(phrase: string): string {
   return `"${phrase.replace(/"/g, '""')}"`;
 }
 
@@ -1013,6 +1016,7 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   let cachedWeightsSize = -1;
   let cachedWeightsArr: Float64Array | null = null;
   let cachedTotalWeight = 0;
+  let cachedActiveTermCount = lowerTerms.length;
   if (lowerTerms.length > 64) {
     const pairMap = new Map<number, number>();
     const singleMap = new Map<number, number>();
@@ -1050,6 +1054,8 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     termWeights?: ReadonlyMap<string, number>,
   ): {
     matchedCount: number;
+    matchedActiveCount: number;
+    activeTermCount: number;
     matchedWeight: number;
     totalWeight: number;
   } | null => {
@@ -1057,6 +1063,7 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     const useWeights = Boolean(termWeights && termWeights.size > 0);
     let weightsArr: Float64Array | null = null;
     let totalWeight = lowerTerms.length;
+    let activeTermCount = lowerTerms.length;
     if (useWeights && termWeights) {
       if (
         cachedWeightsRef !== termWeights ||
@@ -1065,19 +1072,23 @@ function makeCjkConcept(raw: string): SearchConcept | null {
       ) {
         const arr = new Float64Array(lowerTerms.length);
         let tw = 0;
+        let act = 0;
         for (let i = 0; i < lowerTerms.length; i += 1) {
           const w =
             termWeights.get(terms[i]!) ?? termWeights.get(lowerTerms[i]!) ?? 1;
           arr[i] = w;
           tw += w;
+          if (w > 0) act += 1;
         }
         cachedWeightsRef = termWeights;
         cachedWeightsSize = termWeights.size;
         cachedWeightsArr = arr;
         cachedTotalWeight = tw;
+        cachedActiveTermCount = act;
       }
       weightsArr = cachedWeightsArr;
       totalWeight = cachedTotalWeight;
+      activeTermCount = cachedActiveTermCount;
     }
 
     curEpoch += 1;
@@ -1087,6 +1098,7 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     }
     const epoch = curEpoch;
     let matchedCount = 0;
+    let matchedActiveCount = 0;
     let matchedWeight = 0;
     const len = lowerText.length;
     if (termIdxByPair && !termIdxBySingle) {
@@ -1097,7 +1109,9 @@ function makeCjkConcept(raw: string): SearchConcept | null {
         if (idx !== undefined && seenEpoch[idx] !== epoch) {
           seenEpoch[idx] = epoch;
           matchedCount += 1;
-          matchedWeight += weightsArr ? weightsArr[idx]! : 1;
+          const w = weightsArr ? weightsArr[idx]! : 1;
+          if (w > 0) matchedActiveCount += 1;
+          matchedWeight += w;
         }
       }
     } else {
@@ -1109,7 +1123,9 @@ function makeCjkConcept(raw: string): SearchConcept | null {
           if (idx !== undefined && seenEpoch[idx] !== epoch) {
             seenEpoch[idx] = epoch;
             matchedCount += 1;
-            matchedWeight += weightsArr ? weightsArr[idx]! : 1;
+            const w = weightsArr ? weightsArr[idx]! : 1;
+            if (w > 0) matchedActiveCount += 1;
+            matchedWeight += w;
           }
         }
         if (termIdxBySingle) {
@@ -1117,7 +1133,9 @@ function makeCjkConcept(raw: string): SearchConcept | null {
           if (sIdx !== undefined && seenEpoch[sIdx] !== epoch) {
             seenEpoch[sIdx] = epoch;
             matchedCount += 1;
-            matchedWeight += weightsArr ? weightsArr[sIdx]! : 1;
+            const w = weightsArr ? weightsArr[sIdx]! : 1;
+            if (w > 0) matchedActiveCount += 1;
+            matchedWeight += w;
           }
         }
       }
@@ -1127,10 +1145,18 @@ function makeCjkConcept(raw: string): SearchConcept | null {
       if (seenEpoch[idx] !== epoch && lowerText.includes(lowerTerms[idx]!)) {
         seenEpoch[idx] = epoch;
         matchedCount += 1;
-        matchedWeight += weightsArr ? weightsArr[idx]! : 1;
+        const w = weightsArr ? weightsArr[idx]! : 1;
+        if (w > 0) matchedActiveCount += 1;
+        matchedWeight += w;
       }
     }
-    return { matchedCount, matchedWeight, totalWeight };
+    return {
+      matchedCount,
+      matchedActiveCount,
+      activeTermCount,
+      matchedWeight,
+      totalWeight,
+    };
   };
 
   const scoreText = (
@@ -1171,6 +1197,19 @@ function makeCjkConcept(raw: string): SearchConcept | null {
     return matched / lowerTerms.length;
   };
 
+  const countActiveUnits = (
+    termWeights?: ReadonlyMap<string, number>,
+  ): number => {
+    if (!termWeights || termWeights.size === 0) return lowerTerms.length;
+    let active = 0;
+    for (let i = 0; i < lowerTerms.length; i += 1) {
+      const w =
+        termWeights.get(terms[i]!) ?? termWeights.get(lowerTerms[i]!) ?? 1;
+      if (w > 0) active += 1;
+    }
+    return active > 0 ? active : lowerTerms.length;
+  };
+
   const evaluateText = (
     text: string,
     preLower?: string,
@@ -1178,59 +1217,96 @@ function makeCjkConcept(raw: string): SearchConcept | null {
   ): ConceptTextEvaluation => {
     const lowerText = preLower ?? text.toLowerCase();
     if (lowerText.includes(lowerRaw)) {
-      return { ratio: 1.0, covered: true };
+      const totalUnits = countActiveUnits(termWeights);
+      return {
+        ratio: 1.0,
+        covered: true,
+        matchedUnits: totalUnits,
+        totalUnits,
+      };
     }
     if (lowerTerms.length === 1) {
       const hit = lowerText.includes(lowerTerms[0]!);
-      return { ratio: hit ? 1.0 : 0.0, covered: hit };
+      return {
+        ratio: hit ? 1.0 : 0.0,
+        covered: hit,
+        matchedUnits: hit ? 1 : 0,
+        totalUnits: 1,
+      };
     }
     let matchedCount = 0;
+    let matchedActiveCount = 0;
+    let activeTermCount = lowerTerms.length;
     let matchedWeight = 0;
     let totalWeight = 0;
     const useWeights = Boolean(termWeights && termWeights.size > 0);
     const fast = evaluateBigramMatchesFast(lowerText, termWeights);
     if (fast) {
       matchedCount = fast.matchedCount;
+      matchedActiveCount = fast.matchedActiveCount;
+      activeTermCount = fast.activeTermCount;
       matchedWeight = fast.matchedWeight;
       totalWeight = fast.totalWeight;
     } else {
+      activeTermCount = 0;
       for (let i = 0; i < lowerTerms.length; i += 1) {
         const bg = lowerTerms[i]!;
         const w = useWeights
           ? (termWeights!.get(terms[i]!) ?? termWeights!.get(bg) ?? 1)
           : 1;
+        if (w > 0) activeTermCount += 1;
         totalWeight += w;
         if (lowerText.includes(bg)) {
           matchedCount += 1;
+          if (w > 0) matchedActiveCount += 1;
           matchedWeight += w;
         }
       }
     }
+    const structuralDenom =
+      useWeights && activeTermCount > 0 ? activeTermCount : lowerTerms.length;
+    const structuralMatched =
+      useWeights && activeTermCount > 0 ? matchedActiveCount : matchedCount;
     const structuralRatio = matchedCount / lowerTerms.length;
     const ratio =
       useWeights && totalWeight > 0
         ? matchedWeight / totalWeight
         : structuralRatio;
-    // Full-concept `covered` status stays structural (unweighted bigram coverage or ordered
-    // compound match) so interior coherence down-weighting never promotes reverse-order partial hits.
+    // Full-concept `covered` status stays strictly unweighted over all `lowerTerms.length`
+    // (or bounded ordered CJK compound alignment) so zero-weighted interior seam bigrams
+    // NEVER promote reverse-order partial hits (`规范指导双站` vs `双站规范`) to Tier 3,
+    // while `ratio` still excludes `w === 0` internal df=0 seams from scoring dilution.
     if (structuralRatio >= CJK_COVERAGE_THRESHOLD) {
-      return { ratio, covered: true };
-    }
-    if (canTryCompoundCoverage && matchedCount > 0) {
       return {
         ratio,
-        covered: matchesOrderedCjkCompound(
-          lowerText,
-          lowerChars,
-          compoundBigrams,
-          compoundPrefixUtf16,
-          firstBigram,
-          lastBigram,
-          firstCharUtf16Len,
-        ),
+        covered: true,
+        matchedUnits: structuralMatched,
+        totalUnits: structuralDenom,
       };
     }
-    return { ratio, covered: false };
+    if (canTryCompoundCoverage && matchedCount > 0) {
+      const compoundHit = matchesOrderedCjkCompound(
+        lowerText,
+        lowerChars,
+        compoundBigrams,
+        compoundPrefixUtf16,
+        firstBigram,
+        lastBigram,
+        firstCharUtf16Len,
+      );
+      return {
+        ratio,
+        covered: compoundHit,
+        matchedUnits: compoundHit ? structuralDenom : structuralMatched,
+        totalUnits: structuralDenom,
+      };
+    }
+    return {
+      ratio,
+      covered: false,
+      matchedUnits: structuralMatched,
+      totalUnits: structuralDenom,
+    };
   };
 
   return {
@@ -1364,7 +1440,12 @@ function makeNonCjkConcept(raw: string): SearchConcept | null {
     : undefined;
   const evaluateText = (text: string): ConceptTextEvaluation => {
     const hit = testText(text);
-    return { ratio: hit ? 1.0 : 0.0, covered: hit };
+    return {
+      ratio: hit ? 1.0 : 0.0,
+      covered: hit,
+      matchedUnits: hit ? 1 : 0,
+      totalUnits: 1,
+    };
   };
   const scoreText = (text: string): number => (testText(text) ? 1.0 : 0.0);
 
@@ -1545,7 +1626,7 @@ function makeAliasConcept(exp: SearchAliasExpansionInput): SearchConcept | null 
       if (ve.subConcepts.length === 1) {
         const ev = ve.subConcepts[0]!.evaluateText(text, lowerText, termWeights);
         if (ev.covered) {
-          return { ratio: 1.0, covered: true };
+          return { ratio: 1.0, covered: true, matchedUnits: 1, totalUnits: 1 };
         }
         if (ev.ratio > bestRatio) {
           bestRatio = ev.ratio;
@@ -1559,11 +1640,11 @@ function makeAliasConcept(exp: SearchAliasExpansionInput): SearchConcept | null 
           }
         }
         if (allCovered) {
-          return { ratio: 1.0, covered: true };
+          return { ratio: 1.0, covered: true, matchedUnits: 1, totalUnits: 1 };
         }
       }
     }
-    return { ratio: bestRatio, covered: false };
+    return { ratio: bestRatio, covered: false, matchedUnits: 0, totalUnits: 1 };
   };
 
   const scoreText = (
@@ -1571,6 +1652,12 @@ function makeAliasConcept(exp: SearchAliasExpansionInput): SearchConcept | null 
     preLower?: string,
     termWeights?: ReadonlyMap<string, number>,
   ): number => evaluateText(text, preLower, termWeights).ratio;
+
+  const primarySubConcepts = variantEvaluators[0]?.subConcepts ?? [];
+  const primaryIdentifierConcept =
+    primarySubConcepts.length === 1 && primarySubConcepts[0]!.isIdentifier
+      ? primarySubConcepts[0]!
+      : null;
 
   return {
     raw,
@@ -1581,7 +1668,7 @@ function makeAliasConcept(exp: SearchAliasExpansionInput): SearchConcept | null 
       : {}),
     ftsGroupExpr,
     isCjk: false,
-    isIdentifier: false,
+    isIdentifier: primaryIdentifierConcept !== null,
     ...(exp.objectId ? { aliasObjectId: exp.objectId } : {}),
     ...(exp.objectRef ? { aliasObjectRef: exp.objectRef } : {}),
     aliasVariants: variants,
@@ -1592,6 +1679,9 @@ function makeAliasConcept(exp: SearchAliasExpansionInput): SearchConcept | null 
       preLower?: string,
       termWeights?: ReadonlyMap<string, number>,
     ) => evaluateText(text, preLower, termWeights).covered,
+    ...(primaryIdentifierConcept?.matchesUnbounded
+      ? { matchesUnbounded: primaryIdentifierConcept.matchesUnbounded }
+      : {}),
   };
 }
 

@@ -743,6 +743,8 @@ export interface RecallQuery {
   includeDescendantSeabed?: boolean;
   /** Optional process-level ceiling scope (e.g. MCP bound viewer intersection) */
   scopeCeiling?: AccessScope;
+  /** Optional caller's full readable scope used strictly for distillation source-closure verification when `scopeCeiling` is narrowed by `--in` */
+  distillationScope?: AccessScope;
   /** Optional opt-in intra-band focus tie-breaker (default: false) */
   focusBoost?: boolean;
   /** Stage 3 & 4: Keyword (FTS5) + Semantic (sqlite-vec) query */
@@ -1305,6 +1307,8 @@ export interface LsResult {
   objects?: LsObjectSummary[];
   driveFiles?: LsDriveFileItem[];
   skippedGenericAliases?: string[];
+  /** Mention-eligible aliases skipped due to multiple visible owners (omitted when empty). */
+  skippedAmbiguousAliases?: string[];
   approximate?: boolean;
   /** Count of active unfiled imported records (`about_explicit_none = 0 AND source_ref IS NOT NULL`) in this realm; populated only on `mode === "unfiled"` when > 0. */
   importedUnfiledCount?: number;
@@ -1526,6 +1530,39 @@ export interface ObjectBriefCoOccurring {
   tryCommand: string;
 }
 
+export interface ObjectRelatedMentionItem {
+  id: string;
+  kind: RecordKind;
+  title: string;
+  realmPath: string;
+  matchedForm: string;
+  boundObjectRefs: string[];
+  occurredAt: string | null;
+}
+
+export interface ObjectRelatedMentionsSection {
+  items: ObjectRelatedMentionItem[];
+  totalCount: number;
+  truncated: boolean;
+  /** Mention-eligible aliases skipped due to multiple visible owners (omitted when empty). */
+  skippedAmbiguousAliases?: string[];
+  /** Aliases skipped by the >200 generic-alias breaker (omitted when empty). */
+  skippedGenericAliases?: string[];
+  /** True when the 90d candidate pool exceeded 5,000 records (omitted when false). */
+  approximate?: boolean;
+}
+
+export interface ObjectCrossRealmEvidenceItem {
+  realmPath: string;
+  boundCount: number;
+  latest: {
+    id: string;
+    kind: RecordKind;
+    title: string;
+    occurredAt: string | null;
+  };
+}
+
 export type CardFreshnessStatus = "fresh" | "soft_stale" | "hard_stale";
 
 export interface CardStaleReason {
@@ -1535,6 +1572,10 @@ export interface CardStaleReason {
     | "decision_retired"
     | "decision_removed"
     | "decision_added"
+    | "finding_superseded"
+    | "finding_retired"
+    | "finding_removed"
+    | "finding_added"
     | "rule_added"
     | "rule_removed";
   entryId?: string;
@@ -1552,6 +1593,8 @@ export interface ObjectCardFreshness {
   removedDecisionIds: string[];
   addedRuleIds: string[];
   removedRuleIds: string[];
+  addedFindingIds?: string[];
+  removedFindingIds?: string[];
 }
 
 export interface ObjectCardNarrative {
@@ -1612,8 +1655,14 @@ export interface ObjectCard {
   unfiledMentionsCount?: number;
   /** Generic aliases skipped by the >200 breaker during unfiled mention scan (omitted when empty). */
   skippedGenericAliases?: string[];
+  /** Mention-eligible aliases skipped because >= 2 visible objects share the same normalized form (omitted when empty). */
+  skippedAmbiguousAliases?: string[];
   /** True when the 90d unfiled candidate pool exceeded 5,000 records. */
   unfiledMentionsApproximate?: boolean;
+  /** Read-time derived mentions in visible active records NOT bound to this object (max 5; omitted when 0). Strictly isolated from governance/rules/digest/bound counts. */
+  relatedMentions?: ObjectRelatedMentionsSection;
+  /** Read-time formal bound active conclusions (`decision`/`finding`) in other visible realms (max 5 realms; omitted when 0). */
+  crossRealmEvidence?: ObjectCrossRealmEvidenceItem[];
   latestSeq: number;
   recentEntries: LsEntry[];
   /** Pure-fact non-active visible citation statuses keyed by citing entry ID already emitted in primary card sections; omitted when empty. */

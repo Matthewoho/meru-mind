@@ -7,7 +7,12 @@ import {
   resolveFileRef,
   type ParsedRef,
 } from "../engine/refs.js";
-import { sanitizeRealmsForScope } from "../engine/visibility.js";
+import {
+  createVisibilityHelpers,
+  isDriveSourceRefExisting,
+  sanitizeRealmsForScope,
+  type VisibilityHelpers,
+} from "../engine/visibility.js";
 import { normalizeAlias } from "../format/inactive-badges.js";
 import {
   effectiveWriteScope,
@@ -20,6 +25,7 @@ import {
   MindError,
   type AccessScope,
   type ActivePeerSummary,
+  type Actor,
   type Principal,
   type PulseActionDetail,
   type PulseActionKind,
@@ -32,6 +38,7 @@ import {
   type PulseTrailItem,
   type PulseVisibility,
   type Realm,
+  type RealmMount,
 } from "../types.js";
 import {
   cleanSingleLineText,
@@ -1022,12 +1029,15 @@ function resolveCookieCursorRefForRealm(params: {
   db: DbPort;
   orgId: string;
   realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
   scope: AccessScope;
   targetRealmId: string;
   rawRef: string | null | undefined;
   driveFrozen?: boolean;
 }): { targetRef: string; assetClass: PulseAssetClass } | null {
-  const { db, orgId, realms, scope, targetRealmId, rawRef } = params;
+  const { db, orgId, realms, mounts, actor, viewerRealmId, scope, targetRealmId, rawRef } = params;
   const sanitized = sanitizeTargetRef(rawRef);
   if (!sanitized) return null;
 
@@ -1082,7 +1092,19 @@ function resolveCookieCursorRefForRealm(params: {
     }
     if (id.startsWith("dist_")) {
       const dist = db.getDistillation(id);
-      if (dist && dist.realmId === targetRealmId && dist.status !== "retracted") {
+      if (!dist || dist.realmId !== targetRealmId || dist.status === "retracted") {
+        return null;
+      }
+      const distVis = createVisibilityHelpers({
+        db,
+        realms,
+        mounts,
+        actor,
+        viewerRealmId,
+        scope,
+        excludeSensitivities: ["secret", "confidential"],
+      });
+      if (distVis.canSeeDistillation(dist)) {
         return { targetRef: dist.id, assetClass: "ledger" };
       }
       return null;
@@ -1162,11 +1184,19 @@ function resolveCookieCursorRefForRealm(params: {
         orgId,
         ref: sanitized,
         scope,
+        db,
       });
-      if (
-        resolved.realm.id === targetRealmId &&
-        db.getDriveFileMeta(targetRealmId, resolved.relPath)
-      ) {
+      const fileMeta =
+        resolved.realm.id === targetRealmId
+          ? db.getDriveFileMeta(targetRealmId, resolved.relPath)
+          : null;
+      const versionOk =
+        fileMeta !== null &&
+        (parsed.legacyDrive
+          ? isDriveSourceRefExisting(db, parsed.legacyDrive, orgId)
+          : resolved.version === undefined ||
+            (resolved.version >= 1 && resolved.version <= fileMeta.version));
+      if (versionOk) {
         const baseName = resolved.relPath.split("/").pop() || "file";
         const canonical = sanitizeTargetRef(`file:${baseName}`);
         if (canonical) {
@@ -1179,6 +1209,80 @@ function resolveCookieCursorRefForRealm(params: {
   }
 
   return null;
+}
+
+const PULSE_DIST_ID_TOKEN_RE = /(?<![A-Za-z0-9_])dist_[A-Za-z0-9_-]+/gi;
+
+/**
+ * Lazy, per-projection distillation visibility checker matching Pulse's non-confidential
+ * public telemetry policy (`excludeSensitivities: ["secret", "confidential"]`).
+ * Re-evaluates live `canSeeDistillation` for the CURRENT reader so narrow readers or
+ * mount revocations never receive hidden `dist_*` refs via cursor, trail, lastWrite,
+ * `detail` (e.g. `periodKey`, `ref`, `target`, `title`, `query`), or `summary`.
+ */
+function createPulseDistillationRefChecker(params: {
+  db: DbPort;
+  realms: Realm[];
+  mounts: RealmMount[];
+  actor: Actor;
+  viewerRealmId: string;
+  scope: AccessScope;
+}): {
+  canSeeDistRef: (distId: string, expectedRealmId?: string) => boolean;
+  isDeletedObjectCardRef: (distId: string, expectedRealmId: string) => boolean;
+} {
+  let distVis: VisibilityHelpers | null = null;
+  const cache = new Map<string, boolean>();
+  const canSeeDistRef = (
+    distId: string,
+    expectedRealmId?: string,
+  ): boolean => {
+    const cacheKey = `${expectedRealmId ?? "*"}\0${distId}`;
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const dist = params.db.getDistillation(distId);
+    if (
+      !dist ||
+      (expectedRealmId !== undefined && dist.realmId !== expectedRealmId) ||
+      dist.status === "retracted"
+    ) {
+      cache.set(cacheKey, false);
+      return false;
+    }
+    if (!distVis) {
+      distVis = createVisibilityHelpers({
+        db: params.db,
+        realms: params.realms,
+        mounts: params.mounts,
+        actor: params.actor,
+        viewerRealmId: params.viewerRealmId,
+        scope: params.scope,
+        excludeSensitivities: ["secret", "confidential"],
+      });
+    }
+    const ok = distVis.canSeeDistillation(dist);
+    cache.set(cacheKey, ok);
+    return ok;
+  };
+  const isDeletedObjectCardRef = (
+    distId: string,
+    expectedRealmId: string,
+  ): boolean => {
+    const dist = params.db.getDistillation(distId);
+    if (
+      !dist ||
+      dist.realmId !== expectedRealmId ||
+      dist.layer !== "card_object" ||
+      dist.status === "retracted"
+    ) {
+      return false;
+    }
+    if (params.db.getObject(dist.periodKey) !== null) {
+      return false;
+    }
+    return params.scope.readableLedgerIds.includes(dist.realmId);
+  };
+  return { canSeeDistRef, isDeletedObjectCardRef };
 }
 
 /**
@@ -1509,14 +1613,51 @@ export class MindPulseStore {
     realmById: Map<string, Realm>,
     viewerPrincipal: Principal,
     isActorPrivate: (actorId: string) => boolean,
+    distChecker: {
+      canSeeDistRef: (distId: string, expectedRealmId?: string) => boolean;
+      isDeletedObjectCardRef: (
+        distId: string,
+        expectedRealmId: string,
+      ) => boolean;
+    },
     nowMs: number,
   ): PulseEntry | null {
+    const { canSeeDistRef, isDeletedObjectCardRef } = distChecker;
+    const textContainsHiddenDistId = (
+      text: string | null | undefined,
+    ): boolean => {
+      if (!text || !/dist_/i.test(text)) return false;
+      PULSE_DIST_ID_TOKEN_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = PULSE_DIST_ID_TOKEN_RE.exec(text)) !== null) {
+        if (!canSeeDistRef(match[0]!)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const detailContainsHiddenDistId = (
+      detail: PulseActionDetail | undefined,
+    ): boolean => {
+      if (!detail || typeof detail !== "object") return false;
+      for (const value of Object.values(detail as Record<string, unknown>)) {
+        if (typeof value === "string" && textContainsHiddenDistId(value)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const filterVisibleKeys = (
       storedKeys: ReadonlyArray<StoredPulseKey>,
     ): string[] => {
       const out: string[] = [];
       for (const k of storedKeys) {
         if (k.ownerRealmId !== null && !ledgerSet.has(k.ownerRealmId)) {
+          continue;
+        }
+        if (textContainsHiddenDistId(k.key)) {
           continue;
         }
         out.push(k.key);
@@ -1543,9 +1684,44 @@ export class MindPulseStore {
           ? ledgerSet.has(id) && seabedSet.has(id)
           : ledgerSet.has(id);
 
+    const isDistTargetRefVisible = (
+      ref: string | undefined,
+      expectedRealmId: string,
+    ): boolean => {
+      if (!ref) return true;
+      if (/^dist_/i.test(ref)) {
+        return canSeeDistRef(ref, expectedRealmId);
+      }
+      return !textContainsHiddenDistId(ref);
+    };
+
+    const itemHasHiddenDistRef = (item: StoredTrailItem): boolean => {
+      if (
+        detailContainsHiddenDistId(item.detail) ||
+        textContainsHiddenDistId(item.summary) ||
+        item.keys.some((k) => textContainsHiddenDistId(k.key))
+      ) {
+        return true;
+      }
+      if (!isDistTargetRefVisible(item.targetRef, item.realmId)) {
+        // Historical read of a card_object whose object was later deleted in a visible realm
+        // strips targetRef cleanly while preserving the non-dist_ summary/detail for viewers.
+        if (
+          item.targetRef &&
+          /^dist_/i.test(item.targetRef) &&
+          isDeletedObjectCardRef(item.targetRef, item.realmId)
+        ) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    };
+
     const isTrailItemReadable = (item: StoredTrailItem): boolean =>
       realmOk(item.realmId, item.assetClass) &&
-      (isWriteActionKind(item.kind) || behaviorVisible);
+      (isWriteActionKind(item.kind) || behaviorVisible) &&
+      !itemHasHiddenDistRef(item);
 
     const homeRealm = ledgerSet.has(stored.homeRealmId)
       ? (sanitizedMap.get(stored.homeRealmId) ?? null)
@@ -1668,7 +1844,8 @@ export class MindPulseStore {
         !(
           /^sea_/i.test(stored.cursor.targetRef) &&
           !realmOk(stored.cursor.realmId, "seabed")
-        )
+        ) &&
+        isDistTargetRefVisible(stored.cursor.targetRef, stored.cursor.realmId)
           ? stored.cursor.targetRef
           : undefined;
       return {
@@ -1728,6 +1905,10 @@ export class MindPulseStore {
           atMs: item.atMs,
         };
       }
+      const safeTrailTargetRef =
+        item.targetRef && isDistTargetRefVisible(item.targetRef, item.realmId)
+          ? item.targetRef
+          : undefined;
       visibleTrail.push({
         realmId: item.realmId,
         realmPath,
@@ -1736,7 +1917,7 @@ export class MindPulseStore {
         summary: item.summary,
         ...(item.detail ? { detail: item.detail } : {}),
         keys: filterVisibleKeys(item.keys),
-        ...(item.targetRef ? { targetRef: item.targetRef } : {}),
+        ...(safeTrailTargetRef ? { targetRef: safeTrailTargetRef } : {}),
       });
     }
 
@@ -1757,6 +1938,10 @@ export class MindPulseStore {
       ) {
         visibleLastWriteMs = lw.atMs;
         visibleLastWriteBucketKey = bKey;
+        const safeLwTargetRef =
+          lw.targetRef && isDistTargetRefVisible(lw.targetRef, lw.realmId)
+            ? lw.targetRef
+            : undefined;
         visibleLastWrite = {
           realmId: lw.realmId,
           realmPath: lwRealm.path,
@@ -1765,7 +1950,7 @@ export class MindPulseStore {
           summary: lw.summary,
           ...(lw.detail ? { detail: lw.detail } : {}),
           keys: filterVisibleKeys(lw.keys),
-          ...(lw.targetRef ? { targetRef: lw.targetRef } : {}),
+          ...(safeLwTargetRef ? { targetRef: safeLwTargetRef } : {}),
         };
       }
     }
@@ -1812,8 +1997,13 @@ export class MindPulseStore {
       return null;
     }
 
-    const visibleFocus = homeIntentLive ? [...stored.focus] : [];
-    const visibleNote = homeIntentLive ? stored.note : null;
+    const visibleFocus = homeIntentLive
+      ? stored.focus.filter((f) => !textContainsHiddenDistId(f))
+      : [];
+    const visibleNote =
+      homeIntentLive && !textContainsHiddenDistId(stored.note)
+        ? stored.note
+        : null;
     const visibleDeclaredKeys = homeIntentLive
       ? filterVisibleKeys(stored.declaredKeys)
       : [];
@@ -2211,6 +2401,9 @@ export class MindPulseStore {
       db: params.db,
       orgId: org.id,
       realms,
+      mounts,
+      actor: params.principal.actor,
+      viewerRealmId: params.principal.boundRealmId,
       scope,
       targetRealmId: targetRealm.id,
       rawRef: rawCursorRef,
@@ -2230,6 +2423,14 @@ export class MindPulseStore {
     );
     const existing = this.entries.get(compositeKey);
     const sanitizedMap = sanitizeRealmsForScope(realms, scope);
+    const canSeeDistRef = createPulseDistillationRefChecker({
+      db: params.db,
+      realms,
+      mounts,
+      actor: params.principal.actor,
+      viewerRealmId: params.principal.boundRealmId,
+      scope,
+    });
 
     // Monotonic cursorSeq gate: reject out-of-order delayed POSTs strictly BEFORE
     // enforceCapacity or any mutation, returning the current projected session untouched (200).
@@ -2243,6 +2444,7 @@ export class MindPulseStore {
         realmById,
         params.principal,
         () => false,
+        canSeeDistRef,
         nowMs,
       );
       if (currentEntry) {
@@ -2355,6 +2557,7 @@ export class MindPulseStore {
       realmById,
       params.principal,
       () => false,
+      canSeeDistRef,
       nowMs,
     );
     if (!selfEntry) {
@@ -2740,6 +2943,14 @@ export class MindPulseStore {
     const ledgerSet = new Set(scope.readableLedgerIds);
     const driveSet = new Set(scope.readableDriveIds);
     const seabedSet = new Set(scope.readableSeabedIds);
+    const canSeeDistRef = createPulseDistillationRefChecker({
+      db: params.db,
+      realms,
+      mounts,
+      actor: params.principal.actor,
+      viewerRealmId: params.principal.boundRealmId,
+      scope,
+    });
     const selfEntry = this.projectForViewer(
       stored,
       sanitizedMap,
@@ -2749,6 +2960,7 @@ export class MindPulseStore {
       realmById,
       params.principal,
       () => false,
+      canSeeDistRef,
       nowMs,
     );
     if (!selfEntry) {
@@ -3432,6 +3644,15 @@ export class MindPulseStore {
       return isPrivate;
     };
 
+    const canSeeDistRef = createPulseDistillationRefChecker({
+      db: params.db,
+      realms,
+      mounts,
+      actor: params.principal.actor,
+      viewerRealmId: params.principal.boundRealmId,
+      scope,
+    });
+
     const out: PulseEntry[] = [];
     for (const stored of this.entries.values()) {
       if (stored.orgId !== org.id) continue;
@@ -3444,6 +3665,7 @@ export class MindPulseStore {
         realmById,
         params.principal,
         isActorPrivate,
+        canSeeDistRef,
         nowMs,
       );
       if (!projected) continue;
@@ -4487,6 +4709,13 @@ export class MindPulseStore {
                         db,
                         orgId: item.orgId,
                         realms: allRealms,
+                        mounts: allMounts,
+                        actor: {
+                          id: item.actorId,
+                          kind: restoredActorKind,
+                          role: verifiedActorRole,
+                        },
+                        viewerRealmId: item.boundRealmId,
                         scope: cursorScope,
                         targetRealmId: restoredCursor.realmId,
                         rawRef: restoredCursor.targetRef,
@@ -4499,6 +4728,13 @@ export class MindPulseStore {
                     db,
                     orgId: item.orgId,
                     realms: allRealms,
+                    mounts: allMounts,
+                    actor: {
+                      id: item.actorId,
+                      kind: restoredActorKind,
+                      role: verifiedActorRole,
+                    },
+                    viewerRealmId: item.boundRealmId,
                     scope: cursorScope,
                     targetRealmId: restoredCursor.realmId,
                     rawRef: restoredCursor.targetRef,

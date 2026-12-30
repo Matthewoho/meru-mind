@@ -142,7 +142,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 ### Agent 派发意图与写入强校验（`v0.8.2`）
 
 - **派发意图声明（`MERU_MIND_PULSE_NOTE`）**：编排器启动子 Agent 时可设置 `MERU_MIND_PULSE_NOTE="ENG-42 排查网关超时"`，`RemoteMindSurface` 会经 percent-encoded `X-Meru-Pulse-Note` 头随请求上报，将任务意图锚定在会话家域并自动提取确定性 key（`ENG-42`）点亮 MindPulse `inFlight`；Studio 左侧采用统一会话行与最多 5 条平铺溯源轨迹弹层（加置顶 `lastWrite`）。
-- **对象别名解析、严格模式与检索期别名桥接（`--strict-about` / `object create --alias`）**：日常 `write` 在回落为 `resource_tag` 前会自动解析可见范围内唯一的同 kind 别名与连字符/下划线归一化对象名（未命中时优先给别名提示），`object create` 支持可重复 `--alias`；传入 `--strict-about`（或 `MERU_MIND_STRICT_ABOUT=1` / HTTP `strictAbout: true`）可在路由前强拒绝未命中或有歧义的 `--about`（零落盘、零 `/inbox` 副作用）。检索时，`search` 在调用方可见范围内自动桥接 `object_aliases`（中文别名切分 + 有界关联召回 + 仅可见歧义提示），`grep` 保持严格字面并在命中对象别名时输出不展开提示。
+- **对象别名解析、严格模式、规范名/别名桥接与读期对象提及（`--strict-about` / `object create --alias` / `show <object>`）**：日常 `write` 在回落为 `resource_tag` 前会自动解析可见范围内唯一的同 kind 别名与连字符/下划线归一化对象名（未命中时优先给别名提示），`object create` 支持可重复 `--alias`（并新增 2B Agent 可见重名守卫，禁止 Agent 跨识界重复建同名对象）；传入 `--strict-about`（或 `MERU_MIND_STRICT_ABOUT=1` / HTTP `strictAbout: true`）可在路由前强拒绝未命中或有歧义的 `--about`（零落盘、零 `/inbox` 副作用）。检索时，`search` 在调用方可见范围内自动桥接符合条件的多词规范对象名与 `object_aliases`（含仅可见歧义提示），`grep` 保持严格字面并在命中对象别名时输出不展开提示；`show <object>` 同时提供读期派生 `relatedMentions`（最多 5 条未绑定提及，严格隔离治理/规矩/计数）与 `crossRealmEvidence`（跨识界活跃定论实时聚合）。
 
 ---
 
@@ -154,8 +154,8 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **实验功能面**（已在 `--help` 标注 `[experimental]`，未写入官方 Skill）：`file`（本地共享文件盘）、`raw`（直接写入海床 CLI）、`settle`（蒸馏卡片）及 `thing` 记录类型。
 - **SQLite 唯一核心后端**：SQLite（`node:sqlite` WAL）是唯一核心存储与在线真源；未来迁移至 Postgres 属于由明确容量指标触发的独立迁移项目，不承诺接口层零重写替换。
 
-### 已知局限（`v0.10.2`）
-1. **默认纯字面检索（可选本机向量混合）**：未配置 Embedding 端点（如本机 `llama-server` / `MERU_MIND_EMBED_URL`）时使用 CJK 双字 + 拉丁 FTS5、作用域 IDF、可见 `object_aliases` 桥接与局部窗口覆盖度（返回客观 `matchedTerms` + `absentTerms`）。
+### 已知局限（`v0.10.3`）
+1. **默认纯字面检索（可选本机向量混合）**：未配置 Embedding 端点（如本机 `llama-server` / `MERU_MIND_EMBED_URL`）时使用 CJK 双字 + 拉丁 FTS5（含稀有词候选池保活与否定词保留）、作用域 IDF、可见规范对象名与 `object_aliases` 桥接及局部窗口覆盖度（返回客观 `matchedTerms` + `absentTerms`）。
 2. **批量导入不自动建 `supersedes` 链**：导入语料中未声明取代关系的新旧文档会并排保持 `active`（日常写入——含 `--supersedes` 写入——已附带同对象 24h 活跃兄弟条目回显与安全的 `--retires <old> --because <new>` 提示，`admin doctor` 也会提示 `partial_supersede_suspects`）。
 3. **单写者 SQLite 服务约束**：`meru-mind serve` 持有独占写锁，需部署在带持久本地块存储的单实例节点（避免多副本共享 NFS/SMB）。
 4. **`node:sqlite` 实验接口**：属于 Node.js 当前实验内置 API，CI 已覆盖 Node 22 与 Node 24 矩阵。
@@ -185,7 +185,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 
 ---
 
-## 已交付能力演进（`v0.2.0` → `v0.10.2`）
+## 已交付能力演进（`v0.2.0` → `v0.10.3`）
 
 完整发版记录、云端自托管部署方案、安全模型与自定义前端指南见 [`CHANGELOG.md`](./CHANGELOG.md)、[`docs/deployment-and-frontend.md`](./docs/deployment-and-frontend.md)、[`docs/UI_BUILDER_SKILL.md`](./docs/UI_BUILDER_SKILL.md) 与 [`THREAT_MODEL.md`](./THREAT_MODEL.md)：
 
@@ -236,6 +236,7 @@ MERU_DOMAIN=mind.example.com docker compose -f deploy/docker-compose.yml up -d
 - **`v0.10.0`**：共享大脑核心升级——原子四面备份包、Schema `v19` 生命周期（`receipt` / `retired` / `applies_when`）、分层检索与本机混合向量、写入治理、双向引证链与 Studio UI 全面适配（Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`，以可移植 BLOB `vec_embeddings` 取代 `vec_items`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——交付原子四面备份包（`admin backup --bundle`、`admin restore-verify` 与升级版 `examples/ops/backup.sh`）、SQLite 安全护栏与访问日志时间戳；引入编译期穷尽 `receipt`/`retired` 语义（`src/record-semantics.ts`）、`vec_embeddings` BLOB 向量扫描与 PKA 归档原语；打通 `.md`/`.txt` 附件正文索引、默认检索活跃授权后代海床、作用域 IDF、词项缺失诊断（`absentTerms`，后于 `v0.10.2` 演进为客观 `matchedTerms` + `absentTerms`）+ 自动有界历史线索兜底及可选本机 `llama-server` 混合向量；上线写入硬门禁（`decision` 必填 `--when`/`appliesWhen`、`receipt` 必填 `--about`/`--because` 锚点、保护人类所写决定/规矩不被 Agent 取代或停用）、`--retires` 无替代停用、人类专属 `admin reclassify`、`rec_` 双向 `referencedBy` 反查与 `admin doctor` 五项感知信号；同步修复 Studio 跨识界批复规矩导航失配与阅读器工具栏悬停串色两项实测缺陷，并补齐 `receipt` / `appliesWhen` / `retired` / `referencedBy` / 检索诊断栏等 `v0.10.0` 完整界面适配。
 - **`v0.10.1`**：零迁移 Agent 原生字面/OR `grep`、弱命中尾部保留与摘要长度修正（保持 Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——修复 `search` 在存在强命中时丢弃弱线索尾部的问题并保持强优先精确分页（写入回显 `relatedActive` 保持纯强命中、`--sort recent` 始终暴露 `filteredWeakCount`）；修复附件/方法论/空白正文摘要的 `[shown/total chars]` 倒挂；并在 CLI（`meru-mind grep`）、HTTP（`GET /v1/grep`）与 MCP（`mind_search` `mode: "grep"`）三端上线零正则纯 JS 字面与 `|`/`\|` OR 全量扫描 `grep`，配备 100 行分块主键水化、整串预过滤、纯元数据 `--about` 可见性校验、与排序一致的 UTC+`id ASC` 扫描序、8ms 事件循环让出、扫描中实时令牌/策略/引用可见性重验、全扫海床 Pulse 隐私抑制、旧版服务端路由 404 失败关闭提示，以及同步更新的 25 行 `skills/meru-mind/SKILL.md`。
 - **`v0.10.2`**：零迁移检索真实性、输出精简与可见对象别名桥接（保持 Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——新增同对象 24h 活跃兄弟条目写入回显（含 `--supersedes` 写入）与安全 `--retires <old> --because <new>` 提示、修复 `unlinkedBodyMentions` 误报已停用 ID 并在 `admin doctor` 新增建议级 `partial_supersede_suspects`（`info`）；将 `includeDescendantSeabed` 改为三态并在精确 `show sea_<id>` / `show att_<id>` 默认开启授权后代海床读取（严守 `scopeCeiling`、`@mount`、`secret`、撤回与显式 `false`，`show <realm>`/`show <object>` 保持默认 `false`）；将 `search`/`grep`/`ls` 规矩页脚 `digest` 收口为严格主作用域不变（命中条目的额外对象规矩以 `fromHitObject: true` 独立返回，永不被主 `--if-rules-changed` 折叠）；在 CLI/JSON/MCP/Studio 全链路移除误导性强弱分层，改以可见域客观 `matchedTerms`（`docCount`）+ `absentTerms` 呈现，修正 `SKILL.md` `--sort recent` 指引并明确 `grep` 两大实证角色（证伪无命中 + 精确/OR 扫描）；落地 Option 1A 安全优先精简（`show <object>` 继承墙规缩为单行摘要、对象级规矩保全文；`search` 省略冗余 `active` 与匹配 `--in` 的识界标签及第 6–10 条摘要）；新增检索期可见 `object_aliases` 桥接（`search`）与不展开别名提示（`grep`）、`object create` 可重复 `--alias` 与别名优先 `--about` 报错提示（20 条 3 臂离线口语微实验 `Gate 1b` 结论为 `REJECT`，不引入写期口语摘要膨胀）。
+- **`v0.10.3`**：零迁移安全闭包、检索精准度与读期对象发现升级（保持 Schema `v19`：`34` 核心表 / `39` 核心索引 / `0` `sqlite_stat%`；严守 `11` 个 `WireErrorCode`；`PULSE_SNAPSHOT_VERSION = 5`；`VALID_PULSE_ACTION_OPS.size = 20`；MCP 严守 `7` 工具且 `<= 6000` 字符并对齐 stdio/HTTP 深度一致；`TOP_LEVEL_HELP <= 30` 行；`SKILL.md` 严守 `<= 25` 行）——统一全层蒸馏卡片源码可见性闭包（`canSeeDistillation` 覆盖全部 8 类蒸馏层、检索前 IDF/封顶过滤及 Studio Pulse Cookie 游标）；扩展 `card_object` 新鲜度至活跃 `finding` 增删/取代/停用追踪；上线 2B Agent 跨识界可见重名对象守卫（保留人类显式 `--in` 建多域同名对象，零隐藏域神谕）；修复 FTS5 候选池稀有词被挤掉、中文否定词（`没有`）被误删、`resultsCapped` 计账与 Top-K 来源多样性，并将可见对象桥接扩展至多词/连字符规范对象名（`is_name = 1`）；并在 `show <object>` 新增零维护读期派生 `relatedMentions`（最多 5 条未绑定高价值提及，遵守 `about_explicit_none = 0`、90 天/5000/4000 字/`>200` 护栏并显式记录 `skippedAmbiguousAliases`，严格隔离 `entry_objects`/规矩/现行决定/`digest`/正式计数，完整保留 `ls --mentions` 未归位语义）与跨识界活跃实证 `crossRealmEvidence`（最多 5 个其他可见识界，零不可见域神谕）。
 
 ## 开源协议
 

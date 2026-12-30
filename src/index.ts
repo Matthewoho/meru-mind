@@ -137,10 +137,13 @@ export {
   buildBoundedScanText,
   buildLiteralKindNameRegex,
   buildVisibleObjectLookup,
+  findRelatedMentionsForObject,
   findUnfiledMentionsForObject,
   isRecordUnfiledRelativeToVisibleObjects,
   isUnfiledSearchHit,
   normalizeObjectTagKey,
+  type RelatedMentionMatch,
+  type RelatedMentionsResult,
   type UnfiledMentionsResult,
 } from "./engine/unfiled.js";
 export type {

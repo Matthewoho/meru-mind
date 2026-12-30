@@ -24,6 +24,7 @@ import {
 import {
   parseDriveSourceRef,
   sanitizeRealmsForScope,
+  type ParsedDriveSourceRef,
   type VisibilityHelpers,
 } from "./visibility.js";
 
@@ -318,7 +319,7 @@ export type ParsedRef =
       kind: "file";
       raw: string;
       fileTarget: string;
-      legacyDrive?: { realmId: string; relPath: string };
+      legacyDrive?: ParsedDriveSourceRef;
     };
 
 function assertSafeFileTarget(target: string): void {
@@ -358,11 +359,16 @@ export function parseRefSyntax(rawInput: string): ParsedRef {
   // Legacy stored drive:// URI
   const legacyDrive = parseDriveSourceRef(raw);
   if (legacyDrive) {
-    assertSafeFileTarget(legacyDrive.relPath);
+    assertSafeFileTarget(legacyDrive.rawRelPath);
+    if (!legacyDrive.invalidVersion) {
+      assertSafeFileTarget(legacyDrive.relPath);
+    }
     return {
       kind: "file",
       raw,
-      fileTarget: legacyDrive.relPath,
+      fileTarget: legacyDrive.invalidVersion
+        ? legacyDrive.rawRelPath
+        : legacyDrive.relPath,
       legacyDrive,
     };
   }
@@ -567,7 +573,7 @@ export function formatStoredSourceRef(
   if (!parsed) return sourceRef;
   return formatCanonicalFileRef(
     getSanitizedRealmPath(parsed.realmId),
-    parsed.relPath,
+    parsed.invalidVersion ? parsed.rawRelPath : parsed.relPath,
   );
 }
 
@@ -583,7 +589,7 @@ export function formatRealmQualifiedObjectRef(
 export function computeDuplicateObjectKeys(objects: MindObject[]): Set<string> {
   const counts = new Map<string, Set<string>>();
   for (const obj of objects) {
-    const key = `${obj.kind.toLowerCase()}:${obj.name.toLowerCase()}`;
+    const key = `${obj.kind.normalize("NFC").toLowerCase()}:${obj.name.normalize("NFC").toLowerCase()}`;
     const realms = counts.get(key) ?? new Set<string>();
     realms.add(obj.realmId);
     counts.set(key, realms);
@@ -624,7 +630,13 @@ export function resolveFileRef(params: {
   orgId: string;
   ref: string;
   scope: AccessScope;
-}): { realm: Realm; relPath: string; canonicalRef: string } {
+  db?: {
+    getDriveFileMeta(
+      realmId: string,
+      relPath: string,
+    ): { relPath: string } | null;
+  };
+}): { realm: Realm; relPath: string; canonicalRef: string; version?: number } {
   const parsed = parseRefSyntax(params.ref);
   if (parsed.kind !== "file") {
     throw new MindError(
@@ -643,11 +655,42 @@ export function resolveFileRef(params: {
     if (!clean || !readableDriveSet.has(clean.id)) {
       throw new MindError("NOT_FOUND", OPAQUE_FILE_NOT_FOUND);
     }
+    const rawSafe = normalizeSafeRelPath(parsed.legacyDrive.rawRelPath);
+    // Literal filename match wins first (e.g. `runbook@variant.md`) before treating `@v...` as a revision pin.
+    const literalMeta = params.db?.getDriveFileMeta(clean.id, rawSafe) ?? null;
+    if (literalMeta) {
+      const storedRel = normalizeSafeRelPath(literalMeta.relPath);
+      return {
+        realm: clean,
+        relPath: storedRel,
+        canonicalRef: formatCanonicalFileRef(
+          clean.path,
+          storedRel.normalize("NFC"),
+        ),
+      };
+    }
+    if (parsed.legacyDrive.invalidVersion) {
+      throw new MindError(
+        "INVALID_REF",
+        `Invalid drive revision in reference "${params.ref}". Expected positive integer @v<N>.`,
+        { try: "meru-mind ls --only files" },
+      );
+    }
     const relPath = normalizeSafeRelPath(parsed.legacyDrive.relPath);
+    const baseMeta = params.db?.getDriveFileMeta(clean.id, relPath) ?? null;
+    const storedRel = baseMeta
+      ? normalizeSafeRelPath(baseMeta.relPath)
+      : relPath;
     return {
       realm: clean,
-      relPath,
-      canonicalRef: formatCanonicalFileRef(clean.path, relPath),
+      relPath: storedRel,
+      canonicalRef: formatCanonicalFileRef(
+        clean.path,
+        storedRel.normalize("NFC"),
+      ),
+      ...(parsed.legacyDrive.version !== undefined
+        ? { version: parsed.legacyDrive.version }
+        : {}),
     };
   }
 
@@ -677,10 +720,17 @@ export function resolveFileRef(params: {
       throw new MindError("NOT_FOUND", OPAQUE_FILE_NOT_FOUND);
     }
     const relPath = normalizeSafeRelPath(rawRel);
+    const matchedMeta = params.db?.getDriveFileMeta(matched.id, relPath) ?? null;
+    const storedRel = matchedMeta
+      ? normalizeSafeRelPath(matchedMeta.relPath)
+      : relPath;
     return {
       realm: matched,
-      relPath,
-      canonicalRef: formatCanonicalFileRef(matched.path, relPath),
+      relPath: storedRel,
+      canonicalRef: formatCanonicalFileRef(
+        matched.path,
+        storedRel.normalize("NFC"),
+      ),
     };
   }
 
@@ -727,10 +777,15 @@ export function resolveFileRef(params: {
   }
 
   const relPath = normalizeSafeRelPath(bestRel);
+  const bestMeta = params.db?.getDriveFileMeta(bestRealm.id, relPath) ?? null;
+  const storedRel = bestMeta ? normalizeSafeRelPath(bestMeta.relPath) : relPath;
   return {
     realm: bestRealm,
-    relPath,
-    canonicalRef: formatCanonicalFileRef(bestRealm.path, relPath),
+    relPath: storedRel,
+    canonicalRef: formatCanonicalFileRef(
+      bestRealm.path,
+      storedRel.normalize("NFC"),
+    ),
   };
 }
 
@@ -923,11 +978,13 @@ export function resolveUnifiedObjectRead(params: {
     });
   }
 
+  const targetKindNorm = objectKind.normalize("NFC").toLowerCase();
+  const targetNameNorm = objectName.normalize("NFC").toLowerCase();
   const matchingObjects = allVisibleObjects.filter((o) => {
     if (scopedRealm && o.realmId !== scopedRealm.id) return false;
     return (
-      o.kind.toLowerCase() === objectKind &&
-      o.name.toLowerCase() === objectName.toLowerCase()
+      o.kind.normalize("NFC").toLowerCase() === targetKindNorm &&
+      o.name.normalize("NFC").toLowerCase() === targetNameNorm
     );
   });
 

@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
-import { assertSafeIdentifier } from "../adapters/local-drive.js";
+import {
+  assertSafeIdentifier,
+  normalizeSafeRelPath,
+} from "../adapters/local-drive.js";
 import { buildRecordFtsBody } from "../format/snippet.js";
 import {
   validateAppliesWhen,
@@ -265,15 +268,20 @@ function normalizeRealmScope(raw: string): string {
 }
 
 function stripIdFromHardFacts(value: unknown, entryId: string): unknown {
+  const normTarget = normalizeRefValue(entryId);
+  const matchesTarget = (candidate: unknown): boolean =>
+    typeof candidate === "string" &&
+    (candidate === entryId ||
+      (normTarget.length > 0 && normalizeRefValue(candidate) === normTarget));
   if (Array.isArray(value)) {
     return value
-      .filter((item) => item !== entryId)
+      .filter((item) => !matchesTarget(item))
       .map((item) => stripIdFromHardFacts(item, entryId));
   }
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v === entryId) continue;
+      if (matchesTarget(v)) continue;
       out[k] = stripIdFromHardFacts(v, entryId);
     }
     return out;
@@ -7919,21 +7927,43 @@ export class LedgerEngine {
         });
       }
 
-      // Cascade retraction to every distillation citing this entryId in source_ids
-      const affectedDists = this.db.findDistillationsBySourceId(entryId);
+      // Cascade retraction transitively to every distillation citing this entryId,
+      // its drive:// sourceRef (both pinned `@vN` and unpinned base URI), or any retracted nested distillation
+      const parsedDriveRef = parseDriveSourceRef(sourceRef);
+      const initialRetractSources = new Set<string>([entryId]);
+      if (parsedDriveRef) {
+        initialRetractSources.add(sourceRef);
+        if (
+          !parsedDriveRef.invalidVersion &&
+          parsedDriveRef.version !== undefined
+        ) {
+          initialRetractSources.add(
+            `drive://${parsedDriveRef.realmId}/${parsedDriveRef.relPath}`,
+          );
+        }
+      }
       const retractedDistillationIds: string[] = [];
-      for (const dist of affectedDists) {
-        const cleanedHardFacts = stripIdFromHardFacts(
-          dist.hardFacts,
-          entryId,
-        ) as Record<string, unknown>;
-        this.db.redactDistillationRow({
-          id: dist.id,
-          hardFacts: cleanedHardFacts,
-        });
-        this.db.deleteFtsItem(dist.id);
-        this.db.deleteVectorItem(dist.id);
-        retractedDistillationIds.push(dist.id);
+      const retractedDistIdSet = new Set<string>();
+      const retractQueue: string[] = Array.from(initialRetractSources);
+      while (retractQueue.length > 0) {
+        const currentSourceId = retractQueue.shift()!;
+        const affectedDists = this.db.findDistillationsBySourceId(currentSourceId);
+        for (const dist of affectedDists) {
+          if (retractedDistIdSet.has(dist.id)) continue;
+          retractedDistIdSet.add(dist.id);
+          const cleanedHardFacts = stripIdFromHardFacts(
+            dist.hardFacts,
+            currentSourceId,
+          ) as Record<string, unknown>;
+          this.db.redactDistillationRow({
+            id: dist.id,
+            hardFacts: cleanedHardFacts,
+          });
+          this.db.deleteFtsItem(dist.id);
+          this.db.deleteVectorItem(dist.id);
+          retractedDistillationIds.push(dist.id);
+          retractQueue.push(dist.id);
+        }
       }
 
       // Blob reference count check across seabed_entries and drive_files
@@ -7965,13 +7995,19 @@ export class LedgerEngine {
         }
       }
 
-      // Also inspect sourceRef if it points to a live drive file
-      const parsedDriveRef = parseDriveSourceRef(sourceRef);
+      // Also inspect sourceRef if it points to a live drive file (exact rawRelPath first for `@v` filenames)
       if (parsedDriveRef) {
-        const df = this.db.getDriveFileMeta(
-          parsedDriveRef.realmId,
-          parsedDriveRef.relPath,
-        );
+        const df =
+          this.db.getDriveFileMeta(
+            parsedDriveRef.realmId,
+            parsedDriveRef.rawRelPath,
+          ) ??
+          (!parsedDriveRef.invalidVersion
+            ? this.db.getDriveFileMeta(
+                parsedDriveRef.realmId,
+                parsedDriveRef.relPath,
+              )
+            : null);
         if (df) {
           addDriveResidual(df);
         }
@@ -8083,10 +8119,15 @@ export class LedgerEngine {
       }
     }
 
+    // Normalize Drive relative paths to Unicode NFC so macOS NFD inputs and NFC lookups never split.
+    const canonicalRelPath = normalizeSafeRelPath(params.relPath).normalize(
+      "NFC",
+    );
+
     // Write via DrivePort (LocalFs) with optimistic conflict detection
     const res = await this.drive.writeFile({
       realmId: targetRealmId,
-      relPath: params.relPath,
+      relPath: canonicalRelPath,
       content: params.content,
       authorId: params.actor.id,
       expectedVersion: params.expectedVersion,
@@ -8098,6 +8139,7 @@ export class LedgerEngine {
     const blob = this.blobs.put(params.content);
     const meta: DriveFileMeta = {
       ...res.meta,
+      relPath: normalizeSafeRelPath(res.meta.relPath).normalize("NFC"),
       sha256: blob.sha256,
     };
     this.db.upsertDriveFileMeta(meta);

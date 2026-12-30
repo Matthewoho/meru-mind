@@ -982,7 +982,7 @@ describe("v0.8.14 — Non-Leaf Omitted-`--in` Guard, Wire Details Parity & CI Sh
       details: { reason: "empty_realm_ref" },
     });
 
-    // A5c. Unicode case-folded sibling parents (`ä` vs `Ä`) in same realm:
+    // A5c. Legacy pre-v0.10.3 Unicode case-folded sibling parents (`ä` vs `Ä`) in same realm:
     //      exact-case lookup resolves `/ops/service:Ä` to `obj_umlaut_upper`, AND hint emits immutable `--parent obj_umlaut_upper`!
     srv.engine.objects.createObject({
       actor: humanAdmin,
@@ -992,13 +992,15 @@ describe("v0.8.14 — Non-Leaf Omitted-`--in` Guard, Wire Details Parity & CI Sh
       kind: "service",
       name: "ä",
     });
-    srv.engine.objects.createObject({
-      actor: humanAdmin,
-      viewerRealmId: ops.id,
-      targetRealmRef: ops.path,
+    // Seed legacy SQLite ASCII-only LOWER() duplicate directly so read-path exact-case resolution stays verified
+    srv.engine.db.insertObject({
       id: "obj_umlaut_upper",
+      orgId: org.id,
+      parentObjectId: null,
+      realmId: ops.id,
       kind: "service",
       name: "Ä",
+      createdAt: new Date().toISOString(),
     });
     const umlautFail = await runCli(
       [

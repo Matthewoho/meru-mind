@@ -1308,6 +1308,7 @@ describe("V0.2a-Surface Contract: 7-Tool MCP Budget, Typed Refs, Unified Objects
       "service",
       "--name",
       "dup",
+      "--as-human",
     ]);
     const rec = runCliJson(homeDir, [
       "write",

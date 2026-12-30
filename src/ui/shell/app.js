@@ -676,12 +676,33 @@ const VOCAB = {
     freshnessHardStaleTooltip: "Summary is outdated because rules or decisions changed",
     freshnessReasonMissingBasis: "Outdated: summary is missing baseline scope metadata (re-settle required)",
     freshnessReasonDecisionSuperseded: (id, by) => id + " was superseded by " + by,
+    freshnessReasonDecisionRetired: (id, by) =>
+      by ? ("Decision " + id + " was retired by " + by) : ("Decision " + id + " was retired"),
     freshnessReasonDecisionRemoved: (id) => "Decision " + id + " is no longer active",
+    freshnessReasonFindingSuperseded: (id, by) => "Finding " + id + " was superseded by " + by,
+    freshnessReasonFindingRetired: (id, by) =>
+      by ? ("Finding " + id + " was retired by " + by) : ("Finding " + id + " was retired"),
+    freshnessReasonFindingRemoved: (id) => "Finding " + id + " is no longer active",
     freshnessReasonRuleRemoved: (id, by) =>
       by ? ("Rule " + id + " was superseded by " + by) : ("Rule " + id + " is no longer active"),
     freshnessReasonRuleAdded: (id) => "New rule " + id + " added",
     freshnessReasonDecisionAdded: (n) =>
       "Newer entries since summary: +" + n + " decision" + (n === 1 ? "" : "s"),
+    freshnessReasonFindingAdded: (n) =>
+      typeof n === "number" && n > 0
+        ? ("Newer entries since summary: +" + n + " finding" + (n === 1 ? "" : "s"))
+        : "Newer entries since summary: new findings",
+    freshnessReasonSoftPartDecision: (n) =>
+      "+" + n + " decision" + (n === 1 ? "" : "s"),
+    freshnessReasonSoftPartFinding: (n) =>
+      typeof n === "number" && n > 0
+        ? ("+" + n + " finding" + (n === 1 ? "" : "s"))
+        : "new findings",
+    freshnessReasonSoftPartFindingRemoved: "historical findings removed/retired",
+    freshnessReasonSoftPrefix: (parts) =>
+      "Newer entries since summary: " + parts.join(", "),
+    freshnessReasonSoftChangedPrefix: (parts) =>
+      "Changes since summary: " + parts.join(", "),
     freshnessReasonSep: "; ",
     freshnessHardStaleSummary: (preview, total) =>
       "Outdated: " + preview + (total > 2 ? (" (" + total + " changes total)") : "") + " (re-settle required)",
@@ -1404,11 +1425,25 @@ const VOCAB = {
     freshnessHardStaleTooltip: "规矩或决定已变更，摘要已过时",
     freshnessReasonMissingBasis: "已过时：卡片缺少基线范围信息（需重新 settle）",
     freshnessReasonDecisionSuperseded: (id, by) => id + " 已被 " + by + " 取代",
+    freshnessReasonDecisionRetired: (id, by) =>
+      by ? ("决定 " + id + " 已被 " + by + " 退役") : ("决定 " + id + " 已退役"),
     freshnessReasonDecisionRemoved: (id) => "决定 " + id + " 已失效",
+    freshnessReasonFindingSuperseded: (id, by) => "发现 " + id + " 已被 " + by + " 取代",
+    freshnessReasonFindingRetired: (id, by) =>
+      by ? ("发现 " + id + " 已被 " + by + " 退役") : ("发现 " + id + " 已退役"),
+    freshnessReasonFindingRemoved: (id) => "发现 " + id + " 已失效",
     freshnessReasonRuleRemoved: (id, by) =>
       by ? ("规矩 " + id + " 已被 " + by + " 取代") : ("规矩 " + id + " 已失效"),
     freshnessReasonRuleAdded: (id) => "新增规矩 " + id,
     freshnessReasonDecisionAdded: (n) => "其后新增：决定 +" + n,
+    freshnessReasonFindingAdded: (n) =>
+      typeof n === "number" && n > 0 ? ("其后新增：发现 +" + n) : "其后新增：有新发现",
+    freshnessReasonSoftPartDecision: (n) => "决定 +" + n,
+    freshnessReasonSoftPartFinding: (n) =>
+      typeof n === "number" && n > 0 ? ("发现 +" + n) : "有新发现",
+    freshnessReasonSoftPartFindingRemoved: "有历史发现移除/退役",
+    freshnessReasonSoftPrefix: (parts) => "其后新增：" + parts.join("、"),
+    freshnessReasonSoftChangedPrefix: (parts) => "其后变动：" + parts.join("、"),
     freshnessReasonSep: "；",
     freshnessHardStaleSummary: (preview, total) =>
       "已过时：" + preview + (total > 2 ? (" 等 " + total + " 项变更") : "") + "（需重新 settle）",
@@ -3631,8 +3666,16 @@ function formatFreshnessSummary(freshness) {
       if (!r || typeof r.kind !== "string") continue;
       if (r.kind === "decision_superseded" && r.entryId && r.replacedById) {
         hardMsgs.push(st("freshnessReasonDecisionSuperseded", r.entryId, r.replacedById));
+      } else if (r.kind === "decision_retired" && r.entryId) {
+        hardMsgs.push(st("freshnessReasonDecisionRetired", r.entryId, r.replacedById || null));
       } else if (r.kind === "decision_removed" && r.entryId) {
         hardMsgs.push(st("freshnessReasonDecisionRemoved", r.entryId));
+      } else if (r.kind === "finding_superseded" && r.entryId && r.replacedById) {
+        hardMsgs.push(st("freshnessReasonFindingSuperseded", r.entryId, r.replacedById));
+      } else if (r.kind === "finding_retired" && r.entryId) {
+        hardMsgs.push(st("freshnessReasonFindingRetired", r.entryId, r.replacedById || null));
+      } else if (r.kind === "finding_removed" && r.entryId) {
+        hardMsgs.push(st("freshnessReasonFindingRemoved", r.entryId));
       } else if (r.kind === "rule_removed" && r.entryId) {
         hardMsgs.push(st("freshnessReasonRuleRemoved", r.entryId, r.replacedById || null));
       } else if (r.kind === "rule_added" && r.entryId) {
@@ -3648,11 +3691,32 @@ function formatFreshnessSummary(freshness) {
 
   if (status === "soft_stale") {
     const decAdded = reasons.find((r) => r && r.kind === "decision_added" && typeof r.count === "number");
-    const count = decAdded
+    const decCount = decAdded
       ? decAdded.count
       : (Array.isArray(freshness.addedDecisionIds) ? freshness.addedDecisionIds.length : 0);
-    if (count > 0) {
-      return st("freshnessReasonDecisionAdded", count);
+    const findAdded = reasons.find((r) => r && r.kind === "finding_added");
+    const findRemovedSoft = reasons.find((r) => r && r.kind === "finding_removed" && !r.entryId);
+    const softParts = [];
+    if (decCount > 0) {
+      softParts.push(st("freshnessReasonSoftPartDecision", decCount));
+    }
+    if (findAdded) {
+      softParts.push(
+        st(
+          "freshnessReasonSoftPartFinding",
+          typeof findAdded.count === "number" ? findAdded.count : null,
+        ),
+      );
+    } else if (findRemovedSoft) {
+      softParts.push(st("freshnessReasonSoftPartFindingRemoved"));
+    }
+    if (softParts.length > 0) {
+      return st(
+        findRemovedSoft && !findAdded
+          ? "freshnessReasonSoftChangedPrefix"
+          : "freshnessReasonSoftPrefix",
+        softParts,
+      );
     }
     return freshness.summaryLine || st("freshnessSoftStale");
   }

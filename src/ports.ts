@@ -76,6 +76,7 @@ export interface UnifiedFtsSearchParams {
   until?: string;
   dateWindows?: DateWindowSpec[];
   allowedEntryIds?: string[];
+  excludedItemIds?: string[];
   perBucketLimit: number;
 }
 
@@ -90,6 +91,7 @@ export interface VisibleTermStatsParams {
   since?: string;
   until?: string;
   allowedEntryIds?: string[];
+  excludedItemIds?: string[];
 }
 
 export interface VisibleTermStatsResult {
@@ -117,6 +119,7 @@ export interface FtsRecentSearchParams {
   until?: string;
   dateWindows?: DateWindowSpec[];
   allowedEntryIds?: string[];
+  excludedItemIds?: string[];
   limit: number;
 }
 
@@ -147,6 +150,7 @@ export interface DateWindowQueryParams {
   since?: string;
   until?: string;
   allowedEntryIds?: string[];
+  excludedItemIds?: string[];
   perBucketLimit: number;
 }
 
@@ -312,6 +316,8 @@ export interface DbPort {
     ledgerRealmIds: readonly string[];
     seabedRealmIds: readonly string[];
     includeVectors: boolean;
+    includeDistillations?: boolean;
+    excludedDistillationIds?: readonly string[];
   }): string;
   getTopologyVersion(): number;
   getVisibleTopologyVersion(params: {
@@ -686,6 +692,16 @@ export interface DbPort {
     kinds?: RecordKind[];
     limit: number;
   }): string[];
+  listRecentRelatedMentionCandidateIds(params: {
+    orgId: string;
+    visibleRealmIds: string[];
+    createdSinceIso: string;
+    excludeObjectIds: string[];
+    excludeTagKey: string;
+    kinds?: RecordKind[];
+    excludeSensitivities?: Sensitivity[];
+    limit: number;
+  }): string[];
   listAllRecords(): LedgerRecord[];
   listRecordsBatch(afterId: string, limit: number): LedgerRecord[];
 
@@ -717,6 +733,10 @@ export interface DbPort {
   listInactiveObjects(orgId: string, realmIds: string[]): MindObject[];
   listObjectAliases(objectIds: string[]): ObjectAlias[];
   listVisibleExplicitObjectAliases(
+    orgId: string,
+    realmIds: string[],
+  ): ObjectAlias[];
+  listVisibleObjectAliases(
     orgId: string,
     realmIds: string[],
   ): ObjectAlias[];
@@ -823,6 +843,8 @@ export interface DbPort {
     sourceRef: string,
     contentSha256: string,
   ): boolean;
+  /** O(1) indexed check whether a specific normalized source_ref (e.g. `drive://<realm>/<path>@vN`) was redacted */
+  isSourceRefRedacted(orgId: string, sourceRef: string): boolean;
   /** O(1) indexed global content-hash blocklist check across an organization regardless of source_ref */
   isContentShaBlocked(orgId: string, contentSha256: string): boolean;
   listRedactedBlocklist(orgId: string): RedactedBlocklistEntry[];
@@ -859,6 +881,7 @@ export interface DbPort {
     limit?: number;
     offset?: number;
   }): { items: Distillation[]; total: number };
+  listSearchableDistillationsByRealms(realmIds: string[]): Distillation[];
   listAllDistillations(): Distillation[];
   listDistillationsBatch(afterId: string, limit: number): Distillation[];
   listAllCanonicalIds(): Set<string>;
@@ -1194,6 +1217,7 @@ export interface DbPort {
     recordKinds?: RecordKind[];
     seabedKinds?: SeabedKind[];
     allowedEntryIds?: string[];
+    excludedItemIds?: string[];
     since?: string;
     until?: string;
     model?: string;
